@@ -1503,6 +1503,74 @@
     }
   },
   {
+    "name": "approval_propose",
+    "description": "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.propose/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "approval_revoke",
     "description": "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.",
     "inputSchema": {
@@ -11137,6 +11205,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -12991,6 +13070,29 @@
             "ingest"
           ],
           "type": "string"
+        },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
@@ -19428,6 +19530,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -19478,6 +19591,29 @@
             "ingest"
           ],
           "type": "string"
+        },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
@@ -19622,7 +19758,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -19736,7 +19872,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -19795,7 +19931,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -19893,7 +20029,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -19980,7 +20116,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/4:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
