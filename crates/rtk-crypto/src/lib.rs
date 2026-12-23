@@ -112,5 +112,5 @@ pub use stream::{
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
 #[cfg(feature = "webauthn")]
-pub use webauthn::WebAuthnRelyingParty;
+pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
 pub use x25519::{X25519Public, X25519Secret};

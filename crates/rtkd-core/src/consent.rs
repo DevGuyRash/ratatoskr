@@ -81,6 +81,13 @@ pub(crate) async fn review(
     code: Option<&str>,
 ) -> Result<Option<String>> {
     let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
+    if identity.credential.statement.kind != PrincipalKind::Agent {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "only an agent has a standing consent to review: you are asked each time",
+        ));
+    }
     let shown = endpoint.consent_under_review().await.map_err(domain)?;
     let digest = rtk_proto::tagged_digest(
         "ratatoskr.daemon.consent-review",

@@ -1,0 +1,358 @@
+//! A person's first device (PRD §4.2, §4.6, §20.1): the native client that enrolls it, on a computer
+//! of theirs that hosts no agent.
+//!
+//! The invitation comes from the organization, and the device makes every key itself: its own, two
+//! controller keys and the recovery signer. The person reads in the terminal what that creates and
+//! confirms it, then authenticates with a passkey or a security key. A browser is the only program
+//! that reaches those on every platform, so this process serves it one page over loopback, from its
+//! own signed binary; no host's code takes part. The organization's authority checks the
+//! confirmation and the passkey before it certifies anybody, and once it did, the recovery code is
+//! shown here, once.
+use crate::{
+    Error, Result, endpoint::EndpointRuntime, ops::domain, secret_confirmation::DeviceInput,
+};
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use rtk_crypto::{KeyStore, OsRng, WebAuthnRelyingParty, X25519Secret};
+use rtk_identity::{EnrollmentAuthentication, FirstDeviceAuthentication};
+use rtk_proto::{
+    CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ControllerSignature, KeyMaterial,
+    Signed,
+};
+use rtk_sdk::{TicketHandoff, TicketPresented, TypedDecision};
+use rtk_types::Outcome;
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+/// The relying party of an organization's enrollments, with its origin. The page belongs to the
+/// person's own computer, so it is on no domain; `rtkd server init` gives the authority the same.
+pub const RELYING_PARTY: (&str, &str) = ("localhost", "http://localhost:47654");
+const PORT: u16 = 47654;
+/// How long a person has to find and use an authenticator.
+const PERSON: Duration = Duration::from_secs(15 * 60);
+const PAGE: &str = include_str!("first_device/passkey.html");
+
+/// Enroll this computer as the first device of the person `invitation` invites. The state directory
+/// has to be connected to the organization's server (`rtk connect`) and unused otherwise.
+pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
+    let handoff = TicketHandoff::parse(invitation)
+        .map_err(|_| Error::malformed("invitation: copy it whole, with the part after `#`"))?;
+    if handoff.ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this invitation is for an agent: ask for one made with `--human`",
+        ));
+    }
+    let runtime = EndpointRuntime::open(state).await?;
+    runtime.enrollment()?;
+    let endpoint = runtime.endpoint();
+    let keys = runtime.identity_keys()?;
+    let controllers = crate::identity::controller_set(&keys)?;
+    let recipient = X25519Secret::generate(&mut OsRng);
+    let present = |confirmation, authentication| {
+        endpoint.present_enrollment_ticket(
+            handoff.ticket.clone(),
+            controllers.clone(),
+            Some(recipient.public_key()),
+            confirmation,
+            authentication,
+        )
+    };
+    let proposal = match present(None, None).await.map_err(domain)? {
+        TicketPresented::Ceremony(proposal) => proposal,
+        // Everything was confirmed before, and the organization's answer got lost.
+        TicketPresented::Presentation(presentation) => {
+            let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
+            let principal = admit(&runtime, &claim).await?;
+            println!(
+                "You are enrolled as {principal}, with what you confirmed earlier. The recovery code was not shown then: receive it with `rtkd recovery save`."
+            );
+            return Ok(());
+        }
+    };
+    let shown = endpoint.proposal(proposal).await.map_err(domain)?;
+    let code = data_encoding::HEXLOWER.encode(&shown.digest.0[..8]);
+    println!(
+        "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {code}",
+        shown.text
+    );
+    let deadline = crate::secret_confirmation::decision_deadline(&runtime, &shown.proposal);
+    DeviceInput::stdin()
+        .confirmed_by_human(&code, deadline)
+        .await?;
+    let device = keys
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "device key"))?;
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal,
+            class: shown.proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: shown.digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: runtime.device(),
+            confirmed_at: endpoint.now(),
+        },
+        &device,
+    )
+    .map_err(domain)?;
+    let TypedDecision::FirstDeviceEnrollment(decision) =
+        rtk_codec::from_slice(&shown.proposal.decision).map_err(domain)?
+    else {
+        return Err(Error::malformed("first-device ceremony"));
+    };
+    let challenge = FirstDeviceAuthentication {
+        ticket: decision.ticket,
+        principal: shown.proposal.principal,
+        device: decision.device,
+        device_key: decision.device_key,
+        controllers: decision.controllers.clone(),
+        recovery_key: decision.recovery_key,
+        proposal,
+    }
+    .challenge()
+    .map_err(domain)?;
+    let authentication = authenticate(shown.proposal.principal, challenge).await?;
+    let TicketPresented::Presentation(presentation) =
+        present(Some(confirmation.clone()), Some(authentication))
+            .await
+            .map_err(domain)?
+    else {
+        return Err(Error::denied("first-device presentation"));
+    };
+    let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
+    println!("Asking the organization to admit you…");
+    admit(&runtime, &claim).await?;
+    let sealed = endpoint
+        .seal_recovery_handoff(confirmation)
+        .await
+        .map_err(domain)?;
+    let secret = rtk_crypto::hpke_open(
+        &recipient,
+        rtk_sdk::RECOVERY_CODE_CONTEXT,
+        proposal.as_bytes(),
+        &sealed,
+    )
+    .map_err(|_| Error::refused(Outcome::DecryptFailed, "recovery code"))?;
+    let secret = zeroize::Zeroizing::new(
+        <[u8; 16]>::try_from(secret.as_slice()).map_err(|_| Error::malformed("recovery code"))?,
+    );
+    println!(
+        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
+        written(&secret).as_str(),
+        state.display(),
+        principal = shown.proposal.principal,
+    );
+    Ok(())
+}
+
+/// Have the organization redeem `claim`, and take on the identity it grants.
+async fn admit(
+    runtime: &EndpointRuntime,
+    claim: &rtk_identity::TicketClaim,
+) -> Result<rtk_types::PrincipalId> {
+    let approval = crate::identity::redeem_remotely(runtime, claim).await?;
+    let identity = runtime
+        .endpoint()
+        .install_link(approval)
+        .await
+        .map_err(domain)?;
+    let principal = identity.certificate.statement.principal;
+    runtime.save_bootstrap(identity)?;
+    Ok(principal)
+}
+
+/// The code as a person writes it down: its 128 bits and a check byte, in groups of four.
+fn written(code: &[u8; 16]) -> zeroize::Zeroizing<String> {
+    let mut bytes = zeroize::Zeroizing::new([0; 17]);
+    bytes[..16].copy_from_slice(code);
+    bytes[16] = rtk_crypto::sha256(code)[0];
+    let text = zeroize::Zeroizing::new(data_encoding::BASE32_NOPAD.encode(bytes.as_ref()));
+    let mut grouped = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
+    for (index, symbol) in text.chars().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            grouped.push('-');
+        }
+        grouped.push(symbol);
+    }
+    grouped
+}
+
+/// What the page posts. The person's browser made it; the authority checks every byte again.
+#[derive(serde::Deserialize)]
+struct Posted {
+    registration: Registration,
+    assertion: Assertion,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Registration {
+    id: String,
+    attestation_object: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Assertion {
+    authenticator_data: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    signature: String,
+}
+
+struct Page {
+    html: String,
+    policy: String,
+    party: WebAuthnRelyingParty,
+    registration: rtk_crypto::PasskeyRegistration,
+    challenge: [u8; 32],
+    done: mpsc::Sender<EnrollmentAuthentication>,
+}
+
+/// Have the person make a passkey and sign `challenge` with it, in their browser.
+async fn authenticate(
+    principal: rtk_types::PrincipalId,
+    challenge: [u8; 32],
+) -> Result<EnrollmentAuthentication> {
+    let base64 = &data_encoding::BASE64URL_NOPAD;
+    let random = || {
+        let mut bytes = [0; 18];
+        rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        data_encoding::BASE64URL_NOPAD.encode(&bytes)
+    };
+    let party = WebAuthnRelyingParty::new(RELYING_PARTY.0, RELYING_PARTY.1).map_err(domain)?;
+    let (options, registration) =
+        party.start_registration(principal.as_bytes(), &principal.to_string());
+    let options =
+        serde_json::to_string(&options).map_err(|_| Error::malformed("passkey options"))?;
+    let nonce = random();
+    let html = PAGE
+        .replace("@NONCE@", &nonce)
+        .replace("@PRINCIPAL@", &principal.to_string())
+        // `<` cannot end the script element from inside a JSON string.
+        .replace("@REGISTRATION@", &options.replace('<', "\\u003c"))
+        .replace("@CHALLENGE@", &base64.encode(&challenge));
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))
+        .await
+        .map_err(|_| {
+            Error::refused(
+                Outcome::TargetUnavailable,
+                "port 47654 of this computer is taken, and passkeys are tied to it: close the program that uses it",
+            )
+        })?;
+    // Only the page opened from this address can answer: other programs do not know the path.
+    let path = format!("/{}", random());
+    let (done, mut answered) = mpsc::channel(1);
+    let page = Arc::new(Page {
+        html,
+        policy: format!(
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        ),
+        party,
+        registration,
+        challenge,
+        done,
+    });
+    let router = Router::new()
+        .route(&path, get(show).post(take))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(page);
+    println!(
+        "Now authenticate with a passkey or a security key. Open this in a browser on this computer:\n\n  {}{path}\n",
+        RELYING_PARTY.1
+    );
+    let server = async { axum::serve(listener, router).await.map_err(Error::from) };
+    let waited = tokio::time::timeout(PERSON, answered.recv());
+    tokio::select! {
+        ended = server => {
+            ended?;
+            Err(Error::refused(Outcome::Failed, "passkey page"))
+        }
+        answer = waited => answer.ok().flatten().ok_or_else(|| {
+            Error::refused(
+                Outcome::CeremonyRequired,
+                "nobody used a passkey in time: run the same command again",
+            )
+        }),
+    }
+}
+
+async fn show(State(page): State<Arc<Page>>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+            (header::CONTENT_SECURITY_POLICY, page.policy.clone()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::REFERRER_POLICY, "no-referrer".to_owned()),
+        ],
+        page.html.clone(),
+    )
+        .into_response()
+}
+
+async fn take(State(page): State<Arc<Page>>, headers: HeaderMap, body: String) -> Response {
+    if headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin != RELYING_PARTY.1)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match checked(&page, &body) {
+        Some(authentication) => {
+            let _ = page.done.try_send(authentication);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => (
+            StatusCode::BAD_REQUEST,
+            "the passkey's answer does not verify",
+        )
+            .into_response(),
+    }
+}
+
+/// The authentication `body` carries, when the passkey really signed this enrollment: an error is
+/// better found here, where the person can try again, than at the authority.
+fn checked(page: &Page, body: &str) -> Option<EnrollmentAuthentication> {
+    let posted: Posted = serde_json::from_str(body).ok()?;
+    let (credential_id, cose_key) = page
+        .party
+        .finish_registration(
+            &page.registration,
+            &posted.registration.id,
+            &posted.registration.attestation_object,
+            &posted.registration.client_data_json,
+        )
+        .ok()?;
+    let bytes = |text: &str| data_encoding::BASE64URL_NOPAD.decode(text.as_bytes()).ok();
+    let authenticator_data = bytes(&posted.assertion.authenticator_data)?;
+    let client_data_json = bytes(&posted.assertion.client_data_json)?;
+    let signature = bytes(&posted.assertion.signature)?;
+    page.party
+        .verify_assertion(
+            &credential_id,
+            &cose_key,
+            &page.challenge,
+            &authenticator_data,
+            &client_data_json,
+            &signature,
+        )
+        .ok()?;
+    Some(EnrollmentAuthentication {
+        key: KeyMaterial::Passkey {
+            credential_id,
+            cose_key,
+        },
+        assertion: ControllerSignature::WebAuthn {
+            authenticator_data,
+            client_data_json,
+            signature,
+        },
+    })
+}

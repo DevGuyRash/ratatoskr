@@ -69,7 +69,7 @@ impl Relay {
             // An answer to an earlier request must not reach a later one with its number.
             next: {
                 let mut start = [0; 8];
-                rtk_crypto::Rng::fill_bytes(&mut rtk_crypto::OsRng, &mut start[2..]);
+                rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut start[2..]);
                 u64::from_be_bytes(start)
             },
             ..Queue::default()

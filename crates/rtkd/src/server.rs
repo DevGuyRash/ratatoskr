@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use rtk_types::Outcome;
 use rtkd_core::{
     Error, Result,
-    server::{Certificate, Layout, Setup},
+    server::{Certificate, Layout, Setup, upkeep},
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -19,6 +19,58 @@ pub enum Step {
     Run {
         #[arg(long)]
         dir: PathBuf,
+    },
+    /// Say what is right and wrong with the server, and whether its broker answers as members
+    /// reach it.
+    Check {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Issue a new certificate from the server's own authority. The broker uses it from its next
+    /// start, and members notice nothing.
+    Certificate {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Have independent parties' witnesses co-sign the transparency log, so that nobody has to
+    /// take your word for it. Replaces the ones given before.
+    Witnesses {
+        #[arg(long)]
+        dir: PathBuf,
+        /// How many have to agree, at least 2.
+        #[arg(long, default_value_t = 2)]
+        required: u8,
+        /// A witness: the record file its operator sent. Append `,address=IP` when its name does
+        /// not resolve publicly, and `,authority=FILE` (PEM) when its certificate is not from a
+        /// public authority. Repeat for each.
+        #[arg(
+            long = "witness",
+            required = true,
+            value_name = "FILE[,address=IP][,authority=FILE]"
+        )]
+        witnesses: Vec<String>,
+    },
+    /// Copy the server to a new directory, while it runs or not.
+    Backup {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The new directory. Whoever reads it can act as the organization.
+        #[arg(long)]
+        to: PathBuf,
+        /// Move the server: it has to be stopped, and will never run here again. Only such a copy
+        /// is known to be complete.
+        #[arg(long = "final")]
+        last: bool,
+    },
+    /// Put a backup into a new server directory.
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+        /// The latest `witnessed` directory of the lost server, when it had witnesses.
+        #[arg(long)]
+        witnessed: Option<PathBuf>,
     },
     /// Write the connection file of the broker inside one person's own installation (`rtk up`),
     /// for another program on the same machine, such as a gateway. It works nowhere else.
@@ -133,6 +185,26 @@ pub async fn run(step: Step) -> Result<()> {
     match step {
         Step::Init(args) => init(args.setup()?).await,
         Step::Run { dir } => serve(&dir).await,
+        Step::Check { dir } => check(&dir).await,
+        Step::Certificate { dir } => {
+            upkeep::renew_certificate(&Layout::new(&dir)?)?;
+            println!(
+                "Issued a new certificate for 397 days. The broker still serves the old one.\n\nNext: restart `rtkd server run --dir {}`. Members need nothing new.",
+                dir.display()
+            );
+            Ok(())
+        }
+        Step::Witnesses {
+            dir,
+            required,
+            witnesses,
+        } => set_witnesses(&dir, required, &witnesses),
+        Step::Backup { dir, to, last } => back_up(&dir, &to, last),
+        Step::Restore {
+            from,
+            dir,
+            witnessed,
+        } => restore(&from, &dir, witnessed.as_deref()),
         Step::LocalConnection { state_dir, out } => local_connection(&state_dir, &out),
     }
 }
@@ -163,12 +235,99 @@ async fn init(setup: Setup) -> Result<()> {
         org = connection.broker.anchor.org,
         address = connection.broker.endpoint,
         connection = layout.connection().display(),
-        fingerprint = connection
-            .fingerprint()
-            .map_err(|_| Error::refused(Outcome::Failed, "connection fingerprint"))?,
+        fingerprint = fingerprint(&connection)?,
         config = layout.broker_configuration().display(),
         operator = layout.operator().display(),
     );
+    Ok(())
+}
+
+fn fingerprint(connection: &rtkd_core::Connection) -> Result<String> {
+    connection
+        .fingerprint()
+        .map_err(|_| Error::refused(Outcome::Failed, "connection fingerprint"))
+}
+
+async fn check(dir: &Path) -> Result<()> {
+    let (connection, findings) = upkeep::check(&Layout::new(dir)?).await?;
+    println!(
+        "{} at {}\nFingerprint of its connection file: {}\n",
+        connection.domain().unwrap_or("Server"),
+        dir.display(),
+        fingerprint(&connection)?
+    );
+    for finding in &findings {
+        println!(
+            "{} {}",
+            if finding.good { "ok      " } else { "look at " },
+            finding.text
+        );
+    }
+    println!("\nNothing was changed.");
+    Ok(())
+}
+
+fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
+    let witnesses = given
+        .iter()
+        .map(|text| {
+            let mut parts = text.split(',');
+            let file = PathBuf::from(parts.next().unwrap_or_default());
+            let (mut addresses, mut authority) = (Vec::new(), None);
+            for part in parts {
+                let unknown = || Error::refused(Outcome::Malformed, "part of --witness");
+                match part.split_once('=').ok_or_else(unknown)? {
+                    ("address", ip) => addresses.push(ip.parse().map_err(|_| unknown())?),
+                    ("authority", path) => authority = Some(PathBuf::from(path)),
+                    _ => return Err(unknown()),
+                }
+            }
+            upkeep::read_witness(&file, addresses, authority.as_ref())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = witnesses.len();
+    let layout = Layout::new(dir)?;
+    let connection = upkeep::set_witnesses(&layout, witnesses, required)?;
+    println!(
+        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored copy is complete.",
+        domain = connection.domain().unwrap_or_default(),
+        heads = dir.join("witnessed").display(),
+        file = layout.connection().display(),
+        fingerprint = fingerprint(&connection)?,
+        dir = dir.display(),
+    );
+    Ok(())
+}
+
+fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
+    upkeep::back_up(&Layout::new(dir)?, to, last)?;
+    if last {
+        println!(
+            "Moved the whole server into {}. The one in {} will not run again.\n\nNext: on the new machine, rtkd server restore --from {0} --dir NEW. Then delete both copies you no longer need; each holds the organization's root key.",
+            to.display(),
+            dir.display()
+        );
+    } else {
+        println!(
+            "Copied the server to {}.\n\nWhoever reads that copy can act as the organization, so encrypt it. What happens from now on is not in it: after restoring it, the broker first has to prove from journals kept elsewhere that nothing is missing, and until then it only lets members read. With journals on the same disk as the rest it cannot. To recover fully after losing this disk, keep the `[journal]` stores on another machine; `witnessed`, if there is one, was left out and belongs in a place of its own.",
+            to.display()
+        );
+    }
+    Ok(())
+}
+
+fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
+    if upkeep::restore(from, &Layout::new(dir)?, witnessed)? {
+        println!(
+            "The server is in {} as it was when it was stopped.\n\nNext: rtkd server run --dir {0}. If its address changed, members need a new way there: the name in the connection file has to lead to this machine.",
+            dir.display()
+        );
+    } else {
+        println!(
+            "The copy is in {}. It may miss what happened after it was made, such as revocations.\n\nNext: rtkd server run --dir {0}. The broker checks its journals and says whether it serves or only lets members read.",
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -190,7 +349,8 @@ fn local_connection(state: &Path, out: &Path) -> Result<()> {
 async fn serve(dir: &Path) -> Result<()> {
     use tokio::process::Command;
     let layout = Layout::new(dir)?;
-    layout.require()?;
+    layout.require_here()?;
+    let _lock = layout.lock()?;
     let executable = std::env::current_exe()?;
     let mut broker = Command::new(&executable);
     broker
@@ -258,4 +418,19 @@ async fn stop(child: &mut tokio::process::Child) {
         }
     }
     let _ = child.kill().await;
+}
+
+/// What a restored broker found in its journals, for the person who restored it (§19).
+pub fn restored(report: &rtk_broker::RestoreReport) -> String {
+    if report.mode == rtk_broker::ServingMode::Serving {
+        return "The restored broker has complete journals and serves.".into();
+    }
+    let mut text = String::from(
+        "The restored broker lets members read and accepts nothing else, because its journals do not prove that nothing is missing:",
+    );
+    for (journal, scope, failure) in &report.failures {
+        text.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
+    }
+    text.push_str("\nPoint [journal] at the independent stores that hold the complete journals and start it again.");
+    text
 }

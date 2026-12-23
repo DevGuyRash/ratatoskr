@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ratatoskr: confirm with a passkey</title>
+<style nonce="@NONCE@">
+  :root { color-scheme: light dark; font: 1.05rem/1.5 system-ui, sans-serif; }
+  body { max-width: 34rem; margin: 12vh auto; padding: 0 1.5rem; }
+  button { font: inherit; padding: .6rem 1.2rem; }
+  #said { margin-top: 1.5rem; min-height: 3em; }
+</style>
+</head>
+<body>
+<main>
+<h1>Confirm that this is you</h1>
+<p>This page comes from <code>rtkd</code> on this computer. Your passkey signs the enrollment you
+confirmed in the terminal, for principal <code>@PRINCIPAL@</code>.</p>
+<p>Your browser asks twice: once to make the passkey, once to sign with it.</p>
+<button id="go" type="button">Use a passkey</button>
+<p id="said" role="status" aria-live="polite"></p>
+</main>
+<script nonce="@NONCE@">
+const registration = @REGISTRATION@;
+const challenge = "@CHALLENGE@";
+const said = document.getElementById("said");
+const bytes = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const text = buffer => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+document.getElementById("go").addEventListener("click", async event => {
+  event.target.disabled = true;
+  try {
+    said.textContent = "Making the passkey…";
+    const made = await navigator.credentials.create({ publicKey: {
+      ...registration,
+      challenge: bytes(registration.challenge),
+      user: { ...registration.user, id: bytes(registration.user.id) },
+    } });
+    said.textContent = "Signing the enrollment…";
+    const signed = await navigator.credentials.get({ publicKey: {
+      challenge: bytes(challenge),
+      rpId: registration.rp.id,
+      allowCredentials: [{ type: "public-key", id: made.rawId }],
+      userVerification: "required",
+    } });
+    const answer = await fetch(location.href, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        registration: {
+          id: text(made.rawId),
+          attestationObject: text(made.response.attestationObject),
+          clientDataJSON: text(made.response.clientDataJSON),
+        },
+        assertion: {
+          authenticatorData: text(signed.response.authenticatorData),
+          clientDataJSON: text(signed.response.clientDataJSON),
+          signature: text(signed.response.signature),
+        },
+      }),
+    });
+    if (!answer.ok) throw new Error(await answer.text());
+    said.textContent = "Done. Go back to the terminal; you can close this page.";
+  } catch (error) {
+    said.textContent = "That did not work: " + error.message + ". You can try again.";
+    event.target.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

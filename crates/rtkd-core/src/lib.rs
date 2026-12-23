@@ -33,6 +33,8 @@ pub mod endpoint;
 mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
+#[cfg(any(unix, windows))]
+pub mod first_device;
 pub mod forms;
 pub mod frontend;
 #[cfg(any(unix, windows))]
@@ -72,6 +74,7 @@ pub mod supervisor;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;
 pub use error::{Error, Result};
+pub use rtk_sdk::provision::Connection;
 
 #[cfg(any(unix, windows))]
 pub mod ingest_http;

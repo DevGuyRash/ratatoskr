@@ -15,8 +15,28 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+#[cfg(any(unix, windows))]
+#[derive(Subcommand)]
+enum DeviceStep {
+    /// Enroll this computer as your first device in an organization whose operator invited you.
+    /// Run `rtk connect` for the same state directory first, and only on a computer of your own
+    /// where no agent runs.
+    Enroll {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// A file holding the invitation. Whoever has it can use it once, so delete it afterwards.
+        #[arg(long)]
+        invitation: PathBuf,
+    },
+}
 #[derive(Subcommand)]
 enum Command {
+    /// A person's own device.
+    #[cfg(any(unix, windows))]
+    Device {
+        #[command(subcommand)]
+        step: DeviceStep,
+    },
     /// Set up and run a server for an organization: a broker, its transparency log and its
     /// identity authority.
     #[cfg(all(any(unix, windows), feature = "broker"))]
@@ -298,6 +318,17 @@ fn entry() -> Result<()> {
         #[cfg(all(any(unix, windows), feature = "broker"))]
         Command::Server { step } => runtime()?.block_on(server::run(step)),
         #[cfg(any(unix, windows))]
+        Command::Device {
+            step:
+                DeviceStep::Enroll {
+                    state_dir,
+                    invitation,
+                },
+        } => {
+            let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
+            runtime()?.block_on(rtkd_core::first_device::enroll(&state_dir, &invitation))
+        }
+        #[cfg(any(unix, windows))]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
         ),
@@ -562,9 +593,20 @@ fn entry() -> Result<()> {
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    // A server directory put back from a copy says so until its broker served.
+                    let restored = restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
-                        .map_err(service_error)?;
+                        .map_err(|error| {
+                            eprintln!("the broker does not start: {error}");
+                            service_error(error)
+                        })?;
+                    if restored {
+                        eprintln!("{}", server::restored(&broker.report));
+                        if broker.mode() == rtk_broker::ServingMode::Serving {
+                            rtkd_core::server::Layout::accept_restore(&config.state.dir)?;
+                        }
+                    }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
                         match rtkd_core::lan::Announced::start(broker.local_addr.port()) {
