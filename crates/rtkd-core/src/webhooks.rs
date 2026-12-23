@@ -341,7 +341,7 @@ impl Key {
         match (config.signing_mode, handle) {
             (SigningMode::Ed25519, None) => Self::generate(runtime, config.id, generation).await,
             (SigningMode::CompatHmac, Some(handle)) => {
-                shared_secret(context, config, handle)?;
+                shared_secret(context, config, handle).await?;
                 Ok(Self {
                     generation,
                     material: Material::Shared(handle),
