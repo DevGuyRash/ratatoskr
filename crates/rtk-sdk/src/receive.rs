@@ -955,6 +955,8 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
 /// How far past the cursor an item is held while an earlier one is missing. Anything further
 /// ahead is dropped; the broker sends it again when the space is resumed from its cursor.
 const MAX_AHEAD: u64 = 1024;
+/// The position of the notice, still ahead of the cursor, that says a position still ahead burned.
+const BURNED_AHEAD: &str = "burned-ahead";
 
 /// A sequenced item: a delivery (from the broker or a bundle) or the broker's acceptance of
 /// one of this device's own sends.
@@ -1048,8 +1050,21 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         }
         return Ok(Taken::Already);
     }
-    if statement.seq.0 - record.cursor.0 > MAX_AHEAD {
-        return Ok(Taken::Held);
+    match &item {
+        // The broker sends what the space's authority decided ahead of the messages and only once,
+        // however far ahead it is.
+        Sequenced::BrokerNotice(notice) if notice.notice.is_authority() => {
+            if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+                && burn.space == statement.space
+                && burn.seq > record.cursor
+                && burn.seq < statement.seq
+            {
+                ctx.tx
+                    .put(BURNED_AHEAD, &seq_key(burn.space, burn.seq), &statement.seq)?;
+            }
+        }
+        _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => return Ok(Taken::Held),
+        _ => {}
     }
     buffer(ctx, &statement, &item)?;
     let mut reports = Vec::new();
@@ -1116,19 +1131,84 @@ fn buffer(
     }
 }
 
+/// What stands at a position whose message burned before it reached this endpoint: the broker has
+/// nothing left to send there, and the burn's notice, which comes later in the log, carries the
+/// signed header and its annotation (§8.6). They fill the position like any message whose content
+/// was not delivered, so that everything after it applies.
+///
+/// This decides nothing about the burn. The notice is judged at its own position, with everything
+/// before it applied, and one that nothing authorizes contradicts the space there. A notice whose
+/// proof does not name exactly this position, or whose header its sender did not sign, leaves the
+/// gap as it is.
+fn burned_ahead(ctx: &mut Ctx<'_>, space: SpaceId, position: Seq) -> Result<Option<Sequenced>> {
+    let key = seq_key(space, position);
+    let Some(noticed_at) = ctx.tx.get::<Seq>(BURNED_AHEAD, &key)? else {
+        return Ok(None);
+    };
+    let Some(Sequenced::BrokerNotice(notice)) =
+        ctx.tx.get(kind::AHEAD, &seq_key(space, noticed_at))?
+    else {
+        return Ok(None);
+    };
+    let proof = notice.burn_proof.as_deref();
+    let Some((tombstone, annotation)) = proof else {
+        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burn notice without a proof leaves a gap in the space");
+        return Ok(None);
+    };
+    let bound = (|| {
+        let burned = tombstone.verify(&ctx.inner.trust.broker).ok()?;
+        let annotated = annotation.verify(&ctx.inner.trust.broker).ok()?;
+        let named = burned.message_ref().ok()?;
+        (named.space == space
+            && named.seq == position
+            && annotated.message_ref() == named
+            && matches!(&notice.notice, rtk_broker::wire::Notice::Burn(burn)
+                if burned.notice().ok().as_ref() == Some(burn)))
+        .then(|| burned.signed_header.clone())
+    })();
+    let Some(header) = bound else {
+        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burn notice with another message's proof leaves a gap in the space");
+        return Ok(None);
+    };
+    let device = header.statement.sender_device;
+    let signed = device == ctx.inner.device
+        || match facts::principal_of(ctx.tx, device)? {
+            Some(sender) => sender_signed(ctx, &header, sender, device, None)?,
+            None => false,
+        };
+    if !signed {
+        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burned message's sender is not known here; its position stays open");
+        return Ok(None);
+    }
+    Ok(Some(Sequenced::Delivery {
+        deliver: Box::new(Deliver {
+            annotation: annotation.clone(),
+            header,
+            mls: Vec::new(),
+        }),
+        freshness: None,
+    }))
+}
+
 /// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
 /// Returns whether anything was applied.
 fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -> Result<bool> {
     let mut applied = false;
     loop {
         let record = space::load(ctx.tx, space)?;
-        let key = seq_key(space, Seq(record.cursor.0.saturating_add(1)));
-        let Some(next) = ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? else {
+        let position = Seq(record.cursor.0.saturating_add(1));
+        let key = seq_key(space, position);
+        let next = match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
+            Some(next) => Some(next),
+            None => burned_ahead(ctx, space, position)?,
+        };
+        let Some(next) = next else {
             return Ok(applied);
         };
         match apply(ctx, next, reports)? {
             Step::Applied => {
                 ctx.tx.delete(kind::AHEAD, &key)?;
+                ctx.tx.delete(BURNED_AHEAD, &key)?;
                 applied = true;
             }
             Step::Waiting => return Ok(applied),
@@ -1420,7 +1500,12 @@ fn header_only(
     } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
         MessageStatus::NotAddressed
     } else {
-        tracing::warn!(target: "rtk_sdk", "an addressed message arrived without its content");
+        if !ctx
+            .tx
+            .exists(BURNED_AHEAD, &seq_key(message.space, message.seq))?
+        {
+            tracing::warn!(target: "rtk_sdk", "an addressed message arrived without its content");
+        }
         MessageStatus::Withheld
     };
     ctx.tx.put(
@@ -1448,6 +1533,8 @@ fn header_only(
         crate::safety::record_header(ctx, header, annotation, sender)?;
     }
     if header.statement.kind == rtk_types::Kind::Control
+        // No control of the space's state burns by a trigger ([`crate::state_control`]).
+        && header.statement.burn_class == rtk_proto::HeaderBurnClass::default()
         && match &header.statement.audience {
             rtk_proto::Audience::ThreadSubscribers => true,
             rtk_proto::Audience::Principals(named) => named.contains(&me),

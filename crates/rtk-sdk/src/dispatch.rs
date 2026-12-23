@@ -559,6 +559,10 @@ pub(crate) fn retention_gate(
         return Ok(Err(Outcome::TargetMismatch));
     }
     match held.status {
+        // Its content never came: it was burned before this endpoint received it.
+        MessageStatus::Burned if held.sender_certificate.is_none() => {
+            return Ok(Err(Outcome::BurnedBeforeDelivery));
+        }
         MessageStatus::Burned => return Ok(Err(Outcome::TargetBurned)),
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
         _ => {}

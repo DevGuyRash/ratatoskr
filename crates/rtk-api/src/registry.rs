@@ -235,6 +235,7 @@ impl OperationSpec {
             | LinkOpen | LinkRedeem | NoticeList | MessageLineage => {
                 result.extend([
                     F::TargetBurned,
+                    F::BurnedBeforeDelivery,
                     F::ViewConsumedUnconfirmed,
                     F::DecryptFailed,
                 ]);

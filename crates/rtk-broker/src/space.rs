@@ -3618,8 +3618,9 @@ where
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
                     LogRecord::Message(message) => message.header.clone(),
-                    LogRecord::Commit(commit) => commit.header.clone(),
-                    LogRecord::Notice(_) => {
+                    // A commit has no content, and nobody could follow the group past a hole
+                    // where one was.
+                    LogRecord::Commit(_) | LogRecord::Notice(_) => {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
