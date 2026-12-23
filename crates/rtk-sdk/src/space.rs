@@ -1766,7 +1766,8 @@ impl Endpoint {
     /// stay held. Under `expansion: hold` a human's acknowledgment is a ceremony: without a
     /// completed confirmation of the growth proposal the answer is `ceremony-required` with the
     /// proposal's ID (§20.1); a confirmation from a shell on a CC-3 host is refused where the
-    /// space requires a separated channel and labeled otherwise.
+    /// space requires a separated channel and labeled otherwise. A confirmation of an earlier
+    /// growth covers no later one: the answer is `ceremony-required` with what is pending now.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
@@ -1784,16 +1785,30 @@ impl Endpoint {
                     let Some(confirmation) = confirmation else {
                         return Ok(Err(SdkError::CeremonyRequired(proposal.id)));
                     };
-                    let devices = facts::load(ctx.tx, identity.certificate.statement.principal)?
+                    if confirmation.statement.proposal != proposal.id {
+                        return Ok(Err(SdkError::CeremonyRequired(proposal.id)));
+                    }
+                    let principal = identity.certificate.statement.principal;
+                    let devices = facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                         .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-                    label = Some(crate::ceremony::complete(
+                    let completed = crate::ceremony::complete(
                         &proposal,
                         &confirmation,
                         &devices,
                         growth_separation(&record),
                         ctx.now,
-                    )?);
+                    )?;
+                    // The device's own word for its channel is checked against where it stands.
+                    if completed == crate::ceremony::CeremonyLabel::Separated {
+                        crate::ceremony::separated_device(
+                            ctx,
+                            principal,
+                            confirmation.statement.device,
+                        )?;
+                    }
+                    ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
+                    label = Some(completed);
                 }
             } else if !agent_policy_validates(ctx, &record)? {
                 return Ok(Err(SdkError::Outcome(Outcome::PolicyDenied)));
@@ -2013,12 +2028,19 @@ fn growth_proposal(
                 .collect(),
             removed: removed.to_vec(),
         });
-    let created_at = record.grown_at.unwrap_or(Timestamp::from_millis(0));
+    // A decision nobody took in its window is asked again in the next one: a human away for
+    // longer than one window can still confirm, and until then their sends stay paused.
+    let window = ctx.operational()?.airlock_window;
+    let grown_at = record.grown_at.unwrap_or(Timestamp::from_millis(0));
+    let lapsed = ctx.now.saturating_since(grown_at).as_millis() / window.as_millis().max(1);
+    let created_at = grown_at.saturating_add(DurationMs::from_millis(
+        lapsed.saturating_mul(window.as_millis()),
+    ));
     crate::ceremony::proposal(
         ctx.principal()?,
         &decision,
         created_at,
-        created_at.saturating_add(ctx.operational()?.airlock_window),
+        created_at.saturating_add(window),
     )
 }
 
@@ -2034,6 +2056,23 @@ pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<Members
         proposal: held.then_some(proposal),
         rendered,
     })
+}
+
+/// The growth proposal named `id`, if this human's sends wait for it in some space now.
+pub(crate) fn pending_growth(
+    ctx: &mut Ctx<'_>,
+    id: rtk_types::ProposalId,
+) -> Result<Option<rtk_proto::Proposal>> {
+    for record in all(ctx.tx)? {
+        if record.policy.policy.expansion_hold
+            && record.membership_generation > record.acknowledged_generation
+            && let Some(proposal) = changes(ctx, &record)?.proposal
+            && proposal.id == id
+        {
+            return Ok(Some(proposal));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a separated channel is required for confirming growth in this space: its template's

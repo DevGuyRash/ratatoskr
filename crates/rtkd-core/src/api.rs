@@ -1495,7 +1495,7 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), None, None)?,
+        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), None)?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
