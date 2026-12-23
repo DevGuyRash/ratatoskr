@@ -51,15 +51,23 @@ async fn pair_on(clock: Arc<dyn Clock>, seed: u64, answer: ConsentDecision) -> P
         .member(seed, PrincipalKind::Human, custody.clone())
         .await;
     let bob = world.member(seed + 1, PrincipalKind::Human, custody).await;
-    let anyone = ConsentSubject::Anyone;
-    let global = ConsentScope::Global;
-    let contact = ConsentAction::Contact;
-    let rule = ConsentRule::new(
-        anyone, contact, answer, None, global, None, false, None, None,
-    );
-    let keep = [ConsentAction::Admission, ConsentAction::Dispatch];
-    bob.narrow_consent(&world.pki, vec![rule.unwrap()], &keep)
-        .await;
+    if answer != ConsentDecision::Allow {
+        let held = bob.endpoint.consent_manifest(bob.principal).await;
+        let mut next = held.unwrap().unwrap().statement;
+        let contact = |rule: &ConsentRule| rule.action() == ConsentAction::Contact;
+        let expiry = next.rules.iter().find(|r| contact(r)).unwrap().expiry();
+        next.rules.retain(|rule| !contact(rule));
+        let (anyone, action) = (ConsentSubject::Anyone, ConsentAction::Contact);
+        let global = ConsentScope::Global;
+        let rule = ConsentRule::new(
+            anyone, action, answer, None, global, expiry, false, None, None,
+        );
+        next.rules.push(rule.unwrap());
+        next.base_version = Some(next.version);
+        next.version += 1;
+        next.issued_at = bob.endpoint.now();
+        bob.endpoint.narrow_consent(next).await.unwrap();
+    }
     let a = world.client(&alice).await;
     let b = world.client(&bob).await;
     // Bob publishes how to reach him before Alice asks.
@@ -158,8 +166,7 @@ async fn a_lost_reply_costs_neither_side_the_space() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_welcome_taken_before_its_reply_arrives_is_not_reported_as_refused() {
     let _serial = FAILPOINTS.lock().await;
-    let pair = pair(7211, ConsentDecision::Allow).await;
-    // An introduction is always a ceremony, whatever the manifest allows.
+    let pair = pair(7211, ConsentDecision::Ask).await;
     for _ in 0..2 {
         let _ = pair.alice.endpoint.drive_introductions(&pair.a, None).await;
     }

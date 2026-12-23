@@ -33,12 +33,13 @@ pub struct ArchiveView {
     pub custodian: bool,
     /// This endpoint's archive epoch, once it holds one.
     pub epoch: Option<u64>,
-    /// Whether everything the archive has is here: each message sequenced without this device is
-    /// held or accounted for, and every custodian device has answered.
+    /// Whether everything the archive has is here: this device is a member, and every custodian
+    /// device that could have more has answered.
     pub complete: bool,
-    /// How many of those messages no custodian has accounted for yet.
+    /// How many messages sequenced without this device no custodian has accounted for. Once the
+    /// archive is complete, they are in none.
     pub owed: u64,
-    /// How many of them the custodians say are not archived, such as controls and messages with a
+    /// How many more the custodians say are not archived, such as controls and messages with a
     /// burn class.
     pub omitted: u64,
     /// Custodians that have not answered yet.

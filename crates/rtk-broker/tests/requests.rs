@@ -1108,9 +1108,8 @@ async fn readmission(env: Env) {
         Outcome::PolicyDenied,
         "one request, one leaf"
     );
-    // It is a member throughout: it reads and sends on.
-    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &Spec::text(), b"back").await)
-        .unwrap();
+    // It is a member throughout.
+    assert_eq!(named(&mut owner).await.unwrap(), others);
 
     // With another holder there, a member without `invite` stands in for nobody.
     let mut policy = SpacePolicy::new_private(owner_id.principal);
@@ -1170,8 +1169,11 @@ async fn hidden_space(env: Env) {
             assert_eq!(refused(&bob.call(&probe).await), Outcome::NotFound);
         }
     }
+    let mut spaces = Vec::new();
     for _ in 0..3 {
-        let (space, _) = space_with(&mut owner, &mut [&mut bob]).await;
+        spaces.push(space_with(&mut owner, &mut [&mut bob]).await.0);
+    }
+    for space in spaces {
         let ask = rtk_broker::wire::JoinRequestSubmit {
             space,
             sealed: b"readmit me".to_vec(),
