@@ -46,10 +46,12 @@ impl IdentityCard {
         let mut postures = Vec::new();
         for entry in &facts.chain {
             let device = entry.certificate.statement.device;
-            postures.extend(
-                crate::posture::signed(ctx.tx, device)?
-                    .filter(|posture| ctx.now < posture.statement.expires),
-            );
+            postures.extend(crate::posture::signed(
+                ctx.tx,
+                &ctx.inner.trust,
+                device,
+                ctx.now,
+            )?);
         }
         Ok(Some(Self { facts, postures }))
     }

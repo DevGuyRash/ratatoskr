@@ -1526,6 +1526,11 @@ impl Worker {
         // The sink opens only once the recording is sequenced: declared, ledgered, announced.
         if let Some(ledger) = state.recordings.get(&own).copied()
             && media.recording != Some(ledger)
+            && self
+                .endpoint()
+                .call_recording_ledgered(state.call.space(), ledger)
+                .await
+                .map_err(domain)?
         {
             media
                 .component
