@@ -99,6 +99,8 @@ The verifier requests carry the signed epoch, lease, commitment, redemption and 
 
 ### Headless enrollment
 
+For a server that several machines join, follow [Run a server for your team](../../docs/operations.md). The operator's daemon holds the identity authority there, and machines enroll with invitations. The rest of this section describes the separately supervised authority, which has no setup command yet.
+
 On a Unix organization host, provision the supervised authority and put a broker configuration at `authority/enrollment-broker.toml` under the daemon state directory. Use the broker feature, a dedicated broker state directory and direct TLS. Reserve this broker for devices managed by this authority. Pin its organization root and authority certificate in the broker trust configuration. The daemon supervises the broker as a separate process and reports its readiness in `rtk daemon status`. Standalone brokers and installations without this file do not expose enrollment.
 
 On a fresh agent machine, install the operator's independently authenticated `remote-broker.rce` before starting the daemon. It supplies the exact WSS address ending in `/v1/ws`, CA, address allowlist, broker key and organization anchor. Run `rtk install --kt-trust FILE` with the authority's independently authenticated KT bundle. Restart a running daemon after installing pins. Monitoring pins must agree. If native link verification uses a different broker log, select its pins for `rtk open` with `RTK_KT_TRUST`.

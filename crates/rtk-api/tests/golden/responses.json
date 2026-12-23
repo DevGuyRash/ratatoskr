@@ -128,11 +128,80 @@
             "version": 1
           }
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stated": {
+          "contained_secret_uses": [],
+          "exports": [],
+          "host_exports": false,
+          "minimum_enforcement": [
+            {
+              "enforcement": "X1",
+              "right": "read"
+            }
+          ],
+          "withheld_operations": [
+            "call:start"
+          ],
+          "withheld_rights": [
+            "send"
+          ]
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.authority.get/1"
+    "schema": "cli.json.authority.get/2"
+  },
+  "authority.set": {
+    "operation": "authority.set",
+    "reply": {
+      "result": {
+        "authority_generation": 1,
+        "decision": null,
+        "grants": [
+          {
+            "authority_generation": 1,
+            "expiry": 5000,
+            "issued_at": 1000,
+            "operation": null,
+            "right": "send",
+            "thread": null
+          }
+        ],
+        "policy_generation": 2,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rights": [
+          "call:join",
+          "call:start",
+          "read"
+        ],
+        "roles": [
+          {
+            "role": "caller",
+            "version": 1
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stated": {
+          "contained_secret_uses": [],
+          "exports": [],
+          "host_exports": false,
+          "minimum_enforcement": [
+            {
+              "enforcement": "X1",
+              "right": "read"
+            }
+          ],
+          "withheld_operations": [
+            "call:start"
+          ],
+          "withheld_rights": [
+            "send"
+          ]
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.authority.set/1"
   },
   "blob.read": {
     "operation": "blob.read",
@@ -923,6 +992,7 @@
         "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "principal_kind": "service",
+        "approved": false,
         "key_custody": "operated-by Example Org",
         "destinations": [
           {
@@ -953,6 +1023,7 @@
             "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "principal_kind": "service",
+            "approved": false,
             "key_custody": "operated-by Example Org",
             "destinations": [
               {
@@ -9325,6 +9396,11 @@
           "enforcement": "X1",
           "unavailable": []
         },
+        "consent": {
+          "state": "self-reviewed",
+          "due": 7776000000,
+          "explanation": "reviewed here"
+        },
         "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "embedded_broker": true,
         "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -9353,7 +9429,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/5"
+    "schema": "cli.json.up/6"
   },
   "webhook.get": {
     "operation": "webhook.get",

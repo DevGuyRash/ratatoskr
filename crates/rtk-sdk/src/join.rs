@@ -1,6 +1,7 @@
 //! Request-to-join admission handoffs carried over an authenticated broker session.
 
 use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::join_flow::Decision;
 use crate::space::{Invitation, JoinDecision, JoinOffer, PendingAdmission, Welcome};
 use crate::store::kind;
 use crate::{Result, SdkError};
@@ -120,6 +121,8 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
+    /// This endpoint approved it, and nobody came in by it yet: a decline still takes that back.
+    pub approved: bool,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -154,6 +157,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
+        approved: crate::join_flow::decision(ctx, pending.request)? == Decision::Approved,
     })
 }
 
@@ -272,7 +276,7 @@ impl Endpoint {
     }
 
     /// The requests that wait for this principal's decision in `space`, or in every space it can
-    /// admit to.
+    /// admit to, and those it approved that nobody came in by yet.
     pub async fn join_requests(
         &self,
         space: impl Into<Option<SpaceId>>,
@@ -282,7 +286,7 @@ impl Endpoint {
             let mut requests = Vec::new();
             for (_key, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
                 if space.is_some_and(|space| space != pending.space)
-                    || crate::join_flow::decided(ctx, pending.request)?
+                    || crate::join_flow::decision(ctx, pending.request)? == Decision::Final
                 {
                     continue;
                 }

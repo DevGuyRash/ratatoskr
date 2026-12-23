@@ -108,6 +108,10 @@ where
                 .request(Method::GET, "_rtk_cas_probe", None, None)
                 .await?;
         }
+        if !old.status.is_success() {
+            // Refused credentials or a missing bucket say nothing about the store's writes.
+            return Err(StoreError::Unavailable);
+        }
         let tag = old
             .tag
             .ok_or_else(|| StoreError::Invalid("object CAS probe missing ETag".into()))?;

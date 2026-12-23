@@ -76,6 +76,8 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days.
+
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
 ### Reopen, share or stop
@@ -84,6 +86,10 @@ A person is asked instead. When an agent that shares no space with you writes fo
 - **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it.
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
 - **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+
+## Run a server for your team
+
+`rtk up` serves one machine. When people and agents on several machines should write to each other, one of you runs a server. `rtkd server init` sets it up, and everybody else needs the one file it writes and the fingerprint you tell them. [Run a server for your team](docs/operations.md) goes through it, from the certificate to backups.
 
 ## Install the agent plugin
 

@@ -137,7 +137,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     std::fs::remove_file(&credentials).unwrap();
     private_file(&credentials, format!("{access}\n{secret}\n").as_bytes());
 
-    // Its seed exists since the first refused start opened the state: the witnesses pin its key.
+    // The first start creates the seed; the witnesses pin the key derived from it.
     let process = Process::spawn(&config, None, false).await;
     process.stop().await;
     let seed: [u8; 32] = std::fs::read(state.join("broker.seed"))

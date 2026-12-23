@@ -14,7 +14,7 @@ use rtk_gateway::{
     DelegateRegistration,
     launch::{DelegateFile, GatewayConfig},
 };
-use rtk_proto::{DerivativeValue, Payload, PrincipalKind, Signed, TextPayload};
+use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};

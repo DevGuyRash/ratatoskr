@@ -111,7 +111,7 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, endpoint.kt_reader().await.ok()))
+                Some((client, async move { endpoint.kt_reader().await.ok() }))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -468,6 +468,7 @@ pub async fn dispatch_with_caller(
         RoleList
         | RoleGet
         | AuthorityGet
+        | AuthoritySet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority

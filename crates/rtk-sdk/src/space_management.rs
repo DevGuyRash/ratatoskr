@@ -444,7 +444,10 @@ impl Endpoint {
             if record.policy.generation != base {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            if record.pending_commit.is_some() {
+            // A change of this device's own that is on its way moves the generation this one is made on.
+            if record.pending_commit.is_some()
+                || crate::outbox::generation_in_flight(ctx.tx, space)?
+            {
                 return Err(Outcome::CasConflict.into());
             }
             let mut next = record.policy.clone();
@@ -626,6 +629,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"))?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,
@@ -1057,9 +1061,11 @@ pub(crate) fn check_commit(
                 PENDING,
                 &pending_key(record.space, summary.committer.device),
             )?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        // Whatever makes the change count was sequenced before its commit, so nothing is worth
+        // waiting for. The sequencer refuses a commit that another change overtook.
         if change.base != record.policy.generation || change.group != summary.policy {
-            return Err(Outcome::PolicyInputStale.into());
+            return Err(Outcome::PolicyDenied.into());
         }
     }
     Ok(())
@@ -1198,6 +1204,7 @@ impl Endpoint {
                     rotation,
                     consents,
                     permissions,
+                    rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
                 }))
             })
             .await?;
@@ -1552,6 +1559,7 @@ pub(crate) async fn self_remove_frame(
                     rotation: None,
                     consents: vec![],
                     permissions: vec![],
+                    rests_on: None,
                 },
             )
             .map_err(SdkError::from)
