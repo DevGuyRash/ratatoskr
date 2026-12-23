@@ -13,22 +13,8 @@ pub(crate) type ReplayLocks = std::sync::Mutex<BTreeMap<SpaceId, Weak<tokio::syn
 impl crate::BrokerClient {
     /// Replay a space's journal from genesis through its authenticated head (§10.3, §19).
     /// This is O(space history) and writes recovered evidence and approval consumption to
-    /// the endpoint store. Concurrent native, gateway and diagnostic replays share a lock.
+    /// the endpoint store. Concurrent replays of a space share a lock.
     pub async fn synchronize_evidence(&self, space: SpaceId) -> Result<()> {
-        self.synchronize_evidence_from(
-            space,
-            rtk_proto::caps::SIGNATURE_BINDING,
-            "endpoint.evidence",
-        )
-        .await
-    }
-
-    pub(crate) async fn synchronize_evidence_from(
-        &self,
-        space: SpaceId,
-        capability: &str,
-        operation: &str,
-    ) -> Result<()> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -52,10 +38,10 @@ impl crate::BrokerClient {
         loop {
             let frame = self
                 .domain_request(
-                    capability
+                    rtk_proto::caps::SIGNATURE_BINDING
                         .parse()
                         .map_err(|_| SdkError::from(Outcome::Malformed))?,
-                    operation.into(),
+                    "endpoint.evidence".into(),
                     rtk_broker::endpoint_evidence::SyncRequest {
                         space,
                         nonce,

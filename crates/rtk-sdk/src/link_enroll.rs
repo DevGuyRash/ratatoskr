@@ -97,8 +97,12 @@ pub(crate) fn content(
     spec: EnrollSpec,
 ) -> Result<Vec<u8>> {
     let lifetime = declaration.expiry.saturating_since(ctx.now);
-    let (ticket, token, claim_key) =
-        crate::identity_ticket::issue_bearer(ctx, spec.kind, Some(lifetime))?;
+    let (ticket, token, claim_key) = crate::identity_ticket::issue_bearer(
+        ctx,
+        spec.kind,
+        KeyCustody::PrincipalHeld,
+        Some(lifetime),
+    )?;
     ctx.tx
         .put(ISSUED, declaration.link.as_bytes(), &ticket.id)?;
     Ok(rtk_codec::to_vec(&TicketContent::Enroll {
@@ -121,11 +125,12 @@ fn waiting(ctx: &Ctx<'_>, link: LinkId) -> Result<Waiting> {
         .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 fn view(
+    ctx: &Ctx<'_>,
     declaration: &Declaration,
     redemption: &Redemption,
     proposal: Option<ProposalId>,
 ) -> Result<LinkRedemption> {
-    link_join::redemption_view(declaration, redemption, proposal)
+    link_join::redemption_view(ctx, declaration, redemption, proposal, None)
 }
 
 impl Endpoint {
@@ -191,7 +196,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = opened(ctx, link)?;
             held.redemption
-                .map(|redeemed| view(&held.declaration, &redeemed.redemption.statement, None))
+                .map(|redeemed| view(ctx, &held.declaration, &redeemed.redemption.statement, None))
                 .transpose()
         })
         .await
@@ -207,7 +212,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut held = opened(ctx, link)?;
             if let Some(redeemed) = &held.redemption {
-                return view(&held.declaration, &redeemed.redemption.statement, None);
+                return view(ctx, &held.declaration, &redeemed.redemption.statement, None);
             }
             let principal = held.ticket.principal.ok_or(Outcome::Malformed)?;
             if presentation.proof.ticket != held.ticket.id
@@ -230,7 +235,7 @@ impl Endpoint {
             let redemption =
                 Redemption::sign(link, principal, ctx.inner.device, None, keys.signing())
                     .map_err(mapped)?;
-            let seen = view(&held.declaration, &redemption.statement, None)?;
+            let seen = view(ctx, &held.declaration, &redemption.statement, None)?;
             held.redemption = Some(Redeemed { redemption, claim });
             ctx.tx.put(OPENED, link.as_bytes(), &held)?;
             Ok(seen)
@@ -280,7 +285,13 @@ impl Endpoint {
             if held.decision.is_some() {
                 return Ok(None);
             }
-            view(&held.declaration, &held.redemption.statement, held.proposal).map(Some)
+            view(
+                ctx,
+                &held.declaration,
+                &held.redemption.statement,
+                held.proposal,
+            )
+            .map(Some)
         })
         .await
     }
@@ -384,7 +395,7 @@ pub(crate) fn confirm(
         Err(error) => return Err(error),
     };
     crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-    let seen = view(&held.declaration, &held.redemption.statement, None)?;
+    let seen = view(ctx, &held.declaration, &held.redemption.statement, None)?;
     ctx.tx
         .delete(crate::store::kind::PROPOSAL, pending.id.as_bytes())?;
     held.approval = Some(crate::ceremony::AdmissionApproval {

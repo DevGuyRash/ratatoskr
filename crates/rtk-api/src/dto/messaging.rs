@@ -401,6 +401,10 @@ pub struct QuorumView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuietHoursRequest {
+    /// The agent of this installation they are for; only the installation's owner names one.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
     pub hours: Option<QuietHours>,
 }
 
@@ -412,7 +416,8 @@ pub struct QuietHours {
     pub from: String,
     /// `HH:MM`, the first minute after it. Before `from` when the stretch passes midnight.
     pub until: String,
-    /// The clock, in minutes east of UTC.
+    /// The clock, in minutes east of UTC. It is fixed: set the hours again when daylight saving
+    /// time starts or ends.
     pub utc_offset_minutes: i16,
     /// The highest wake that still gets through; `none` withholds every wake.
     #[serde(default)]
@@ -420,12 +425,23 @@ pub struct QuietHours {
     pub ceiling: WakeLevel,
 }
 
-/// The quiet hours in force at this endpoint.
+/// The quiet hours in force for the caller.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuietHoursView {
+    /// What this device applies: the choice made here.
     pub hours: Option<QuietHours>,
-    /// Whether the broker has them too. Until it does, only this endpoint applies them.
-    pub at_broker: bool,
+    pub broker: BrokerQuietHours,
+}
+
+/// What the broker applies: the latest choice of any device of the principal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum BrokerQuietHours {
+    /// The broker could not be asked. It is told of a choice made here once it can be.
+    Unknown,
+    Applied {
+        hours: Option<QuietHours>,
+    },
 }
 
 /// Sequenced message and the separately reported wake result.
@@ -656,6 +672,31 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+/// A structured defect report (§11.8). It goes to the space's owner role, whoever holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefectReportRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The space's main thread when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    /// What is defective.
+    pub target: String,
+    /// Steps to reproduce.
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    #[schemars(with = "Via<rtk_proto::Severity>")]
+    pub severity: rtk_proto::Severity,
+    /// What makes two reports the same defect. Derived from `target` and `observed` when omitted.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
 /// Resolve a request's outstanding attempt. An explicit attempt must belong to the request.
 /// The endpoint derives the effect, next epoch, device and timestamp from authenticated
 /// state and signs the reconciliation record.
@@ -734,6 +775,23 @@ pub struct AndonRequest {
     #[schemars(with = "Via<rtk_proto::AndonScope>")]
     pub scope: rtk_proto::AndonScope,
     pub raised: bool,
+}
+
+/// One scope's andon in force (§14.5): which of the two controls are raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonView {
+    #[schemars(with = "Via<rtk_proto::AndonScope>")]
+    pub scope: rtk_proto::AndonScope,
+    /// No new work starts.
+    pub pause_dispatch: bool,
+    /// Work already running is interrupted.
+    pub stop_execution: bool,
+}
+
+/// The andons in force in a space, as far as this endpoint has received it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonsInForce {
+    pub andons: Vec<AndonView>,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.

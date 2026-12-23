@@ -237,14 +237,16 @@ fn floored(record: &SpaceRecord, granted: &BTreeSet<Right>) -> bool {
 
 /// The org-signed postures the receivers of a conferral judge the template floor by: one for
 /// every device in the space of each principal it brings a floor right. A device whose posture
-/// this endpoint does not hold is a stale input, never a pass. A root of the org the space has not
-/// seen is sequenced ahead of the conferral.
+/// this endpoint does not hold is a stale input, never a pass, but where the space asks for no
+/// separation: there its controller keys are counted here, from its credential. A root of the org
+/// the space has not seen is sequenced ahead of the conferral.
 pub(crate) fn postures(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     roster: &[DeviceCertificate],
     conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
 ) -> Result<Vec<Signed<crate::MemberPosture>>> {
+    let floor = record.policy.policy.floor.clone();
     let mut postures = Vec::new();
     for member in roster {
         if !conferred
@@ -254,10 +256,18 @@ pub(crate) fn postures(
             continue;
         }
         let facts = crate::facts::load(ctx.tx, member.principal)?.ok_or(Outcome::NotAdmitted)?;
-        postures.push(
-            crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)?
-                .ok_or(Outcome::PolicyInputStale)?,
-        );
+        match crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)? {
+            Some(posture) => postures.push(posture),
+            None if floor.without_separation() => {
+                let set = &facts.credential.statement.controller_set;
+                let keys = set.as_ref().map_or(0, |set| set.keys().len());
+                if keys < usize::from(floor.min_controller_keys) {
+                    return Err(Outcome::SeparationRequired.into());
+                }
+                continue;
+            }
+            None => return Err(Outcome::PolicyInputStale.into()),
+        }
         crate::trust::tell(ctx, record.space, facts.credential.statement.org)?;
     }
     Ok(postures)
@@ -309,6 +319,10 @@ pub(crate) fn check_device_floor(
         return Ok(());
     }
     let floor = &record.policy.policy.floor;
+    // An absent declaration stands for the weakest class, which such a space accepts.
+    if presented.is_none() && floor.without_separation() {
+        return Ok(());
+    }
     let presented = presented.ok_or(Outcome::SeparationRequired)?;
     let posture = crate::posture::presented(ctx, presented, device, at)?;
     if posture.controllers.len() < usize::from(floor.min_controller_keys)
@@ -732,7 +746,7 @@ fn queue_authority(
         },
         ctx.inner.keys().signing(),
     )?;
-    crate::outbox::queue(
+    let id = crate::outbox::queue(
         ctx,
         crate::Compose::new(
             space,
@@ -745,7 +759,9 @@ fn queue_authority(
                 })?,
             }),
         ),
-    )
+    )?;
+    crate::outbox::note_change(ctx, space, id)?;
+    Ok(id)
 }
 
 impl Endpoint {

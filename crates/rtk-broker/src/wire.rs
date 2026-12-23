@@ -35,8 +35,8 @@ use rtk_proto::{
     Signed, SignedAnnotation, SignedHeader, caps, tagged_digest,
 };
 use rtk_types::{
-    DeviceId, Generation, HeaderDigest, MessageRef, OrgId, Outcome, PrincipalId, Seq, SpaceId,
-    Timestamp, WakeLevel,
+    DeviceId, Generation, HeaderDigest, IntroductionId, MessageRef, OrgId, Outcome, PrincipalId,
+    Seq, SpaceId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,10 @@ pub mod ops {
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
     pub const QUIET_HOURS: &str = "authority.quiet-hours";
+    /// [`QuietHoursRead`](super::QuietHoursRead).
+    pub const QUIET_HOURS_READ: &str = "authority.quiet-hours-read";
+    /// [`QuietHoursCurrent`](super::QuietHoursCurrent).
+    pub const QUIET_HOURS_CURRENT: &str = "authority.quiet-hours-current";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -197,6 +201,10 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`EnrollmentExchange`](super::EnrollmentExchange).
+    pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
+    /// [`EnrollmentPage`](super::EnrollmentPage).
+    pub const ENROLLMENT_PAGE: &str = "authority.enrollment-page";
 }
 
 /// The capability authority submissions travel under.
@@ -797,6 +805,18 @@ pub struct QuietHoursSubmit {
     pub hours: Option<rtk_types::QuietHours>,
 }
 
+/// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
+/// have chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRead {}
+
+/// The choice in force at the broker, or none if the principal never made one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursCurrent {
+    /// The choice.
+    pub choice: Option<QuietHoursSubmit>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -982,6 +1002,9 @@ pub enum IntroductionStep {
     Introduce(serde_bytes::ByteBuf),
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
+    /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
+    /// for its removal (§4.3).
+    Refuse(serde_bytes::ByteBuf),
     /// The sender's Welcome for the join it admitted.
     Welcome(serde_bytes::ByteBuf),
     /// Either party is done: the content is deleted, and the introduction cannot be sent again.
@@ -992,8 +1015,8 @@ pub enum IntroductionStep {
 pub struct IntroductionSubmit {
     /// Whom the introduction is to.
     pub recipient: PrincipalId,
-    /// The space it proposes, which names the introduction.
-    pub space: SpaceId,
+    /// Its sender's random name for it. What it proposes is sealed.
+    pub id: IntroductionId,
     pub step: IntroductionStep,
 }
 /// List the introductions to the calling principal.
@@ -1002,7 +1025,7 @@ pub struct IntroductionList {}
 /// An introduction to the calling principal, without its content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionSummary {
-    pub space: SpaceId,
+    pub id: IntroductionId,
     pub sender: PrincipalId,
     pub answered: bool,
     pub welcomed: bool,
@@ -1017,9 +1040,10 @@ pub struct Introductions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionRead {
     pub recipient: PrincipalId,
-    pub space: SpaceId,
+    pub id: IntroductionId,
 }
-/// For the recipient, the introduction and the Welcome; for the sender, the answer.
+/// For the recipient, the introduction and the Welcome; for the sender, the answer, or the refusal
+/// of its Welcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionContent {
     pub introduction: Option<serde_bytes::ByteBuf>,
@@ -1400,6 +1424,8 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
+frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
@@ -1408,6 +1434,8 @@ frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
 frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
+frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
+frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
@@ -1778,6 +1806,53 @@ pub struct KtCurrent {
     pub entry: Option<rtk_kt::KtEntry>,
     /// The log's size.
     pub size: u64,
+}
+
+/// What a device without an identity posts to `/v1/enrollment/request` for its org's identity
+/// authority (§4.2, §4.6). The broker relays the body and reads none of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPost {
+    /// The org whose authority is asked.
+    pub org: OrgId,
+    /// The request, between the device and the authority.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// One relayed request, as the authority takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentRequest {
+    /// Names the request in the authority's answer.
+    pub id: u64,
+    /// The request.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// The authority's answer to one relayed request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentAnswer {
+    /// The request it answers.
+    pub id: u64,
+    /// The answer.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// An org's identity authority delivers its answers and takes the requests that wait for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentExchange {
+    /// Signed by the authority, for the principal whose session this is.
+    pub access: AuthorityAccess,
+    /// Answers to requests taken before.
+    pub answers: Vec<EnrollmentAnswer>,
+}
+
+/// Requests waiting for an identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPage {
+    /// The requests, oldest first.
+    pub requests: Vec<EnrollmentRequest>,
 }
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials

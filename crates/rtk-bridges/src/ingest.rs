@@ -63,6 +63,9 @@ pub struct InboundMessage {
     /// Why a member's valid signature on a mail did not make it that member's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_signature: Option<SignatureRefusal>,
+    /// The member's signature on a mail names no recipient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipients_unsigned: bool,
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
@@ -1083,6 +1086,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         operation,
         trust: Trust::BridgeAsserted,
         refused_signature: None,
+        recipients_unsigned: false,
         attachment_urls,
         attachment_refusals: vec![],
         direct,
@@ -1332,9 +1336,11 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
-        // A command is a proposal only of the principal whose signature carries it.
+        // A command is a proposal only of the principal whose signature carries it, and only where
+        // that signature addresses it to this bridge: anyone who received the mail could have sent
+        // it here.
         let command = match (&mail.trust, &mail.operation) {
-            (Trust::MemberVerified { principal }, Some(operation)) => {
+            (Trust::MemberVerified { principal }, Some(operation)) if !mail.recipients_unsigned => {
                 Some((*principal, operation.clone()))
             }
             _ => None,
@@ -1363,6 +1369,7 @@ impl Ingest {
             operation: mail.operation,
             trust: mail.trust,
             refused_signature: mail.refused_signature,
+            recipients_unsigned: mail.recipients_unsigned,
             attachment_urls: vec![],
             attachment_refusals: vec![],
             direct: true,

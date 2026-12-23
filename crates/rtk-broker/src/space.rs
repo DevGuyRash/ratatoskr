@@ -213,8 +213,8 @@ pub(crate) enum Command {
     /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
     OpenJoinExchange {
         request: RequestId,
-        requester: PrincipalId,
-        approver: PrincipalId,
+        requester: (PrincipalId, DeviceId),
+        approver: (PrincipalId, DeviceId),
         expires: Timestamp,
         reply: oneshot::Sender<BrokerResult<()>>,
     },
@@ -566,18 +566,34 @@ struct ClaimRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct JoinPending {
     requester: PrincipalId,
+    /// The device that asks. One person's second device may ask the first to let it in, so who
+    /// speaks in the exchange, and to whom, goes by device.
+    #[serde(default)]
+    requester_device: Option<DeviceId>,
     approver: Option<PrincipalId>,
+    /// The device that approved: it alone holds the invitation, so it alone answers the offer.
+    #[serde(default)]
+    approver_device: Option<DeviceId>,
     expires: Timestamp,
     phase: JoinPhase,
     /// Handoffs are retained until expiry so a requester can reconnect after receiving a reply.
-    responses: BTreeMap<PrincipalId, Vec<u8>>,
+    responses: BTreeMap<DeviceId, Vec<u8>>,
     #[serde(default)]
-    handoffs: BTreeMap<PrincipalId, (PrincipalId, Vec<u8>)>,
+    handoffs: BTreeMap<DeviceId, (PrincipalId, Vec<u8>)>,
     #[serde(default)]
     sealed: Vec<u8>,
     /// Whether a member device asks to be readmitted (§4.6), rather than a stranger to join.
     #[serde(default)]
     readmission: bool,
+}
+
+impl JoinPending {
+    fn asked_by(&self, caller: &Caller) -> bool {
+        self.requester == caller.principal && self.requester_device == Some(caller.device)
+    }
+    fn approved_by(&self, caller: &Caller) -> bool {
+        self.approver == Some(caller.principal) && self.approver_device == Some(caller.device)
+    }
 }
 
 /// A member device's open request to be readmitted (§4.6).
@@ -2189,9 +2205,17 @@ where
     ) -> BrokerResult<SendAccepted> {
         let signer = self.shared.signer();
         let (wake, sender_view) = match record {
+            // The lowest over everybody the sender asked to wake: a target that was denied has
+            // no grant, and counts as none.
             LogRecord::Message(m) => (
                 m.wake.clone(),
-                m.grants.values().copied().min().unwrap_or(WakeLevel::None),
+                m.header
+                    .statement
+                    .wake_targets
+                    .iter()
+                    .map(|target| m.grants.get(target).copied().unwrap_or(WakeLevel::None))
+                    .min()
+                    .unwrap_or(WakeLevel::None),
             ),
             _ => (None, WakeLevel::None),
         };
@@ -3293,9 +3317,12 @@ where
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
             ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
-                let target = crate::quorum::QuorumTarget::Message(*reference);
-                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
-                    .await?;
+                // A burn removed what was counted, and nothing is counted after it.
+                if !self.is_burned(&mut txn, reference.seq).await? {
+                    let target = crate::quorum::QuorumTarget::Message(*reference);
+                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                        .await?;
+                }
             }
         }
         if let Some(seq) = delivered_through {
@@ -3336,6 +3363,16 @@ where
         Ok(())
     }
 
+    /// Whether the message at `seq` burned.
+    async fn is_burned(&self, txn: &mut P::Txn, seq: Seq) -> BrokerResult<bool> {
+        Ok(txn
+            .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?
+            .is_some_and(|history| history.burned))
+    }
+
     /// Count a member that acknowledged a message or claimed a request (§6.6).
     async fn arrive(
         &self,
@@ -3344,7 +3381,7 @@ where
         principal: PrincipalId,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let key = crate::quorum::key(target)?;
+        let key = crate::quorum::key(target);
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -3363,11 +3400,11 @@ where
         caller: Caller,
         asked: crate::quorum::QuorumWatch,
     ) -> BrokerResult<crate::quorum::QuorumState> {
-        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let now = self.shared.now();
-        let key = crate::quorum::key(&asked.target)?;
+        let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3386,7 +3423,7 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if presence.watches.len() >= MAX_WATCHES {
+            if !presence.has_room(caller.principal, now) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -3406,6 +3443,7 @@ where
                         .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
                         .and_then(|record| record.sender());
                     message.space == self.space
+                        && !self.is_burned(&mut txn, message.seq).await?
                         && sender
                             .and_then(|device| self.roster.members.get(&device))
                             .is_some_and(|entry| entry.principal == caller.principal)
@@ -3929,13 +3967,30 @@ where
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
-                    LogRecord::Message(message) => message.header.clone(),
+                    // What changes authority or stops work is no content either: a member that
+                    // was away would miss it and hold another state than the rest.
+                    LogRecord::Message(message)
+                        if message.header.statement.kind != Kind::Control =>
+                    {
+                        message.header.clone()
+                    }
                     // A commit has no content, and nobody could follow the group past a hole
                     // where one was.
-                    LogRecord::Commit(_) | LogRecord::Notice(_) => {
+                    _ => {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                // A report is evidence: only who made it and who it was made to can let go of it,
+                // whoever else holds `burn` (§9.4).
+                if header.statement.kind == rtk_types::Kind::Report
+                    && !self
+                        .roster
+                        .devices_of(caller.principal)
+                        .any(|device| device == header.statement.sender_device)
+                    && !header.statement.audience.names(caller.principal)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4122,13 +4177,14 @@ where
     }
 
     /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
-    /// with the approver fixed to the link's creator, and in a Private space too. The room hears
+    /// between the device that redeemed the link and the one that created it, and in a Private
+    /// space too. The room hears
     /// nothing until the creator admits.
     async fn open_join_exchange(
         &mut self,
         request: RequestId,
-        requester: PrincipalId,
-        approver: PrincipalId,
+        (requester, requester_device): (PrincipalId, DeviceId),
+        (approver, approver_device): (PrincipalId, DeviceId),
         expires: Timestamp,
     ) -> BrokerResult<()> {
         let lease = self.writable().await?;
@@ -4140,7 +4196,9 @@ where
         }
         let pending = JoinPending {
             requester,
+            requester_device: Some(requester_device),
             approver: Some(approver),
+            approver_device: Some(approver_device),
             expires,
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),
@@ -4235,8 +4293,10 @@ where
 
     /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
     /// admits it. Only a join its device signed for, as this broker or its home validated it, is
-    /// charged to it: anybody can name a principal in an Add. The rest of a commit is charged to
-    /// the committer, once. A further device of a present member is no join.
+    /// charged to it, and one signature once: anybody can name a principal in an Add, and whoever
+    /// admitted it holds what it signed. The rest of a commit is charged to the committer, once.
+    /// Everybody in a commit is charged, or nobody. A further device of a present member is no
+    /// join.
     async fn limit_joins(
         &self,
         caller: &Caller,
@@ -4244,6 +4304,7 @@ where
         validations: &[Signed<crate::identity_admission::ValidatedAdmission>],
         now: Timestamp,
     ) -> BrokerResult<()> {
+        const CATEGORY: &str = "join";
         let members = self.roster.principals();
         let joining: BTreeSet<_> = commit
             .adds
@@ -4251,25 +4312,42 @@ where
             .map(|added| added.statement.principal)
             .filter(|principal| !members.contains(principal))
             .collect();
-        let mut signed = BTreeMap::new();
-        for validation in validations {
-            let permission = &validation.statement.permission.statement;
-            signed.insert(permission.principal, permission.org);
-        }
         let (limiter, rates) = (&self.shared.limiter, &self.shared.rates);
-        let mut allowed = joining
-            .iter()
-            .all(|principal| signed.contains_key(principal))
-            || limiter.allow_identity("join-unsigned", caller, rates.joins, rates, now);
+        let mut checks = Vec::new();
+        let mut unsigned = false;
         for principal in joining {
-            let Some(org) = signed.get(&principal) else {
+            let signed = validations
+                .iter()
+                .map(|validation| &validation.statement.permission)
+                .find(|permission| permission.statement.principal == principal);
+            let Some(permission) = signed else {
+                unsigned = true;
                 continue;
             };
-            let probationary = self.shared.probationary(*org, principal).await?;
-            let joiner = (principal, *org, probationary);
-            allowed = allowed && limiter.allow_principal("join", joiner, rates.joins, rates, now);
+            let org = permission.statement.org;
+            let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
+            // A home answers only for principals that are its own.
+            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+                entry
+                    .credentials
+                    .iter()
+                    .all(|credential| credential.org != org)
+            });
+            if elsewhere || limiter.charged(CATEGORY, once.clone(), now) {
+                unsigned = true;
+                continue;
+            }
+            let probationary = self.shared.probationary(org, principal).await?;
+            let joiner = crate::limits::Subject::Principal(principal);
+            checks.extend(rates.shares(joiner, org, probationary, rates.joins));
+            let left = permission.statement.expires.saturating_since(now);
+            checks.push((once, crate::config::Rate::new(1, left.as_millis())));
         }
-        if !allowed {
+        if unsigned {
+            let adder = crate::limits::Subject::Adder(caller.principal);
+            checks.extend(rates.shares(adder, caller.org, caller.probationary, rates.joins));
+        }
+        if !limiter.allow(CATEGORY, &checks, now) {
             return Err(BrokerError::Overloaded {
                 retry_after: DurationMs::from_millis(rates.joins.per_ms),
             });
@@ -4315,7 +4393,7 @@ where
         if hidden
             && open
                 .as_ref()
-                .is_none_or(|open| open.requester != caller.principal || open.expires <= now)
+                .is_none_or(|open| !open.asked_by(&caller) || open.expires <= now)
         {
             return Err(BrokerError::not_found());
         }
@@ -4333,12 +4411,12 @@ where
             if value.expires <= now {
                 return Err(BrokerError::not_found());
             }
-            if value.requester != caller.principal && value.approver != Some(caller.principal) {
+            if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             return Ok(Accepted {
                 seq: None,
-                data: value.responses.get(&caller.principal).cloned(),
+                data: value.responses.get(&caller.device).cloned(),
             });
         }
         let lease = self.writable().await?;
@@ -4368,7 +4446,7 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
-            if value.handoffs.get(&caller.principal) == Some(&(recipient, response.clone())) {
+            if value.handoffs.get(&caller.device) == Some(&(recipient, response.clone())) {
                 return Ok(Accepted {
                     seq: None,
                     data: None,
@@ -4377,7 +4455,8 @@ where
             let decline = response == b"ratatoskr.join.declined";
             value
                 .handoffs
-                .insert(caller.principal, (recipient, response.clone()));
+                .insert(caller.device, (recipient, response.clone()));
+            let requester_device = value.requester_device.ok_or_else(BrokerError::not_found)?;
             match value.phase {
                 JoinPhase::AwaitApproval => {
                     let held = self.rights_of(caller.principal);
@@ -4389,10 +4468,14 @@ where
                         || value
                             .approver
                             .is_some_and(|named| named != caller.principal)
+                        || value
+                            .approver_device
+                            .is_some_and(|named| named != caller.device)
                     {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                     value.approver = Some(caller.principal);
+                    value.approver_device = Some(caller.device);
                     // The response is opaque to the broker. A decline is still durable in the
                     // requester slot; the requester stops at that terminal handoff, and the
                     // approver cannot overwrite it because the phase has advanced.
@@ -4401,14 +4484,17 @@ where
                     } else {
                         JoinPhase::AwaitOffer
                     };
-                    value.responses.insert(recipient, response);
+                    value.responses.insert(requester_device, response);
                 }
                 JoinPhase::AwaitOffer => {
-                    if caller.principal != value.requester || Some(recipient) != value.approver {
+                    let Some(approver_device) = value
+                        .approver_device
+                        .filter(|_| value.asked_by(&caller) && Some(recipient) == value.approver)
+                    else {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
-                    }
-                    value.responses.remove(&caller.principal);
-                    value.responses.insert(recipient, response);
+                    };
+                    value.responses.remove(&caller.device);
+                    value.responses.insert(approver_device, response);
                     value.phase = if decline {
                         JoinPhase::Declined
                     } else {
@@ -4416,10 +4502,10 @@ where
                     };
                 }
                 JoinPhase::AwaitWelcome => {
-                    if Some(caller.principal) != value.approver || recipient != value.requester {
+                    if !value.approved_by(&caller) || recipient != value.requester {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
-                    value.responses.insert(recipient, response);
+                    value.responses.insert(requester_device, response);
                     value.phase = if decline {
                         JoinPhase::Declined
                     } else {
@@ -4454,7 +4540,7 @@ where
             });
         }
         if let Some(value) = &pending {
-            if value.requester == caller.principal {
+            if value.asked_by(&caller) {
                 // The exchange of a redeemed link has no request, and starts none: nobody asks
                 // to join a Private space (§13.9).
                 if value.sealed.is_empty() && hidden
@@ -4469,9 +4555,8 @@ where
             }
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
-        if (!rejoining
-            && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
-                || self.roster.principals().contains(&caller.principal)))
+        // A device the roster holds is `rejoining`; another device of a member asks like anybody.
+        if (!rejoining && self.policy.join_mode == rtk_proto::JoinMode::InviteOnly)
             || !if rejoining {
                 self.shared.limiter.allow_identity(
                     "readmission",
@@ -4498,7 +4583,9 @@ where
         let value = JoinPending {
             readmission: rejoining,
             requester: caller.principal,
+            requester_device: Some(caller.device),
             approver: None,
+            approver_device: None,
             expires: now.saturating_add(DurationMs::from_days(14)),
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),

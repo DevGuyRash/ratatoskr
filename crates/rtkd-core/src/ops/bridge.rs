@@ -98,6 +98,8 @@ pub(crate) mod enabled {
         pub(crate) admitted: bool,
         /// The attachment's announcement was sealed into the space.
         pub(crate) announced: bool,
+        /// The devices that were members when it was last said.
+        pub(crate) told: std::collections::BTreeSet<rtk_types::DeviceId>,
     }
 
     pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
@@ -542,6 +544,7 @@ pub(crate) mod enabled {
             removed: false,
             admitted: false,
             announced: false,
+            told: Default::default(),
         });
         save(context, &records).await?;
         context

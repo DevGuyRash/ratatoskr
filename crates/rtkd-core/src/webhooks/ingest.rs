@@ -6,7 +6,7 @@
 //!
 //! An I-2 registration is the labeled downgrade: the broker ends TLS and judges the signature, and
 //! this endpoint seals what the broker hands it as the broker's word and nothing more.
-use super::{Hook, authorized, directory, exclusive, load, registration_status, write};
+use super::{Hook, authorized, directory, exclusive, load, registration_status, save, write};
 use crate::{
     Error, Result,
     bridge_callback::Secrets,
@@ -63,6 +63,12 @@ pub(crate) struct Ingest {
     pub keys: Vec<ProviderKey>,
     pub expires: Timestamp,
     pub removed: bool,
+    /// What the space was told of it once it was, and the devices that were members then.
+    pub declared: Option<rtk_webhooks::records::Declared>,
+    pub told: std::collections::BTreeSet<rtk_types::DeviceId>,
+    /// Events taken in and then not sealed, by their deduplication identity: what each ended with
+    /// and when. The newest are kept for the registrant to read.
+    pub dropped: Vec<(String, Outcome, Timestamp)>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProviderKey {
@@ -361,6 +367,8 @@ struct Waiting {
     #[serde(with = "serde_bytes")]
     content: Vec<u8>,
 }
+/// Dropped events kept for the registrant to read.
+const REPORTED: usize = 64;
 /// Events one registration may have waiting, which is only ever while its broker is away.
 const WAITING: usize = 1024;
 
@@ -464,42 +472,59 @@ pub(super) async fn seal(
     } else {
         authorized(runtime, ingest.space, [Kind::Ingest.right()]).await
     };
-    let _guard = exclusive(&context.state_dir, ingest.id).await;
+    let refused = match allowed {
+        Ok(()) => None,
+        Err(outcome @ (Outcome::PolicyDenied | Outcome::NotFound)) => Some(outcome),
+        Err(outcome) => return Err(Error::refused(outcome, "webhook ingest authority")),
+    };
     for path in waiting(&context.state_dir, ingest.id)? {
-        match &allowed {
-            Ok(()) => {
-                let event: Waiting = rtk_codec::from_slice_with_limits(
-                    &std::fs::read(&path)?,
-                    rtk_codec::Limits {
-                        max_size: rtk_proto::MAX_FRAME_LEN,
-                        max_depth: 8,
-                        max_seq_len: rtk_proto::MAX_FRAME_LEN,
-                    },
-                )
-                .map_err(|_| Error::malformed("waiting ingest event"))?;
-                match seal_event(
+        // One at a time, with the record free between them for what comes in meanwhile.
+        let _guard = exclusive(&context.state_dir, ingest.id).await;
+        let event: Waiting = rtk_codec::from_slice_with_limits(
+            &std::fs::read(&path)?,
+            rtk_codec::Limits {
+                max_size: rtk_proto::MAX_FRAME_LEN,
+                max_depth: 8,
+                max_seq_len: rtk_proto::MAX_FRAME_LEN,
+            },
+        )
+        .map_err(|_| Error::malformed("waiting ingest event"))?;
+        let event_id = event.event_id.clone();
+        let result = match &refused {
+            Some(outcome) => Err(outcome.clone()),
+            None => {
+                seal_event(
                     runtime,
                     ingest.id,
                     event.event_id,
-                    event.received_at,
+                    // A clock set back since it came in would put it in the future.
+                    event.received_at.min(runtime.endpoint().now()),
                     event.content,
                 )
                 .await
-                {
-                    Ok(()) => {}
-                    // It can never be sealed, and holds up nothing behind it.
-                    Err(outcome @ (Outcome::Malformed | Outcome::TargetMismatch)) => {
-                        tracing::error!(registration = %ingest.id, %outcome, "webhook ingest event dropped");
-                    }
-                    Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
+            }
+        };
+        match result {
+            Ok(()) => {}
+            // Its registrant may no longer bring it in, or it can never be sealed, and then it
+            // holds up nothing behind it. The provider was told that it was taken in, so its
+            // registrant is told that it was not.
+            Err(
+                outcome @ (Outcome::PolicyDenied
+                | Outcome::NotFound
+                | Outcome::Malformed
+                | Outcome::TargetMismatch),
+            ) => {
+                tracing::warn!(registration = %ingest.id, %outcome, "webhook ingest event dropped");
+                if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
+                    held.dropped
+                        .push((event_id, outcome, runtime.endpoint().now()));
+                    let excess = held.dropped.len().saturating_sub(REPORTED);
+                    held.dropped.drain(..excess);
+                    save(&context.state_dir, ingest.id, &Hook::Ingest(held))?;
                 }
             }
-            Err(outcome @ (Outcome::PolicyDenied | Outcome::NotFound)) => {
-                tracing::warn!(registration = %ingest.id, %outcome, "webhook ingest dropped: its registrant may no longer bring it in");
-            }
-            Err(outcome) => {
-                return Err(Error::refused(outcome.clone(), "webhook ingest authority"));
-            }
+            Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
         }
         std::fs::remove_file(path)?;
     }

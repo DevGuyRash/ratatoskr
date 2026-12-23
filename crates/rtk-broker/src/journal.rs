@@ -191,12 +191,13 @@ mod vectors;
 pub enum ServingMode {
     /// Both journals are complete.
     Serving,
-    /// Restored from a backup over a journal with no independent store, which can never prove
-    /// its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
+    /// Embedded in a member's own daemon and restored from a backup over a journal with no
+    /// independent store, which can never prove its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
     /// and new E2/E3 attempts and authority events are refused; messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
-    /// head (§19 step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
+    /// head, or a broker of its own was restored over a journal with no independent store (§19
+    /// step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
     /// notices, E2/E3 attempts or authority events; cursor reads only.
     FailClosed,
 }
@@ -940,10 +941,13 @@ where
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads
-    /// (when given), and decide the serving mode.
+    /// (when given), and decide the serving mode. Only a broker `embedded` in a member's own daemon
+    /// may let messages flow over journals that cannot prove what a backup lacks (§5.1): on any
+    /// other, a member removed after the backup would be back.
     pub(crate) async fn restore(
         &self,
         restored: bool,
+        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> RestoreReport {
@@ -1055,7 +1059,7 @@ where
                 ));
             }
         }
-        let mode = if decision.local_only() {
+        let mode = if embedded && decision.local_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
@@ -1427,6 +1431,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 }
                 tx.delete_sequenced(StateTable::Registers, candidates_key)
                     .await?;
+                tx.delete_sequenced(
+                    StateTable::Registers,
+                    crate::quorum::message_key(delivery.target.seq),
+                )
+                .await?;
             }
         }
         match &event {
