@@ -297,6 +297,7 @@ impl Standing for BridgeAttachment {
 /// Whether `asked` is what its own arguments state, for a registration whose approval no request
 /// message stands behind: they name the request, the scope and who asks. `None` for any other
 /// operation.
+#[cfg(feature = "surface")]
 pub(crate) fn states_itself(
     space: SpaceId,
     requester: PrincipalId,
@@ -314,6 +315,7 @@ pub(crate) fn states_itself(
     )
 }
 
+#[cfg(feature = "surface")]
 fn named<S: Standing + serde::de::DeserializeOwned>(
     requester: PrincipalId,
     asked: &ApprovalRequestPayload,
