@@ -259,6 +259,21 @@ struct Rejections {
     told: Option<tokio::time::Instant>,
     since: Option<RejectedUses>,
 }
+impl Rejections {
+    fn count(&mut self, more: RejectedUses) {
+        self.since = Some(match self.since.take() {
+            None => more,
+            Some(held) => RejectedUses {
+                count: held.count.saturating_add(more.count),
+                first: held.first.min(more.first),
+                last: held.last.max(more.last),
+                first_seq: held.first_seq.min(more.first_seq),
+                last_seq: held.last_seq.max(more.last_seq),
+                ..held
+            },
+        });
+    }
+}
 /// What a secret's space is told of the signatures refused under it.
 #[derive(serde::Serialize)]
 struct RejectedUses {
@@ -326,6 +341,13 @@ impl<G: Gate> SecretUse<G> {
                 crate::ops::secret::queue_rejections(runtime.endpoint(), record.space, &uses).await
             };
             if let Err(error) = told.await {
+                // Not told, so still owed, with what was refused meanwhile.
+                self.rejected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(uses.handle)
+                    .or_default()
+                    .count(uses);
                 result = Err(error);
             }
         }
@@ -333,25 +355,20 @@ impl<G: Gate> SecretUse<G> {
     }
     async fn reject(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) {
         let entry = ledger.statement;
-        {
-            let mut rejected = self
-                .rejected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let held = rejected.entry(entry.handle).or_default();
-            let since = held.since.get_or_insert_with(|| RejectedUses {
+        self.rejected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(entry.handle)
+            .or_default()
+            .count(RejectedUses {
                 handle: entry.handle,
                 use_name: entry.use_name.clone(),
-                count: 0,
+                count: 1,
                 first: entry.at,
                 last: entry.at,
                 first_seq: entry.seq,
                 last_seq: entry.seq,
             });
-            since.count += 1;
-            since.last = since.last.max(entry.at);
-            since.last_seq = since.last_seq.max(entry.seq);
-        }
         // The signature is no better for the space not knowing yet.
         if let Err(error) = self.tell_rejections(false).await {
             tracing::warn!(outcome = %error.outcome(), "rejected signatures not yet on the space's record");

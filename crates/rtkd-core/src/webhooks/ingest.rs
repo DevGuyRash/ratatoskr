@@ -61,6 +61,11 @@ pub(crate) struct Ingest {
     pub host: bool,
     pub generation: rtk_types::Generation,
     pub origin: String,
+    /// The part of the callback's address that only the registrant and the provider know. Without
+    /// it nothing is judged, so whoever merely knows of the registration, as each member does,
+    /// cannot spend the rate of its secret. The broker, which serves an I-2 callback itself, judges
+    /// with a key of its own.
+    pub address: Option<String>,
     pub keys: Vec<ProviderKey>,
     pub expires: Timestamp,
     pub removed: bool,
@@ -86,6 +91,14 @@ pub(crate) enum ProviderKeyKind {
 }
 
 impl Ingest {
+    /// Where the provider posts. The registrant alone is shown it.
+    pub(crate) fn callback(&self, now: Timestamp) -> Result<String> {
+        let url = self.registration(now)?.url();
+        Ok(match &self.address {
+            Some(address) => format!("{url}/{address}"),
+            None => url,
+        })
+    }
     /// The source every event of this registration is recorded under.
     pub(crate) fn source(&self) -> String {
         self.provider.source(self.id)
@@ -223,7 +236,10 @@ impl Listener {
             callers: Callers::default(),
         });
         let router = Router::new()
-            .route("/ratatoskr-ingest/{registration}", post(receive::<G>))
+            .route(
+                "/ratatoskr-ingest/{registration}/{address}",
+                post(receive::<G>),
+            )
             .layer(DefaultBodyLimit::max(MAX_EVENT))
             .with_state(serving);
         let stop = CancellationToken::new();
@@ -258,7 +274,7 @@ impl Listener {
 async fn receive<G: Gate + 'static>(
     State(serving): State<Arc<Serving<G>>>,
     Extension(caller): Extension<Caller>,
-    Path(registration): Path<String>,
+    Path((registration, address)): Path<(String, String)>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
@@ -271,7 +287,7 @@ async fn receive<G: Gate + 'static>(
     if !serving.callers.judged(caller) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    match accept(&serving, id, &headers, body).await {
+    match accept(&serving, id, &address, &headers, body).await {
         Ok(()) => {
             serving.callers.found(caller, true);
             StatusCode::OK.into_response()
@@ -304,6 +320,7 @@ async fn receive<G: Gate + 'static>(
 async fn accept<G: Gate + 'static>(
     serving: &Serving<G>,
     id: RegistrationId,
+    address: &str,
     headers: &HeaderMap,
     body: Bytes,
 ) -> std::result::Result<(), Outcome> {
@@ -314,7 +331,11 @@ async fn accept<G: Gate + 'static>(
         return Err(Outcome::NotFound);
     };
     let now = runtime.endpoint().now();
-    if ingest.host || ingest.removed || now >= ingest.expires {
+    // Compared by digest, so that how long it takes says nothing of the address.
+    let known = ingest.address.as_ref().is_some_and(|known| {
+        rtk_crypto::sha256(address.as_bytes()) == rtk_crypto::sha256(known.as_bytes())
+    });
+    if !known || ingest.removed || now >= ingest.expires {
         return Err(Outcome::NotFound);
     }
     // Decided by what this endpoint knows, so that no provider waits for a broker: many do not send

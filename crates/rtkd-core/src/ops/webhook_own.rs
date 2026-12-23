@@ -99,7 +99,7 @@ pub(super) async fn fill(
         }
         Some(Hook::Ingest(ingest)) => {
             let now = runtime.endpoint().now();
-            entry.view.callback_url = Some(ingest.registration(now)?.url());
+            entry.view.callback_url = Some(ingest.callback(now)?);
             entry.view.generation = ingest.generation;
             entry.view.signing_keys = ingest
                 .keys
@@ -223,6 +223,12 @@ fn fresh() -> RegistrationId {
     let mut bytes = [0u8; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
     RegistrationId::from_bytes(bytes)
+}
+/// 128 random bits, as a segment of a URL.
+fn secret_address() -> String {
+    let mut bytes = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    data_encoding::HEXLOWER.encode(&bytes)
 }
 fn sink(input: &WebhookRegisterRequest) -> Result<String> {
     input
@@ -776,6 +782,7 @@ async fn register_ingest(
         host: false,
         generation: Generation(1),
         origin: listener.origin,
+        address: Some(secret_address()),
         keys: vec![ProviderKey { key, retired: None }],
         expires: expiry(&input, now)?,
         removed: false,
@@ -857,6 +864,7 @@ async fn register_host_ingest(
         host: true,
         generation: status.generation,
         origin,
+        address: None,
         keys: host_keys(&status),
         expires,
         removed: false,

@@ -144,9 +144,9 @@ pub(crate) struct Job {
     pub author: PrincipalId,
     /// It waits for its author's decision, which nobody else's message waits for.
     pub undecided: bool,
-    /// An earlier request of a delivery that may be repeated, whose attempt may have arrived. If
-    /// nothing says later that the event was delivered, this is what is unknown about it.
-    pub arrived: Option<RequestId>,
+    /// Earlier requests of a delivery that may be repeated, whose attempts may have arrived. If
+    /// nothing says later that the event was delivered, these are what is unknown about it.
+    pub arrived: Vec<RequestId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JobState {
@@ -638,7 +638,7 @@ async fn round(
         if !ingest.removed
             && runtime.endpoint().now() < ingest.expires
             && let Some(declared) = &ingest.declared
-            && let Some(told) = redeclare(&runtime, ingest.space, &ingest.told, declared).await
+            && let Some(told) = redeclare(&runtime, &client, &ingest.told, declared).await
         {
             let _guard = exclusive(&context.state_dir, id).await;
             if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, id)? {
@@ -688,7 +688,7 @@ async fn round(
                 .internal_exception()
                 .map(ToOwned::to_owned),
         };
-        if let Some(told) = redeclare(&runtime, config.space, &hook.told, &declared).await {
+        if let Some(told) = redeclare(&runtime, &client, &hook.told, &declared).await {
             hook.told = told;
             changed = true;
         }
@@ -765,28 +765,39 @@ async fn round(
 /// has not confirmed yet that the audience grew (§4.3) says it once they have.
 async fn redeclare(
     runtime: &EndpointRuntime,
-    space: SpaceId,
+    client: &BrokerClient,
     told: &BTreeSet<rtk_types::DeviceId>,
     declared: &rtk_webhooks::records::Declared,
 ) -> Option<BTreeSet<rtk_types::DeviceId>> {
     let said = async {
         let endpoint = runtime.endpoint();
-        let members = endpoint.member_devices(space).await?;
-        if members.is_subset(told) {
+        let space = declared.registration.space;
+        let members = endpoint.member_devices(space).await.map_err(domain)?;
+        // The authority journal ends a registration before its registrant's own record does.
+        if members.is_subset(told)
+            || registration_status(runtime, client, space, declared.registration.id)
+                .await?
+                .removed
+        {
             return Ok(None);
         }
-        let thread = endpoint.space_position(space).await?.main_thread;
+        let thread = endpoint
+            .space_position(space)
+            .await
+            .map_err(domain)?
+            .main_thread;
         endpoint
             .send(rtk_sdk::Compose::new(
                 space,
                 thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                     name: "webhook-declared".into(),
-                    body: rtk_codec::to_vec(declared)?,
+                    body: rtk_codec::to_vec(declared).map_err(domain)?,
                 }),
             ))
-            .await?;
-        Ok::<_, SdkError>(Some(members))
+            .await
+            .map_err(domain)?;
+        Ok::<_, Error>(Some(members))
     };
     said.await.unwrap_or_else(|error| {
         tracing::debug!(outcome = %error.outcome(), "webhook declaration not repeated");
@@ -872,6 +883,24 @@ pub(crate) async fn retire(
     save(&context.state_dir, id, &Hook::Egress(Box::new(hook)))
 }
 /// Drop this endpoint's own copies of what a finished delivery carried (PRD §8).
+/// What is known of a delivery that nobody repeats any more: of its last request, and of each
+/// earlier one that may have arrived once the later ones are known not to have. The one still
+/// unknown becomes the job's own, for a reconciler to name.
+async fn settle(runner: &EffectRunner, carrier: SpaceId, job: &mut Job) -> Result<EffectStanding> {
+    loop {
+        let standing = match job.request {
+            Some((request, _)) => runner.hand_over(carrier, request).await.map_err(domain)?,
+            None => EffectStanding::NotDone,
+        };
+        if matches!(standing, EffectStanding::NotDone | EffectStanding::Ended)
+            && let Some(earlier) = job.arrived.pop()
+        {
+            job.request = Some((earlier, job.at));
+            continue;
+        }
+        return Ok(standing);
+    }
+}
 async fn forget(
     context: &DispatchContext,
     endpoint: &Endpoint,
@@ -915,22 +944,13 @@ async fn let_go(
     let endpoint = runtime.endpoint();
     let (carrier, _) = runtime.ensure_solo().await?;
     let runner = EffectRunner::new(endpoint.clone());
-    let mut standing = match job.request {
-        Some((request, _)) => runner.hand_over(carrier, request).await.map_err(domain)?,
-        None => EffectStanding::NotDone,
-    };
+    if let Some((request, _)) = job.request {
+        runner.hand_over(carrier, request).await.map_err(domain)?;
+    }
     forget(context, endpoint, carrier, hook, &job).await?;
     job.kept = false;
     job.at = endpoint.now();
-    if !matches!(
-        standing,
-        EffectStanding::Done | EffectStanding::AwaitsReconciler
-    ) && let Some(earlier) = job.arrived.take()
-    {
-        standing = runner.hand_over(carrier, earlier).await.map_err(domain)?;
-        job.request = Some((earlier, job.at));
-    }
-    match standing {
+    match settle(&runner, carrier, &mut job).await? {
         EffectStanding::Done => return Ok(None),
         EffectStanding::Started | EffectStanding::AwaitsReconciler => {
             job.state = JobState::Unknown;
@@ -956,16 +976,14 @@ async fn tidy(
     let mut kept = Vec::with_capacity(hook.jobs.len());
     for mut job in hook.jobs.clone() {
         if !job.kept {
-            if job.state == JobState::Unknown
-                && let Some((request, _)) = job.request
-            {
+            if job.state == JobState::Unknown {
                 let (carrier, _) = runtime.ensure_solo().await?;
-                let standing = EffectRunner::new(endpoint.clone())
-                    .standing(carrier, request)
-                    .await
-                    .map_err(domain)?;
-                match standing {
-                    EffectStanding::Started | EffectStanding::AwaitsReconciler => {}
+                let held = job.request;
+                let runner = EffectRunner::new(endpoint.clone());
+                match settle(&runner, carrier, &mut job).await? {
+                    EffectStanding::Started | EffectStanding::AwaitsReconciler => {
+                        changed |= job.request != held;
+                    }
                     EffectStanding::Done => {
                         changed = true;
                         continue;
@@ -1136,7 +1154,7 @@ impl Round<'_> {
                     kept: false,
                     author: row.author,
                     undecided: false,
-                    arrived: None,
+                    arrived: Vec::new(),
                 };
                 // Judged as one more message of the approval's reach.
                 hook.spent += 1;
@@ -1477,7 +1495,7 @@ impl Round<'_> {
             standing,
             EffectStanding::Started | EffectStanding::AwaitsReconciler
         ) {
-            job.arrived = Some(request);
+            job.arrived.push(request);
         }
         drop_request(self.endpoint(), self.carrier, request)
             .await
@@ -2027,13 +2045,14 @@ pub(crate) async fn redrive(
             return Err(Error::refused(outcome, "webhook redrive"));
         }
     }
-    let job = &mut hook.jobs[index];
-    // The same event, in a retry horizon of its own.
+    let mut job = hook.jobs[index].clone();
+    // The same event, in a retry horizon of its own. What was tried before may have arrived.
+    round.replace(&mut job).await?;
     job.state = JobState::Waiting;
     job.queued = now;
     job.at = now;
     job.failures = 0;
-    job.request = None;
+    hook.jobs[index] = job;
     save(&context.state_dir, id, &Hook::Egress(hook))
 }
 
