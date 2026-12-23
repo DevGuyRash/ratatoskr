@@ -1093,10 +1093,13 @@ async fn key_transparency(env: Env) {
         controller_set: None,
         attributes: Vec::new(),
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice.principal),
-        entry(&alice),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice.principal),
+            entry(&alice),
+        )
+        .await;
     let https = Https::new(broker.addr, &env.ca);
     let first_head = rtk_kt::CheckpointNote::from_note(
         https
@@ -1108,10 +1111,13 @@ async fn key_transparency(env: Env) {
     first_head.verify_log_signature(&broker.kt_log).unwrap();
 
     let bob = env.org.identity();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(bob.principal),
-        entry(&bob),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            entry(&bob),
+        )
+        .await;
 
     let lookup = |identifier: rtk_kt::LookupIdentifier| {
         let https = &https;

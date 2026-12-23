@@ -1463,14 +1463,17 @@ async fn member_journal_reads(env: Env) {
     // upgrade again instead of inheriting the ended membership's receipt.
     let other = env.org.device_of(alice_id.principal);
     add_members(&mut bob, at_b, 1, &[&other]).await;
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(
-            alice_id.principal,
-            &alice_id.credential,
-            &[&alice_id.certificate, &other.certificate],
-        ),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(
+                alice_id.principal,
+                &alice_id.credential,
+                &[&alice_id.certificate, &other.certificate],
+            ),
+        )
+        .await;
     let mut other_client = Client::connect(pair.a.addr, &env.ca, &other).await;
     upgrade_journal(&mut other_client, &other, at_b, pair.b_site.id()).await;
     other_client.close().await;
@@ -1793,10 +1796,13 @@ async fn member_reads_before_first_use(env: Env) {
     assert_eq!(read, own);
     read.entries[0].receipt.verify(&a_key).unwrap();
 
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(alice_id.principal, &alice_id.credential, &[]),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(alice_id.principal, &alice_id.credential, &[]),
+        )
+        .await;
     let retained: IdentityLog =
         open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
     assert_eq!(
@@ -2044,10 +2050,13 @@ async fn journal_access_after_rotation(env: Env) {
         certificate: certificate.clone(),
     }));
     open_or_refusal::<SendAccepted>(&alice.call(&rotated).await).unwrap();
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(alice_id.principal, &alice_id.credential, &[&certificate]),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(alice_id.principal, &alice_id.credential, &[&certificate]),
+        )
+        .await;
     alice.close().await;
     let read = open_or_refusal::<IdentityLog>(
         &bob.call(&through(&alice_id, space, Some(env.org.id))).await,
@@ -2309,10 +2318,13 @@ async fn handle_resolution(env: Env) {
             kt_position: 0,
             forward_until: None,
         }));
-    pair.b.running.kt_append(
-        rtk_kt::LookupIdentifier::Handle("bob@b.example".into()),
-        entry,
-    );
+    pair.b
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Handle("bob@b.example".into()),
+            entry,
+        )
+        .await;
     let https = Https::new(pair.a.addr, &env.ca);
     let lookup = |identifier: rtk_kt::LookupIdentifier| {
         let https = &https;

@@ -395,6 +395,16 @@ pub enum LookupResult {
     NotFound,
 }
 
+/// One update as it was made. The log is a function of its updates in order and its VRF key:
+/// appending the same ones again yields the same leaves and the same heads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogUpdate {
+    pub identifier: LookupIdentifier,
+    pub entry: KtEntry,
+    pub recorded_at: Timestamp,
+}
+
 /// A persisted append-only log of sparse-map state roots.
 pub struct TransparencyLog<S: LogStore> {
     origin: String,
@@ -552,6 +562,25 @@ impl<S: LogStore> TransparencyLog<S> {
             size: root.num_leaves(),
             root: bytes,
         }
+    }
+
+    /// Every update from position `from` (counted from 1), in order.
+    pub fn updates(&self, from: u64) -> Result<Vec<LogUpdate>, KtError> {
+        let mut updates = Vec::new();
+        let mut position = 0u64;
+        self.storage.visit_leaves(&self.origin, &mut |bytes| {
+            position += 1;
+            if position >= from {
+                let record: LogLeaf = from_slice(bytes)?;
+                updates.push(LogUpdate {
+                    identifier: record.identifier,
+                    entry: record.entry,
+                    recorded_at: record.checkpoint.recorded_at,
+                });
+            }
+            Ok(())
+        })?;
+        Ok(updates)
     }
 
     /// Commit an update durably before returning its checkpoint proof.

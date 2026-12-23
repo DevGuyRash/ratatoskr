@@ -695,7 +695,7 @@ where
         None => broker,
     };
     let broker = broker.start().await?;
-    let bootstrap = (|| -> BrokerResult<()> {
+    let bootstrap = async {
         for entry in entries {
             let principal = entry.principal;
             match broker.kt_entry(principal) {
@@ -706,16 +706,19 @@ where
                 }
                 Some(_) => {}
                 None => {
-                    broker.kt_append(
-                        rtk_kt::LookupIdentifier::Principal(principal),
-                        entry,
-                        clock.now(),
-                    )?;
+                    broker
+                        .kt_append(
+                            rtk_kt::LookupIdentifier::Principal(principal),
+                            entry,
+                            clock.now(),
+                        )
+                        .await?;
                 }
             }
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = bootstrap {
         broker.shutdown().await;
         return Err(error);

@@ -1414,6 +1414,7 @@ async fn stranger(world: &World) -> Member {
             },
             world.pki.now(),
         )
+        .await
         .unwrap();
     bob.endpoint
         .record_principal(world.alice.facts.clone())

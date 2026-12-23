@@ -2628,6 +2628,7 @@ where
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
+                kt.require_complete()?;
                 Ok((kt.entry(read.principal), kt.head().size))
             })
             .await?;

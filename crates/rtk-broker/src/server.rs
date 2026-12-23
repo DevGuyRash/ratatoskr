@@ -1315,23 +1315,30 @@ where
         {
             return not_found();
         }
-        let kt = shared.kt.clone();
-        let now = shared.now();
-        let publication = crate::space::run_compute(shared, move || {
-            // None requires absence under the KT lock. A racing retry may have
-            // published the very same admission before this attempt.
-            let principal = entry.principal;
-            match kt.publish(org, None, entry.clone(), now) {
-                Ok(_) => Ok(()),
-                Err(BrokerError::Refused(Outcome::CasConflict))
-                    if kt.entry(principal).as_ref() == Some(&entry) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
+        // `None` requires absence. A racing retry may have published the very same admission
+        // before this attempt.
+        let publication = match crate::kt::publish(
+            shared,
+            crate::kt::Replaces::Exactly(org, None),
+            LookupIdentifier::Principal(entry.principal),
+            entry.clone(),
+            shared.now(),
+        )
+        .await
+        {
+            Err(BrokerError::Refused(Outcome::CasConflict)) => {
+                let kt = shared.kt.clone();
+                crate::space::run_compute(shared, move || {
+                    if kt.entry(entry.principal).as_ref() == Some(&entry) {
+                        Ok(())
+                    } else {
+                        Err(BrokerError::refused(Outcome::CasConflict))
+                    }
+                })
+                .await
             }
-        })
-        .await;
+            result => result.map(|_| ()),
+        };
         if let Err(error) = publication {
             return enrollment_failure(error);
         }
@@ -1398,7 +1405,11 @@ where
         };
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    let result = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        kt.lookup(identifier.clone())
+    })
+    .await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1605,6 +1616,7 @@ where
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
         let note = kt.checkpoint(keys.kt_log())?;
         if !member_operated {
             return Ok(note);
@@ -1645,7 +1657,11 @@ where
         size,
         root,
     };
-    match shared.kt.consistency(&old) {
+    match shared
+        .kt
+        .require_complete()
+        .and_then(|()| shared.kt.consistency(&old))
+    {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }

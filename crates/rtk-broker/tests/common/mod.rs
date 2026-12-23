@@ -581,7 +581,11 @@ pub trait Running: Send + Sync {
         org: OrgId,
         checkpoint: rtk_kt::CheckpointNote,
     ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -652,8 +656,16 @@ where
         ))
     }
 
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
-        Broker::kt_append(self, identifier, entry, now()).unwrap();
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            Broker::kt_append(self, identifier, entry, now())
+                .await
+                .unwrap();
+        })
     }
 
     fn attach_sink(

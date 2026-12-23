@@ -510,7 +510,11 @@ impl Publisher {
         }
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
-        let note = crate::space::run_compute(shared, move || kt.checkpoint(keys.kt_log())).await?;
+        let note = crate::space::run_compute(shared, move || {
+            kt.require_complete()?;
+            kt.checkpoint(keys.kt_log())
+        })
+        .await?;
         match self.cosign(shared, note, true).await {
             Ok(note) => shared.kt.set_cosigned(note),
             Err(error) => tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable"),
@@ -552,6 +556,9 @@ where
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
+            if owner.kt.require_complete().is_err() {
+                crate::kt::recover(&owner).await;
+            }
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
             if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }

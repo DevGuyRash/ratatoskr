@@ -276,6 +276,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
             },
             pki.now(),
         )
+        .await
         .unwrap();
     let port = broker.local_addr().port();
     let client = BrokerClient::start(
@@ -375,6 +376,7 @@ async fn publish_device(
             },
             now,
         )
+        .await
         .unwrap();
     identity
 }
@@ -508,6 +510,7 @@ async fn two_devices_take_one_view_through_the_real_broker() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
     alice
         .endpoint

@@ -408,11 +408,10 @@ where
                 break;
             };
             for entry in entries {
-                // Certified status records are a different journal payload, not revocations.
-                if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+                // Status and KT records are different journal payloads, not revocations.
+                let Some((event, data)) = crate::journal::authority_event(entry.body())? else {
                     continue;
-                }
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                };
                 if !matches!(event, AuthorityEvent::Revocation { .. }) {
                     continue;
                 }

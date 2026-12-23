@@ -192,6 +192,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
 
     let port = broker.local_addr().port();

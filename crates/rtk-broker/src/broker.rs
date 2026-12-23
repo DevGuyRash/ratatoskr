@@ -325,7 +325,7 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals
+        let mut report = journals
             .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
             .await;
         for (kind, scope, failure) in &report.failures {
@@ -333,6 +333,13 @@ where
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (kind, scope) in &report.unwitnessed {
+            tracing::warn!(
+                ?kind,
+                ?scope,
+                "restored a scope newer than the witnessed heads"
+            );
         }
         tracing::info!(mode = ?report.mode, "journals checked");
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
@@ -342,6 +349,7 @@ where
             &self.state_dir.join("kt.db"),
             &self.kt_origin,
             self.keys.kt_vrf(),
+            self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
@@ -490,7 +498,6 @@ where
             gateway.attach(&shared)?;
             link_service.attach(&shared)?;
         }
-        crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -507,6 +514,8 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        report.kt_complete = crate::kt::recover(&shared).await;
+        crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
@@ -855,13 +864,20 @@ where
     }
 
     /// Append a principal's state to the hosted KT log (the identity authority's path).
-    pub fn kt_append(
+    pub async fn kt_append(
         &self,
         identifier: LookupIdentifier,
         entry: rtk_kt::KtEntry,
         at: Timestamp,
     ) -> BrokerResult<LogAppend> {
-        self.shared.kt.append(identifier, entry, at)
+        crate::kt::publish(
+            &self.shared,
+            crate::kt::Replaces::Any,
+            identifier,
+            entry,
+            at,
+        )
+        .await
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.

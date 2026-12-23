@@ -494,6 +494,7 @@ impl Fixture {
                     },
                     SystemClock.now(),
                 )
+                .await
                 .unwrap();
         }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
