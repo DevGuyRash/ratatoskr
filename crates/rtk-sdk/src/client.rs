@@ -1320,6 +1320,7 @@ async fn run_session<T: FrameTransport>(
             }
             _ = &mut maintenance_timer => {
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
+                endpoint.run(receive::retry_early).await?;
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());

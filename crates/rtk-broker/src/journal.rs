@@ -1262,6 +1262,20 @@ pub(crate) struct SpaceState {
     /// without any keeps the shape stored before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) changes: Option<AuthorityChanges>,
+    /// The time of the latest item. Members judge an item by its time, so times never go back
+    /// ([`Self::stamp`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_at: Option<Timestamp>,
+}
+
+impl SpaceState {
+    /// The time of the next item, sequenced at `now`: a clock that was set back, or another broker's
+    /// that runs behind, must not date it before the one it follows.
+    pub(crate) fn stamp(&mut self, now: Timestamp) -> Timestamp {
+        let at = self.last_at.map_or(now, |last| last.max(now));
+        self.last_at = Some(at);
+        at
+    }
 }
 
 impl<'de> Deserialize<'de> for SpaceState {
@@ -1276,6 +1290,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: u64,
             #[serde(default)]
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
+            #[serde(default)]
+            last_at: crate::wire::compat::Newer<Option<Timestamp>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1285,6 +1301,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             policy_generation: fields.policy_generation,
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
+            last_at: fields.last_at.0,
         })
     }
 }
@@ -1331,6 +1348,7 @@ impl Default for SpaceState {
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
             changes: None,
+            last_at: None,
         }
     }
 }

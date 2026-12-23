@@ -53,6 +53,7 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    last_at: rtk_types::Timestamp,
 }
 
 struct SessionHandle {
@@ -520,6 +521,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
         Ok(())
@@ -1340,6 +1342,9 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        // As the broker does: no item is dated before the one it follows.
+        let now = now.max(log.last_at);
+        log.last_at = now;
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 space: header.space,

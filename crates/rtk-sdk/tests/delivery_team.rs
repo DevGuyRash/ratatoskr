@@ -3064,8 +3064,8 @@ async fn successful_dispatch_clears_previous_dispatch_failures() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_away_past_a_deadline_holds_the_request_and_its_result() {
     let mut team = Team::new(8010).await;
-    team.c.close().await;
     let thread = team.main_thread().await;
+    team.c.close().await;
     let rights = [rtk_policy::Right::new("send").unwrap()].into();
     let key = team.alice.endpoint.device_key();
     let hour = DurationMs::from_hours(1);
@@ -3147,9 +3147,9 @@ async fn what_a_former_member_did_counts_for_who_reads_it_late() {
     let role = alice.write_role(team.space, role, rtk_sdk::RoleMutation::Create);
     let seq = team.a.wait_accepted(role.await.unwrap(), WAIT).await;
     team.through(seq.unwrap()).await;
+    let thread = team.main_thread().await;
     team.c.close().await;
 
-    let thread = team.main_thread().await;
     let bob = &team.bob.endpoint;
     let said = bob.send_text(team.space, thread, "I did".into()).await;
     let said = said.unwrap();

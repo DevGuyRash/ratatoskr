@@ -128,6 +128,25 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             evidence: evidence.digest()?,
         }));
     }
+    let misdated = ctx
+        .tx
+        .get::<(SignedAnnotation, SignedAnnotation)>(crate::receive::MISDATED, space.as_bytes())?;
+    if let Some((earlier, later)) = misdated {
+        let broker = ctx.inner.trust.broker;
+        let [earlier, later] = [&earlier, &later].map(|signed| signed.verify(&broker));
+        let (Ok(earlier), Ok(later)) = (earlier, later) else {
+            return Err(crate::store::corrupt("misdated item"));
+        };
+        return Ok(Some(Fork {
+            kind: "broker-signed-time-regression".into(),
+            response: Some(ForkResponse::BrokerSuccession {
+                broker,
+                generation: later.generation,
+                checkpoint: earlier.seq,
+            }),
+            evidence: rtk_proto::tagged_digest("ratatoskr.sdk.misdated-item", &(earlier, later))?,
+        }));
+    }
     if let Some(rejected) = ctx.tx.get::<Rejected>(REJECTED, space.as_bytes())? {
         let at = rejected.annotation.statement.seq;
         return Ok(Some(Fork {

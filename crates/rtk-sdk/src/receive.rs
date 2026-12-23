@@ -18,7 +18,9 @@ use rtk_proto::{
     RequestChecked, SealedBody, Signed, SignedAnnotation, SignedHeader, UnvalidatedMessage,
     ValidatedMessage,
 };
-use rtk_types::{HasOutcome, MessageRef, OpClass, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{
+    DurationMs, HasOutcome, MessageRef, OpClass, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -1249,9 +1251,73 @@ pub(crate) fn permanent_fault(error: &SdkError) -> bool {
     )
 }
 
+/// How far a broker's clock may run ahead of this device's before it waits with what the broker
+/// dated. It has to cover devices nobody set the clock of, and nothing is gained by dating ahead.
+const CLOCK_AHEAD: DurationMs = DurationMs::from_hours(1);
+/// The annotation of the latest item applied, by space.
+const LATEST: &str = "latest-annotation";
+/// Two annotations of the broker, by space: the later item is dated before the earlier.
+pub(crate) const MISDATED: &str = "misdated-item";
+/// The spaces that wait with an item dated ahead of this device's clock.
+const EARLY: &str = "early-item";
+
+/// Whether the time the broker gave the next item can be the one it is judged by. Members judge a
+/// sender's rights, credentials and devices at that time, and it is the broker's word alone: dated
+/// back, an item would count for a right or a device that is gone.
+///
+/// * *Before the item it follows.* The broker takes care that this never happens, whatever its clock
+///   does, so its two signatures are evidence against it (§18.5), and the space stops here.
+/// * *Ahead of this device's clock.* Either clock may be wrong, and nothing is evidence. The item
+///   waits until its time has come.
+///
+/// A time that is only late says nothing: a broker may deliver late, and this device may have been
+/// away. What it can hide is bounded by the last item of the space, which every member has.
+fn well_dated(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<bool> {
+    let (space, at) = (
+        annotation.statement.space,
+        annotation.statement.delivered_at,
+    );
+    let latest: Option<SignedAnnotation> = ctx.tx.get(LATEST, space.as_bytes())?;
+    if let Some(latest) = latest
+        && at < latest.statement.delivered_at
+    {
+        if space::load(ctx.tx, space)?.state == SpaceState::Active {
+            tracing::warn!(target: "rtk_sdk", %space, "the broker dated an item before the one it follows");
+            ctx.tx
+                .put(MISDATED, space.as_bytes(), &(latest, annotation))?;
+            space::contradict_with(ctx, space, "broker-signed-time-regression")?;
+        }
+        return Ok(false);
+    }
+    if at > ctx.now.saturating_add(CLOCK_AHEAD) {
+        ctx.tx.put(EARLY, space.as_bytes(), &())?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+/// Every later item of the space follows `annotation`.
+pub(crate) fn dated(tx: &Tx<'_>, annotation: &SignedAnnotation) -> Result<()> {
+    tx.put(LATEST, annotation.statement.space.as_bytes(), annotation)
+}
+/// Try again the items that waited for their time. A driver calls this periodically.
+pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, ()) in ctx.tx.scan::<()>(EARLY, &[])? {
+        ctx.tx.delete(EARLY, &key)?;
+        let space = SpaceId::from_bytes(crate::store::exact(&key, "early item's space")?);
+        if space::find(ctx.tx, space)?.is_some() {
+            drain(ctx, space, &mut Vec::new())?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply the next item and move the cursor past it, or leave it waiting.
 fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) -> Result<Step> {
-    let statement = item.annotation().statement.clone();
+    let sequenced = item.annotation().clone();
+    if !well_dated(ctx, &sequenced)? {
+        return Ok(Step::Waiting);
+    }
+    let statement = sequenced.statement.clone();
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
@@ -1332,6 +1398,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let mut record = space::load(ctx.tx, statement.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    dated(ctx.tx, &sequenced)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::verification::after_item(ctx, statement.space)?;
