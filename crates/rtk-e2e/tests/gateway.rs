@@ -299,8 +299,9 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         let text = message["text"].as_str().unwrap();
         assert!(text.ends_with("suggestion"), "{message}");
     }
-    let explained = organization.operation("link.get", &json!({"link": link}));
-    assert_eq!(explained["redemptions"], 2, "{explained}");
+    let target = json!({"kind": "link", "id": link});
+    let explained = organization.operation("explain", &json!({"target": target, "diagram": false}));
+    assert_eq!(explained["registration"]["redemptions"], 2, "{explained}");
     // Its quota is used.
     let third = curl.deposit(path, Some(authorization), "one too many", None);
     assert_eq!(third.0, 404);
