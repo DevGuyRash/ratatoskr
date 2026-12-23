@@ -926,8 +926,9 @@ pub(crate) fn suspect_actions(
         .collect())
 }
 
-/// Keep the consent manifest a controller statement is about to replace, so a suspect range
-/// can return to the version in force before it (§4.11).
+/// Keep a consent manifest that is about to be replaced: a suspect range can return to the
+/// version in force before it (§4.11), and an allowance's age counts from the version that
+/// introduced it (§12.9).
 pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
     let key = [
         ctx.now.as_millis().to_be_bytes().as_slice(),
@@ -942,6 +943,21 @@ pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Resu
             manifest: manifest.clone(),
         },
     )
+}
+
+/// The consent manifests this principal replaced here, oldest first.
+pub(crate) fn replaced_manifests(ctx: &Ctx<'_>) -> Result<Vec<ConsentManifest>> {
+    let principal = ctx.principal()?;
+    let mut replaced: Vec<ConsentManifest> = ctx
+        .tx
+        .scan::<ConsentVersion>(kind::CONSENT_HISTORY, &[])?
+        .into_iter()
+        .map(|(_, version)| version.manifest)
+        .filter(|manifest| manifest.principal == principal)
+        .collect();
+    replaced.sort_by_key(|manifest| manifest.version);
+    replaced.dedup_by_key(|manifest| manifest.version);
+    Ok(replaced)
 }
 
 /// Revert the consent manifest to the version in force when a compromised key's suspect range
@@ -984,6 +1000,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
             .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
         {
             Some(current) => {
+                retain_manifest(ctx, &current)?;
                 rtk_policy::revert_consent_to_floor(&current, &version.manifest, ctx.now)?
             }
             None => version.manifest,

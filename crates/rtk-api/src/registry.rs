@@ -238,7 +238,7 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+            SpaceInventory | DisclosureDetail | Evidence | Explain | SecurityAnswer => {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
@@ -281,7 +281,7 @@ impl OperationSpec {
         ) {
             result.push(F::DurablyQueued);
         }
-        if matches!(self.id, MessageSend | MessageEdit) {
+        if matches!(self.id, MessageSend | MessageEdit | DefectReport) {
             // A caller retry key may name only one intent in the SDK's durable outbox.
             result.push(F::CasConflict);
         }
@@ -700,10 +700,12 @@ catalogue! {
     Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
     ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
     Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
+    DefectReport: "defect.report", 1, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 14, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
+    Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
@@ -713,7 +715,8 @@ catalogue! {
     GrantIssue: "grant.issue", 2, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
-    ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
+    ConsentPublish: "consent.publish", 1, SpaceRequest => Committed, Send, false, "Publish into a space the caller's consent rules about reaching it there, so members' preflights can answer.";
+    ConsentList: "consent.list", 3, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.";
     ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
     ConsentLoosen: "consent.loosen", 3, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
     ConsentReplace: "consent.replace", 3, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
@@ -788,6 +791,7 @@ catalogue! {
     NoticePost: "notice.post", 2, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeList: "notice.list", 3, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
+    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls.";
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
     Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
@@ -795,6 +799,8 @@ catalogue! {
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
+    DeviceAlerts: "device.alerts", 1, Empty => IdentityAlerts, Read, false, "List what key transparency shows under this principal that it has not said it added.";
+    DeviceAcceptAlerts: "device.accept-alerts", 1, IdentityAlertsAcceptRequest => ProposalView, Identity, false, "Prepare the separated confirmation that named alerts are about the principal's own additions.";
     DeviceRotate: "device.rotate", 4, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";

@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -155,6 +155,21 @@ pub enum Command {
         #[command(subcommand)]
         command: OutboxCommand,
     },
+    /// Report a defect to the space's owner role (§11.8).
+    Defect {
+        #[command(subcommand)]
+        command: DefectCommand,
+    },
+    /// The files this machine's operator writes for its programs, as JSON.
+    Operator {
+        #[command(subcommand)]
+        command: OperatorCommand,
+    },
+    /// WASM extensions of this endpoint (§16).
+    Ext {
+        #[command(subcommand)]
+        command: ExtCommand,
+    },
     Introduction {
         #[command(subcommand)]
         command: IntroductionCommand,
@@ -199,8 +214,11 @@ pub enum Command {
     Accept(JsonArgs),
     Approve(JsonArgs),
     Confirm(JsonArgs),
+    /// Resolve an effect whose outcome is unknown. Without `--args`, list every such effect.
     Reconcile(JsonArgs),
     Explain(ExplainArgs),
+    /// Answer one security question of PRD §20 from the endpoint's real state.
+    Security(SecurityArgs),
     Preflight(JsonArgs),
     Rehearse(RehearseArgs),
     Directory {
@@ -283,13 +301,21 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
-    Andon(JsonArgs),
+    #[command(args_conflicts_with_subcommands = true)]
+    Andon {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<AndonCommand>,
+    },
     Burn(JsonArgs),
     Checkpoint(JsonArgs),
     Enroll(EnrollArgs),
+    /// Devices of a principal. Without a subcommand: what is gone if every device and the
+    /// recovery code are lost.
     Device {
         #[command(subcommand)]
-        command: DeviceCommand,
+        command: Option<DeviceCommand>,
     },
     Key {
         #[command(subcommand)]
@@ -414,6 +440,21 @@ pub struct ExplainArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct SecurityArgs {
+    /// device-origin, growth, readers, two-person, visibility, disclosures, link, secret,
+    /// consent, consent-loosening, controller, keys, verification, burn, revocation,
+    /// recovery-loss, outcome-unknown or guarantee.
+    pub question: Option<String>,
+    /// The device, space, message, link, secret or revocation the question is about.
+    pub id: Option<String>,
+    /// With `guarantee`: only this one, by its catalog ID.
+    #[arg(long)]
+    pub guarantee: Option<String>,
+    #[arg(long = "args", conflicts_with_all = ["question", "id", "guarantee"])]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct DmArgs {
     pub target: Option<String>,
     #[arg(long)]
@@ -525,10 +566,10 @@ pub enum Shell {
 
 // Each JSON subcommand has one operation for its arguments, help and error envelopes.
 macro_rules! simple_group {
-    ($name:ident { $($variant:ident => $op:ident),+ $(,)? }) => {
+    ($name:ident { $($variant:ident $(($alias:literal))? => $op:ident),+ $(,)? }) => {
         #[derive(Subcommand, Debug)]
         pub enum $name {
-            $(#[command(about = OperationId::$op.spec().description)] $variant(JsonArgs),)+
+            $(#[command(about = OperationId::$op.spec().description $(, visible_alias = $alias)?)] $variant(JsonArgs),)+
         }
         impl $name {
             fn request(&self) -> (OperationId, &JsonArgs) {
@@ -542,7 +583,7 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(ConsentCommand { List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -551,9 +592,10 @@ simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, Li
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
+simple_group!(AndonCommand { List ("ls") => AndonList });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
-simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
+simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { Approve => JoinApprove });
@@ -573,6 +615,144 @@ simple_group!(BudgetCommand { Apply => BudgetApply, Get => BudgetGet, Binding =>
 simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
 simple_group!(OutboxCommand { Redrive => OutboxRedrive });
+simple_group!(DefectCommand { Report => DefectReport });
+simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap });
+
+#[derive(Subcommand, Debug)]
+pub enum OperatorCommand {
+    /// Print a file as JSON, in which a byte string is `base64:…`.
+    Show(OperatorFileArgs),
+    /// Replace a file with JSON, once the program that reads it accepts it; restart that program
+    /// to use it.
+    Write {
+        #[command(flatten)]
+        target: OperatorFileArgs,
+        /// The JSON to write; standard input when omitted.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct OperatorFileArgs {
+    pub kind: OperatorFileKind,
+    /// The file itself, when it is not in the state directory under its usual name. An identity
+    /// authority and a broker keep theirs in their own directories.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum OperatorFileKind {
+    KtTrust,
+    Monitoring,
+    PublicFetch,
+    PublicFetchProof,
+    MonitorNetwork,
+    Extensions,
+    MetadataExtension,
+    CustodianNetwork,
+    JournalWitnessing,
+}
+
+/// `rtk operator`: an operator's act on this machine's own files, never an API operation.
+fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Outcome> {
+    use rtkd_core::operator_files::OperatorFile;
+    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command;
+    let file = match target.kind {
+        OperatorFileKind::KtTrust => OperatorFile::KtTrust,
+        OperatorFileKind::Monitoring => OperatorFile::Monitoring,
+        OperatorFileKind::PublicFetch => OperatorFile::PublicFetch,
+        OperatorFileKind::PublicFetchProof => OperatorFile::PublicFetchProof,
+        OperatorFileKind::MonitorNetwork => OperatorFile::MonitorNetwork,
+        OperatorFileKind::Extensions => OperatorFile::Extensions,
+        OperatorFileKind::MetadataExtension => OperatorFile::MetadataExtension,
+        OperatorFileKind::CustodianNetwork => OperatorFile::CustodianNetwork,
+        OperatorFileKind::JournalWitnessing => OperatorFile::JournalWitnessing,
+    };
+    let path = match &target.file {
+        Some(path) => path.clone(),
+        None => {
+            rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::PolicyDenied)?;
+            file.path(state)
+        }
+    };
+    if let OperatorCommand::Write { from, .. } = command {
+        let mut text = Vec::new();
+        match from {
+            Some(from) => std::fs::File::open(from).and_then(|f| f.take(MAX_OPERATOR_JSON).read_to_end(&mut text)),
+            None => io::stdin().lock().take(MAX_OPERATOR_JSON).read_to_end(&mut text),
+        }
+        .map_err(|_| Outcome::TargetUnavailable)?;
+        let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
+        file.write(&path, value).map_err(|error| error.outcome())?;
+    }
+    file.show(&path).map_err(|error| error.outcome())
+}
+/// A 1 MiB file, all of it bytes, as JSON.
+const MAX_OPERATOR_JSON: u64 = 8 * 1024 * 1024;
+
+#[derive(Subcommand, Debug)]
+pub enum ExtCommand {
+    /// Add a module to this machine's catalog as its operator; restart the daemon to load it.
+    Provision(ExtProvisionArgs),
+    #[command(flatten)]
+    Operation(ExtOperation),
+}
+
+#[derive(Args, Debug)]
+pub struct ExtProvisionArgs {
+    /// A module that ships with Ratatoskr.
+    #[arg(long, required_unless_present = "module", conflicts_with_all = ["module", "manifest"])]
+    pub template: Option<ExtTemplate>,
+    /// The module's WASM file.
+    #[arg(long, requires = "manifest")]
+    pub module: Option<PathBuf>,
+    /// The module's manifest as JSON.
+    #[arg(long, requires = "module")]
+    pub manifest: Option<PathBuf>,
+    /// Make the module this machine's broker policy instead: a JSON file with the `operation`
+    /// that decides, the `principal` it acts as and the `spaces` whose headers it may see.
+    #[arg(long, requires = "module")]
+    pub broker_policy: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExtTemplate {
+    /// Fingerprints errors, reports new ones to the owner role and escalates recurring ones.
+    ErrorWatcher,
+}
+
+/// `rtk ext provision`: an operator's act on this machine's own files, never an API operation.
+fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, Outcome> {
+    let read = |path: &Path| std::fs::read(path).map_err(|_| Outcome::TargetUnavailable);
+    let (manifest, wasm) = match (&args.template, &args.module, &args.manifest) {
+        (Some(ExtTemplate::ErrorWatcher), None, None) => (
+            rtkd_core::extension::error_watcher().map_err(|error| error.outcome())?,
+            rtkd_core::extension::ERROR_WATCHER_MODULE.to_vec(),
+        ),
+        (None, Some(module), Some(manifest)) => (
+            serde_json::from_slice(&read(manifest)?).map_err(|_| Outcome::Malformed)?,
+            read(module)?,
+        ),
+        _ => return Err(Outcome::Malformed),
+    };
+    let namespace = manifest.namespace.clone();
+    let hash = match &args.broker_policy {
+        None => rtkd_core::extension::provision(state, manifest, wasm),
+        Some(policy) => rtkd_core::extension::provision_broker_policy(
+            &state.join("broker"),
+            manifest,
+            wasm,
+            serde_json::from_slice(&read(policy)?).map_err(|_| Outcome::Malformed)?,
+        ),
+    }
+    .map_err(|error| error.outcome())?;
+    Ok(serde_json::json!({
+        "namespace": namespace,
+        "module_hash": data_encoding::BASE64.encode(&hash),
+    }))
+}
 simple_group!(IntroductionCommand { Send => IntroductionSend });
 simple_group!(HandleCommand { Issue => HandleIssue, Rename => HandleRename, Resolve => HandleResolve });
 simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => ReputationRespond });
@@ -907,6 +1087,77 @@ fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
         OperationId::Explain,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
     ))
+}
+
+fn security_question(question: &SecurityQuestion) -> Result<Invocation, SurfaceError> {
+    Ok(Invocation::new(
+        OperationId::SecurityAnswer,
+        serde_json::to_vec(question).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn security_invocation(args: &SecurityArgs) -> Result<Invocation, SurfaceError> {
+    if args.args.is_some() {
+        return Ok(Invocation::new(
+            OperationId::SecurityAnswer,
+            json_arguments(args.args.as_deref())?,
+        ));
+    }
+    let id = || args.id.as_deref().ok_or(SurfaceError::Malformed);
+    let question = args.question.as_deref().ok_or(SurfaceError::Malformed)?;
+    if args.guarantee.is_some() && question != "guarantee" {
+        return Err(SurfaceError::Malformed);
+    }
+    let question = match question {
+        "device-origin" => SecurityQuestion::DeviceOrigin {
+            device: parse_id(id()?)?,
+        },
+        "growth" => SecurityQuestion::Growth {
+            space: parse_id(id()?)?,
+        },
+        "readers" => SecurityQuestion::Readers {
+            space: parse_id(id()?)?,
+        },
+        "two-person" => SecurityQuestion::TwoPerson {
+            space: parse_id(id()?)?,
+        },
+        "visibility" => SecurityQuestion::Visibility {
+            space: parse_id(id()?)?,
+        },
+        "disclosures" => SecurityQuestion::Disclosures {
+            message: parse_value(id()?)?,
+        },
+        "link" => SecurityQuestion::Link {
+            link: parse_id(id()?)?,
+        },
+        "secret" => SecurityQuestion::Secret {
+            handle: parse_id(id()?)?,
+        },
+        "verification" => SecurityQuestion::Verification {
+            space: parse_id(id()?)?,
+        },
+        "burn" => SecurityQuestion::Burn {
+            message: parse_value(id()?)?,
+        },
+        "revocation" => SecurityQuestion::Revocation {
+            revocation: parse_json_id(id()?)?,
+        },
+        "guarantee" => SecurityQuestion::Guarantee {
+            space: parse_id(id()?)?,
+            guarantee: args.guarantee.clone(),
+        },
+        "outcome-unknown" => SecurityQuestion::OutcomeUnknown {
+            space: args.id.as_deref().map(parse_id).transpose()?,
+        },
+        _ if args.id.is_some() => return Err(SurfaceError::Malformed),
+        "consent" => SecurityQuestion::Consent {},
+        "consent-loosening" => SecurityQuestion::ConsentLoosening {},
+        "controller" => SecurityQuestion::Controller {},
+        "keys" => SecurityQuestion::Keys {},
+        "recovery-loss" => SecurityQuestion::RecoveryLoss {},
+        _ => return Err(SurfaceError::Malformed),
+    };
+    security_question(&question)
 }
 
 fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
@@ -1572,7 +1823,12 @@ fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, Sur
 /// Convert the complete command grammar to one typed operation request.
 pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
     let operation = match &command {
-        Command::Completion(_) | Command::Rehearse(_) => return Ok(None),
+        Command::Completion(_)
+        | Command::Rehearse(_)
+        | Command::Operator { .. }
+        | Command::Ext {
+            command: ExtCommand::Provision(_),
+        } => return Ok(None),
         _ => operation_hint(&command),
     };
     let result = match command {
@@ -1630,6 +1886,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Progress { command } => generic(operation, command.request().1).map(Some),
         Command::Reaction { command } => generic(operation, command.request().1).map(Some),
         Command::Outbox { command } => generic(operation, command.request().1).map(Some),
+        Command::Defect { command } => generic(operation, command.request().1).map(Some),
+        Command::Ext {
+            command: ExtCommand::Operation(command),
+        } => generic(operation, command.request().1).map(Some),
         Command::Introduction { command } => generic(operation, command.request().1).map(Some),
         Command::Handle { command } => generic(operation, command.request().1).map(Some),
         Command::Reputation { command } => generic(operation, command.request().1).map(Some),
@@ -1647,8 +1907,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
         Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
         Command::Confirm(args) => generic(OperationId::Confirm, &args).map(Some),
+        Command::Reconcile(args) if args.args.is_none() => {
+            security_question(&SecurityQuestion::OutcomeUnknown { space: None }).map(Some)
+        }
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
+        Command::Security(args) => security_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => generic(operation, command.request().1).map(Some),
@@ -1720,11 +1984,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Bundle { command } => bundle_invocation(command).map(Some),
         Command::Notice { command } => generic(operation, command.request().1).map(Some),
         Command::Reminder { command } => generic(operation, command.request().1).map(Some),
-        Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
+        Command::Andon { args, command } => generic(
+            operation,
+            command.as_ref().map_or(&args, |command| command.request().1),
+        )
+        .map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
-        Command::Device { command } => generic(operation, command.request().1).map(Some),
+        Command::Device { command: None } => {
+            security_question(&SecurityQuestion::RecoveryLoss {}).map(Some)
+        }
+        Command::Device {
+            command: Some(command),
+        } => generic(operation, command.request().1).map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
@@ -1735,7 +2008,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Run(args) => run_invocation(&args).map(Some),
-        Command::Rehearse(_) | Command::Completion(_) => unreachable!(),
+        Command::Rehearse(_)
+        | Command::Completion(_)
+        | Command::Operator { .. }
+        | Command::Ext {
+            command: ExtCommand::Provision(_),
+        } => unreachable!(),
     };
     result.map_err(|error| (operation, error))
 }
@@ -1772,6 +2050,14 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Progress { command } => command.request().0,
         Command::Reaction { command } => command.request().0,
         Command::Outbox { command } => command.request().0,
+        Command::Defect { command } => command.request().0,
+        // A local act with no operation of its own, as below.
+        Command::Operator { .. } => OperationId::Install,
+        Command::Ext { command } => match command {
+            // A local act with no operation of its own; its errors are reported as an install's.
+            ExtCommand::Provision(_) => OperationId::ExtInstall,
+            ExtCommand::Operation(command) => command.request().0,
+        },
         Command::Introduction { command } => command.request().0,
         Command::Handle { command } => command.request().0,
         Command::Reputation { command } => command.request().0,
@@ -1789,7 +2075,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
         Command::Confirm(_) => OperationId::Confirm,
+        Command::Reconcile(args) if args.args.is_none() => OperationId::SecurityAnswer,
         Command::Reconcile(_) => OperationId::Reconcile,
+        Command::Security(_) => OperationId::SecurityAnswer,
         Command::Explain(_) => OperationId::Explain,
         Command::Preflight(_) => OperationId::Preflight,
         Command::Rehearse(_) => OperationId::Rehearse,
@@ -1854,11 +2142,15 @@ fn operation_hint(command: &Command) -> OperationId {
         },
         Command::Notice { command } => command.request().0,
         Command::Reminder { command } => command.request().0,
-        Command::Andon(_) => OperationId::Andon,
+        Command::Andon { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Andon, |command| command.request().0),
         Command::Burn(_) => OperationId::Burn,
         Command::Checkpoint(_) => OperationId::Checkpoint,
         Command::Enroll(_) => OperationId::Enroll,
-        Command::Device { command } => command.request().0,
+        Command::Device { command } => command
+            .as_ref()
+            .map_or(OperationId::SecurityAnswer, |c| c.request().0),
         Command::Key { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
@@ -2463,6 +2755,34 @@ where
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
+    }
+    let local = match &cli.command {
+        Command::Ext {
+            command: ExtCommand::Provision(args),
+        } => {
+            let state = cli.state_dir.clone();
+            let state = state.unwrap_or_else(crate::default_state_dir);
+            Some((provision_extension(args, &state), "extension provisioning"))
+        }
+        Command::Operator { command } => {
+            let state = cli.state_dir.clone();
+            let state = state.unwrap_or_else(crate::default_state_dir);
+            Some((operator_file(command, &state), "operator file"))
+        }
+        _ => None,
+    };
+    if let Some((result, reason)) = local {
+        return match result {
+            Ok(value) => {
+                emit_line(format!("{value:#}"));
+                0
+            }
+            Err(outcome) => {
+                let value = reported(operation_hint(&cli.command), outcome, Some(reason));
+                emit_line(render(&value, cli.json));
+                response_exit_code(&value)
+            }
+        };
     }
     if let Command::Rehearse(args) = &cli.command {
         let args = args.clone();

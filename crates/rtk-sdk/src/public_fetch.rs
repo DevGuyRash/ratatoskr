@@ -16,6 +16,9 @@ fn file_error(_: std::io::Error) -> crate::SdkError {
 #[cfg(feature = "ohttp")]
 use std::path::Path;
 
+/// The operator's file in the state directory.
+pub const FILE: &str = "public-fetch.rce";
+
 pub struct PublicFetcher {
     network: Network,
     state: PathBuf,
@@ -70,7 +73,7 @@ impl PublicFetcher {
         self.pool
             .submit(move || {
                 if state
-                    .join("public-fetch.rce")
+                    .join(FILE)
                     .try_exists()
                     .map_err(file_error)?
                 {
@@ -111,6 +114,30 @@ pub struct PublicFetchConfig {
     /// Private relay deployments use the same explicit TLS/IP policy as other transports.
     pub relay_ca: Option<PathBuf>,
     pub relay_internal_addresses: Vec<std::net::IpAddr>,
+}
+#[cfg(feature = "ohttp")]
+impl PublicFetchConfig {
+    fn gateway(&self) -> crate::Result<kt::GatewayKeyConfigCache> {
+        Ok(kt::GatewayKeyConfigCache::new(
+            *self.broker_id.as_bytes(),
+            self.operator_key,
+            self.release_origin.clone(),
+            self.release_log_key.clone(),
+            self.witnesses.clone(),
+        )?)
+    }
+}
+/// Whether the configuration in `state` is one a fetch can use, whatever its proof says today.
+#[cfg(feature = "ohttp")]
+pub fn check(state: &Path) -> crate::Result<()> {
+    let config: PublicFetchConfig = read(&state.join(FILE))?;
+    Origin::parse(&config.broker)?;
+    config.gateway().map(drop)
+}
+/// Whether `path` holds a proof; every fetch verifies it against the configured trust.
+#[cfg(feature = "ohttp")]
+pub fn check_proof(path: &Path) -> crate::Result<()> {
+    read::<PublicFetchProof>(path).map(drop)
 }
 #[cfg(feature = "ohttp")]
 #[derive(Clone, Serialize, Deserialize)]
@@ -188,7 +215,7 @@ fn read<T: serde::de::DeserializeOwned + serde::Serialize>(path: &Path) -> crate
 fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Option<Route>> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     use std::io::{Read, Write};
-    let config_file = state.join("public-fetch.rce");
+    let config_file = state.join(FILE);
     if !config_file.try_exists().map_err(file_error)? {
         return Ok(None);
     }
@@ -215,13 +242,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
     {
         return Err(rtk_net::Error::new(rtk_net::ErrorKind::RelayNotAllowed).into());
     }
-    let mut gateway = kt::GatewayKeyConfigCache::new(
-        *config.broker_id.as_bytes(),
-        config.operator_key,
-        config.release_origin.clone(),
-        config.release_log_key.clone(),
-        config.witnesses.clone(),
-    )?;
+    let mut gateway = config.gateway()?;
     let accepted = gateway.accept(
         &proof.operator,
         &proof.publication,

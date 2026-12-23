@@ -389,7 +389,10 @@ impl Fixture {
                         version: 1,
                         base_version: None,
                         rules,
-                        issued_at: now,
+                        // Standing for longer than the 30 days after which `consent.list` flags it.
+                        issued_at: rtk_types::Timestamp::from_millis(
+                            now.as_millis() - rtk_types::DurationMs::from_days(31).as_millis(),
+                        ),
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),

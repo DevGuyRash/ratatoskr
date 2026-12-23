@@ -419,6 +419,7 @@ impl Endpoint {
                 });
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, &old, &manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -751,6 +752,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
                 .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             rtk_policy::validate_narrowing(&old, manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
         ControllerStatementBody::ConsentLoosen(manifest) => {

@@ -12,6 +12,33 @@ pub struct MessageTrace {
     pub burn: rtk_proto::HeaderBurnClass,
 }
 
+/// The principal of a device this one may be told about: its own, or one of a member of a space
+/// it reads. Every other device answers `not-found`.
+pub(crate) fn visible_device(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    device: rtk_types::DeviceId,
+) -> Result<rtk_types::PrincipalId> {
+    let me = ctx.principal()?;
+    let principal = crate::facts::principal_of(ctx.tx, device)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if principal == me {
+        return Ok(principal);
+    }
+    for (_, record) in ctx
+        .tx
+        .scan::<crate::space::SpaceRecord>(crate::store::kind::SPACE, &[])?
+    {
+        if record.policy.holds(me, "read")
+            && crate::space::info(ctx, record.space)?
+                .members
+                .contains(&principal)
+        {
+            return Ok(principal);
+        }
+    }
+    Err(Outcome::NotFound.into())
+}
+
 impl Endpoint {
     /// Compose an authorized metadata target from the same persisted facts execution uses.
     pub async fn explain_metadata(
@@ -25,24 +52,9 @@ impl Endpoint {
             let mut trace = Trace::default();
             let item = match target {
                 Target::Device(device) => {
-                    let principal = crate::facts::principal_of(ctx.tx, device)?
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let principal = visible_device(ctx, device)?;
                     let facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    let mut shared = false;
-                    for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
-                        if record.policy.holds(me, "read")
-                            && crate::space::info(ctx, record.space)?
-                                .members
-                                .contains(&principal)
-                        {
-                            shared = true;
-                            break;
-                        }
-                    }
-                    if principal != me && !shared {
-                        return Err(Outcome::NotFound.into());
-                    }
                     let revoked_at = facts
                         .removals
                         .iter()

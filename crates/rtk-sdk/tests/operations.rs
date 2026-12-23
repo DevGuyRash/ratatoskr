@@ -1315,8 +1315,7 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .endpoint
         .report_defect(
             p.space,
-            p.thread,
-            p.alice.principal,
+            Some(p.thread),
             DefectReport {
                 target: "build".into(),
                 steps: vec!["run it".into()],
@@ -1325,6 +1324,9 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
                 severity: Severity::High,
                 fingerprint: "E0001".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();

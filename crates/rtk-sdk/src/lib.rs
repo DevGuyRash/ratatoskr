@@ -118,7 +118,9 @@ mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
-pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
+pub use transparency::{
+    KtSource, MonitorState, OperatorObservation, TransparencyStatus, alert_id, describe_alert,
+};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
@@ -156,6 +158,7 @@ mod operator_labels;
 mod ops;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
+pub use security_answers::HeldVisibility;
 mod outbound;
 mod outbox;
 mod posture;
@@ -176,6 +179,7 @@ mod request;
 mod request_lifecycle;
 mod safety;
 mod search;
+mod security_answers;
 mod summary;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};

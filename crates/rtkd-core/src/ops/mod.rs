@@ -32,6 +32,7 @@ pub(crate) use notify::saved_preferences;
 mod reminder;
 pub mod request;
 pub mod secret;
+mod security;
 pub mod space;
 pub mod thread;
 pub mod transfer;
@@ -355,7 +356,8 @@ pub async fn dispatch_with_caller(
             daemon::dispatch(operation, request, context).await
         }
         Up => up::dispatch(operation, request, context).await,
-        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
+        | DeviceAcceptAlerts | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
         KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
@@ -385,7 +387,7 @@ pub async fn dispatch_with_caller(
             Box::pin(message::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
-        NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+        NoticePost | NoticeList | DefectReport | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
         }
         BudgetApply
@@ -402,6 +404,7 @@ pub async fn dispatch_with_caller(
         | MessageDerived
         | Summarize
         | DerivativeConsentPublish
+        | ConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet
@@ -452,6 +455,7 @@ pub async fn dispatch_with_caller(
         | Join
         | JoinApprove
         | Andon
+        | AndonList
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
@@ -477,6 +481,7 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
+        SecurityAnswer => security::dispatch(operation, request, context).await,
         StateRead | StateWrite | StateHistory | StateWatch | Evidence | Explain | Preflight
         | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };

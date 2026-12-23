@@ -15,6 +15,23 @@ use crate::store::kind;
 
 pub(crate) const PUBLISHED_CONTROL: &str = "rtk-sdk.contact-consent";
 pub(crate) const PUBLISHED: &str = "published-contact-consent";
+/// The actions a space projection speaks about: how its members reach the publisher (§12.9).
+const PUBLISHED_ACTIONS: [ConsentAction; 5] = [
+    ConsentAction::Contact,
+    ConsentAction::Dispatch,
+    ConsentAction::Wake,
+    ConsentAction::Mention,
+    ConsentAction::ReplyNotification,
+];
+
+fn concerns(scope: rtk_proto::ConsentScope, space: SpaceId) -> bool {
+    match scope {
+        rtk_proto::ConsentScope::Global => true,
+        rtk_proto::ConsentScope::Space(named) | rtk_proto::ConsentScope::Thread(named, _) => {
+            named == space
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ContactProjection {
@@ -45,16 +62,17 @@ impl crate::Endpoint {
         })
         .await
     }
-    /// Deliberately publish only the caller's contact rules and contact operator policy.
-    /// Unpublished rules for every other action remain local (§12.9).
+    /// Deliberately publish into `space` the caller's rules about reaching it there, and its
+    /// operator policy, replacing what it published before. Rules of any other action, and rules
+    /// that name another space, remain local (§12.9).
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
             if let Some(manifest) = &mut manifest {
-                manifest
-                    .rules
-                    .retain(|rule| rule.action() == ConsentAction::Contact);
+                manifest.rules.retain(|rule| {
+                    PUBLISHED_ACTIONS.contains(&rule.action()) && concerns(rule.scope(), space)
+                });
             }
             let principal = ctx.principal()?;
             let key = rtk_codec::to_vec(&(space, principal))?;
@@ -102,6 +120,23 @@ impl crate::Endpoint {
         })
         .await
     }
+
+    /// Every standing allowance of this principal's consent manifest, with the flags of
+    /// `rtk consent ls` (§12.9). The private manifest is its owner's to read.
+    pub async fn standing_allowances(
+        &self,
+    ) -> Result<Vec<rtk_explain::consent::StandingAllowance>> {
+        self.run(|ctx| {
+            let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+                return Ok(Vec::new());
+            };
+            let mut replaced = crate::identity_bindings::replaced_manifests(ctx)?;
+            replaced.retain(|previous| previous.version < manifest.version);
+            rtk_explain::consent::list(&manifest, &replaced, ctx.now)
+                .map_err(|error| SdkError::Outcome(error.0))
+        })
+        .await
+    }
 }
 
 pub(crate) fn apply_published(
@@ -114,10 +149,9 @@ pub(crate) fn apply_published(
     if projection.principal != sender
         || projection.manifest.as_ref().is_some_and(|manifest| {
             manifest.principal != sender
-                || manifest
-                    .rules
-                    .iter()
-                    .any(|rule| rule.action() != ConsentAction::Contact)
+                || manifest.rules.iter().any(|rule| {
+                    !PUBLISHED_ACTIONS.contains(&rule.action()) || !concerns(rule.scope(), space)
+                })
         })
     {
         return Err(Outcome::PolicyDenied.into());

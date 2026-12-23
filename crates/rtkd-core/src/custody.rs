@@ -392,8 +392,74 @@ pub struct PinnedDestination {
     pub addresses: Vec<std::net::IpAddr>,
     pub spki: [u8; 32],
 }
+pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
+
+impl NetworkProvision {
+    /// The destinations the custodian may reach and the only CA it trusts for them.
+    fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
+        if self.destinations.is_empty() || self.destinations.len() > 32 {
+            return Err(Error::malformed("custodian destination bounds"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        for destination in &self.destinations {
+            let origin = rtk_net::Origin::parse(&destination.origin).map_err(domain)?;
+            let target = rtk_net::Destination::parse(&destination.origin).map_err(domain)?;
+            policy
+                .allowed_ports
+                .insert((target.protocol(), target.port()));
+            policy.allowed_origins.insert(origin.clone());
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin,
+                    addresses: destination.addresses.iter().copied().collect(),
+                });
+        }
+        let roots = rtk_net::tls::TrustRoots::Private(vec![self.ca.clone().into()]);
+        Ok((policy, roots))
+    }
+
+    /// Its PostgreSQL store, when it names one.
+    fn store(&self) -> Result<Option<StoreConfig>> {
+        let Some(dsn) = &self.postgres else {
+            return Ok(None);
+        };
+        #[cfg(feature = "postgres")]
+        {
+            let config: tokio_postgres::Config = dsn
+                .parse()
+                .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
+            if config.get_password().is_some() {
+                return Err(Error::denied(
+                    "custodian configuration cannot hold a password",
+                ));
+            }
+            let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+            deadpool_postgres::Pool::builder(manager)
+                .max_size(8)
+                .build()
+                .map(|pool| Some(StoreConfig::Postgres(pool)))
+                .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = dsn;
+            Err(Error::absent("PostgreSQL custodian store is not built"))
+        }
+    }
+}
+
+/// Whether the network file in `state` is one a custodian starts with.
+pub(crate) fn check_network(state: &Path) -> Result<()> {
+    let provision =
+        network_provision(state)?.ok_or_else(|| Error::malformed("custodian network provision"))?;
+    let (_, roots) = provision.policy()?;
+    rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(SystemClock)).map_err(domain)?;
+    provision.store().map(drop)
+}
+
 pub(crate) fn network_provision(state: &Path) -> Result<Option<NetworkProvision>> {
-    match std::fs::read(state.join("custodian-network.rce")) {
+    match std::fs::read(state.join(NETWORK_FILE)) {
         Ok(bytes) => rtk_codec::from_slice_with_limits(
             &bytes,
             rtk_codec::Limits {
@@ -1041,61 +1107,19 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         .await
         .map_err(domain)??;
     let clock = Arc::new(SystemClock);
-    let mut network_policy = rtk_net::NetworkPolicy::default();
-    let roots = match &provision {
-        Some(provision) => {
-            if provision.destinations.is_empty() || provision.destinations.len() > 32 {
-                return Err(Error::malformed("custodian destination bounds"));
-            }
-            for destination in &provision.destinations {
-                let origin = rtk_net::Origin::parse(&destination.origin).map_err(domain)?;
-                let target = rtk_net::Destination::parse(&destination.origin).map_err(domain)?;
-                network_policy
-                    .allowed_ports
-                    .insert((target.protocol(), target.port()));
-                network_policy.allowed_origins.insert(origin.clone());
-                network_policy
-                    .internal_destinations
-                    .push(rtk_net::InternalDestination {
-                        origin,
-                        addresses: destination.addresses.iter().copied().collect(),
-                    });
-            }
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.clone().into()])
-        }
-        None => rtk_net::tls::TrustRoots::Public,
+    let (network_policy, roots) = match &provision {
+        Some(provision) => provision.policy()?,
+        None => (
+            rtk_net::NetworkPolicy::default(),
+            rtk_net::tls::TrustRoots::Public,
+        ),
     };
-    let store = match provision
+    let store = provision
         .as_ref()
-        .and_then(|provision| provision.postgres.as_ref())
-    {
-        None => StoreConfig::Sqlite(directory.join("custodian.db")),
-        Some(dsn) => {
-            #[cfg(feature = "postgres")]
-            {
-                let config: tokio_postgres::Config = dsn
-                    .parse()
-                    .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
-                if config.get_password().is_some() {
-                    return Err(Error::denied(
-                        "custodian configuration cannot hold a password",
-                    ));
-                }
-                let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
-                StoreConfig::Postgres(
-                    deadpool_postgres::Pool::builder(manager)
-                        .max_size(8)
-                        .build()
-                        .map_err(|_| Error::malformed("custodian PostgreSQL pool"))?,
-                )
-            }
-            #[cfg(not(feature = "postgres"))]
-            {
-                let _ = dsn;
-                return Err(Error::absent("PostgreSQL custodian store is not built"));
-            }
-        }
-    };
+        .map(NetworkProvision::store)
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db")));
     let conformance = ConformanceInput {
         issued_at: clock.now(),
         facts: Conformance {

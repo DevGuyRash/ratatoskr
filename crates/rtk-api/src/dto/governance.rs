@@ -482,6 +482,45 @@ pub struct ProposalRequest {
     pub proposal: ProposalId,
 }
 
+/// What this device last saw of its own principal's key-transparency entry (§7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelfMonitorState {
+    /// Never checked: without the operator's `monitoring` file nothing looks.
+    Unchecked,
+    Fresh,
+    Stale,
+    /// The entry lists something this device's principal has not said it added.
+    Alert,
+    Contradicted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityAlert {
+    /// The name `device.accept-alerts` approves it by.
+    pub id: String,
+    /// The device, when the alert is about one.
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub device: Option<DeviceId>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityAlerts {
+    pub state: SelfMonitorState,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub alerts: Vec<IdentityAlert>,
+}
+
+/// Say that the named alerts are about the principal's own additions. A separated confirmation
+/// decides; the others stay raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityAlertsAcceptRequest {
+    pub alerts: Vec<String>,
+}
+
 /// Canonical proposal, rendered by the separated ceremony client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposalView {
@@ -550,14 +589,47 @@ pub struct ConsentView {
         description = "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
     )]
     pub manifest: Rce<rtk_proto::Signed<rtk_proto::ConsentManifest>>,
+    /// Every unexpired allow in the caller's own standing manifest. `null` when `manifest` is a
+    /// published in-group projection, which is not a standing manifest.
+    pub allowances: Option<Vec<StandingAllowance>>,
+}
+
+/// One standing allowance, with the two flags of `rtk consent ls` (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StandingAllowance {
+    /// The rule's index in the manifest, as `consent.narrow` names it.
+    pub rule: u32,
+    #[schemars(with = "Via<rtk_proto::ConsentSubject>")]
+    pub subject: rtk_proto::ConsentSubject,
+    #[schemars(with = "Via<rtk_proto::ConsentAction>")]
+    pub action: rtk_proto::ConsentAction,
+    #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+    pub scope: rtk_proto::ConsentScope,
+    #[schemars(with = "Option<Via<WakeLevel>>")]
+    pub ceiling: Option<WakeLevel>,
+    #[schemars(with = "Option<Via<rtk_proto::BridgeTarget>>")]
+    pub bridge: Option<rtk_proto::BridgeTarget>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    /// The earliest manifest version held here that carried this rule without a break.
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    /// `null` when the versions held here do not reach back to where the allowance began.
+    pub older_than_30_days: Option<bool>,
+    /// The rule names a role, group, org or everyone, so whom it admits can grow without a
+    /// change to the manifest.
+    pub grows_with_membership: bool,
 }
 
 /// Read the consent projection for a principal and optional space.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentRequest {
-    #[schemars(with = "Via<PrincipalId>")]
-    pub principal: PrincipalId,
+    /// The caller when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    #[serde(default)]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
 }

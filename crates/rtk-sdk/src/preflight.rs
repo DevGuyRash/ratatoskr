@@ -297,6 +297,11 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             operation.space = Some(space);
+            // As the recipient's dispatch does: an andon on this principal's work restricts it.
+            let andon = crate::andon::in_force(ctx.tx, space, me)?;
+            let mut restrictions = rules.restrictions;
+            restrictions.pause_dispatch |= andon.pause_dispatch;
+            restrictions.stop_execution |= andon.stop_execution;
             let marks = crate::facts::marks(ctx.tx)?;
             let token = if let Some(capability) = capability {
                 let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
@@ -339,7 +344,7 @@ impl Endpoint {
                     grants: rules.grants,
                     token,
                     inherited: rules.inherited,
-                    restrictions: rules.restrictions,
+                    restrictions,
                     member,
                     minimums: Some(rules.minimums),
                     revoked: rules.revoked,
@@ -363,7 +368,9 @@ impl Endpoint {
                             *principal,
                             RecipientPolicy {
                                 kind,
-                                published: None,
+                                published: crate::consent::published_rules(
+                                    ctx, space, *principal,
+                                )?,
                                 quiet_hours_ceiling: WakeLevel::Interrupt,
                                 local_policy_ceiling: WakeLevel::Interrupt,
                             },

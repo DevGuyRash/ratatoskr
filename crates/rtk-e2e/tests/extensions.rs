@@ -28,6 +28,7 @@ fn operation(name: &str, rights: &[&str]) -> OperationDescriptor {
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
+        lookup: None,
         approval_required: false,
         human_ceremony: false,
         completion: BTreeSet::new(),
@@ -208,7 +209,43 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
     );
     // Provisioned for this space, the policy refuses what its header shows and only that.
     completed_status(broker(&daemon, false).await);
-    provision_broker_policy(&daemon, policy, &[space], Budgets::default());
+    // The operator installs this one with the shipped command.
+    let files = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: Vec<u8>| {
+        let path = files.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let module = file("policy.wasm", policy.wasm.clone());
+    let manifest = file("manifest.json", serde_json::to_vec(&policy.manifest).unwrap());
+    let rules = file(
+        "policy.json",
+        serde_json::to_vec(&BrokerPolicy {
+            operation: policy.manifest.operations[0].name.clone(),
+            principal: PrincipalId::from_bytes([77; 16]),
+            spaces: [space].into(),
+        })
+        .unwrap(),
+    );
+    let state = daemon.state.path().to_str().unwrap();
+    let (status, provisioned) = daemon
+        .cli(
+            &[
+                "--state-dir",
+                state,
+                "ext",
+                "provision",
+                "--module",
+                &module,
+                "--manifest",
+                &manifest,
+                "--broker-policy",
+                &rules,
+            ],
+            None,
+        )
+        .await;
+    assert!(status.success(), "{provisioned}");
     completed_status(broker(&daemon, true).await);
     assert_eq!(
         outcome_of(
@@ -1331,6 +1368,17 @@ fn network_module(
     tag: u8,
     completion: &[u16],
 ) -> ExtensionPackage {
+    keyed_module(calls, origins, tag, completion, None)
+}
+/// [`network_module`], whose operations are E2 when `lookup` names where their external system
+/// answers for an idempotency key, which it keeps for 30 days.
+fn keyed_module(
+    calls: &[(&str, &str, u32)],
+    origins: &[String],
+    tag: u8,
+    completion: &[u16],
+    lookup: Option<&str>,
+) -> ExtensionPackage {
     let mut exports = String::new();
     let mut operations = Vec::new();
     let mut offset = 0;
@@ -1358,6 +1406,11 @@ fn network_module(
         op.export = (*name).into();
         op.effect_class = None;
         op.completion = completion.iter().copied().collect();
+        if let Some(lookup) = lookup {
+            op.effect_class = Some(EffectClass::E2);
+            op.external_retention = Some(DurationMs::from_days(30));
+            op.lookup = Some(lookup.into());
+        }
         operations.push(op);
         offset += 1024;
     }
@@ -1680,14 +1733,33 @@ async fn networked_with(budgets: Budgets, completion: &[u16]) -> Networked {
         calls.iter().map(|(n, u, l)| (*n, u.as_str(), *l)).collect();
     let first = network_module(&calls, std::slice::from_ref(&origin), b'1', completion);
     let second = network_module(&calls, std::slice::from_ref(&origin), b'2', completion);
+    let (e, installation) =
+        installed(budgets, vec![first.clone(), second.clone()], &ca, &origin).await;
+    Networked {
+        e,
+        installation,
+        sink,
+        origin,
+        first,
+        second,
+    }
+}
+/// A running daemon with the first of `packages` installed and `origin`, vouched for by `ca`,
+/// as its one operator-allowed loopback destination.
+async fn installed(
+    budgets: Budgets,
+    packages: Vec<ExtensionPackage>,
+    ca: &rtk_testkit::TestCa,
+    origin: &str,
+) -> (Endpoint, ExtensionInstallation) {
     let state = tempfile::tempdir().unwrap();
     provision_with_network(
         state.path(),
-        vec![first.clone(), second.clone()],
+        packages,
         budgets,
         rtkd_core::extension::NetworkProvision {
             ca: vec![ca.cert_der().to_vec()],
-            internal: vec![(origin.clone(), vec!["127.0.0.1".parse().unwrap()])],
+            internal: vec![(origin.to_owned(), vec!["127.0.0.1".parse().unwrap()])],
         },
     );
     consent_to_dispatch(state.path()).await;
@@ -1707,44 +1779,60 @@ async fn networked_with(budgets: Budgets, completion: &[u16]) -> Networked {
     ])
     .await;
     let installation = e.install_namespace("test.net").await;
-    Networked {
-        e,
-        installation,
-        sink,
-        origin,
-        first,
-        second,
+    (e, installation)
+}
+impl Endpoint {
+    /// A request for `test.net.pinned` and its two one-invocation grants.
+    async fn network_call(
+        &self,
+        installation: &ExtensionInstallation,
+        origin: &str,
+        tag: u8,
+    ) -> (RequestId, Vec<RequestId>) {
+        let request = self
+            .submit_to("test.net.pinned", tag, serde_json::json!({}))
+            .await;
+        let grants = self
+            .network_grants(installation, origin, tag, request)
+            .await;
+        (request, grants)
+    }
+    async fn network_grants(
+        &self,
+        installation: &ExtensionInstallation,
+        origin: &str,
+        tag: u8,
+        request: RequestId,
+    ) -> Vec<RequestId> {
+        let mut grants = Vec::new();
+        for (offset, capability) in [
+            (
+                2,
+                ExtensionCapability::Network {
+                    origin: origin.to_owned(),
+                },
+            ),
+            (4, ExtensionCapability::Output),
+        ] {
+            grants.push(
+                self.grant(self.grant_request_for(
+                    "test.net.pinned",
+                    installation,
+                    tag + offset,
+                    capability,
+                    Some(request),
+                ))
+                .await,
+            );
+        }
+        grants
     }
 }
 impl Networked {
     async fn call(&self, tag: u8) -> (RequestId, Vec<RequestId>) {
-        let request = self
-            .e
-            .submit_to("test.net.pinned", tag, serde_json::json!({}))
-            .await;
-        let grants = vec![
-            self.e
-                .grant(self.e.grant_request_for(
-                    "test.net.pinned",
-                    &self.installation,
-                    tag + 2,
-                    ExtensionCapability::Network {
-                        origin: self.origin.clone(),
-                    },
-                    Some(request),
-                ))
-                .await,
-            self.e
-                .grant(self.e.grant_request_for(
-                    "test.net.pinned",
-                    &self.installation,
-                    tag + 4,
-                    ExtensionCapability::Output,
-                    Some(request),
-                ))
-                .await,
-        ];
-        (request, grants)
+        self.e
+            .network_call(&self.installation, &self.origin, tag)
+            .await
     }
     async fn swap_to(&self, module: &ExtensionPackage) -> Response<ExtensionSwap> {
         self.e
@@ -1946,36 +2034,314 @@ async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh
     drop(e.daemon.process.take());
 }
 
-/// An extension's effect reaches an origin the guest names, which offers no durable key or
-/// outcome lookup (PRD §10.2), so this build performs extension effects only as E3. A provisioned
-/// E2 operation is refused with its typed outcome when the catalog loads, not at the first
-/// invocation that reaches its effect.
+/// PRD §16.4, §10.2: an extension operation whose manifest states an external system's
+/// idempotency contract is E2. An answer lost after the system acted is looked up by the key,
+/// so the effect ends done, once, with nothing left for a reconciler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_e2_extension_operation_is_refused_when_the_catalog_loads() {
+async fn an_e2_operation_looks_up_an_effect_whose_answer_was_lost() {
+    use rtk_testkit::{Disposition, ExternalFake, ExternalMode, TestCa};
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: std::time::Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let origin = origin_of(&fake.effect_url());
+    let module = keyed_module(
+        &[("pinned", &fake.effect_url(), 4096)],
+        std::slice::from_ref(&origin),
+        b'1',
+        &[200],
+        Some(&fake.outcome_url("")),
+    );
+    let (e, installation) = installed(Budgets::default(), vec![module], &ca, &origin).await;
+    for (tag, disposition) in [
+        (10, None),
+        (20, Some(Disposition::DropAfter)),
+        (30, Some(Disposition::FailAfter(503))),
+    ] {
+        let before = fake.counts();
+        if let Some(disposition) = disposition {
+            fake.queue(disposition);
+        }
+        let (request, grants) = e.network_call(&installation, &origin, tag).await;
+        let Reply::Completed { result } = e.invoke(request, grants).await else {
+            panic!("{disposition:?}: the external contract establishes the outcome")
+        };
+        assert!(result.completion.is_some(), "{disposition:?}");
+        let after = fake.counts();
+        assert_eq!(after.performed - before.performed, 1, "{disposition:?}");
+        assert_eq!(after.duplicates, 0, "{disposition:?}");
+        assert_eq!(
+            after.lookups - before.lookups,
+            u64::from(disposition.is_some()),
+            "{disposition:?}"
+        );
+    }
+    let answer = completed(
+        e.daemon
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
+            .await,
+    );
+    assert_eq!(answer.text(), "No effect with an unknown outcome is recorded here.");
+}
+
+/// The contract is the operator's to state in full: a system that forgets keys before the last
+/// redrive is E3 (§10.2), and one that answers at an origin the module does not declare, or
+/// nowhere, has no lookup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_operation_without_a_sufficient_contract_is_refused_when_the_catalog_loads() {
     use rtk_types::HasOutcome;
-    let state = tempfile::tempdir().unwrap();
-    let mut op = operation("test.ext.run", &["test:run"]);
-    op.effect_class = Some(EffectClass::E2);
-    op.external_retention = Some(DurationMs::from_days(30));
-    let definition = manifest(
-        Side::Endpoint,
-        [Capability::Network {
-            origin: "https://example.com".into(),
-        }],
-        vec![op],
+    let origin = "https://example.com".to_owned();
+    let build = |lookup: Option<&str>, retention| {
+        let mut op = operation("test.ext.run", &["test:run"]);
+        op.effect_class = Some(EffectClass::E2);
+        op.external_retention = Some(retention);
+        op.lookup = lookup.map(Into::into);
+        let definition = manifest(
+            Side::Endpoint,
+            [Capability::Network {
+                origin: origin.clone(),
+            }],
+            vec![op],
+        );
+        ExtensionPackage::sign(definition, wat::parse_str(ECHO).unwrap(), &signer())
+    };
+    let month = DurationMs::from_days(30);
+    assert!(build(Some("https://elsewhere.example/outcome/"), month).is_err());
+    for (package, expected) in [
+        (build(None, month), Outcome::Malformed),
+        (
+            build(Some("https://example.com/outcome/"), DurationMs::from_days(7)),
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::DedupRetention,
+            },
+        ),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        provision_runtime(
+            state.path(),
+            Runtime::Wasmi,
+            vec![package.unwrap()],
+            Budgets::default(),
+            Default::default(),
+        );
+        let refused = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+            .await
+            .err()
+            .expect("the catalog is refused");
+        assert_eq!(refused.outcome(), expected, "{refused}");
+    }
+}
+
+/// PRD §20: "A reconciliation inbox that lists every `outcome-unknown` effect". The daemon is
+/// killed between an external call and the record of how it ended, the one state in which no
+/// process can say what happened. The shipped CLI and the local API name the effect with its
+/// attempt after a restart, before anything touches it again, and stop naming it once a
+/// reconciler settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_reconciliation_inbox() {
+    use rtk_labels::TypedAnswer;
+    use rtk_testkit::Reply as SinkReply;
+    let mut n = networked(Budgets::default()).await;
+    let inbox = async |daemon: &Daemon| {
+        let answer = completed(
+            daemon
+                .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
+                .await,
+        );
+        assert!(answer.not_established().is_empty(), "{answer:?}");
+        let TypedAnswer::OutcomeUnknown(inbox) = answer.answer() else {
+            panic!("{answer:?}")
+        };
+        inbox.clone()
+    };
+    assert!(inbox(&n.e.daemon).await.effects.is_empty());
+
+    n.sink
+        .set_reply(SinkReply::Delay(std::time::Duration::from_secs(20)));
+    let (request, grants) = n.call(10).await;
+    {
+        let invocation = n.e.invoke(request, grants);
+        tokio::pin!(invocation);
+        tokio::select! {
+            reply = &mut invocation => panic!("the call was still open: {reply:?}"),
+            () = async {
+                n.sink.wait_for(1, std::time::Duration::from_secs(20)).await;
+                // While the call runs, it is running and not unknown.
+                let running = inbox(&n.e.daemon).await;
+                assert_eq!((running.effects.len(), running.in_progress), (0, 1));
+                let process = n.e.daemon.process.as_ref().unwrap();
+                process.signal(nix::sys::signal::Signal::SIGKILL);
+            } => {}
+        }
+    }
+    n.e.daemon.restart().await;
+
+    let found = inbox(&n.e.daemon).await;
+    assert_eq!(found.in_progress, 0);
+    let [effect] = found.effects.as_slice() else {
+        panic!("exactly the killed effect: {found:?}")
+    };
+    assert_eq!((effect.space, effect.request), (n.e.space, request));
+    assert_eq!(effect.operation, "test.net.pinned");
+    assert_eq!(effect.effect_class, Some(EffectClass::E3));
+    assert_eq!(effect.call_started, Some(true));
+    assert!(effect.may_reconcile && !effect.evidence_gap);
+    assert_eq!(n.sink.deliveries().len(), 1, "nothing was sent again");
+
+    // `rtk reconcile` lists the same effect, and settles it by the attempt it names.
+    let (status, listed) = n.e.daemon.cli(&["reconcile"], None).await;
+    assert!(status.success(), "{listed}");
+    let listed = &listed["reply"]["result"]["answer"]["outcome-unknown"]["effects"];
+    assert_eq!(listed[0]["request"], serde_json::json!(request));
+    assert_eq!(listed[0]["attempt"], serde_json::json!(effect.attempt));
+    let resolution = serde_json::json!({
+        "request": request,
+        "attempt": effect.attempt,
+        "resolution": rtk_proto::Resolution::ConfirmedDone,
+        "note": "the sink shows the delivery",
+    })
+    .to_string();
+    let (_, settled) = n
+        .e
+        .daemon
+        .cli(&["reconcile", "--args", &resolution], None)
+        .await;
+    assert_eq!(settled["reply"]["outcome"], "durably-queued", "{settled}");
+    assert!(inbox(&n.e.daemon).await.effects.is_empty());
+}
+
+/// The module that ships is the one its source describes. `RTK_BLESS_GOLDEN=1` writes it.
+#[test]
+fn the_shipped_error_watcher_is_assembled_from_its_source() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rtkd-core/extensions");
+    let built = wat::parse_file(directory.join("error-watcher.wat")).unwrap();
+    let shipped = directory.join("error-watcher.wasm");
+    if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
+        std::fs::write(&shipped, &built).unwrap();
+    }
+    assert!(
+        std::fs::read(shipped).unwrap() == built,
+        "error-watcher.wasm differs from error-watcher.wat"
     );
-    provision_runtime(
-        state.path(),
-        Runtime::Wasmi,
-        vec![package(definition, ECHO)],
-        Budgets::default(),
-        Default::default(),
-    );
-    let refused = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+}
+
+/// PRD §11.8: the error-watcher template "fingerprints errors and dispatches defect reports" and
+/// "escalates through the owner's role when the same fingerprint keeps recurring". An operator
+/// provisions it with the shipped CLI, and the space's owner receives the reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_error_watcher_reports_a_new_error_and_escalates_one_that_recurs() {
+    let mut daemon = Daemon::start().await;
+    let up = up(&daemon).await;
+    let state = daemon.state.path().to_str().unwrap().to_owned();
+    let (status, provisioned) = daemon
+        .cli(
+            &["--state-dir", &state, "ext", "provision", "--template", "error-watcher"],
+            None,
+        )
+        .await;
+    assert!(status.success(), "{provisioned}");
+    assert_eq!(provisioned["namespace"], "ratatoskr.error-watcher");
+    daemon.restart().await;
+    let e = Endpoint {
+        thread: main_thread(&daemon, up.solo.space).await,
+        space: up.solo.space,
+        principal: up.principal,
+        daemon,
+    };
+    e.authorize(&[
+        "defect:watch",
+        "ext:install",
+        "ext:grant:plaintext",
+        "ext:grant:output",
+        "ext:grant:state",
+    ])
+    .await;
+    let watch = "ratatoskr.error-watcher.watch";
+    let installation = e.install_namespace("ratatoskr.error-watcher").await;
+    let mut grants = Vec::new();
+    for (tag, capability) in [
+        (200, ExtensionCapability::Plaintext),
+        (202, ExtensionCapability::Output),
+        (204, ExtensionCapability::State),
+    ] {
+        // Standing until they expire: a watcher sees every error, not one.
+        grants.push(
+            e.grant(e.grant_request_for(watch, &installation, tag, capability, None))
+                .await,
+        );
+    }
+    let mut tag = 10;
+    let mut seen = async |observed: &str| {
+        tag += 2;
+        let request = e
+            .submit_to(
+                watch,
+                tag,
+                serde_json::json!({
+                    "target": "nightly build",
+                    "steps": ["cargo build"],
+                    "observed": observed,
+                    "expected": "the build passes",
+                    "severity": "high",
+                }),
+            )
+            .await;
+        match e.invoke(request, grants.clone()).await {
+            Reply::Completed { result } => result.value,
+            Reply::Reported { outcome, reason, .. } => panic!("{outcome}: {reason:?}"),
+        }
+    };
+    // The same error at other lines and times is one fingerprint; another code is another.
+    assert_eq!(seen("error E0308 at main.rs:10 after 12 s").await, 1);
+    assert_eq!(seen("error E0308 at main.rs:7421 after 3 s").await, 2);
+    assert_eq!(seen("error E0499 at main.rs:10 after 12 s").await, 1);
+    assert_eq!(seen("error E0308 at main.rs:11 after 9 s").await, 3);
+    assert_eq!(seen("error E0308 at main.rs:12 after 8 s").await, 4);
+
+    // Read what was sent from the endpoint's own history, once its daemon has stopped.
+    let Endpoint {
+        mut daemon, space, ..
+    } = e;
+    drop(daemon.process.take());
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
         .await
-        .err()
-        .expect("the catalog is refused");
-    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent, "{refused}");
+        .unwrap();
+    let mut reports = Vec::new();
+    for entry in runtime.endpoint().history(space).await.unwrap() {
+        if entry.kind != rtk_types::Kind::DefectReport {
+            continue;
+        }
+        let message = entry.message;
+        let held = runtime.endpoint().visible_message(message).await.unwrap();
+        let rtk_proto::Payload::DefectReport(report) = held.payload else {
+            panic!("a defect report's payload")
+        };
+        reports.push(report);
+    }
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.observed.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "error E0308 at main.rs:10 after 12 s",
+            "error E0499 at main.rs:10 after 12 s",
+            "error E0308 at main.rs:12 after 8 s (seen 4 times)",
+        ]
+    );
+    for report in &reports {
+        assert_eq!(report.target, "nightly build");
+        assert_eq!(report.steps, ["cargo build"]);
+        assert_eq!(report.expected, "the build passes");
+        assert_eq!(report.severity, rtk_proto::Severity::High);
+        assert!(report.fingerprint.starts_with("ratatoskr.error-watcher:"));
+    }
+    assert_eq!(reports[0].fingerprint, reports[2].fingerprint);
+    assert_ne!(reports[0].fingerprint, reports[1].fingerprint);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

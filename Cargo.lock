@@ -6385,6 +6385,7 @@ dependencies = [
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",
+ "schemars",
  "serde",
 ]
 

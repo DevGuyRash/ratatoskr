@@ -204,6 +204,16 @@ pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -
     }
     Ok(())
 }
+/// The proposal that releases content held by a destination growth, when any is held.
+pub(crate) fn held_proposal(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_types::ProposalId>> {
+    ctx.tx
+        .exists(HOLD, space.as_bytes())?
+        .then(|| hold_proposal(ctx, space))
+        .transpose()
+}
 pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
     let growth: EgressGrowth = ctx
         .tx

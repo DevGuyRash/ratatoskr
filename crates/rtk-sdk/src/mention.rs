@@ -37,6 +37,13 @@ pub struct RoleMembership {
 fn key(space: SpaceId, role: &str, epoch: Option<u64>) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(&(space, role, epoch))?)
 }
+/// The latest epoch of `role` published in `space`.
+pub(crate) fn current(tx: &Tx<'_>, space: SpaceId, role: &str) -> Result<Option<RoleMembership>> {
+    let Some(epoch) = tx.get::<u64>(CURRENT, &key(space, role, None)?)? else {
+        return Ok(None);
+    };
+    tx.get(ROLE, &key(space, role, Some(epoch))?)
+}
 pub(crate) fn members(
     tx: &Tx<'_>,
     space: SpaceId,

@@ -121,9 +121,11 @@ pub fn exchange(
         Request::Confirm(args) => Box::pin(unary::<ops::Confirm>(client, args)),
         Request::ProposalGet(args) => Box::pin(unary::<ops::ProposalGet>(client, args)),
         Request::Reconcile(args) => Box::pin(unary::<ops::Reconcile>(client, args)),
+        Request::DefectReport(args) => Box::pin(unary::<ops::DefectReport>(client, args)),
         Request::ReactionSend(args) => Box::pin(unary::<ops::ReactionSend>(client, args)),
         Request::ProgressSend(args) => Box::pin(unary::<ops::ProgressSend>(client, args)),
         Request::Explain(args) => Box::pin(unary::<ops::Explain>(client, args)),
+        Request::SecurityAnswer(args) => Box::pin(unary::<ops::SecurityAnswer>(client, args)),
         Request::Preflight(args) => Box::pin(unary::<ops::Preflight>(client, args)),
         Request::Rehearse(args) => Box::pin(unary::<ops::Rehearse>(client, args)),
         Request::RoleList(args) => Box::pin(unary::<ops::RoleList>(client, args)),
@@ -222,6 +224,12 @@ pub fn exchange(
         Request::DeviceList(args) => Box::pin(unary::<ops::DeviceList>(client, args)),
         Request::DeviceGet(args) => Box::pin(unary::<ops::DeviceGet>(client, args)),
         Request::DeviceRevoke(args) => Box::pin(unary::<ops::DeviceRevoke>(client, args)),
+        Request::AndonList(args) => Box::pin(unary::<ops::AndonList>(client, args)),
+        Request::ConsentPublish(args) => Box::pin(unary::<ops::ConsentPublish>(client, args)),
+        Request::DeviceAlerts(args) => Box::pin(unary::<ops::DeviceAlerts>(client, args)),
+        Request::DeviceAcceptAlerts(args) => {
+            Box::pin(unary::<ops::DeviceAcceptAlerts>(client, args))
+        }
         Request::DeviceRotate(args) => Box::pin(unary::<ops::DeviceRotate>(client, args)),
         Request::KeyList(args) => Box::pin(unary::<ops::KeyList>(client, args)),
         Request::KeyBind(args) => Box::pin(unary::<ops::KeyBind>(client, args)),

@@ -1055,5 +1055,34 @@
     "cursor": null,
     "limit": 1,
     "space": null
+  },
+  "security.answer": {
+    "question": "outcome-unknown",
+    "space": null
+  },
+  "defect.report": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae",
+    "thread": null,
+    "target": "build",
+    "steps": [
+      "run it"
+    ],
+    "observed": "it fails",
+    "expected": "it passes",
+    "severity": "high",
+    "fingerprint": null,
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "andon.list": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae"
+  },
+  "consent.publish": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae"
+  },
+  "device.alerts": {},
+  "device.accept-alerts": {
+    "alerts": [
+      "00000000000000000000000000000000"
+    ]
   }
 }
