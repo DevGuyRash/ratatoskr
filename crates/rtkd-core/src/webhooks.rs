@@ -867,7 +867,7 @@ impl Round<'_> {
                     job.reason = Some(outcome);
                     job.at = now.saturating_add(DurationMs::from_secs(30));
                     hook.jobs[index] = job;
-                    return store(state, &hook);
+                    return store(state, hook);
                 }
                 AuthorizationDecision::Rejected(outcome) => {
                     return self
@@ -892,7 +892,7 @@ impl Round<'_> {
         }
         let interrupted = std::mem::replace(&mut job.calling, true);
         hook.jobs[index] = job.clone();
-        store(state, &hook)?;
+        store(state, hook)?;
         let Some((request, _)) = job.request else {
             return Ok(());
         };
@@ -914,7 +914,7 @@ impl Round<'_> {
                 tracing::debug!(registration = %id, "webhook-delivered");
                 forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
                 hook.jobs.remove(index);
-                store(state, &hook)
+                store(state, hook)
             }
             Ok(EffectOutcome::FailedDefinite { .. }) => {
                 self.finish(
@@ -935,7 +935,7 @@ impl Round<'_> {
                 job.reason = Some(Outcome::OutcomeUnknown { reason });
                 job.at = now;
                 hook.jobs[index] = job;
-                store(state, &hook)
+                store(state, hook)
             }
             Ok(EffectOutcome::OutcomeUnknown { reason }) => {
                 self.retry(hook, index, job, Outcome::OutcomeUnknown { reason })
@@ -950,7 +950,7 @@ impl Round<'_> {
                     job.reason = Some(Outcome::OutcomeUnknown { reason: None });
                     job.at = now;
                     hook.jobs[index] = job;
-                    return store(state, &hook);
+                    return store(state, hook);
                 }
                 // This request can no longer carry it; the event stays the same in the next.
                 if !matches!(
@@ -988,7 +988,7 @@ impl Round<'_> {
                 job.reason = Some(reason);
                 job.at = at;
                 hook.jobs[index] = job;
-                store(&self.context.state_dir, &hook)
+                store(&self.context.state_dir, hook)
             }
             _ => {
                 self.finish(hook, index, job, JobState::Dead, Some(reason))
@@ -1014,7 +1014,7 @@ impl Round<'_> {
         job.calling = false;
         hook.jobs[index] = job;
         hook.trim();
-        store(&self.context.state_dir, &hook)
+        store(&self.context.state_dir, hook)
     }
 
     /// Author the request that carries the next attempt.

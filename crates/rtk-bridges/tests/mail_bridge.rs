@@ -595,8 +595,8 @@ async fn signed_mail() {
             .map(|message| message["trust"].clone())
             .collect()
     };
-    assert_eq!(trust("written with OpenPGP"), [bob.clone()]);
-    assert_eq!(trust("OpenPGP again"), [bob.clone()]);
+    assert_eq!(trust("written with OpenPGP"), std::slice::from_ref(&bob));
+    assert_eq!(trust("OpenPGP again"), std::slice::from_ref(&bob));
     assert_eq!(
         trust("written with S/MIME"),
         [bob.clone(), "BridgeAsserted".into()]
