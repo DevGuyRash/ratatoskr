@@ -100,7 +100,8 @@ pub enum CallCommand {
 impl CallCommand {
     /// Whether the control tells its readers nothing but that the sender leaves, ends, mutes or
     /// still serves a call they know of. It may then precede this member's confirmation of a
-    /// larger audience (§4.3): waiting would only keep it in a call it left.
+    /// larger audience (§4.3) and a comparison the space waits for (§7.7): waiting would only keep
+    /// it in a call it left.
     fn without_content(&self) -> bool {
         matches!(
             self,
@@ -152,7 +153,8 @@ pub enum CallStanding {
     /// It muted itself or was muted.
     Muted,
     /// It hears the others, but what it says would reach members a message of its own may not
-    /// reach yet: the pre-send rule holds it (§4.3, §7.5).
+    /// reach yet: the pre-send rule holds it (§4.3, §7.5), or the space was not verified recently
+    /// enough (§7.7).
     Listening {
         outcome: Outcome,
         /// The proposal whose confirmation releases it, when a human's is awaited.
@@ -1081,7 +1083,7 @@ impl Endpoint {
     }
 
     /// What would hold a message of this member's back in `space` now, and with it a call it
-    /// starts or joins and its voice in one (§4.3, §7.5).
+    /// starts or joins and its voice in one (§4.3, §7.5, §7.7).
     pub async fn call_hold(&self, space: SpaceId) -> Result<Option<(Outcome, Option<ProposalId>)>> {
         self.run(move |ctx| content_hold(ctx, space)).await
     }
@@ -1174,13 +1176,18 @@ fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })
 }
-/// What the pre-send rule answers to content of this member's: the outcome, and the proposal whose
-/// confirmation a human's endpoint waits for.
+/// What holds content of this member's back now: a comparison the space requires is too old
+/// (§7.7), or the pre-send rule (§4.3, §7.5), with the proposal whose confirmation a human's
+/// endpoint waits for.
 fn content_hold(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
 ) -> Result<Option<(Outcome, Option<ProposalId>)>> {
     use crate::outbox::SendGate;
+    let record = space::load(ctx.tx, space)?;
+    if let Some(outcome) = crate::verification::hold(ctx, &record)? {
+        return Ok(Some((outcome, None)));
+    }
     let proposal = match crate::outbox::send_gate(ctx, space)? {
         SendGate::Refused => return Ok(Some((Outcome::PolicyDenied, None))),
         SendGate::Paused(proposal) => Some(proposal),

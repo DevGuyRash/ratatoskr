@@ -483,13 +483,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
         ControlPayload::OutcomeDetails { .. } => true,
         #[cfg(feature = "calls")]
         ControlPayload::Domain { name, body } if name == crate::calls::CONTROL => {
-            // One that brings its sender's voice into the space. The others take part of a call
-            // away or describe it.
-            use crate::calls::CallCommand;
-            matches!(
-                rtk_codec::from_slice(body)?,
-                CallCommand::Start { .. } | CallCommand::Join { .. }
-            )
+            !crate::calls::without_content(name, body)
         }
         ControlPayload::Domain { name, .. } => {
             !(crate::state_control::of(payload).is_some()
