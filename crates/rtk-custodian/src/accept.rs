@@ -114,6 +114,9 @@ impl Custodian {
         facts: AcceptFacts,
         cell: rtk_secrets::CellId,
     ) -> Result<SecretHandle> {
+        if self.conformance_withheld() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let custody = self
             .read(|state, _| {
@@ -205,10 +208,17 @@ impl Custodian {
             }
         };
         let me = self.inner.keys.custodian_key();
+        let earlier = self.inner.keys.earlier_keys();
         let envelope = payload
             .envelopes
             .iter()
             .find(|e| e.custodian_key == me)
+            .or_else(|| {
+                payload
+                    .envelopes
+                    .iter()
+                    .find(|e| earlier.contains(&e.custodian_key))
+            })
             .cloned()
             .ok_or_else(|| {
                 Error::new(
@@ -216,10 +226,13 @@ impl Custodian {
                     "no envelope sealed to this custodian",
                 )
             })?;
+        // One delivered before this custodian rotated its key is held under the new one.
+        let envelope = self.current_envelope(envelope, &policy).await?;
+        let my_id = self.inner.keys.named_in(&policy);
         let recipient = policy
             .recipients
             .iter()
-            .find(|r| r.custodian == rtk_secrets::CustodianId::from(me))
+            .find(|r| r.custodian == my_id)
             .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
@@ -290,7 +303,6 @@ impl Custodian {
                 std::collections::BTreeMap::new()
             }
         };
-        let my_id = self.inner.keys.custodian_id();
         let custodians: BTreeSet<_> = policy.recipients.iter().map(|r| r.custodian).collect();
         if !custodians.contains(&my_id) {
             return Err(Error::denied(
@@ -435,7 +447,7 @@ impl Custodian {
                         txn.verifier = Some(verifier);
                         registered?;
                     }
-                    let slice = leak_slice(policy.lineage, my_id);
+                    let slice = leak_slice(policy.lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -474,7 +486,11 @@ impl Custodian {
                                     / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
                             }
                         };
-                        ledger.allocate(slice, my_id, bits.min(ledger.unallocated_bits()))?;
+                        ledger.allocate(
+                            slice,
+                            keys.ledger_owner(),
+                            bits.min(ledger.unallocated_bits()),
+                        )?;
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {

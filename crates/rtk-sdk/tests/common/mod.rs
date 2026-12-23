@@ -94,6 +94,7 @@ impl Pki {
                             ..Default::default()
                         },
                         controllers,
+                        issued: None,
                     },
                     &self.root,
                 )
@@ -156,10 +157,17 @@ impl Pki {
         self.clock.now()
     }
 
+    /// Who has to agree before this org's root changes hands.
+    pub fn signers(&self) -> rtk_identity::OrgSigners {
+        rtk_identity::OrgSigners::new(vec![self.authority.verifying_key()], 1).unwrap()
+    }
+
     pub fn trust(&self) -> TrustAnchors {
         // The org's domain is pinned under its root, so a handle `name@test.example` resolves to
         // a principal of this org and of no other (F4).
-        let mut org = OrgRoot::new(self.org, self.root.verifying_key());
+        let mut org = OrgRoot::new(self.org, self.root.verifying_key())
+            .pinned(0, Some(self.signers()))
+            .unwrap();
         org.pin_namespace(
             &Signed::sign(
                 rtk_identity::OrgNamespace {
@@ -863,21 +871,22 @@ pub async fn introduce(a: &Member, b: &Member) {
         .unwrap();
 }
 
-/// The working controller key of the set [`controllers`] gives `principal`.
-pub fn controller_key(principal: PrincipalId) -> SigningKey {
+/// The keys of the set [`controllers`] gives `principal`.
+pub fn controller_keys(principal: PrincipalId) -> [SigningKey; 2] {
     let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    SigningKey::generate(&mut rng, KeyClass::Controller)
+    [(); 2].map(|()| SigningKey::generate(&mut rng, KeyClass::Controller))
+}
+
+/// The working one of [`controller_keys`].
+pub fn controller_key(principal: PrincipalId) -> SigningKey {
+    let [working, _] = controller_keys(principal);
+    working
 }
 
 pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
-    let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    let keys = (0..2)
-        .map(|_| {
-            rtk_proto::KeyMaterial::Ed25519(
-                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
-            )
-        })
-        .collect();
+    let keys = controller_keys(principal)
+        .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+        .to_vec();
     rtk_proto::ControllerSet::new(1, keys, 1, 2).unwrap()
 }
 
@@ -947,6 +956,31 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
         .acknowledge_membership(space, Some(confirmation))
         .await
         .unwrap();
+}
+
+/// The member's human confirms a pending proposal of theirs, exactly as it is rendered, on a
+/// separate device.
+pub async fn confirmed(
+    member: &Member,
+    proposal: rtk_types::ProposalId,
+) -> Signed<rtk_proto::CeremonyConfirmation> {
+    let rendered = member.endpoint.proposal(proposal).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
 }
 
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony

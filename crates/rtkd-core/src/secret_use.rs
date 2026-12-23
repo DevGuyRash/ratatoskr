@@ -70,9 +70,8 @@ pub(crate) async fn use_secret(
             Some(reason),
         )
     };
-    if context.classes.custodian == CustodianClass::Sc3
-        || context.classes.enforcement == EnforcementClass::X0
-    {
+    let classes = context.current_classes().await;
+    if classes.custodian == CustodianClass::Sc3 || classes.enforcement == EnforcementClass::X0 {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
             "S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
@@ -160,7 +159,10 @@ pub(crate) async fn use_secret(
     let custody = SecretUse::new(context.clone(), Arc::new(custodian));
     let wanted = BoundUse::typed(clause.name.clone(), parameters, content);
     let (output, attempt) = if clause.effect == EffectClass::E1 {
-        match custody.run(input.handle, wanted, None).await {
+        let used = custody.run(input.handle, wanted, None).await;
+        // No worker comes back to a rejected signature's record that is still held here.
+        custody.tell_rejections(true).await?;
+        match used {
             Used::Done(output) => (output, None),
             Used::Refused(outcome) => {
                 return Err(Error::refused(outcome, "custodian refused the secret use"));

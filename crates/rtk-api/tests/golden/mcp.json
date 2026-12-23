@@ -1703,7 +1703,7 @@
   },
   {
     "name": "reputation_inspect",
-    "description": "Read the caller's local reputation inputs and whether their evidence survives.",
+    "description": "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.",
     "inputSchema": {
       "$defs": {
         "PageRequest": {
@@ -1743,7 +1743,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.inspect/2:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -5157,7 +5157,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/6:request",
+      "$id": "urn:ratatoskr:cli.json.dm/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -5966,6 +5966,306 @@
       "required": [
         "request",
         "approve"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "join_list",
+    "description": "List the join requests waiting for the caller's decision, with their untrusted notes.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.join.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "join_get",
+    "description": "Read one pending join request, as its approver or as its requester.",
+    "inputSchema": {
+      "$defs": {
+        "JoinGetRequest": {
+          "additionalProperties": false,
+          "description": "Name one join request.",
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "request"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.join.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Name one join request.",
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "space_auto_admit",
+    "description": "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.",
+    "inputSchema": {
+      "$defs": {
+        "AcceptedOrg": {
+          "additionalProperties": false,
+          "description": "An org whose principals an admission agent admits.",
+          "properties": {
+            "operator": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperatingParty"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Who holds its root. Left out, it counts as the host's."
+            },
+            "org": {
+              "$ref": "#/$defs/OrgId"
+            }
+          },
+          "required": [
+            "org"
+          ],
+          "type": "object"
+        },
+        "AutoAdmitRequest": {
+          "additionalProperties": false,
+          "description": "Choose auto-admission, or end it with no rule. Without the label the rule produces, the\nchange is refused and says what the label would be.",
+          "properties": {
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "label": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConfidentialityLabel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The label the caller was shown for this rule."
+            },
+            "rule": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutoAdmitRule"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation"
+          ],
+          "type": "object"
+        },
+        "AutoAdmitRule": {
+          "additionalProperties": false,
+          "description": "Who admits, and whom.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "A member that holds `admit`."
+            },
+            "agent_operator": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperatingParty"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Who operates the agent. Left out, it counts as operated by the host."
+            },
+            "orgs": {
+              "description": "The orgs whose principals are admitted; empty admits anyone.",
+              "items": {
+                "$ref": "#/$defs/AcceptedOrg"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "agent",
+            "orgs"
+          ],
+          "type": "object"
+        },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "OperatingParty": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "OrgId": {
+          "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.auto_admit/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Choose auto-admission, or end it with no rule. Without the label the rule produces, the\nchange is refused and says what the label would be.",
+      "properties": {
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The label the caller was shown for this rule."
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoAdmitRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation"
       ],
       "type": "object"
     },
@@ -15765,7 +16065,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.authority.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.authority.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
@@ -15803,6 +16103,213 @@
     },
     "annotations": {
       "readOnlyHint": true
+    }
+  },
+  {
+    "name": "authority_set",
+    "description": "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.",
+    "inputSchema": {
+      "$defs": {
+        "AuthoritySetRequest": {
+          "additionalProperties": false,
+          "description": "State one member's authority at the policy generation `authority.get` shows.",
+          "properties": {
+            "authority": {
+              "$ref": "#/$defs/MemberAuthority"
+            },
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "principal",
+            "if_generation",
+            "authority"
+          ],
+          "type": "object"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
+        "ExportPermission": {
+          "additionalProperties": false,
+          "description": "Leave to take content of one space, or of one thread of it, into another for exactly this\naudience: `project` for a selection, `declassify` where the destination protects it less. It\nlasts as long as a capability token at most.",
+          "properties": {
+            "audience": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
+            "destination": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "right": {
+              "$ref": "#/$defs/Right"
+            },
+            "thread": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "right",
+            "destination",
+            "audience",
+            "expiry"
+          ],
+          "type": "object"
+        },
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "MemberAuthority": {
+          "additionalProperties": false,
+          "description": "What the space's policy issuer states about one member (§12.1, §12.2). Each write names all of\nit: what is left out is withdrawn.",
+          "properties": {
+            "contained_secret_uses": {
+              "default": [],
+              "description": "The contained secret uses the member may be handed, where the space names them (§7.11).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "exports": {
+              "default": [],
+              "description": "What the member may take out of the space, and to whom (§7.9).",
+              "items": {
+                "$ref": "#/$defs/ExportPermission"
+              },
+              "type": "array"
+            },
+            "host_exports": {
+              "default": false,
+              "description": "Whether the member may disclose the space's content over paths the host can read (§3.5). A\nhost-confidential space refuses it.",
+              "type": "boolean"
+            },
+            "minimum_enforcement": {
+              "default": [],
+              "description": "The enforcement class the member needs to use a right (§12.6).",
+              "items": {
+                "$ref": "#/$defs/RightMinimum"
+              },
+              "type": "array"
+            },
+            "withheld_operations": {
+              "default": [],
+              "description": "Operations the member may not carry out, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "withheld_rights": {
+              "default": [],
+              "description": "Rights the member does not have here, whatever its roles and grants confer.",
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
+          "type": "string"
+        },
+        "RightMinimum": {
+          "additionalProperties": false,
+          "description": "The enforcement class one right needs.",
+          "properties": {
+            "enforcement": {
+              "$ref": "#/$defs/EnforcementClass"
+            },
+            "right": {
+              "$ref": "#/$defs/Right"
+            }
+          },
+          "required": [
+            "right",
+            "enforcement"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.authority.set/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "State one member's authority at the policy generation `authority.get` shows.",
+      "properties": {
+        "authority": {
+          "$ref": "#/$defs/MemberAuthority"
+        },
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "principal",
+        "if_generation",
+        "authority"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
     }
   },
   {
@@ -17123,7 +17630,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.controller.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -25778,7 +26285,7 @@
   },
   {
     "name": "enroll",
-    "description": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
+    "description": "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.",
     "inputSchema": {
       "$defs": {
         "DurationMs": {
@@ -25833,6 +26340,44 @@
               },
               "required": [
                 "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the daemon's machine: the text to carry to the person's second device\n(`rtkd device join`), which will hold the principal's controller keys (§12.9).",
+              "properties": {
+                "step": {
+                  "const": "invite-device",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the daemon's machine: link the second device that answered, change the controllers to\nthe keys made on it and destroy the ones here. The result has the text to carry back.",
+              "properties": {
+                "answer": {
+                  "description": "The text the second device answered.",
+                  "type": "string"
+                },
+                "code": {
+                  "description": "The code the second device shows, typed by the person who compared it.",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "admit-device",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "answer",
+                "code"
               ],
               "type": "object"
             },
@@ -26241,7 +26786,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/4:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
@@ -26991,17 +27536,27 @@
   },
   {
     "name": "directory_card",
-    "description": "Read who could find this principal and its card as the public sees it.",
+    "description": "Read who could find this principal or space, and its card as the public sees it.",
     "inputSchema": {
       "$defs": {
         "ListingRequest": {
           "additionalProperties": false,
-          "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+          "description": "Whose listing: a space of the caller's, the caller's own principal, or an agent of the daemon\nthe caller owns.",
           "properties": {
             "principal": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
                 },
                 {
                   "type": "null"
@@ -27014,17 +27569,31 @@
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.directory.card/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+      "description": "Whose listing: a space of the caller's, the caller's own principal, or an agent of the daemon\nthe caller owns.",
       "properties": {
         "principal": {
           "anyOf": [
             {
               "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
             },
             {
               "type": "null"
@@ -27040,7 +27609,7 @@
   },
   {
     "name": "directory_list",
-    "description": "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.",
+    "description": "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.",
     "inputSchema": {
       "$defs": {
         "CapabilityId": {
@@ -27051,7 +27620,7 @@
         },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields a controller edits. An absent field keeps what the card says; an empty\nstring removes the gateway or hides the handle.",
+          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -27134,12 +27703,26 @@
                   "type": "null"
                 }
               ]
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "type": "object"
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "WakeTier": {
@@ -27173,6 +27756,16 @@
               "type": "null"
             }
           ]
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "type": "object"
@@ -27183,7 +27776,7 @@
   },
   {
     "name": "directory_edit",
-    "description": "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.",
+    "description": "Edit a card without listing it; a principal's declared availability changes at most once an hour.",
     "inputSchema": {
       "$defs": {
         "CapabilityId": {
@@ -27194,7 +27787,7 @@
         },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields a controller edits. An absent field keeps what the card says; an empty\nstring removes the gateway or hides the handle.",
+          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -27277,12 +27870,26 @@
                   "type": "null"
                 }
               ]
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "type": "object"
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "WakeTier": {
@@ -27316,6 +27923,16 @@
               "type": "null"
             }
           ]
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "type": "object"
@@ -27326,17 +27943,27 @@
   },
   {
     "name": "directory_unlist",
-    "description": "Take this principal's card out of the directory for the future without claiming recall of what was seen.",
+    "description": "Take a card out of the directory for the future without claiming recall of what was seen.",
     "inputSchema": {
       "$defs": {
         "ListingRequest": {
           "additionalProperties": false,
-          "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+          "description": "Whose listing: a space of the caller's, the caller's own principal, or an agent of the daemon\nthe caller owns.",
           "properties": {
             "principal": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
                 },
                 {
                   "type": "null"
@@ -27349,17 +27976,31 @@
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.directory.unlist/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+      "description": "Whose listing: a space of the caller's, the caller's own principal, or an agent of the daemon\nthe caller owns.",
       "properties": {
         "principal": {
           "anyOf": [
             {
               "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
             },
             {
               "type": "null"
@@ -27371,6 +28012,153 @@
     },
     "annotations": {
       "readOnlyHint": false
+    }
+  },
+  {
+    "name": "availability_declare",
+    "description": "Declare quiet hours and dormant capability to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
+    "inputSchema": {
+      "$defs": {
+        "AvailabilityRequest": {
+          "additionalProperties": false,
+          "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
+          "properties": {
+            "dormant_capable": {
+              "description": "The principal can be started for a wake: a static capability, never a live state.",
+              "type": "boolean"
+            },
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "An agent of the daemon the caller owns; left out, the caller's own principal."
+            },
+            "quiet_hours": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/QuietHours"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "dormant_capable"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "QuietHours": {
+          "additionalProperties": false,
+          "description": "Whole hours of the day in UTC, from the first up to but not including the second.",
+          "properties": {
+            "from": {
+              "format": "uint8",
+              "maximum": 23,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "until": {
+              "format": "uint8",
+              "maximum": 23,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "from",
+            "until"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.availability.declare/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
+      "properties": {
+        "dormant_capable": {
+          "description": "The principal can be started for a wake: a static capability, never a live state.",
+          "type": "boolean"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An agent of the daemon the caller owns; left out, the caller's own principal."
+        },
+        "quiet_hours": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietHours"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "dormant_capable"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "availability_list",
+    "description": "Read what the members of a space declare about their availability; never a live state.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.availability.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
     }
   },
   {

@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
+These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
 
 ## Start your first agents
 
@@ -75,6 +75,8 @@ operations = ["send"]
 # Who of your own organization may start a conversation with them.
 contact = ["human", "agent"]
 ```
+
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days.
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
@@ -146,7 +148,7 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-A saved notification preference does not confirm delivery. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
+A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
 
 ## Verify the build
 

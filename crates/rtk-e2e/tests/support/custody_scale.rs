@@ -305,8 +305,17 @@ fn unrelated_slow_requests_do_not_cancel_the_overhead_tail() {
 
 async fn workload(full: bool) {
     let program = driver_path().await;
-    let endpoints = if full { 200 } else { 1 };
-    let uses = if full { 30 } else { 3 };
+    // `W8_AGENTS` and `W8_USES` scale the workload down for diagnosis. Its target is stated for
+    // the defaults, which the printed configuration records.
+    let scaled = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let endpoints = if full { scaled("W8_AGENTS", 200) } else { 1 };
+    assert!(
+        !full || endpoints.is_multiple_of(20),
+        "W8_AGENTS keeps the budget mix"
+    );
+    let uses = if full { scaled("W8_USES", 30) } else { 3 };
     let policies = if full { 1 } else { 6 };
     let canaries: Vec<_> = (0..endpoints)
         .map(|_| {
@@ -376,7 +385,7 @@ async fn workload(full: bool) {
         .iter()
         .filter(|a| a.budget == Budget::Sequenced)
         .count();
-    assert_eq!(sequenced, if full { 20 } else { 2 });
+    assert_eq!(sequenced, if full { endpoints / 10 } else { 2 });
     if !full {
         fixtures[0].restart(None).await;
     }

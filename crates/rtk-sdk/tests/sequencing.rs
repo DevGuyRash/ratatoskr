@@ -246,6 +246,24 @@ async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space
         bob.endpoint.space_info(space).await.unwrap().state,
         SpaceState::Contradicted
     );
+    // A missing message can be its sender's doing or the broker's: nobody is excluded for it.
+    let trouble = bob.endpoint.trouble(space).await.unwrap();
+    let (fork, acknowledged) = trouble.contradiction.unwrap();
+    assert_eq!((fork.response, acknowledged), (None, None));
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(
+            &bob.endpoint
+                .propose_reinitialization(
+                    space,
+                    None,
+                    vec![],
+                    pki.template(rtk_policy::SpaceTemplate::Solo)
+                )
+                .await
+                .unwrap_err()
+        ),
+        Outcome::PolicyDenied
+    );
     a.close().await;
 }
 
@@ -271,6 +289,28 @@ async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, 
     assert_eq!(
         bob.endpoint.space_info(space).await.unwrap().state,
         SpaceState::Contradicted
+    );
+    // Both items carry the broker's own signature: the space needs another sequencer first
+    // (§18.4), and no new space is made on this one.
+    assert!(matches!(
+        bob.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::BrokerSuccession { broker, checkpoint, .. }
+            if broker == pki.broker.verifying_key()
+                && checkpoint == rtk_types::Seq(sent[2].seq.0 - 1)
+    ));
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(
+            &bob.endpoint
+                .propose_reinitialization(
+                    space,
+                    None,
+                    vec![],
+                    pki.template(rtk_policy::SpaceTemplate::Solo)
+                )
+                .await
+                .unwrap_err()
+        ),
+        Outcome::Fenced
     );
     a.close().await;
 }

@@ -98,12 +98,13 @@ impl ProxyConnection {
     /// keeps neither, and reads the tool's output only from the session, scrubbed.
     pub async fn connect(
         socket: &Path,
+        custodian_uid: u32,
         token: ClientToken,
         listener: TcpListener,
         output: std::os::unix::net::UnixStream,
     ) -> Result<Self> {
         let mut stream = UnixStream::connect(socket).await?;
-        if rtk_ipc::peer_credentials(&stream)?.uid != nix::unistd::geteuid().as_raw() {
+        if rtk_ipc::peer_credentials(&stream)?.uid != custodian_uid {
             return Err(Error::denied("proxy peer"));
         }
         rtk_ipc::write_frame(

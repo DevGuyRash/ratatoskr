@@ -113,9 +113,10 @@ impl Custody {
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-            // Listed as reviewed so that the credential's class is MRA-3. A shipped custodian lists
-            // no such review, and its creator accepts the use as reveal-equivalent instead.
-            reviewed_adapters: ["bridge-platform", "webhook-v1", "webhook-verify"]
+            // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
+            // shipped custodian lists no review: its creator accepts each use as
+            // reveal-equivalent instead, as the webhook secrets here do.
+            reviewed_adapters: ["bridge-platform"]
                 .map(rtk_custodian::adapter::review_identity)
                 .into(),
         })
@@ -254,7 +255,15 @@ impl Custody {
             },
             recipients: vec![Recipient {
                 principal: owner.principal,
-                agent: false,
+                agent: owner
+                    .endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .kind
+                    == rtk_proto::PrincipalKind::Agent,
                 custodian: identity.custodian_key.into(),
             }],
             uses: clauses,
@@ -270,6 +279,7 @@ impl Custody {
             reveal: Reveal::Never,
             acknowledgments: Acknowledgments {
                 reviewed_not_tested: true,
+                reveal_equivalent: true,
                 ..Default::default()
             },
             high_value: false,
@@ -333,17 +343,14 @@ impl Custody {
             "{answer:?}"
         );
         let device = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Device);
-        let version = rtk_custodian::ingest::version_id(policy.handle, policy.generation);
+        let grants = pass_through(&policy);
+        let signed: Vec<_> = grants.iter().map(|facts| facts.grant.clone()).collect();
         let confirmation = Signed::sign(
             CeremonyConfirmation {
                 proposal: rtk_types::ProposalId::from_bytes(random()),
                 class: CeremonyClass::HumanApproval,
                 decision: CeremonyDecision::Confirm,
-                rendered: rtk_custodian::ingest::activation_digest(
-                    policy.handle,
-                    version,
-                    owner.principal,
-                ),
+                rendered: rtk_custodian::ingest::activation_grant_digest(&policy, &signed),
                 channel: CeremonyChannel::SeparateDevice,
                 device: rtk_types::DeviceId::from_bytes([3; 16]),
                 confirmed_at: now,
@@ -358,14 +365,23 @@ impl Custody {
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
-                &[],
+                &signed,
             )
             .await
         {
             IngestAnswer::Sealed { payload, .. } => payload,
             other => panic!("activation: {other:?}"),
         };
-        record(state, space, creator, &policy, &seed, payload, confirmation);
+        record(
+            state,
+            space,
+            creator,
+            &policy,
+            &seed,
+            payload,
+            confirmation,
+            grants,
+        );
         policy.handle
     }
     pub async fn close(mut self) {
@@ -417,8 +433,42 @@ fn clause(wanted: &Use) -> UseClause {
     }
 }
 
+/// The grant a confirming device's controller signs for each use its policy calls
+/// reveal-equivalent (PRD §7.11 D4), as the daemon records it with the activation.
+fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
+    let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
+    policy
+        .uses
+        .iter()
+        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        .map(|clause| GrantFacts {
+            grant: Signed::sign(
+                rtk_secrets::policy::ControllerGrant {
+                    kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                    creator: policy.creator,
+                    handle: policy.handle,
+                    generation: policy.generation,
+                    recipient: policy.creator,
+                    destination: clause.destination.clone(),
+                    use_name: clause.name.clone(),
+                    expires: policy.expires,
+                    acknowledgment: "acknowledged: reveal-equivalent".into(),
+                },
+                &controller,
+            )
+            .unwrap(),
+            key: controller.verifying_key(),
+            human: true,
+            separation: rtk_types::ControllerSeparation::Cc1,
+            user_verified: true,
+            ceremony_completed: true,
+        })
+        .collect()
+}
+
 /// The creator authority `secret.put` leaves in the endpoint's state (`secret_state`): the policy,
 /// its issuer's seed wrapped to a key of the endpoint's, and the sealed payload.
+#[allow(clippy::too_many_arguments)]
 fn record(
     state: &Path,
     space: SpaceId,
@@ -427,6 +477,7 @@ fn record(
     seed: &[u8; 32],
     payload: SecretPayload,
     confirmation: Signed<CeremonyConfirmation>,
+    grants: Vec<GrantFacts>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -486,7 +537,7 @@ fn record(
         policy,
         payload: Some(payload),
         activation: Some(confirmation),
-        grants: Vec::new(),
+        grants,
         reveal: None,
         revealed: None,
         pending_ledger: None,

@@ -6,11 +6,12 @@ mod common;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::{
-    IdentityAuthorityKeyCertificate, RootCompromiseStatement, SignedOrgRootRotation,
+    IdentityAuthorityKeyCertificate, OrgRootRotation, OrgRootStatement, RootCompromiseStatement,
+    SignedOrgRootRotation,
 };
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{PrincipalKind, Signed};
-use rtk_sdk::{BrokerClient, JoinDecision, OrgRootStatement, SpaceKind};
+use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind};
 use rtk_types::{DurationMs, HasOutcome, Outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -38,16 +39,20 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     // online key under the new root.
     let now = pki.now();
     let new_root = SigningKey::generate(&mut SeededRng::from_u64(9310), KeyClass::OrgRoot);
-    let rotation = SignedOrgRootRotation::sign(
-        pki.org,
+    let mut rotation = SignedOrgRootRotation::sign(
+        OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: new_root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+        },
         &pki.root,
-        new_root.verifying_key(),
-        &[&pki.authority],
-        1,
-        1,
-        now,
     )
     .unwrap();
+    let unsigned = rotation.clone();
+    rotation.add_signer(&pki.authority).unwrap();
     let recertified = IdentityAuthorityKeyCertificate::sign(
         pki.org,
         pki.authority.verifying_key(),
@@ -57,17 +62,12 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     )
     .unwrap();
     let statement = OrgRootStatement::Rotation {
-        rotation: rotation.clone(),
-        signers: vec![pki.authority_cert.clone()],
+        rotation,
         authorities: vec![recertified],
     };
     // Without the org's signer it does not verify.
     let unsigned = OrgRootStatement::Rotation {
-        rotation: SignedOrgRootRotation {
-            signer_signatures: Vec::new(),
-            ..rotation
-        },
-        signers: Vec::new(),
+        rotation: unsigned,
         authorities: Vec::new(),
     };
     assert!(alice.endpoint.relay_org_root(unsigned).await.is_err());

@@ -1,5 +1,5 @@
 //! Sequenced calls through the endpoint public API (PRD §6.14, §25 B4, Appendix A).
-#![cfg(feature = "calls")]
+#![cfg(all(unix, feature = "calls"))]
 mod common;
 use common::{WAIT, eventually};
 #[path = "common/calls.rs"]

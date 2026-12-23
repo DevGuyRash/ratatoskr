@@ -231,6 +231,7 @@ pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result
     }
     if let Some(denial) = &report.denial {
         queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+        crate::reputation::bounced(ctx, denial.message, &denial.outcome)?;
     }
     Ok(())
 }
@@ -550,8 +551,16 @@ pub(crate) fn dispatch_consent(
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
-    // decide it, and a rule it published that denies the operation still does.
-    if sender == ctx.principal()? {
+    // decide it, and a rule it published that denies the operation still does. What its gateway
+    // sends for a delegate is the delegate's request, whoever signs the message.
+    let delegated = crate::delegate::recorded_attribution(
+        ctx,
+        record.space,
+        header.sender_device,
+        header.idempotency_key,
+    )?
+    .is_some();
+    if sender == ctx.principal()? && !delegated {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
@@ -775,7 +784,8 @@ pub(crate) fn operation_authority_constraints(
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set = principal_facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        let device_set =
+            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -1884,7 +1894,13 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                space::contradict_with(ctx, space_id, "invalid-commit")?;
+                crate::contradiction::reject_commit(
+                    ctx,
+                    space_id,
+                    (&annotation, &header),
+                    is_commit == Some(true),
+                    &error,
+                )?;
             }
             if !commit {
                 unread(ctx, &header)?;

@@ -1034,6 +1034,7 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     drop(device);
     // §12.9: from now on any use of the controller needs two keys of the set.
     fixture.require_two_controllers().await;
+    fixture.confirming_device_holds_both_controllers(false);
     // An activation granted by one controller key is refused...
     let other = Canary::generate(&mut rand_core::OsRng);
     let (_, pending) = fixture.import(&other).await;
@@ -1086,7 +1087,7 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         )
     );
     // The confirming device holding both keys of the set meets the threshold.
-    fixture.confirming_device_holds_both_controllers();
+    fixture.confirming_device_holds_both_controllers(true);
     let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
     let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
     let request = SecretRevealRequest {
@@ -1357,6 +1358,106 @@ async fn an_adapter_mount_signs_only_modeled_requests_in_custody_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_adapter_mount_signs_only_modeled_requests_in_custody_postgres() {
     adapter_mount(common::Backend::Postgres).await;
+}
+
+/// §17.3 `compat-hmac` with the daemon as shipped: a person makes a webhook's shared secret with
+/// `rtk secret put --webhook-secret`, confirms it on another device and registers with it. The
+/// daemon's policy fits the one path of the one sink it names. A user install cannot use it, because
+/// its custodian is not apart from the user's agents (§17.5), and says so before the space is asked;
+/// `rtkd-core` tests/webhooks.rs goes on from here with a separate custodian.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_webhook_secret_made_with_the_cli_fits_one_sink_and_needs_a_separate_custodian() {
+    use rtk_types::Outcome;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let origin = fixture.api.origin();
+    let used_as = |adapter: &str, operation: &str, parameters: serde_json::Value| {
+        let bound = serde_json::json!([{
+            "adapter": adapter,
+            "operation": operation,
+            "parameters": parameters,
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+            "rate": {"uses": 100, "per": 60_000}
+        }]);
+        move |metadata: &mut serde_json::Value| {
+            let policy = &mut metadata["policy"];
+            policy["contained_uses"] = serde_json::json!([]);
+            policy["budget"] = serde_json::json!({"mode": "none"});
+            policy["bound_uses"] = bound;
+        }
+    };
+    let (signing, proposal, shown) = fixture
+        .webhook_secret(used_as(
+            "webhook-v1",
+            "deliver_event",
+            serde_json::json!({"path": {"kind": "enumeration", "values": ["/hook"]}}),
+        ))
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let (_, proposal, _) = fixture
+        .webhook_secret(used_as("webhook-verify", "verify", serde_json::json!({})))
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+
+    let space = fixture.up.solo.space;
+    fixture
+        .grant_own_rights(space, &["webhook:register:egress", "secret:use"])
+        .await;
+    for (path, expected) in [
+        ("/elsewhere", Outcome::PolicyDenied),
+        ("/hook", Outcome::UnsupportedForRecipient),
+    ] {
+        let response = fixture
+            .daemon
+            .call::<ops::WebhookRegister>(&WebhookRegisterRequest {
+                space,
+                kind: WebhookKind::Egress,
+                sink_url: Some(format!("{origin}{path}")),
+                device: None,
+                selector: Some("all".into()),
+                expiry: None,
+                scope: ExternalEffectScope::Notify,
+                stance: WebhookStance::E3AtMostOnce,
+                signing: WebhookSigning::CompatHmac,
+                operator: Some("Acme Operations".into()),
+                infrastructure: Some("Acme Cloud".into()),
+                signing_handle: Some(signing),
+                include: Vec::new(),
+                ingest: None,
+                approval: None,
+                age_recipient: None,
+            })
+            .await;
+        let Reply::Reported { outcome, .. } = response.reply else {
+            panic!("a typed outcome, got {:?}", response.reply)
+        };
+        assert_eq!(outcome, expected, "{path}");
+    }
+    // The endpoint that asked for all of this holds the secret nowhere. Only the command that made it
+    // showed it, and its output is captured beside the daemon's state.
+    let scanner = CanaryScanner::new([Canary::new(shown.into_bytes()).unwrap()]).unwrap();
+    let mut files = 0;
+    for entry in std::fs::read_dir(fixture.daemon.state.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.ends_with("captures") {
+            scan_files(&scanner, &path, &mut files);
+        }
+    }
+    assert!(files > 0);
+    fixture.stop().await;
 }
 
 /// §7.11 "Using a secret": the confined tool of `rtk run` sends a typed `secret.use{use,
@@ -1844,6 +1945,82 @@ async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
     rotated_key(common::Backend::Postgres).await;
+}
+
+/// §4.5: `rtk custodian rotate` replaces the key every held secret is sealed to. The custodian is
+/// killed while it rotates; asked again for the same replacement it finishes exactly one, and the
+/// secret signs on with the key and the policy it had.
+#[cfg(target_os = "linux")]
+async fn rotated_custodian(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let key = serde_json::json!({"kind": "ed25519-signing-key"});
+    let (handle, proposal) = fixture.generate(key, None, jwt_signing).await;
+    let proposal = proposal.expect_err("the JWT use's grant needs the ceremony");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let public = public_key(&fixture, handle).await;
+    let signs = async |fixture: &secret::Fixture| {
+        let (signed, signature) = sign_jwt(fixture, handle).await;
+        public.verify(signed.as_bytes(), &signature).unwrap();
+    };
+    signs(&fixture).await;
+    let (_, before) = fixture.daemon.cli(&["custodian", "get"], None).await;
+    let before = before["reply"]["result"].clone();
+    let first = before["key"].as_str().unwrap().to_owned();
+    assert_eq!(before["earlier"], serde_json::json!([]));
+
+    let daemon = fixture.daemon.process.as_ref().unwrap().child.id();
+    let replace = serde_json::json!({ "replace": first }).to_string();
+    let rotate = ["custodian", "rotate", "--args", &replace];
+    let (_, _) = tokio::join!(fixture.daemon.cli(&rotate, None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        nix::sys::signal::kill(custodian_child(daemon), nix::sys::signal::Signal::SIGKILL).unwrap();
+    });
+    fixture.restart(None).await;
+    let (_, rotated) = fixture.daemon.cli(&rotate, None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    let rotated = rotated["reply"]["result"].clone();
+    assert_ne!(rotated["key"], before["key"]);
+    assert_eq!(rotated["earlier"], serde_json::json!([first]));
+    assert_eq!(rotated["statement_key"], before["statement_key"]);
+    signs(&fixture).await;
+    assert_eq!(public_key(&fixture, handle).await, public);
+
+    // It holds over a restart, and only a key this custodian had can be replaced.
+    fixture.restart(None).await;
+    let (_, after) = fixture.daemon.cli(&["custodian", "get"], None).await;
+    assert_eq!(after["reply"]["result"]["key"], rotated["key"]);
+    signs(&fixture).await;
+    let (_, unknown) = fixture
+        .daemon
+        .cli(
+            &[
+                "custodian",
+                "rotate",
+                "--args",
+                &serde_json::json!({ "replace": "ab".repeat(32) }).to_string(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(unknown["reply"]["outcome"], "not-found", "{unknown}");
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_its_secrets_in_use_sqlite() {
+    rotated_custodian(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_its_secrets_in_use_postgres() {
+    rotated_custodian(common::Backend::Postgres).await;
 }
 
 /// §7.11 "exchange", §10.6: the authorization code goes from the CLI straight to the custodian,
@@ -2696,7 +2873,6 @@ async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
 async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
-    fixture.record_postures().await;
     let space = completed(
         fixture
             .daemon
@@ -3028,7 +3204,6 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     sign_cell_init(&mut fixture).await;
-    fixture.record_postures().await;
     let space = completed(
         fixture
             .daemon

@@ -12,7 +12,7 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     let mut rng = rtk_crypto::SeededRng::from_u64(7);
     let secret = mail::recipient(&mut rng);
     let public = secret.to_public_key();
-    let now = rtk_types::Timestamp::from_millis(1000);
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let key = rtk_bridges::email::BoundEncryptionKey::parse(
         &public.to_armored_string(Default::default()).unwrap(),
         public.public_subkeys[0].key.fingerprint().as_bytes(),
@@ -114,7 +114,7 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     );
     let verified = rtk_bridges::email::ReceivedMail::parse(signed_mail.as_bytes())
         .unwrap()
-        .verify(signed_mail.as_bytes(), &signer, now)
+        .verify(signed_mail.as_bytes(), &signer, "bridge@example.test", now)
         .unwrap();
     assert_eq!(verified.text, "signed content");
     assert!(
@@ -340,4 +340,92 @@ fn a_revoked_encryption_subkey_listed_first_gives_way_to_the_current_one() {
         key.err()
             .map(|error| rtk_types::HasOutcome::outcome(&error))
     );
+}
+
+/// PRD §17.6, §4.11: mail is encrypted only to X25519 subkeys and RSA ones of at least 3072 bits,
+/// the floor signing keys have. An ECDH key on a NIST
+/// curve or an X448 key would put each message's secrets through
+/// `crypto-bigint` 0.5 (RUSTSEC-2026-0387), so a certificate that offers nothing else is refused,
+/// and one that also offers an accepted key is served with that one, whichever is newer.
+#[cfg(feature = "openpgp")]
+#[test]
+fn mail_is_encrypted_only_to_keys_on_the_encryption_list() {
+    use pgp::{composed::KeyType, crypto::ecc_curve::ECCCurve, types::KeyDetails};
+    let now = rtk_types::Timestamp::from_millis(5_000);
+    let expires_at = rtk_types::Timestamp::from_millis(10_000);
+    let principal = rtk_types::PrincipalId::from_bytes([5; 16]);
+    let mut rng = rtk_crypto::SeededRng::from_u64(13);
+    // What the binding of a certificate gives, and what naming its last subkey outright gives.
+    let mut keys = |subkeys: Vec<KeyType>| {
+        let certificate = mail::recipient_with(&mut rng, subkeys).to_public_key();
+        let armored = certificate.to_armored_string(Default::default()).unwrap();
+        let primary = certificate.primary_key.fingerprint().as_bytes().to_vec();
+        let binding = rtk_sdk::MailEncryptionBinding {
+            principal,
+            fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: primary.clone(),
+                primary,
+            }
+            .id()
+            .unwrap()
+            .0
+            .to_vec(),
+            expires_at: Some(expires_at),
+        };
+        let subkeys: Vec<Vec<u8>> = certificate
+            .public_subkeys
+            .iter()
+            .map(|subkey| subkey.key.fingerprint().as_bytes().to_vec())
+            .collect();
+        let outcome = |key: rtk_bridges::Result<rtk_bridges::email::BoundEncryptionKey>| {
+            key.map(|_| ())
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+        };
+        let bound = rtk_bridges::email::BoundEncryptionKey::from_binding(&armored, &binding, now);
+        let named = rtk_bridges::email::BoundEncryptionKey::parse(
+            &armored,
+            subkeys.last().unwrap(),
+            principal,
+            expires_at,
+        );
+        let chosen = rtk_crypto::OpenPgpCert::from_armored(&armored)
+            .unwrap()
+            .encryption_subkey(std::time::UNIX_EPOCH)
+            .map(|(fingerprint, _)| subkeys.iter().position(|key| *key == fingerprint));
+        (outcome(bound), outcome(named), chosen)
+    };
+    let refused = Err(rtk_types::Outcome::PolicyDenied);
+    for refused_key in [
+        KeyType::ECDH(ECCCurve::P256),
+        KeyType::ECDH(ECCCurve::P384),
+        KeyType::ECDH(ECCCurve::P521),
+        KeyType::X448,
+        KeyType::Rsa(2048),
+    ] {
+        assert_eq!(
+            keys(vec![refused_key.clone()]),
+            (
+                refused.clone(),
+                refused.clone(),
+                Err(rtk_crypto::CryptoError::UnsupportedAlgorithm)
+            ),
+            "{refused_key:?}"
+        );
+        assert_eq!(
+            keys(vec![KeyType::X25519, refused_key.clone()]),
+            (Ok(()), refused.clone(), Ok(Some(0))),
+            "{refused_key:?} beside X25519"
+        );
+    }
+    for accepted in [
+        KeyType::ECDH(ECCCurve::Curve25519Legacy),
+        KeyType::X25519,
+        KeyType::Rsa(3072),
+    ] {
+        assert_eq!(
+            keys(vec![accepted.clone()]),
+            (Ok(()), Ok(()), Ok(Some(0))),
+            "{accepted:?}"
+        );
+    }
 }

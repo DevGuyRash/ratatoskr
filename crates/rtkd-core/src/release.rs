@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use rtk_env::Clock;
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path, sync::Arc};
+use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc};
 
 /// Installer-delivered public trust, independent of the broker and its update surface.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +27,46 @@ pub struct ReleasePackage {
 
 /// The largest package, and so the largest executable, the channel delivers.
 const MAX_PACKAGE: usize = 512 * 1024 * 1024;
+/// What the release's signers, log and witnesses say about an artifact delivered beside it, for an
+/// installer that is given both as files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseRecord {
+    pub update: rtk_kt::ReleaseUpdate,
+    pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    /// The proof that the log grew from an earlier head, by that head's size: an installation may
+    /// have seen any release before this one last.
+    pub consistency: BTreeMap<u64, Vec<u8>>,
+}
+
+/// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
+/// witnessed head of the release log that includes the release, and no version older than the
+/// accepted one without a signed downgrade. Accepting it moves the rollback floor. Exactly the
+/// artifact accepted last needs no new proof, so that an installation can be tried again.
+pub(crate) fn accept(
+    channel: &mut rtk_kt::ReleaseChannel,
+    record: &ReleaseRecord,
+    artifact: &[u8],
+    now: rtk_types::Timestamp,
+) -> Result<()> {
+    if record.rotations.len() > 32 {
+        return Err(Error::malformed("release rotations"));
+    }
+    if channel.accepted().map_err(domain)?.is_some_and(|accepted| {
+        accepted == record.update.artifact && accepted.digest == rtk_crypto::sha256(artifact)
+    }) {
+        return Ok(());
+    }
+    for (next, signatures) in &record.rotations {
+        channel.rotate(next, signatures).map_err(domain)?;
+    }
+    let mut update = record.update.clone();
+    if let Some(seen) = channel.log_size().map_err(domain)?
+        && let Some(proof) = record.consistency.get(&seen)
+    {
+        update.consistency_proof = proof.to_vec();
+    }
+    channel.accept(&update, artifact, now).map_err(domain)
+}
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
@@ -121,9 +161,6 @@ pub async fn refresh(
             },
         )
         .map_err(|_| Error::malformed("release package"))?;
-        if package.rotations.len() > 32 {
-            return Err(Error::malformed("release rotations"));
-        }
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(&state)?;
         #[cfg(not(windows))]
@@ -156,12 +193,17 @@ pub async fn refresh(
                 ));
             }
         }
-        for (next, signatures) in &package.rotations {
-            channel.rotate(next, signatures).map_err(domain)?;
-        }
-        channel
-            .accept(&package.update, &package.artifact, now)
-            .map_err(domain)?;
+        let ReleasePackage {
+            update,
+            rotations,
+            artifact,
+        } = package;
+        let record = ReleaseRecord {
+            update,
+            rotations,
+            consistency: BTreeMap::new(),
+        };
+        accept(&mut channel, &record, &artifact, now)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -170,7 +212,7 @@ pub async fn refresh(
         use std::io::Write;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        pending.write_all(&package.artifact)?;
+        pending.write_all(&artifact)?;
         #[cfg(unix)]
         pending
             .as_file()
@@ -178,7 +220,7 @@ pub async fn refresh(
         pending.as_file().sync_all()?;
         pending.persist(&destination).map_err(|e| e.error)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
-        Ok(package.update.artifact)
+        Ok(record.update.artifact)
     })
     .map_err(domain)?
     .await

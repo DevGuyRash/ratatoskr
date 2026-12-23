@@ -73,6 +73,7 @@ fn declared(
                 on_agent_host: false,
             })
             .collect(),
+        issued: None,
     };
     Signed::sign(posture, root).unwrap()
 }

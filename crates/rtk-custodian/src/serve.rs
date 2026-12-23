@@ -258,7 +258,7 @@ async fn serve_gate(
             break;
         }
         let answer = match decode::<GateCall>(&frame) {
-            Ok(call) => gate_call_answer(&custodian, call).await,
+            Ok(call) => answer_gate(&custodian, call).await,
             Err(e) => GateAnswer::Refused(e.outcome),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
@@ -270,7 +270,8 @@ async fn serve_gate(
     }
 }
 
-pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+/// One gate call, for a driver that authenticated its caller itself.
+pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         GateCall::PreflightReserve(call) => custodian
@@ -460,8 +461,30 @@ pub(crate) async fn accept_tcp(
 ) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((stream, peer)) => {
+                // A TLS ticket and a small response are separate short writes: with Nagle's
+                // algorithm the second waits for the tool's delayed acknowledgment, about 40 ms.
+                let _ = stream.set_nodelay(true);
+                return (stream, peer);
+            }
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "egress-proxy", feature = "remote-custodian")))]
+mod tests {
+    #[tokio::test]
+    async fn an_accepted_connection_sends_short_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, (accepted, _)) = tokio::join!(
+            tokio::net::TcpStream::connect(address),
+            super::accept_tcp(&listener)
+        );
+        client.unwrap();
+        assert!(accepted.nodelay().unwrap());
     }
 }

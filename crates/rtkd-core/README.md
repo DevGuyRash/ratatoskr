@@ -2,7 +2,7 @@
 
 The `rtkd` executable uses this crate to supervise process roles, classify platform guarantees, serve the local API and connect requests to endpoint operations (PRD §§5.1, 7.11, 12, 17.5 and 20.1). See [operation dispatch](src/ops/README.md) for the caller and response contracts.
 
-`platform::PLATFORM_TABLE` is the only class construction table. `platform::probe_host(&SandboxLauncher)` runs isolated syscall probes and the complete construction, observes container markers, cgroups, the root filesystem and PID 1, and checks writable cgroup delegation files without changing them. Overlay/VirtioFS roots and a PID 1 other than init/systemd conservatively select the container row; deployments with other container layouts must declare `InstallType::Container`. A probe result describes support; it never labels an ordinary same-user process X2. `classify(&HostProbe, ClassContext)` accepts a private receipt borrowed from a live `SandboxChild` to report X2/D1, and SC-2 for the Linux user-install construction. Linux system SC-2 additionally needs `ServiceSeparation::observe` over an authenticated IPC stream and the dedicated `rtk-custodian` account's private key-store directory. Generated service units alone do not earn a class. Containers override the local-install row; nested X2 may succeed but a separate-container custodian is not built here. macOS, Windows and FreeBSD local constructions return `capability-absent`. Remote use-API custody and separate-device controller placement are explicitly declared deployment inputs, never attestation. Every class has basis `declared`; no vendor-root attestation implementation exists.
+`platform::PLATFORM_TABLE` is the only class construction table. `platform::probe_host(&SandboxLauncher)` runs isolated syscall probes and the complete construction, observes container markers, cgroups, the root filesystem and PID 1, and checks writable cgroup delegation files without changing them. Overlay/VirtioFS roots and a PID 1 other than init/systemd conservatively select the container row; deployments with other container layouts must declare `InstallType::Container`. A probe result describes support; it never labels an ordinary same-user process X2. `classify(&HostProbe, ClassContext)` accepts a private receipt borrowed from a live `SandboxChild` to report X2/D1, and SC-2 for the Linux user-install construction. Linux system SC-2 additionally needs `ServiceSeparation::observe` over an authenticated IPC stream and the dedicated `rtk-custodian` account's private key-store directory; `custody::ServicePeer` adds the installation, conformance and KT checks below. Generated service units alone do not earn a class. Containers override the local-install row; nested X2 may succeed but a separate-container custodian is not built here. macOS, Windows and FreeBSD local constructions return `capability-absent`. Remote use-API custody and separate-device controller placement are explicitly declared deployment inputs, never attestation. Every class has basis `declared`; no vendor-root attestation implementation exists.
 
 `SandboxLauncher::launch(request, connected_gate)` re-executes the caller-selected signed daemon binary. That binary must call `sandbox::reexec_entry()` as its first statement in synchronous `main`, and exit on `Some(code)` before constructing Tokio. The first stage captures the outer UID/GID, unshares user/mount/PID/network namespaces plus an IPC namespace (so System V and POSIX message queues cannot reach host peers), writes the maps, and starts a second re-exec as PID 1. PID 1 makes mounts private, brings up loopback through the documented `/usr/bin/ip` helper, builds a tmpfs root exposing read-only system runtime files and `/program`, mounts a PID-scoped `/proc`, pivots away from and detaches the host root, installs Landlock ABI V5 with a checked `FullyEnforced` result, then installs seccomp. Seccomp denies process inspection, namespace escape, host-reaching socket families, descriptor import, keyrings, io_uring and related bypasses; clone namespace flags and x32 aliases are covered. IPv4/IPv6 loopback remains usable inside the empty network namespace for Part B’s tool proxy; no veth or external route exists. Only the connected gate survives into the target as fd 0/1/2 (`RTK_GATE_FD=0`). No host key directory or custodian socket is mounted. An optional operator-approved workspace is the sole persistent writable mount; it must contain no daemon keys, identity state or sockets. `/tmp` belongs to the disposable tmpfs root. The gate, workspace contents and executable are trusted launcher inputs. Safe wrappers are `nix`, `landlock`, `seccompiler` and `std::process::Command`; no first-party unsafe fork, pre-exec hook or ioctl is used.
 
@@ -16,7 +16,82 @@ The launcher reports success over a separate setup channel only after all layers
 
 The optional `lan` feature uses mdns-sd with bounded channels and explicit shutdown acknowledgment. It disconnects the browse receiver before waiting for shutdown, so backpressure from a stopped consumer cannot strand the mDNS thread. Each discovery owner admits one local announcement, withdraws it with an mDNS goodbye on shutdown, and waits for the daemon to exit. Announcements contain a fresh opaque service/host name, port and the fixed `protocol=rtk/1` TXT record, with no caller-supplied principal, space, human hostname or capabilities. Returned services are unauthenticated routing hints; mutual TLS, sequencing and unreachable-sender queuing belong to Part B.
 
-`SystemInstall::generate` and `write` stage reviewable unit, sysusers and tmpfiles text. On Linux, `apply` and `uninstall` require effective root and validate ownership, paths and an exact installation receipt before running systemd tools. An alternate root creates an offline image and enables its units without contacting the host service manager. A live root reloads and starts the units. Existing accounts and state are not adopted, and uninstall preserves modified unit files. The namespace integration test exercises real account-file creation, the refusal to assign unmapped service UIDs, and cleanup of that partial installation. Service-manager role bootstrap remains incomplete: the generated role entries still need the persistent authenticated inter-service configuration described below. Installing artifacts does not prove that the assembled daemon is operational or earn SC-2.
+## Linux system install
+
+`rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian earns SC-2. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the executable with its release record, and the release trust to pin:
+
+```sh
+rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=FILE] [--kt-trust SERVICE=FILE]
+```
+
+What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
+
+Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
+
+The custodian states SC-2, and it is in force only while all of the following hold. Both sides check again at every call and otherwise report SC-3 and refuse S2 uses; `rtk --service endpoint daemon status` says which one fails.
+
+- The receipt records a finished installation, and every file it lists is unchanged and root's alone.
+- Both processes run the installed executable, the custodian as `rtk-custodian` with its keys private to it, outside a container.
+- A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
+- The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
+
+Running the installer again upgrades or repairs. Options left out keep what is installed: the build with its release and conformance records, the operator and each service's files. An installed file that is missing is put back; one that was edited is refused. A run that was cut off, however often, is finished by the next one, or removed by `--uninstall`, which deletes services, accounts, state and keys. When an upgrade fails before any service serves, the previous version comes back with its services' stores as they were when they stopped, because the new version may already have migrated them. Once a service served, its stores have moved on and may hold what the previous version cannot read, so the new version stays and the installer names the failure. `--stage DIR` writes the units and account files for review, and `--root DIR` prepares an offline image without starting anything.
+
+The operator's token is also what their agents hold, so no local operation may weaken the custodian. An installed custodian refuses `secret.backup` and `secret.restore` with `capability-absent`: either would hand the custody to whoever holds the token, and the backup key that could tell a person from an agent is deferred (`docs/FOLLOWUPS.md`, "Backup key"). A daemon you run yourself keeps both. `config.set` refuses the settings that belong to the administrator (custodian, trust, socket, broker and loopback). Activating a secret, widening its uses and revealing its value need a confirmation on a device that is separate from the agents' machine, and a new device cannot be linked in the shell once such a device exists. What the token can still do is stop a service or revoke a secret.
+
+Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
+
+## Second device
+
+A principal whose controller keys are where its agents run (CC-3) is refused the high-authority rights of a multi-party space with `separation-required` (PRD §12.9, §25 F1). A person moves them to a machine of their own:
+
+1. `rtk enroll --add-device` prints an invitation.
+2. `rtkd device join --state-dir DIR` on the other machine reads it, makes a device key and two controller keys there, and prints an answer and a code.
+3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
+4. `rtkd device finish --state-dir DIR` on the other machine takes the result in.
+
+`rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. `rtkd device sign` signs a controller statement given as JSON. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
+
+The controller class follows from signed evidence in the principal's identity journal. Each device states which controller keys it holds, whether it serves agents, marks of its machine (its machine ID and boot ID, hashed under the principal), and the classes it gives its agents (PRD §12.6): enforcement, unmediated paths and wake tier. An authority cannot know those classes, so its declaration carries the device's own signed statement of them, and every reader takes them from that. A daemon states X1. A key that an agent's machine ever held stays reachable, two devices with one mark are one machine, and the organization's authority states where the keys of an org-managed set are. The identity authority declares the class from that for each of its members, renews it every three days and replaces it at once when the evidence changes; members of the principal's spaces read it in the same journal. `rtk controller get` shows each key's class and on whose word it rests. A person who runs a second machine for the agent and calls it their own is not detected; the label then names the device whose statement that was.
+
+## A bridge in an organization
+
+A bridge without a configured broker is an organization of its own. To enroll one in an organization that runs its own identity authority, give the installer that organization's broker and key-transparency trust (`--broker bridge-slack=FILE --kt-trust bridge-slack=FILE`). The operator then runs `rtk --service bridge-slack enroll`, and a person of the organization approves the code on their own device with a plan whose kind is `Service` and whose key custody names the operator in the bridge's configuration; any other is refused. After `rtk --service bridge-slack enroll --poll-device-code TICKET` and `up`, the organization's authority declares the bridge and publishes its custodian, which earns SC-2 as above.
+
+## Recovering after losing every device
+
+A person who loses every device comes back with their recovery code (PRD §4.6). The code is shown and typed only in `rtkd recovery`, on a device of their own that hosts no agent. Do the first part while you still have your devices, because nothing can produce the code afterwards. It needs a [second device](#second-device).
+
+1. On the second device, run `rtkd recovery save --state-dir <dir>`. It prints a `recipient` and waits for a line at a time.
+2. On the daemon's machine, run `rtk enroll --recovery-setup <recipient>`. Paste what `rtk --json proposal get` prints for the proposal it names, compare what the second device shows, and type `CONFIRM` and the digest.
+3. Pass the `confirmation` it prints to `rtk --json enroll --recovery-code <confirmation>` and paste the answer back. The second device shows the code once.
+
+After the loss:
+
+1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm.
+2. On the new machine, run `rtk enroll --recovery-proof <handover>`. If an organization's own authority answers at the broker, the new device is enrolled. Otherwise it prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`.
+
+A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+
+## Changing an org's root
+
+An org's root key and the signers a change of it needs are made offline with `rtkd org-root create` (PRD §18.6). `certify` binds them to the org's online authority. Every step reads the text the step before it printed and shows what it signs.
+
+- **Rotate.** `rtkd org-root rotate` signs with the present root, and each signer adds their signature with `sign` until the threshold is met. The last one prints a `statement` and a `trust`. Give the statement to any member (`rtk org-root apply --args <statement>`); the broker passes it on to the others within a minute. Give the trust to the operator, who stops the authority, runs `rtkd org-root install`, and starts it again.
+- **Give up a stolen root.** `rtkd org-root compromise` declares it. From then on nothing new is admitted in the org's name, and no rotation is followed.
+- **Pin another root.** `rtkd org-root replace` makes one without the old root's signature. Because nothing vouches for it, each member runs `rtkd org-root repin` with a fingerprint they got from the operator in person or by phone.
+
+These steps are for an org that runs the separate [authority service](#authority-service). An org founded by a daemon with `rtk up` keeps its root in that daemon's key store and names no signers: none of these steps changes its root.
+
+## Rotating the custodian key
+
+`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once.
+
+## Bridge credentials
+
+A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian that is cut off from the feed stops within the hour of its last token.
+
+The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#system-install-proof).
 
 ## User service
 
@@ -58,11 +133,11 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Webhooks
 
-A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space.
+A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space, and each stops when that right is withdrawn. A space whose policy sets `webhooks_allowed` to `false` (`space.update`) has none of them.
 
-An egress webhook is the space's decision. The first `webhook.register` returns `ceremony-required` with a proposal. Another member runs `approval.propose` on the request that appears in the space and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
+An egress webhook is the space's decision. Its registration names who runs the sink (`operator`) and on whose hardware or cloud (`infrastructure`). Approvers are shown both, every member finds them among the space's declared destinations, and the space's label follows from them. A sink that names neither counts as the host's, and is refused where the space lets its host read nothing. The first `webhook.register` returns `ceremony-required` with a proposal. Another member finds it with `approval.list`, runs `approval.propose` on its message and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
 
-`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names. A dead letter can be redriven for 7 days. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
+`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names, whichever connection was lost. A dead letter can be redriven for 7 days, and then its content is deleted. A burn deletes the content of every delivery of the message at once. What may already have happened stays listed until it is reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
 
 For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both sides can forge with a shared secret, and the approval says so. A ping's secret is made by the broker and returned once as `secret`. An egress webhook's secret is put in custody first:
 
@@ -70,7 +145,24 @@ For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both side
 rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 ```
 
-The metadata declares an imported `mac-key` of length 0 with `reveal` set to `never` and one bound use, `deliver_event` of the adapter `webhook-v1` (`deliver_keyed_event` for an E2 sink), for the sink's origin and exact `path`. The command prints `webhook_secret` once, for the sink. Register with its handle as `signing_handle`. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
+```json
+{
+  "space": "space:…", "display_name": "build hook", "kind": "mac-key", "origin": "import",
+  "value_len": 0, "declared_entropy_bits": 256, "recipients": ["principal:…"],
+  "policy": {
+    "bound_uses": [{
+      "adapter": "webhook-v1", "operation": "deliver_event",
+      "parameters": {"path": {"kind": "enumeration", "values": ["/hook"]}},
+      "destination": {"kind": "origin", "origin": "https://sink.example.org", "method": null, "path_prefix": null},
+      "charged": false, "rate": {"uses": 100, "per": 60000}
+    }],
+    "budget": {"mode": "none"}, "expiry": 1800000000000, "reveal": "never",
+    "acknowledgments": ["acknowledged: reveal-equivalent"], "require_charged": false
+  }
+}
+```
+
+The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
 ```toml
 [webhooks]
@@ -89,13 +181,19 @@ key = "/etc/rtkd/events.key"
 
 The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns.
 
-A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way.
+A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way. It believes this, and what a bridge says of a platform user, only from the member that declared the webhook and from a bridge the space approved for that platform. The same content from anyone else is shown as that member's own claim.
+
+Each verdict on a shared secret is recorded in the secret's space. Anyone who knows a callback URL can cause a failed one, so failures are told of together, at most every 10 minutes, and an address that has only ever failed is answered `429` after 10 of them.
 
 ## Bridge process
 
-`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs. Email, Slack and Discord take no such section.
+`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack and Discord take no such section.
 
 The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint.
+
+A bridge attachment waits for another member the same way, in `approval.list`.
+
+A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. `bridge.confirm` runs it as whoever confirms it first.
 
 ## Authority service
 
