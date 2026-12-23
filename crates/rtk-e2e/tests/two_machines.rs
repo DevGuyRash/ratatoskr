@@ -5,6 +5,9 @@
 //! machine was made there by a command or carried to it as a person would carry it.
 #[path = "support/second_device.rs"]
 mod second_device;
+#[cfg(target_os = "linux")]
+#[path = "support/server_copies.rs"]
+mod server_copies;
 
 use serde_json::{Value, json};
 use std::{

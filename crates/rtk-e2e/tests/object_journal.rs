@@ -411,6 +411,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     // The witnesses are asked again at the next start, not a minute later.
     let before = std::fs::read(&heads).unwrap();
     let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving", "it showed that nothing is missing");
     published_heads(&heads, Some(&before)).await;
 
     // The whole state directory is lost, and no backup of it is left but the broker's seed.
