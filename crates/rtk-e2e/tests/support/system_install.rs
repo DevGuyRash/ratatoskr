@@ -848,6 +848,11 @@ async fn base(report: &mut Report) {
             "{}",
             String::from_utf8_lossy(&admitted.stderr)
         );
+        // Nor does the operator's credential finish, or repeat, what root began.
+        let mut again = vec!["--service".to_owned(), name.clone()];
+        again.extend(answer.iter().cloned());
+        let again: Vec<_> = again.iter().map(String::as_str).collect();
+        refused(&rtk(OPERATOR, &again, b""), "separation-required");
         device.finish(&rtkd, &serde_json::from_slice(&admitted.stdout).unwrap());
     }
     report.step("the operator links a second device to each service's principal with shipped commands, which then holds its controllers");
