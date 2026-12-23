@@ -99,17 +99,20 @@ fn unknown_subject_and_allow_ceilings_cannot_be_removed_by_narrowing() {
 }
 
 /// A backed-up ask is stricter than an allow in force, although it is no stricter than the default:
-/// it takes the place of an allow it covers. Where it covers only a part, that part is denied.
+/// it takes the place of an allow it covers. Where it covers only a part, a person is asked about
+/// that part, and an agent, whose default denies it, denies it. A deny that has ended asks too,
+/// and one that has not ends for a person when it would have.
 #[test]
-fn a_restored_ask_narrows_an_allow_in_force() {
-    let contact = |subject, decision| {
+fn a_restored_ask_or_ended_deny_narrows_an_allow_in_force() {
+    let until = |subject, decision, expiry| {
         let (action, scope) = (ConsentAction::Contact, ConsentScope::Global);
-        let expiry = Some(Timestamp::from_millis(1000));
+        let expiry = Some(Timestamp::from_millis(expiry));
         ConsentRule::new(
             subject, action, decision, None, scope, expiry, false, None, None,
         )
         .unwrap()
     };
+    let contact = |subject, decision| until(subject, decision, 1000);
     let [one, other] = [1, 2].map(|n| PrincipalId::from_bytes([n; 16]));
     let held = manifest(
         5,
@@ -120,25 +123,49 @@ fn a_restored_ask_narrows_an_allow_in_force() {
     let deny = ConsentResult::Deny {
         revealed_rule: None,
     };
-    for (asked, results) in [
-        (everybody, [ConsentResult::Ask, ConsentResult::Ask]),
-        (ConsentSubject::Principal(one), [deny, allow]),
+    let first = ConsentSubject::Principal(one);
+    let ask = ConsentResult::Ask;
+    let (person, agent) = (PrincipalKind::Human, PrincipalKind::Agent);
+    for (rule, kind, results) in [
+        (
+            contact(everybody, ConsentDecision::Ask),
+            agent,
+            [ask.clone(), ask.clone()],
+        ),
+        (
+            contact(first.clone(), ConsentDecision::Ask),
+            agent,
+            [deny.clone(), allow.clone()],
+        ),
+        (
+            contact(first.clone(), ConsentDecision::Ask),
+            person,
+            [ask.clone(), allow.clone()],
+        ),
+        (
+            until(first.clone(), ConsentDecision::Deny, 5),
+            person,
+            [ask, allow.clone()],
+        ),
+        (contact(first, ConsentDecision::Deny), person, [deny, allow]),
     ] {
-        let backed_up = manifest(3, vec![contact(asked, ConsentDecision::Ask)]);
+        let backed_up = manifest(3, vec![rule.clone()]);
         let now = Timestamp::from_millis(10);
-        let restored = restrictions_of(Some(&held), &backed_up, 0, now)
+        let restored = restrictions_of(Some(&held), &backed_up, kind, 0, now)
             .unwrap()
             .unwrap();
-        assert!(validate_narrowing(&held, &restored).is_ok());
+        let ends = |rule: &ConsentRule| {
+            rule.decision() == ConsentDecision::Deny && rule.expiry().is_none()
+        };
+        assert!(kind == agent || !restored.rules.iter().any(ends));
         for (sender, expected) in [one, other].into_iter().zip(results) {
             let world = ConsentWorld {
                 sender: Some(sender),
                 ..Default::default()
             };
             let action = ConsentAction::Contact;
-            let human = PrincipalKind::Human;
             let result =
-                evaluate_private_consent(now, Some(&restored), action, &world, human, None);
+                evaluate_private_consent(now, Some(&restored), action, &world, person, None);
             assert_eq!(result, expected);
         }
     }
@@ -424,28 +451,31 @@ fn subset(new: &[ConsentResult], old: &[ConsentResult]) -> bool {
 }
 proptest! {
     /// What a backup's manifest restores (§7.9, §12.9) never lets through what the manifest in
-    /// force, or the default without one, would stop, nor what the backup's own rules stop where
-    /// the default would not. Restored again, it changes nothing.
+    /// force, or the default without one, would stop, nor what the backup's denies and asks stop
+    /// where the default would not. Restored again, it changes nothing.
     #[test]
-    fn restored_restrictions_allow_nothing_that_was_not_allowed(backed_up in prop::collection::vec(generated_rule(), 0..6), held in prop::option::of(prop::collection::vec(generated_rule(), 0..6)), seen in 0u64..5) {
+    fn restored_restrictions_allow_nothing_that_was_not_allowed(backed_up in prop::collection::vec(generated_rule(), 0..6), held in prop::option::of(prop::collection::vec(generated_rule(), 0..6)), seen in 0u64..5, human in any::<bool>()) {
+        let kind = if human { PrincipalKind::Human } else { PrincipalKind::Agent };
         let backed_up = manifest(3, backed_up);
         let held = held.map(|rules| manifest(2, rules));
         let epoch = Timestamp::UNIX_EPOCH;
-        let restored = restrictions_of(held.as_ref(), &backed_up, seen, epoch).unwrap();
+        let restored = restrictions_of(held.as_ref(), &backed_up, kind, seen, epoch).unwrap();
         if let Some(restored) = &restored {
             prop_assert!(restored.version > backed_up.version.max(seen));
         }
         let empty = manifest(1, Vec::new());
         let after = restored.as_ref().or(held.as_ref()).unwrap();
-        let again = restrictions_of(Some(after), &backed_up, seen, epoch).unwrap();
+        let again = restrictions_of(Some(after), &backed_up, kind, seen, epoch).unwrap();
         prop_assert_eq!(again, None);
         let in_force = evaluations(held.as_ref().unwrap_or(&empty));
-        let backed_up = evaluations(&backed_up);
+        let mut refused = backed_up;
+        refused.rules.retain(|rule| rule.decision() != ConsentDecision::Allow);
+        let refused = evaluations(&refused);
         let result = evaluations(after);
         prop_assert!(subset(&result, &in_force), "{:?}", after);
         let deny = |result: &ConsentResult| matches!(result, ConsentResult::Deny { .. });
         let allow = |result: &ConsentResult| matches!(result, ConsentResult::Allow { .. });
-        for ((before, result), default) in backed_up.iter().zip(&result).zip(&evaluations(&empty)) {
+        for ((before, result), default) in refused.iter().zip(&result).zip(&evaluations(&empty)) {
             prop_assert!(deny(result) || !deny(before) || deny(default), "{:?}", after);
             prop_assert!(!allow(result) || allow(before) || !allow(default), "{:?}", after);
         }

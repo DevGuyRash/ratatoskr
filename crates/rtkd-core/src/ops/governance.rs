@@ -440,6 +440,23 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(views, &input)?)
         }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, &context, input).await,
+        (OperationId::JoinList, Request::JoinList(input)) => {
+            let requests = endpoint
+                .endpoint()
+                .join_requests(input.space)
+                .await
+                .map_err(domain)?;
+            let items = requests.into_iter().map(join_request_view).collect();
+            crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::JoinGet, Request::JoinGet(input)) => {
+            let request = endpoint
+                .endpoint()
+                .join_request(input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, join_request_view(request))
+        }
         (OperationId::JoinApprove, Request::JoinApprove(input)) => {
             join_approve(&endpoint, input).await
         }
@@ -885,7 +902,11 @@ async fn join(
     let request = rtk_types::RequestId::from_bytes(bytes);
     let client = endpoint.sequencer().await?;
     let key = client
-        .space_join_key(endpoint.endpoint(), space)
+        .space_join_key(
+            endpoint.endpoint(),
+            space,
+            endpoint.kt_reader().await.ok().as_ref(),
+        )
         .await
         .map_err(domain)?;
     let sealed = endpoint
@@ -902,7 +923,7 @@ async fn join(
 }
 
 fn join_view(progress: rtk_sdk::JoinProgress, code: Option<String>) -> rtk_api::dto::JoinView {
-    let request = join_request_view(progress);
+    let request = exchange_view(progress);
     rtk_api::dto::JoinView {
         space: request.space,
         request: request.request,
@@ -914,7 +935,49 @@ fn join_view(progress: rtk_sdk::JoinProgress, code: Option<String>) -> rtk_api::
     }
 }
 
-fn join_request_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
+fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinRequestView {
+    use rtk_api::dto::RequesterKind;
+    use rtk_labels::inventory::Placement;
+    rtk_api::dto::JoinRequestView {
+        request: request.request,
+        space: request.space,
+        requester: request.requester,
+        org: request.org,
+        device: request.device,
+        client_class: request.client_class,
+        principal_kind: match request.kind {
+            rtk_proto::PrincipalKind::Human => RequesterKind::Human,
+            rtk_proto::PrincipalKind::Agent => RequesterKind::Agent,
+            rtk_proto::PrincipalKind::Service => RequesterKind::Service,
+            rtk_proto::PrincipalKind::ExtensionHost => RequesterKind::ExtensionHost,
+        },
+        key_custody: request.key_custody.to_string(),
+        destinations: request
+            .destinations
+            .into_iter()
+            .map(|(declared, host_operated)| {
+                let (endpoint_local, operator, infrastructure) = match &declared.placement {
+                    Placement::EndpointLocal => (true, None, None),
+                    Placement::Service {
+                        operator,
+                        infrastructure,
+                    } => (false, operator.clone(), infrastructure.clone()),
+                };
+                rtk_api::dto::DeclaredDestination {
+                    destination: declared.display_name(),
+                    endpoint_local,
+                    host_operated,
+                    operator: operator.map(|party| party.as_str().to_owned()),
+                    infrastructure: infrastructure.map(|party| party.as_str().to_owned()),
+                }
+            })
+            .collect(),
+        untrusted_note: request.note,
+        expires: request.expires,
+    }
+}
+
+fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
     use rtk_sdk::JoinStatus;
     rtk_api::dto::RequestView {
         space: progress.space,
@@ -953,7 +1016,7 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_request_view(progress),
+        exchange_view(progress),
     )?))
 }
 

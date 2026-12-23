@@ -179,7 +179,7 @@ pub(crate) fn record_admission(
     epoch: u64,
     path: &str,
 ) -> Result<()> {
-    let value = provenance(&record.policy, certificate, epoch, path);
+    let value = provenance(ctx, record.space, &record.policy, certificate, epoch, path)?;
     // A re-admission after removal starts a new provenance at the new epoch. Existing leaves
     // keep their original provenance even if policy or a join link has since changed.
     ctx.tx.put(
@@ -192,23 +192,26 @@ pub(crate) fn record_admission(
 /// link a guest came by. A link that admitted it without comparing codes marks it. One that was
 /// merely live meanwhile does not: it was not this device's way in.
 fn provenance(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
     policy: &SpacePolicy,
     certificate: &DeviceCertificate,
     epoch: u64,
     path: &str,
-) -> AdmissionProvenance {
+) -> Result<AdmissionProvenance> {
     let enrollment_host = matches!(
         certificate.admitted_by,
         rtk_proto::Admitter::OrgEnrollment(_)
     );
     let guest = policy.guest(certificate.principal);
-    AdmissionProvenance::new(
+    let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
+        == AdmissionPolicy::HostIndependent;
+    Ok(AdmissionProvenance::new(
         rtk_labels::Epoch(epoch),
         guest.map_or_else(|| path.into(), |guest| format!("join link {}", guest.link)),
-        admission_policy(policy) == AdmissionPolicy::HostIndependent
-            && guest.is_none_or(|guest| guest.approved),
+        independent && guest.is_none_or(|guest| guest.approved),
         enrollment_host,
-    )
+    ))
 }
 pub(crate) fn record_creator(
     ctx: &Ctx<'_>,
@@ -216,13 +219,6 @@ pub(crate) fn record_creator(
     certificate: &DeviceCertificate,
 ) -> Result<()> {
     record_admission(ctx, record, certificate, 0, "creator")
-}
-fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
-    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        AdmissionPolicy::Open
-    } else {
-        policy.labels.admission
-    }
 }
 // PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
 // sequenced publications. A rejoin snapshot can add observations, never retract local ones.
@@ -311,7 +307,7 @@ pub(crate) fn inputs(
             {
                 // A creation preview uses the exact rule materialization will record, without
                 // inventing historical facts for an already existing space or a remote member.
-                provenance(policy, certificate, 0, "creator")
+                provenance(ctx, space, policy, certificate, 0, "creator")?
             }
             None => AdmissionProvenance::new(
                 rtk_labels::Epoch(epoch),
@@ -357,7 +353,7 @@ pub(crate) fn inputs(
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
         broker_readable: policy.policy.confidentiality == rtk_types::Confidentiality::Transparent,
-        admission: admission_policy(policy),
+        admission: crate::auto_admit::admission(policy, &host_parties),
         join_links,
         roster,
         plaintext_services,
