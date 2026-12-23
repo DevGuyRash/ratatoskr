@@ -218,6 +218,19 @@ async fn deposed_sequencer(env: Env) {
             panic!("annotated by the second broker");
         });
 
+    // The first broker read the space before that, and answers reads. It says where the space
+    // stands now: an end before what the reader holds would tell it that the record was lost.
+    let after = taken.annotation.statement.seq;
+    let read = alice
+        .call(&rtk_proto::CursorRead {
+            space,
+            after,
+            max: 16,
+        })
+        .await;
+    let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
+    assert_eq!(end.through, after);
+
     // The first broker still believes it holds the space: storage refuses it.
     let reply = alice
         .call(&message(&alice_id, space, 1, &Spec::text(), b"deposed"))

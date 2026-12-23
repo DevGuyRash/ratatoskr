@@ -3277,7 +3277,7 @@ where
     check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
-    let (recipient, last) = ask(retry, handle(shared, read.space), |reply| Command::Member {
+    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
         after: read.after,
         reply,
@@ -3312,7 +3312,7 @@ where
     // One read answers at most a response body's worth of records (always at least one); the
     // reader continues from `through`, so a read never amplifies into an unbounded response.
     let budget = shared.limits.max_body_bytes;
-    let mut through = read.after;
+    let mut last_read = None;
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
@@ -3321,7 +3321,7 @@ where
             break;
         }
         size = size.saturating_add(item.ciphertext.len());
-        through = item.seq;
+        last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
@@ -3336,14 +3336,22 @@ where
     }
     // At the end of the log the answer is where the space stands, also when that is before the
     // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone.
-    if whole {
-        through = if read.after > last {
-            last
-        } else {
-            through.max(last)
-        };
-    }
+    // rows would not do, because a burned one is gone. Nor would what this process holds of the
+    // space: where another holds the lease, the store alone has what was sequenced since.
+    let through = if whole {
+        let state = shared
+            .journals
+            .primary
+            .read_register(read.space, crate::journal::space_state_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let state: crate::journal::SpaceState = wire::decode(&state)?;
+        let end = Seq(state.next_seq.0.saturating_sub(1));
+        let end = recipient.until.map_or(end, |until| until.min(end));
+        last_read.map_or(end, |last| last.max(end))
+    } else {
+        last_read.unwrap_or(read.after)
+    };
     if recovery_burns.is_none() && !wanted.is_empty() {
         let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();
         let allowed = delivery_allowed(shared, read.space, seqs, recipient).await?;

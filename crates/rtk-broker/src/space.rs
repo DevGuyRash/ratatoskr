@@ -171,7 +171,7 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         after: Seq,
-        reply: oneshot::Sender<BrokerResult<(Recipient, Seq)>>,
+        reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
         caller: Caller,
@@ -1286,13 +1286,7 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after).map(|recipient| {
-                    let last = Seq(self.state.next_seq.0.saturating_sub(1));
-                    (
-                        recipient,
-                        recipient.until.map_or(last, |until| until.min(last)),
-                    )
-                }));
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
