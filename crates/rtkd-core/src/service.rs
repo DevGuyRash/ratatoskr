@@ -23,7 +23,9 @@ mod installation;
 #[cfg(target_os = "linux")]
 pub use install::{SystemInstaller, uninstall};
 #[cfg(target_os = "linux")]
-pub use installation::{Access, Installation, administered, adopt, credential, notify_ready};
+pub use installation::{
+    Access, Installation, administered, adopt, credential, notify_ready, own_installer,
+};
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
 

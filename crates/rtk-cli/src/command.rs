@@ -644,8 +644,8 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
-    /// Install, upgrade or remove the Linux system install, as root. The options after it are
-    /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
+    /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
+    /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
     /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
@@ -2263,10 +2263,19 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
     }
 }
 
-/// `rtk install --system` is the native installer in `rtkd`, run here by the same user with the
-/// same options: root installs, anyone else is refused before anything changes.
+/// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
+/// with the same options: root installs, anyone else is refused before anything changes.
 #[cfg(target_os = "linux")]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
+    // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
+    // an executable of its own, root runs that one.
+    if let Some(own) = rtkd_core::service::own_installer() {
+        let reason = format!(
+            "already installed: upgrade or remove it with `sudo {} install --system …`, which only root can change",
+            own.display()
+        );
+        return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
+    }
     let run = tokio::process::Command::new(crate::daemon_binary())
         .args(["install", "--system"])
         .args(options)

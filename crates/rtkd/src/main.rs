@@ -1582,6 +1582,12 @@ async fn run(
             (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),
             _ => endpoint,
         };
+        // Its stores opened under this version. What follows acts for its principal: from here on
+        // an upgrade is not taken back.
+        #[cfg(target_os = "linux")]
+        if let Some((service, custodian)) = &installed {
+            custodian.installation().mark_serving(*service)?;
+        }
         endpoint
             .endpoint()
             .configure_operational_defaults(config.operational().clone())

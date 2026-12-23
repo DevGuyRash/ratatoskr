@@ -2,8 +2,8 @@
 //! before the controllers sign, or an organization approves, exactly this.
 use crate::PolicyError;
 use rtk_proto::{
-    AskAnswer, BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest,
-    ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
+    BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule,
+    ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
     ControllerStatementBody, DerivativePolicy, KeyMaterial,
 };
 use std::fmt::Write;
@@ -129,7 +129,8 @@ fn manifest(verb: &str, manifest: &ConsentManifest) -> String {
 }
 
 /// `statement` in fixed words made from its typed fields alone. Free text in it is quoted, so
-/// that no name can pass for a sentence of its own.
+/// that no name can pass for a sentence of its own. A statement whose subject cannot be shown from
+/// it is refused.
 pub fn render_statement(statement: &ControllerStatement) -> Result<String, PolicyError> {
     let body = match &statement.body {
         ControllerStatementBody::ConsentNarrow(next) => manifest("Narrow", next),
@@ -162,10 +163,6 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
                 proposed_at.rfc3339()
             )
         }
-        ControllerStatementBody::Veto { change } => format!(
-            "Veto the pending controller change with digest {}.\n",
-            hex(change)
-        ),
         ControllerStatementBody::DerivativeRelax { target, policy } => format!(
             "Relax what others may derive from now on from message {} of space {}, whose header digest is {}: {}.\n",
             target.seq.0,
@@ -183,16 +180,12 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             space.map_or_else(|| "every space".into(), |space| format!("space {space}")),
             expiry.rfc3339()
         ),
-        ControllerStatementBody::AskAnswer { proposal, answer } => format!(
-            "{} what proposal {proposal} asks.\n",
-            match answer {
-                AskAnswer::Allow => "Allow once",
-                AskAnswer::Deny => "Deny",
-            }
-        ),
-        ControllerStatementBody::Reveal { secret } => {
-            format!("Reveal the secret {secret} to a controller.\n")
-        }
+        // These name what they are about by an ID alone, and an ID tells a person nothing. Each is
+        // decided where its subject can be shown: an answer on its own proposal, a veto by any
+        // device of the principal, a reveal on the device that generates its key.
+        ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::Veto { .. }
+        | ControllerStatementBody::Reveal { .. } => return Err(PolicyError::PolicyDenied),
         ControllerStatementBody::RoleBinding(binding) => {
             let role = match binding.role {
                 BindingRole::Controller => "decide for this principal as a controller",

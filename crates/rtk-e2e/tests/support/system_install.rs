@@ -523,11 +523,34 @@ impl Release {
         self.write(&format!("{version}.conformance"), &record)
     }
 }
-/// `rtk install --system` as root.
+/// The installer as root: `rtk install --system` the first time, and from then on root's own
+/// executable, because `rtk` is a file the operator's agents may replace.
 fn install(options: &[String]) -> Value {
     let mut arguments = vec!["install", "--system"];
     arguments.extend(options.iter().map(String::as_str));
-    rtk(0, &arguments, b"")
+    let Some(own) = rtkd_core::service::own_installer() else {
+        return rtk(0, &arguments, b"");
+    };
+    let sent_there = rtk(0, &arguments, b"");
+    refused(&sent_there, "policy-denied");
+    assert!(
+        sent_there["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("sudo {} install --system", own.display())),
+        "{sent_there}"
+    );
+    let (status, _, said) = run(Command::new(&own).args(&arguments));
+    if status.success() {
+        return json!({"reply": {"status": "completed", "result": {}}});
+    }
+    let (outcome, reason) = said
+        .trim_end()
+        .lines()
+        .last()
+        .and_then(|line| line.split_once(": "))
+        .unwrap_or_else(|| panic!("the installer said: {said}"));
+    json!({"reply": {"status": "reported", "outcome": outcome, "reason": reason}})
 }
 fn installed(options: &[String]) {
     result(install(options));
@@ -849,6 +872,11 @@ async fn base(report: &mut Report) {
             "{}",
             String::from_utf8_lossy(&admitted.stderr)
         );
+        // Nor does the operator's credential finish, or repeat, what root began.
+        let mut again = vec!["--service".to_owned(), name.clone()];
+        again.extend(answer.iter().cloned());
+        let again: Vec<_> = again.iter().map(String::as_str).collect();
+        refused(&rtk(OPERATOR, &again, b""), "separation-required");
         device.finish(&rtkd, &serde_json::from_slice(&admitted.stdout).unwrap());
     }
     report.step("the operator links a second device to each service's principal with shipped commands, which then holds its controllers");
@@ -1266,14 +1294,37 @@ async fn upgrades(world: &World, report: &mut Report) {
     unsigned.splice(1..2, [rtkd.to_str().unwrap().to_owned()]);
     let unsigned = install(&unsigned);
     assert_eq!(unsigned["reply"]["status"], "reported", "{unsigned}");
-    // Upgrades cut off, one before and one after its files are in place, are finished by the
-    // next run.
-    for point in ["install.receipt_written", "install.files_in_place"] {
-        let cut_off = run(Command::new(rtkd)
+    // Upgrades to a version that cannot start, cut off before its files are in place, after them,
+    // and when it is installed in full: the next run goes back before it does what it was asked.
+    for point in [
+        "install.receipt_written",
+        "install.files_in_place",
+        "install.complete",
+    ] {
+        // The version that is in place by then cannot run, and so cannot finish anything either.
+        let own = rtkd_core::service::own_installer().unwrap();
+        let cut_off = run(Command::new(own)
             .args(["install", "--system"])
-            .args(release.options(rtkd, true))
+            .args(release.options(&broken, true))
             .env("RTK_FAILPOINTS", format!("{point}=crash")));
         assert!(!cut_off.0.success());
+        // Nothing starts beside files or stores of two versions, whoever asks for it.
+        let (started, _, _) =
+            run(Command::new("/usr/bin/systemctl").args(["start", "rtkd-custodian.service"]));
+        assert!(!started.success(), "{point}");
+        let asked = rtk(
+            OPERATOR,
+            &["--service", "endpoint", "daemon", "status"],
+            b"",
+        );
+        refused(&asked, "target-unavailable");
+        assert!(
+            asked["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("run it again as root"),
+            "{asked}"
+        );
     }
     installed(&release.options(rtkd, true));
     earns_sc2("endpoint");
@@ -1292,7 +1343,26 @@ async fn upgrades(world: &World, report: &mut Report) {
             .0
             .success()
     );
-    report.step("the operator mints an agent its own credential, and another user cannot");
+    // That agent is a principal of its own inside the service. It cannot give itself a device that
+    // passes for a person's either.
+    let as_agent = |arguments: &[String]| -> Value {
+        let output = as_user(OPERATOR, program("rtk"))
+            .arg("--json")
+            .args(arguments)
+            .env("RTK_API_SOCKET", "/run/rtk-endpoint/rtkd.sock")
+            .env("RTK_SERVER_UID", uid("rtk-endpoint").to_string())
+            .env("RTK_API_TOKEN", minted.lines().nth(1).unwrap())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+    };
+    let invitation = result(as_agent(&["enroll".into(), "--add-device".into()]));
+    let device = machine("minted", OPERATOR, Service::Endpoint);
+    let answer = device.join(&env.path("rtkd-next"), &invitation);
+    refused(&as_agent(&answer), "separation-required");
+    report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
 }
 
 /// The worker code run by this test under each service's own user.
@@ -1337,7 +1407,7 @@ async fn removal(world: &World, report: &mut Report) {
         &rtk(OPERATOR, &["install", "--system", "--uninstall"], b""),
         "policy-denied",
     );
-    result(rtk(0, &["install", "--system", "--uninstall"], b""));
+    installed(&["--uninstall".into()]);
     for path in [
         "/opt/ratatoskr",
         "/var/lib/rtk-custodian",
@@ -1364,7 +1434,7 @@ async fn removal(world: &World, report: &mut Report) {
         &["--operator", "operator", &pin, &trust],
     ));
     runs_as("rtkd-run.service", "rtk-endpoint");
-    result(rtk(0, &["install", "--system", "--uninstall"], b""));
+    installed(&["--uninstall".into()]);
     report.step("removal leaves no service, account, key or file, keeps what the administrator added, and allows a new installation");
 }
 
