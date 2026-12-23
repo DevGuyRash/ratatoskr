@@ -298,16 +298,15 @@ pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result
     ctx.next_generation()?;
     crate::receive::retry_waiting(ctx)
 }
+/// The declaration held for `device`, whatever its age: its reader judges that.
+pub(crate) fn held(ctx: &Ctx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
+    ctx.tx.get(POSTURE, device.as_bytes())
+}
 impl Endpoint {
     /// Record classifier/deployment facts authenticated by the principal's pinned org root.
     /// An absent or expired declaration never grants a stronger enforcement class.
     pub async fn record_posture(&self, signed: Signed<MemberPosture>) -> Result<()> {
-        self.run_changed(move |ctx| {
-            keep(ctx, signed)?;
-            ctx.next_generation()?;
-            crate::receive::retry_waiting(ctx)
-        })
-        .await
+        self.run_changed(move |ctx| record(ctx, signed)).await
     }
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
