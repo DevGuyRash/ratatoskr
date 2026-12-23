@@ -87,6 +87,33 @@ pub fn built(id: &str) -> Option<&'static AdapterManifest> {
         .map(|adapter| adapter.manifest())
 }
 
+/// What a policy's own adapter operations show a secret can do, beside what its creator declared:
+/// the floor its custodian must meet follows it (§25 F2), at sealing as at every use.
+pub fn observed_capabilities(
+    policy: &rtk_secrets::policy::UsePolicy,
+) -> rtk_secrets::custody::CapabilityEvidence {
+    use rtk_secrets::custody::CryptoOutput;
+    let mut evidence = policy.evidence.clone();
+    for clause in &policy.uses {
+        let rtk_secrets::policy::UseForm::Bound {
+            adapter, operation, ..
+        } = &clause.form
+        else {
+            continue;
+        };
+        evidence.policy_mints |= adapter == "assertion-exchange";
+        evidence.policy_decrypts |= built(adapter)
+            .and_then(|manifest| manifest.operation(operation).ok())
+            .is_some_and(|operation| {
+                matches!(
+                    operation.output,
+                    Some(CryptoOutput::Decryption | CryptoOutput::PublicDecryption)
+                )
+            });
+    }
+    evidence
+}
+
 /// The adapters compiled into this build.
 pub(crate) struct Registry {
     adapters: BTreeMap<&'static str, Arc<dyn BoundAdapter>>,

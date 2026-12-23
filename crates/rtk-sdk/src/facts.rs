@@ -330,10 +330,11 @@ impl PrincipalFacts {
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<DeviceSet> {
-        // What the org's authority signed is read with the root as it is now, and stays readable
-        // while that root is compromised: only admissions wait then (§18.6).
-        let root = crate::trust::root_in(tx, trust, self.credential.statement.org)
-            .map(|root| root.for_history());
+        // What the org's authority signed stays readable after a rotation, with or without a new
+        // certificate for its key, and while the root is compromised: only admissions wait then
+        // (§18.6).
+        let org = self.credential.statement.org;
+        let root = crate::trust::root_behind(tx, trust, org, &self.authority);
         self.rebuild_device_set(now, root)
     }
     fn rebuild_device_set(&self, now: Timestamp, root: Result<OrgRoot>) -> Result<DeviceSet> {
@@ -373,11 +374,14 @@ impl PrincipalFacts {
                 return Err(Outcome::NotAdmitted.into());
             }
             let root = root?;
+            // The key's certificate may have lapsed since. Whether the principal is still who the
+            // org said is asked of the credential.
+            let authority = root.certified(&self.authority);
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
-                root.certified(&self.authority),
+                authority,
                 &root,
-                now,
+                now.min(crate::trust::last_valid(authority)),
                 self.credential.statement.kind,
                 self.recovery_key,
             )?
@@ -690,7 +694,9 @@ pub(crate) fn record(
     now: Timestamp,
     facts: PrincipalFacts,
 ) -> Result<()> {
-    record_credential_at(tx, trust, now, now, facts)
+    let credential =
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    record_verified(tx, trust, now, &credential, facts)
 }
 
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
@@ -702,20 +708,16 @@ pub(crate) fn record_signer(
     now: Timestamp,
     facts: PrincipalFacts,
 ) -> Result<()> {
-    let ends = facts
-        .credential
-        .statement
-        .expiry
-        .min(facts.authority.expiry);
-    let last = Timestamp::from_millis(ends.as_millis().saturating_sub(1));
-    record_credential_at(tx, trust, now, now.min(last), facts)
+    let credential =
+        crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
+    record_verified(tx, trust, now, &credential, facts)
 }
 
-fn record_credential_at(
+fn record_verified(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
-    credential_at: Timestamp,
+    credential: &PrincipalCredential,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -726,13 +728,6 @@ fn record_credential_at(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let credential = crate::trust::verify_credential(
-        tx,
-        trust,
-        &facts.credential,
-        &facts.authority,
-        credential_at,
-    )?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -1493,7 +1488,9 @@ pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Optio
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     let key = seq_key(notice.space, notice.seq);
-    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?
+        .is_none_or(|held| held.status == crate::receive::MessageStatus::Withheld)
+    {
         crate::receive::apply_burn_notice(ctx, notice)?;
         ctx.tx.put(kind::BURN, &key, notice)?;
     }

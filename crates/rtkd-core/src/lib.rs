@@ -30,6 +30,8 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
 pub mod forms;
+#[cfg(any(unix, windows))]
+pub mod founded_root;
 pub mod frontend;
 #[cfg(any(unix, windows))]
 pub mod identity;
@@ -37,7 +39,6 @@ pub mod identity;
 mod identity_authority;
 #[cfg(any(unix, windows))]
 pub mod inbound_https;
-#[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod link_duties;
@@ -46,8 +47,9 @@ pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
-pub mod ops;
+pub mod operator_files;
 #[cfg(any(unix, windows))]
+pub mod ops;
 pub mod org_root;
 pub mod platform;
 pub mod process;
@@ -64,6 +66,10 @@ pub mod second_device;
 pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_reception;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]

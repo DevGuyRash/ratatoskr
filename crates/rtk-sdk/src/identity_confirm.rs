@@ -41,6 +41,8 @@ pub enum IdentityOutcome {
     /// in the principal's identity journal; the device takes the new key into use once KT
     /// lists the certificate naming it.
     Rotated,
+    /// The approved key-transparency entries are expected from now on.
+    AlertsAccepted,
 }
 
 /// A confirmed decision whose remaining steps need the sequencer.
@@ -165,6 +167,10 @@ impl Endpoint {
                         Confirmed::Pending(Action::Rotate)
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
+                    IdentityDecision::AcceptAlerts { alerts } => {
+                        crate::transparency::accept(ctx, &alerts)?;
+                        Confirmed::Done(IdentityOutcome::AlertsAccepted)
+                    }
                 };
                 match confirmed {
                     Confirmed::Done(_) => {

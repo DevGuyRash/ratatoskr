@@ -2694,11 +2694,206 @@ pub(crate) fn execution_summary(
     ))
 }
 
+/// How an effect stands for somebody who asks whether it happened (§20).
+enum Standing {
+    /// Its outcome is known, a reconciler settled it, or no call was ever authorized.
+    Settled,
+    /// Its executor may still report an outcome.
+    Running,
+    Unknown {
+        gap: bool,
+    },
+}
+
+/// Where this device's own attempt stands. A process killed between the call and its record
+/// leaves a journaled attempt without an outcome, and nothing else says so: such an attempt is
+/// unknown as soon as no run of this process holds the effect.
+fn local_standing(ctx: &Ctx<'_>, log: &AttemptLog, running: bool) -> Result<Standing> {
+    // A resolution received here settles the attempt before the next run adopts it into the log.
+    // One for an earlier attempt settles nothing about a deliberate re-run.
+    if resolutions(ctx, log.space, log.request)?
+        .iter()
+        .any(|resolution| {
+            log.record
+                .as_ref()
+                .is_none_or(|record| resolution.attempt_id == record.statement.attempt_id)
+        })
+    {
+        return Ok(Standing::Settled);
+    }
+    if let Some(gap) = pending_reconciliation(ctx, log)? {
+        return Ok(Standing::Unknown { gap });
+    }
+    let Some(record) = log.record.as_ref().filter(|_| log.record_acked) else {
+        return Ok(Standing::Settled);
+    };
+    if log.result.is_some()
+        || log.outcome.is_some()
+        || log.not_sent == Some(record.statement.attempt_id)
+    {
+        return Ok(Standing::Settled);
+    }
+    Ok(if running {
+        Standing::Running
+    } else {
+        Standing::Unknown { gap: false }
+    })
+}
+
+/// The reconcilers' resolutions of a request's effect, verified under their historical keys.
+fn resolutions(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Vec<ReconciliationRecord>> {
+    ctx.tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?
+        .into_iter()
+        .map(|(_, record)| {
+            record
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
+                        ctx,
+                        record.statement.reconciler,
+                        &record,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("reconciliation record"))?;
+            Ok(record.statement)
+        })
+        .collect()
+}
+
 impl Endpoint {
-    /// Every effect this endpoint executed whose outcome is unknown, for the reconciliation
-    /// inbox (§20 UX-17): `(space, request, evidence gap)`.
-    pub async fn unknown_effects(&self) -> Result<Vec<(SpaceId, RequestId, bool)>> {
-        self.run(|ctx| unknown(ctx)).await
+    /// The reconciliation inbox (§20): every external effect whose outcome is unknown, this
+    /// device's own and those of other executors in the spaces this principal reads, in `space`
+    /// or in all of them. Another executor's attempts are those of the evidence journal as last
+    /// synchronized and of the sealed copies received in the space; while such an executor
+    /// holds its claim it may still report, so its attempt counts as in progress.
+    pub async fn unknown_effects(
+        &self,
+        space: Option<SpaceId>,
+    ) -> Result<rtk_labels::ux::UnknownAnswer> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let mut inbox = rtk_labels::ux::UnknownAnswer {
+                effects: Vec::new(),
+                in_progress: 0,
+            };
+            let mut known: BTreeMap<RequestId, Vec<Signed<AttemptRecord>>> = BTreeMap::new();
+            for kind in [kind::ATTEMPT_COPY, crate::evidence::ATTEMPT] {
+                for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, &[])? {
+                    let held = known.entry(record.statement.request_id).or_default();
+                    if !held.contains(&record) {
+                        held.push(record);
+                    }
+                }
+            }
+            for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
+                let id = record.space;
+                if space.is_some_and(|only| only != id) {
+                    continue;
+                }
+                let may_reconcile = record.policy.holds_at(me, "reconcile", ctx.now);
+                let mut own = BTreeSet::new();
+                for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
+                    own.insert(log.request);
+                    let running = ctx
+                        .inner
+                        .effect_locks
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&(id, log.request))
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|lock| lock.try_lock().is_err());
+                    let gap = match local_standing(ctx, &log, running)? {
+                        Standing::Settled => continue,
+                        Standing::Running => {
+                            inbox.in_progress += 1;
+                            continue;
+                        }
+                        Standing::Unknown { gap } => gap,
+                    };
+                    let attempt = log.record.as_ref().map(|record| &record.statement);
+                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                        space: id,
+                        request: log.request,
+                        operation: crate::request::load(ctx.tx, id, log.request)?
+                            .map_or_else(|| "a request no longer held here".into(), |held| held.op),
+                        attempt: attempt.map(|attempt| attempt.attempt_id),
+                        effect_class: attempt.map(|attempt| attempt.effect_class),
+                        executor: attempt.map(|attempt| attempt.executor),
+                        attempted_at: attempt.map(|attempt| attempt.time),
+                        evidence_gap: gap,
+                        call_started: attempt
+                            .map(|attempt| log.call_started == Some(attempt.attempt_id)),
+                        may_reconcile,
+                    });
+                }
+                if !record.policy.holds_at(me, "read", ctx.now) {
+                    continue;
+                }
+                for (request, records) in &known {
+                    if own.contains(request) {
+                        continue;
+                    }
+                    let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
+                        continue;
+                    };
+                    let effect = crate::outbound::effect_id(ctx.tx, id, *request)?;
+                    let Some(latest) = records
+                        .iter()
+                        .filter(|record| record.statement.effect_id == effect)
+                        .max_by_key(|record| record.statement.time)
+                    else {
+                        continue;
+                    };
+                    verify_stored_attempt(ctx, latest)?;
+                    let attempt = &latest.statement;
+                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(id, attempt.attempt_id),
+                    )?;
+                    if held.result.is_some()
+                        || outcome
+                            .as_ref()
+                            .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+                        || resolutions(ctx, id, *request)?
+                            .iter()
+                            .any(|resolution| resolution.attempt_id == attempt.attempt_id)
+                    {
+                        continue;
+                    }
+                    if outcome.is_none()
+                        && held.claim.as_ref().is_some_and(|claim| {
+                            claim.generation == attempt.claim_generation
+                                && claim.expires() > ctx.now
+                        })
+                    {
+                        inbox.in_progress += 1;
+                        continue;
+                    }
+                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                        space: id,
+                        request: *request,
+                        operation: held.op,
+                        attempt: Some(attempt.attempt_id),
+                        effect_class: Some(attempt.effect_class),
+                        executor: Some(attempt.executor),
+                        attempted_at: Some(attempt.time),
+                        evidence_gap: false,
+                        call_started: None,
+                        may_reconcile,
+                    });
+                }
+            }
+            inbox
+                .effects
+                .sort_by_key(|effect| (effect.attempted_at, effect.space, effect.request));
+            Ok(inbox)
+        })
+        .await
     }
 }
 

@@ -105,20 +105,17 @@ impl Log {
         if !devices.contains(&certificate) {
             devices.push(certificate);
         }
-        let devices = devices.clone();
-        self.record_entry(
-            KtEntry {
-                principal,
-                devices,
-                custodian_keys: Vec::new(),
-                credentials: Vec::new(),
-                controller_set: None,
-                attributes,
-            },
-            now,
-        )
+        let entry = KtEntry {
+            principal,
+            devices: devices.clone(),
+            custodian_keys: Vec::new(),
+            credentials: Vec::new(),
+            controller_set: None,
+            attributes,
+        };
+        self.record_entry(entry, now)
     }
-    /// The proof of exactly `entry`.
+    /// The proof of `entry` as its principal's current one.
     pub fn record_entry(&mut self, entry: KtEntry, now: Timestamp) -> KtProof {
         let principal = entry.principal;
         self.log

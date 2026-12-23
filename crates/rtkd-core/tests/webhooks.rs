@@ -1770,14 +1770,10 @@ async fn severed() {
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 2, "each was posted once");
     // Both wait for a reconciler, whose word is final, however late it comes.
-    let unknown = r.base.alice.endpoint.unknown_effects().await.unwrap();
+    let unknown = r.base.alice.endpoint.unknown_effects(None).await.unwrap();
     for message in &messages {
         let row = r.undelivered(id, *message).await.unwrap();
-        assert!(
-            unknown
-                .iter()
-                .any(|(_, request, _)| Some(*request) == row.request)
-        );
+        assert!((unknown.effects.iter()).any(|effect| Some(effect.request) == row.request));
     }
     let done = r.undelivered(id, messages[0]).await.unwrap();
     r.reconciles(&done, rtk_proto::Resolution::ConfirmedDone)

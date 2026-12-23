@@ -607,9 +607,9 @@ pub(crate) fn transient(outcome: &Outcome) -> bool {
     )
 }
 
-/// A persistence boundary of adoption. A configured failpoint stands for the process stopping
-/// here; the adoption is finished by a later pass either way.
-fn boundary(name: &'static str) -> Result<()> {
+/// A persistence boundary. A configured failpoint stands for the process stopping
+/// here; the step is finished by a later pass either way.
+pub(crate) fn boundary(name: &'static str) -> Result<()> {
     rtk_env::failpoint!(name).map_err(|_| Error(Outcome::Failed))
 }
 

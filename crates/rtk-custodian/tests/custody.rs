@@ -733,10 +733,36 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
         value.len(),
         device_env.now(),
     );
-    let payload = sealed(
+    // Nothing leaves the device before its creator confirms it.
+    let answer = device_custodian
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    assert!(matches!(answer, IngestAnswer::PendingActivation { .. }));
+    let confirming = device_key();
+    let activate = async |confirmation| {
         device_custodian
-            .put(&creator.context(), request, Zeroizing::new(value))
-            .await,
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &confirming.verifying_key(),
+                &[],
+            )
+            .await
+    };
+    let another = rtk_types::SecretHandleId::from_bytes(random16());
+    assert!(matches!(
+        activate(creator.confirm(&confirming, another, policy.generation, device_env.now())).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    ));
+    let payload = sealed(
+        activate(creator.confirm(
+            &confirming,
+            policy.handle,
+            policy.generation,
+            device_env.now(),
+        ))
+        .await,
     );
     assert_eq!(payload.envelopes[0].custodian_key, target);
 

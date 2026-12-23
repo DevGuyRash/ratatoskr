@@ -200,6 +200,14 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     match name {
         ROLE_CONTROL => {
             let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            if role.statement.mutation == RoleMutation::ReplaceAuthority {
+                // Every grant from before it ends.
+                policy.replacement = Some(Replacement {
+                    generation: role.statement.authority_generation,
+                    since: rtk_types::Seq(u64::MAX),
+                    stop: role.statement.stop.clone(),
+                });
+            }
             policy.roles.insert(role.statement.role.clone(), role);
         }
         GRANT_REVOKE_CONTROL => {
@@ -568,6 +576,29 @@ impl Endpoint {
         .await
     }
 
+    /// The members of `space` that hold the named role `role` now, directly or through a role
+    /// that inherits it. Nobody where the space has no such role.
+    pub async fn role_members(
+        &self,
+        space: SpaceId,
+        role: String,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            Ok(space::roster(ctx, space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .filter(|principal| {
+                    record
+                        .policy
+                        .roles_of(*principal, Some(ctx.now))
+                        .any(|held| held.role == role)
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// Replace this endpoint's consent manifest with a device-authorized monotone narrowing.
     pub async fn narrow_consent(&self, manifest: ConsentManifest) -> Result<()> {
         self.run_changed(move |ctx| {
@@ -578,6 +609,7 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -953,6 +985,9 @@ fn check_role_edit(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    for holder in &edit.holders {
+        crate::join_link::require_no_guest(&record.policy, *holder)?;
+    }
     match (edit.mutation, prior) {
         (RoleMutation::Create, Some(_)) => return Err(Outcome::CasConflict.into()),
         (RoleMutation::Edit | RoleMutation::ReplaceAuthority, None) => {
@@ -1117,6 +1152,7 @@ fn check_grant_issuance(
     if !policy.rights.contains_key(&grantee) {
         return Err(Outcome::Malformed.into());
     }
+    crate::join_link::require_no_guest(policy, grantee)?;
     for grant in &issuance.grants {
         if grant.authority_generation != policy.authority_generation()
             || grant.issued_at > ctx.now.saturating_add(CLOCK_SKEW)
@@ -1372,7 +1408,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             return Err(mismatch());
         }
     }
-    Ok(())
+    crate::join_link::verify_held(ctx, space, policy)
 }
 
 /// The audited record of a role version this endpoint applied or was given.
@@ -1552,8 +1588,8 @@ impl SpacePolicy {
             .is_some_and(|gone| gone.contains(&principal))
     }
 
-    /// The issuer's rules for `principal` as they count now. Those from before it last left keep
-    /// what they took from it and confer nothing: its rights are the member's default ones, less
+    /// The issuer's rules for `principal` as they count now. Those from before it last left, and
+    /// those for a guest, keep what they took from it and confer nothing: its rights are the member's default ones, less
     /// whatever the rules had already withheld of those.
     pub(crate) fn rules(
         &self,
@@ -1561,7 +1597,7 @@ impl SpacePolicy {
     ) -> Option<std::borrow::Cow<'_, crate::authority::AuthorityRules>> {
         use std::borrow::Cow;
         let rules = &self.authority.get(&principal)?.statement.rules;
-        if !self.departed.snapshots.contains(&principal) {
+        if !self.departed.snapshots.contains(&principal) && !self.is_guest(principal) {
             return Some(Cow::Borrowed(rules));
         }
         let rights = rules.rights.as_ref().map(|given| {
@@ -1626,8 +1662,10 @@ impl SpacePolicy {
         now: Timestamp,
     ) -> impl Iterator<Item = &GrantIssuance> {
         let generation = self.authority_generation();
+        let guest = self.is_guest(principal);
         self.grants
             .iter()
+            .filter(move |_| !guest)
             .map(|signed| &signed.statement)
             .filter(move |issuance| {
                 issuance.grantee() == Some(principal)
@@ -1662,7 +1700,9 @@ pub(crate) fn follow_roster(
         .map(|removed| removed.principal)
         .filter(|left| roster.iter().all(|member| member.principal != *left))
         .collect();
+    crate::join_link::drop_lapsed(policy, at);
     for principal in &left {
+        crate::join_link::departed(policy, *principal);
         lapse(policy, *principal);
         policy.rights.remove(principal);
     }
@@ -1682,8 +1722,16 @@ pub(crate) fn follow_roster(
     retire(ctx, policy, ended, at)
 }
 
-/// `principal` joins, with the rights a member has by default unless it is one already.
-pub(crate) fn arrived(policy: &mut SpacePolicy, principal: PrincipalId) {
+/// `principal` joins, with the rights a member has by default unless it is one already. With a
+/// `redemption` it comes by a join link, as that link's guest (§13.5).
+pub(crate) fn arrived(
+    policy: &mut SpacePolicy,
+    principal: PrincipalId,
+    redemption: Option<&Signed<rtk_links::ticket::Redemption>>,
+) {
+    if let Some(redemption) = redemption {
+        crate::join_link::arrived(policy, &redemption.statement);
+    }
     let rights = space::expected_rights(policy, principal);
     policy.rights.entry(principal).or_insert(rights);
 }
@@ -1799,6 +1847,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
         ControllerStatementBody::ConsentLoosen(manifest)

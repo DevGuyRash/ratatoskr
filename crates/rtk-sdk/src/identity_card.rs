@@ -37,6 +37,8 @@ const MAX_INLINE: usize = 256 * 1024;
 /// The most a Welcome takes: every exchange that carries one relays it in one frame, of 1 MiB
 /// unless the broker's operator chose more, beside its sender's own card.
 const MAX_WELCOME: usize = 768 * 1024;
+/// What the tree of a group takes in the MLS part of a Welcome, by member, before there is one.
+pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
 const MAX_STORED: u64 = 64 * 1024 * 1024;
 /// How long cards wait at the broker: as long as an exchange can (§12.9).
@@ -47,6 +49,11 @@ const STORED: &str = "stored-introductions";
 const FOR_WELCOME: &str = "welcome-introductions";
 
 impl IdentityCard {
+    /// This endpoint's own card.
+    pub(crate) fn own(ctx: &Ctx<'_>) -> Result<Self> {
+        Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
+    }
+
     /// What this endpoint knows of `principal`, as a stranger needs it.
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Self>> {
         let Some(facts) = facts::load(ctx.tx, principal)? else {
@@ -241,12 +248,11 @@ pub(crate) fn introductions(
     })
 }
 
-/// Keep what the Welcome of `commit` introduces, if the whole Welcome can be carried: `mls` is its
-/// MLS part. Nobody is added who could not be sent it (§4.3).
-pub(crate) fn hold(
+/// Whether a Welcome with these introductions can be carried: `mls` is the size of its MLS part.
+/// Nobody is added who could not be sent it (§4.3).
+pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    commit: crate::OutboxId,
     invitation: &Signed<crate::Invitation>,
     mls: usize,
     introductions: &Introductions,
@@ -265,6 +271,19 @@ pub(crate) fn hold(
     if size > MAX_WELCOME {
         return Err(TOO_LARGE.into());
     }
+    Ok(())
+}
+
+/// Keep what the Welcome of `commit` introduces, if that Welcome can be carried.
+pub(crate) fn hold(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    commit: crate::OutboxId,
+    invitation: &Signed<crate::Invitation>,
+    mls: usize,
+    introductions: &Introductions,
+) -> Result<()> {
+    require_carried(ctx, space, invitation, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 
@@ -275,17 +294,18 @@ pub(crate) fn take_held(ctx: &Ctx<'_>, commit: crate::OutboxId) -> Result<Introd
     Ok(held)
 }
 
-/// Whom an invitation introduces: whoever signed it or its policy. The other members show
-/// themselves to somebody who joined.
+/// Whom an invitation introduces: whoever signed it or its policy, or founded the space. The other
+/// members show themselves to somebody who joined, and whoever redeemed a link sees only the two
+/// whose signatures it has to check (§13.9).
 pub(crate) fn for_invitation(
     ctx: &Ctx<'_>,
     invitation: &crate::Invitation,
 ) -> Result<Vec<IdentityCard>> {
-    let author = invitation.policy_statement.statement.creator_device;
-    let signers: BTreeSet<_> = [invitation.inviter, invitation.policy.creator]
-        .into_iter()
-        .chain(facts::principal_of(ctx.tx, author)?)
-        .collect();
+    let mut signers = BTreeSet::from([invitation.inviter, invitation.policy.creator]);
+    if invitation.link.is_none() {
+        let author = invitation.policy_statement.statement.creator_device;
+        signers.extend(facts::principal_of(ctx.tx, author)?);
+    }
     signers
         .into_iter()
         .filter_map(|signer| IdentityCard::of(ctx, signer).transpose())

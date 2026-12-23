@@ -44,6 +44,9 @@ Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The
 | `receive` | `message` | SDK public body projection, after its retention gate |
 | `acknowledge` | `message` | `null` |
 | `proposal` | `id` | SDK `proposal`, rendered `text`, `digest` |
+| `register-push` | `platform` (`apns` or `fcm`), `token` (the token the platform issued; hexadecimal for APNs) | `null`; stored and presented to the broker on every connection |
+| `withdraw-push` | none | `null`; the broker forgets the token at the current or next connection |
+| `push-status` | none | `state`: `absent`, `pending`, `registered`, or `refused` with `outcome`; every state but `absent` names the `platform` |
 | `pair` | none | `capability-absent` (D1 review gate, delegated to SDK) |
 
 A `ceremony-required` error returns a buffer containing `proposal_id` when the SDK supplied one. Confirmation remains the SDK's release-verified ceremony channel; this small frontend ABI cannot turn a JSON assertion into user presence. Pending introductions can be completed by the host's existing ceremony integration. A nonzero outcome code may have a result buffer: always free a nonzero `value` returned by `client_call`, even for code 8 or code 7. Do not repeat a send merely because it returned code 8.

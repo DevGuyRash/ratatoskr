@@ -210,6 +210,8 @@ pub struct PreflightResult {
     pub approval_required: bool,
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
+    /// The andons in force in the action's space (§14.5), which consent does not lift.
+    pub andons: Vec<AndonView>,
     /// Full resulting template policy, previewed without creating a space.
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub template_policy: Option<rtk_policy::TemplatePolicy>,
