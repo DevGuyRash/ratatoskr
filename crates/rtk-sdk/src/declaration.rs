@@ -207,6 +207,27 @@ pub(crate) fn learn(ctx: &mut Ctx<'_>, entry: &IdentityRecord) -> Result<()> {
     }
     Ok(())
 }
+/// Take on the last declaration of each device that `principal`'s journal holds and this endpoint
+/// could not take on when it read it: it learns of a device from KT or a space, not in the
+/// journal's order.
+pub(crate) fn catch_up(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let own = principal == ctx.principal()?;
+    let mut latest = std::collections::BTreeMap::new();
+    for (_, entry) in crate::identity_journal::journal_records(ctx.tx, principal, own)? {
+        if let Some(signed) = journaled(&entry) {
+            latest.insert(
+                signed.statement.device,
+                (signed.statement.generation, entry),
+            );
+        }
+    }
+    for (device, (generation, entry)) in latest {
+        if held(ctx, device)?.is_none_or(|held| held.statement.generation < generation) {
+            learn(ctx, &entry)?;
+        }
+    }
+    Ok(())
+}
 /// Whether `principal` has, or ever had, a device its agents cannot drive. From the first one on,
 /// decisions are confirmed there. Losing it does not bring this machine's shell back as a
 /// channel: whoever could remove it could then link their own (§20.1); recovery (§4.6) is the way.
@@ -302,6 +323,11 @@ impl Endpoint {
     ) -> Result<Vec<IdentityRecord>> {
         let authority = authority.clone();
         self.run(move |ctx| owed(ctx, principal, &authority)).await
+    }
+    /// Whether this principal has, or ever had, a device its agents cannot drive (§20.1).
+    pub async fn had_separate_device(&self) -> Result<bool> {
+        self.run(|ctx| has_separate_device(ctx, ctx.principal()?))
+            .await
     }
     /// What this device tells an identity authority that reads no journal of its principal, or
     /// nothing while the authority's last declaration is young and KT carries the custodian: its

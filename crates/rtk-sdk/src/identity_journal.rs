@@ -1425,6 +1425,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
+            crate::declaration::catch_up(ctx, principal)?;
             relay_open(ctx, &state)?;
             Ok(state)
         })
@@ -1683,8 +1684,11 @@ impl Endpoint {
             )
             .await?;
         let more = !page.entries.is_empty();
-        self.run_changed(move |ctx| record_read(ctx, principal, after, page))
-            .await?;
+        self.run_changed(move |ctx| {
+            record_read(ctx, principal, after, page)?;
+            crate::declaration::catch_up(ctx, principal)
+        })
+        .await?;
         Ok(more)
     }
 
