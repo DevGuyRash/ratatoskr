@@ -219,11 +219,12 @@ enum Replaced<'a> {
 }
 impl<'a> Replaced<'a> {
     fn of(store: &StoreConfig, directory: &'a Path) -> Self {
-        match store {
-            StoreConfig::Sqlite(_) => Self::Files(directory),
-            #[cfg(feature = "postgres")]
-            StoreConfig::Postgres(pool) => Self::Tables(pool.clone()),
+        #[cfg(feature = "postgres")]
+        if let StoreConfig::Postgres(pool) = store {
+            return Self::Tables(pool.clone());
         }
+        let _ = store;
+        Self::Files(directory)
     }
     async fn set_aside(&self) -> Result<()> {
         match self {
