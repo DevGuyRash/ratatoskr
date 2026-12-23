@@ -79,9 +79,22 @@ An org's root key and the signers a change of it needs are made offline with `rt
 
 - **Rotate.** `rtkd org-root rotate` signs with the present root, and each signer adds their signature with `sign` until the threshold is met. The last one prints a `statement` and a `trust`. Give the statement to any member (`rtk org-root apply --args <statement>`); the broker passes it on to the others within a minute. Give the trust to the operator, who stops the authority, runs `rtkd org-root install`, and starts it again.
 - **Give up a stolen root.** `rtkd org-root compromise` declares it. From then on nothing new is admitted in the org's name, and no rotation is followed.
-- **Pin another root.** `rtkd org-root replace` makes one without the old root's signature. Because nothing vouches for it, each member runs `rtkd org-root repin` with a fingerprint they got from the operator in person or by phone.
+- **Pin another root.** `rtkd org-root replace` makes one without the old root's signature, and prints a `pin` text and a `fingerprint`. Because nothing vouches for it, each member runs `rtkd org-root repin` with the text, and with the fingerprint they got from the operator in person or by phone.
 
-These steps are for an org that runs the separate [authority service](#authority-service). An org founded by a daemon with `rtk up` keeps its root in that daemon's key store and names no signers: none of these steps changes its root.
+These steps are for an org that runs the separate [authority service](#authority-service). An org founded with `rtk up` keeps its root in the founder's daemon and names no signers, so its root does not rotate. If its keys are stolen, follow the next section.
+
+### When the keys of a team founded with `rtk up` were stolen
+
+The root and the key that signs memberships are in one key store, so a thief who has one has both. Do this in order, on the operator's machine once you trust it again. The key store does not open on another machine.
+
+1. **Say so.** Stop the daemon. Run `rtkd org-root compromise --state-dir <state> --since <milliseconds since 1970>`. Start the daemon and run `rtk org-root apply --args <statement>`. Connected members learn of it within a minute, and nobody new is admitted in the org's name.
+2. **Replace both keys.** Stop the daemon again and run `rtkd org-root replace --state-dir <state>`. It lists everyone your daemon enrolled, with their kind and the time. Read the list before you confirm: a thief who used your daemon can have enrolled somebody. To leave somebody out, stop there and run it again with `--without <principal>`. Everyone your daemon did not enroll itself is left out already.
+3. **Start the daemon.** It takes the new keys into use. Every member is cut off until they have done step 5.
+4. **Tell every member.** Send them the `pin` text by any channel. Give them the `fingerprint` in person or by phone.
+5. **Each member** stops their daemon, runs `rtkd org-root repin --state-dir <state> --fingerprint <fingerprint>` with the text on its input, and starts it again. A broker you run elsewhere needs `rtkd org-root install --anchor <file>` with the same text.
+6. **Replace what else the machine held.** Run `rtk device rotate` and `rtk custodian rotate` on the operator's daemon, move the controllers to a [second device](#second-device) if they were still here, and replace every credential for another service.
+
+This does not change the keys of the broker that the daemon runs itself. Whoever copied the whole state directory has those too and could pose as that broker to your members. If that may have happened, found a new org instead.
 
 ## Rotating the custodian key
 

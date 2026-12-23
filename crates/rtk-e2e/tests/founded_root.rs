@@ -1,0 +1,272 @@
+//! A team founded with `rtk up` loses its operator's keys to a thief and goes on under another root
+//! (PRD §18.6, §4.1), with the shipped programs alone: `rtkd org-root` on the operator's stopped
+//! daemon, `rtk org-root` on the running one, and `rtkd org-root repin` at each member.
+#![cfg(unix)]
+mod support;
+
+use rtk_api::{dto::UpRequest, ops};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use support::{Daemon, completed};
+
+/// One offline `rtkd org-root` step: `carried` on its input, if any, and then the code it shows
+/// typed back, unless the person walks away there. What it printed, or what it said on refusing.
+fn step(
+    rtkd: &Path,
+    args: &[&str],
+    carried: Option<&str>,
+    confirm: bool,
+    failpoint: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let mut command = Command::new(rtkd);
+    command.arg("org-root").args(args).env_clear();
+    if let Some(failpoint) = failpoint {
+        command.env("RTK_FAILPOINTS", failpoint);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take();
+    if let Some(carried) = carried {
+        let _ = writeln!(stdin.as_mut().unwrap(), "{carried}");
+    }
+    let mut printed = Vec::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        match value["digest"].as_str() {
+            Some(digest) if confirm => {
+                writeln!(stdin.as_mut().unwrap(), "CONFIRM {digest}").unwrap();
+            }
+            Some(_) => drop(stdin.take()),
+            None => printed.push(value),
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        Ok(printed)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+async fn reply(daemon: &Daemon, args: &[&str]) -> Value {
+    let (_, value) = daemon.cli(args, None).await;
+    value["reply"].clone()
+}
+async fn done(daemon: &Daemon, args: &[&str]) -> Value {
+    let reply = reply(daemon, args).await;
+    assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+    reply["result"].clone()
+}
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_else(|| panic!("text: {value}"))
+}
+
+async fn attach_own(daemon: &Daemon) {
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+}
+
+/// A member on a machine of its own.
+struct Member {
+    daemon: Daemon,
+    endpoint: String,
+    principal: String,
+}
+impl Member {
+    /// Enroll one with a ticket the operator's daemon issues.
+    async fn enroll(operator: &Daemon) -> Self {
+        let broker = operator.state.path().join("broker");
+        let config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(broker.join("broker.toml")).unwrap()).unwrap();
+        let endpoint = format!(
+            "wss://{}/v1/ws",
+            config["server"]["listen"].as_str().unwrap()
+        );
+        let state = tempfile::tempdir().unwrap();
+        for (file, bytes) in [
+            (
+                "remote-broker.rce",
+                rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                    endpoint: endpoint.clone(),
+                    ca: std::fs::read(broker.join("tls.der")).unwrap(),
+                    broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+                    anchor: operator.public_bootstrap().anchor,
+                    addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                }),
+            ),
+            (
+                "kt-trust.rce",
+                rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker).unwrap()),
+            ),
+        ] {
+            std::fs::write(state.path().join(file), bytes.unwrap()).unwrap();
+        }
+        let mut daemon = Daemon::resume(state).await;
+        let ticket = done(operator, &["enroll", "--issue-ticket"]).await;
+        let presented = done(&daemon, &["enroll", "--ticket", text(&ticket["handoff"])]).await;
+        let redeem = json!({
+            "new_device": false,
+            "display_name": "",
+            "link": {"step": "redeem-ticket", "claim": presented["claim"]},
+        });
+        let approval = done(operator, &["enroll", "--args", &redeem.to_string()]).await;
+        done(
+            &daemon,
+            &["enroll", "--recovered", text(&approval["approval"])],
+        )
+        .await;
+        daemon.restart().await;
+        let mut member = Self {
+            daemon,
+            endpoint,
+            principal: String::new(),
+        };
+        let up = member.up().await;
+        assert_eq!(up["status"], "completed", "{up}");
+        member.principal = text(&up["result"]["principal"]).to_owned();
+        member
+    }
+    async fn up(&self) -> Value {
+        reply(&self.daemon, &["up", "--broker", &self.endpoint]).await
+    }
+    async fn root(&self) -> Value {
+        done(&self.daemon, &["org-root", "get"]).await
+    }
+    /// Stop, pin what the operator handed out, and start again.
+    async fn repin(&mut self, rtkd: &Path, pin: &Value, told: &str) -> Result<(), String> {
+        drop(self.daemon.process.take());
+        let state = self.daemon.state.path().to_str().unwrap().to_owned();
+        let args = ["repin", "--state-dir", &state, "--fingerprint", told];
+        let result = step(rtkd, &args, Some(&pin.to_string()), true, None).map(|_| ());
+        self.daemon.restart().await;
+        result
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
+    let mut operator = Daemon::start().await;
+    let rtkd = operator.executable().to_owned();
+    attach_own(&operator).await;
+    let mut prompt = Member::enroll(&operator).await;
+    let mut late = Member::enroll(&operator).await;
+    // The thief reached the operator's daemon and had it enroll somebody.
+    let mut intruder = Member::enroll(&operator).await;
+    let first = prompt.root().await;
+    assert_eq!(first["generation"], 0);
+
+    // The operator declares the root stolen; the members who are connected learn of it.
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    let since = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .as_millis()
+        .to_string();
+    let args = ["compromise", "--state-dir", &state, "--since", &since];
+    let declared = step(&rtkd, &args, None, true, None).unwrap();
+    let statement = declared.last().unwrap();
+    assert!(statement["statement"].is_string(), "{statement}");
+    operator.restart().await;
+    attach_own(&operator).await;
+    let declared = done(
+        &operator,
+        &["org-root", "apply", "--args", &statement.to_string()],
+    )
+    .await;
+    assert!(!declared["compromised_since"].is_null());
+    for member in [&prompt, &late] {
+        member.up().await;
+        tokio::time::timeout(Duration::from_secs(150), async {
+            while member.root().await["compromised_since"].is_null() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("the member learns of the stolen root");
+    }
+
+    // The operator reads the list, does not know one of them, and stops there. A crash before the
+    // new root is named changes nothing either.
+    drop(operator.process.take());
+    let replace = ["replace", "--state-dir", state.as_str()];
+    step(&rtkd, &replace, None, false, None).unwrap_err();
+    let without = [&replace[..], &["--without", intruder.principal.as_str()]].concat();
+    let crash = Some("org-root.replace.before_commit=crash");
+    step(&rtkd, &without, None, true, crash).unwrap_err();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let unchanged = done(&operator, &["org-root", "get"]).await;
+    assert_eq!(unchanged["root"], first["root"]);
+    drop(operator.process.take());
+
+    let printed = step(&rtkd, &without, None, true, None).unwrap();
+    let [list, pin] = printed.as_slice() else {
+        panic!("the list and what to pin: {printed:?}")
+    };
+    let named = |field: &str| -> Vec<&str> {
+        list[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| {
+                assert!(member["enrolled"].is_string() && member["kind"].is_string());
+                text(&member["principal"])
+            })
+            .collect()
+    };
+    let members = named("members");
+    assert_eq!(members.len(), 3, "{list}");
+    assert!(members.contains(&prompt.principal.as_str()));
+    assert!(members.contains(&late.principal.as_str()));
+    assert_eq!(named("left_out"), [intruder.principal.as_str()]);
+    let told = text(&pin["fingerprint"]);
+
+    // The operator's daemon goes on under the new root, and so does a member who pinned it.
+    operator.restart().await;
+    attach_own(&operator).await;
+    let second = done(&operator, &["org-root", "get"]).await;
+    assert_ne!(second["root"], first["root"]);
+    assert_eq!(second["generation"], 1);
+    assert!(second["compromised_since"].is_null());
+    let wrong = if told.starts_with('0') {
+        told.replacen('0', "1", 1)
+    } else {
+        format!("0{}", &told[1..])
+    };
+    prompt.repin(&rtkd, pin, &wrong).await.unwrap_err();
+    assert_eq!(prompt.root().await["root"], first["root"]);
+    prompt.repin(&rtkd, pin, told).await.unwrap();
+    let up = prompt.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    assert_eq!(prompt.root().await["root"], second["root"]);
+
+    // One who has not pinned it is cut off and follows nothing, until they do.
+    late.daemon.restart().await;
+    assert_ne!(late.up().await["status"], "completed");
+    let held = late.root().await;
+    assert_eq!(held["root"], first["root"]);
+    assert!(!held["compromised_since"].is_null());
+    late.repin(&rtkd, pin, told).await.unwrap();
+    let up = late.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    assert_eq!(late.root().await["root"], second["root"]);
+
+    // The intruder pins the same text and still belongs to nobody. Somebody new is enrolled.
+    let _ = intruder.repin(&rtkd, pin, told).await;
+    let up = intruder.up().await;
+    assert_ne!(up["status"], "completed", "{up}");
+    let newcomer = Member::enroll(&operator).await;
+    assert_eq!(newcomer.root().await["root"], second["root"]);
+}

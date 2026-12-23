@@ -28,6 +28,22 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    // What the authority key signed and this endpoint did not issue itself is told apart (§18.6).
+    let known = alice
+        .endpoint
+        .issued_credentials(pki.authority.verifying_key())
+        .await
+        .unwrap();
+    let principals = |held: &[rtk_sdk::IssuedCredential]| -> std::collections::BTreeSet<_> {
+        held.iter()
+            .map(|held| held.credential.principal_id)
+            .collect()
+    };
+    assert_eq!(principals(&known.issued), [alice.principal].into());
+    assert_eq!(
+        principals(&known.strangers),
+        [bob.principal, carol.principal].into()
+    );
     let space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)

@@ -49,6 +49,7 @@ pub mod calls;
 
 pub mod public_fetch;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
+pub use org_reissue::{IssuedCredential, OrgCredentials};
 pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
@@ -171,6 +172,7 @@ pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
+mod org_reissue;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 mod outbound;

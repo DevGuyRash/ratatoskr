@@ -35,8 +35,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const ROOT_KEY: &str = "daemon-org-root";
-const AUTHORITY_KEY: &str = "daemon-identity-authority";
+pub(crate) const ROOT_KEY: &str = "daemon-org-root";
+pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const ORG_FILE: &str = "daemon.org";
 
@@ -54,6 +54,8 @@ pub struct EndpointRuntime {
     root: rtk_crypto::VerifyingKey,
     /// What this endpoint pins, which the agents of its installation pin too.
     trust: Option<TrustAnchors>,
+    /// The org's root and authority key, where they replaced those it was founded with (§18.6).
+    replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     keystore: Option<Arc<FileKeyStore>>,
@@ -235,6 +237,7 @@ impl EndpointRuntime {
         #[cfg(unix)]
         std::fs::create_dir_all(state_dir)?;
         let keystore = open_keystore(state_dir)?;
+        let replaced = crate::founded_root::FoundedRoot::settle(&keystore, state_dir)?.map(|r| r.0);
         let root = signing_key(keystore.as_ref(), ROOT_KEY, KeyClass::OrgRoot)?;
         let authority = signing_key(
             keystore.as_ref(),
@@ -261,7 +264,10 @@ impl EndpointRuntime {
                 Some(config) => config.kt.clone(),
                 None => rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
             },
-            org_roots: vec![OrgRoot::new(org, root.verifying_key())],
+            org_roots: vec![match &replaced {
+                Some(replaced) => replaced.anchor.org_root().map_err(domain)?,
+                None => OrgRoot::new(org, root.verifying_key()),
+            }],
             broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
             release_signers: vec![release.verifying_key()],
         };
@@ -303,6 +309,22 @@ impl EndpointRuntime {
         }
         let endpoint =
             open_endpoint(state_dir, &keystore, &release, trust.clone(), operations).await?;
+        // A root somebody replaced: the credentials signed again come with it.
+        let pinned = match (&replaced, &remote) {
+            (Some(replaced), _) => Some(replaced.clone()),
+            (None, Some(provision)) => crate::org_root::pinned(state_dir, provision.anchor.root)?,
+            (None, None) => None,
+        };
+        if let Some(pinned) = &pinned
+            && endpoint.identity().await.is_ok()
+        {
+            match crate::founded_root::take_on(&endpoint, pinned).await {
+                Ok(()) => crate::org_root::taken_on(state_dir)?,
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "the org's replaced root names no credential for this device");
+                }
+            }
+        }
         // A device brings controller keys to its first enrollment. Afterwards it makes none: those
         // its principal's set names may be on another device (§12.9).
         if endpoint.identity().await.is_err() {
@@ -392,6 +414,7 @@ impl EndpointRuntime {
         runtime.keystore = Some(keystore);
         runtime.enrolls_as = who.clone();
         runtime.trust = Some(trust);
+        runtime.replaced = replaced.map(Arc::new);
         if let Some(catalog) = catalog {
             // Provisioning a module is the operator's decision that this endpoint executes
             // its operations and accepts the grants of its capabilities.
@@ -462,6 +485,7 @@ impl EndpointRuntime {
             state_dir,
             root,
             trust: None,
+            replaced: None,
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
@@ -763,6 +787,12 @@ impl EndpointRuntime {
     }
 
     fn anchor(&self, identity: &Identity) -> rtk_sdk::local_broker::TrustAnchor {
+        if let Some(replaced) = &self.replaced {
+            return rtk_sdk::local_broker::TrustAnchor {
+                authorities: vec![identity.authority.clone()],
+                ..replaced.anchor.clone()
+            };
+        }
         rtk_sdk::local_broker::TrustAnchor {
             org: identity.credential.statement.org,
             root: self.root,
@@ -994,20 +1024,8 @@ impl EndpointRuntime {
         };
         let port = listener.local_addr()?.port();
         std::fs::write(&saved, port.to_string())?;
-        rtk_sdk::local_broker::prepare(
-            &directory,
-            rtk_sdk::local_broker::TrustAnchor {
-                org: identity.credential.statement.org,
-                root: self.root,
-                authorities: vec![identity.authority.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: None,
-            },
-            port,
-        )
-        .map_err(|error| assembly(error, "embedded broker provisioning"))?;
+        rtk_sdk::local_broker::prepare(&directory, self.anchor(&identity), port)
+            .map_err(|error| assembly(error, "embedded broker provisioning"))?;
         rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
             .await
             .map_err(|error| assembly(error, "embedded broker identity"))?;
@@ -1128,6 +1146,8 @@ impl EndpointRuntime {
         .await?;
         if endpoint.identity().await.is_err() {
             crate::identity::enroll_agent(owner, &endpoint, &keystore).await?;
+        } else if let Some(replaced) = &owner.replaced {
+            crate::founded_root::take_on(&endpoint, replaced).await?;
         }
         let mut runtime = Self::from_endpoint(
             endpoint,
