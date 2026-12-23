@@ -101,7 +101,7 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, BridgeAnnouncement, BridgeApproved, BridgeAsk,
+    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
     BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
     RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
     platform_effect,
@@ -115,6 +115,7 @@ mod compaction;
 mod conformance;
 mod consent;
 mod consent_review;
+mod contacts;
 mod coordination;
 mod delegate;
 mod derivation;

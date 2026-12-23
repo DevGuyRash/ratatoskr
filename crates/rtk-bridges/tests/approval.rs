@@ -219,7 +219,7 @@ async fn an_initiator_who_may_not_approve_attaches_on_the_approval_of_those_who_
         matches!(
             b.carol
                 .endpoint
-                .bridge_attach_asks(b.space)
+                .approval_asks(b.space)
                 .await
                 .map(|asks| asks.len()),
             Ok(1)

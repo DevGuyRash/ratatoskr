@@ -270,6 +270,25 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::ApprovalList, Request::ApprovalList(page)) => {
+            super::thread::offset(&page)?;
+            let endpoint = endpoint.endpoint();
+            let spaces = match page.space {
+                Some(space) => vec![space],
+                None => endpoint.spaces().await.map_err(domain)?,
+            };
+            let mut items = Vec::new();
+            for space in spaces {
+                let asks = endpoint.approval_asks(space).await.map_err(domain)?;
+                items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
+                    message: ask.message,
+                    requester: ask.requester,
+                    operation: ask.request.op,
+                    rendered: ask.rendered,
+                }));
+            }
+            crate::api::completed(operation, super::thread::page(items, &page)?)
+        }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.

@@ -68,17 +68,18 @@ pub struct LocalAliases {
 }
 impl LocalAliases {
     pub fn set_space(&mut self, space: SpaceId, own_alias: String) -> Result<()> {
-        alias(&own_alias)?;
+        check_alias(&own_alias)?;
         self.spaces.insert(space, own_alias);
         Ok(())
     }
     pub fn set_contact(&mut self, principal: PrincipalId, own_alias: String) -> Result<()> {
-        alias(&own_alias)?;
+        check_alias(&own_alias)?;
         self.contacts.insert(principal, own_alias);
         Ok(())
     }
 }
-fn alias(value: &str) -> Result<()> {
+/// Whether `value` can be an alias: 1 to 32 characters, none of them a control character.
+pub fn check_alias(value: &str) -> Result<()> {
     if value.is_empty() || value.chars().count() > 32 || value.chars().any(char::is_control) {
         return Err(Error::malformed());
     }
@@ -205,9 +206,9 @@ pub fn validate(bytes: &[u8]) -> Result<(Event, bool)> {
         return Err(Error::malformed());
     }
     let fields: Fields = serde_json::from_slice(bytes).map_err(|_| Error::malformed())?;
-    alias(&fields.space_alias)?;
+    check_alias(&fields.space_alias)?;
     if let Some(sender) = &fields.sender_alias {
-        alias(sender)?;
+        check_alias(sender)?;
     }
     // Accept exactly the bytes the endpoint freezes, including omission
     // of absent fields. Never forward arbitrary padding or alternate forms.

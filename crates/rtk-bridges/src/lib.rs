@@ -18,6 +18,7 @@ mod error;
 pub mod identity;
 pub mod inbound;
 pub mod ingest;
+pub mod media;
 pub mod mirror;
 pub use rtk_links::notify as notice;
 pub mod outbound;

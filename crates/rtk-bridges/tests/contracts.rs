@@ -346,6 +346,7 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
                 name: "message.burn".into(),
                 args: serde_json::json!({"message":42}),
             },
+            None,
             now,
             &mut rng,
         )

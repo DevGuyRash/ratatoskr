@@ -307,6 +307,18 @@ impl Endpoint {
         .await
     }
 
+    /// Whether `principal` has an enrolled device that is still active, on which they can decide.
+    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            Ok(devices.active_devices().next().is_some())
+        })
+        .await
+    }
+
     /// Domain control messages named `name` in one space after `after`, in sequence order.
     /// Only messages this endpoint validated or sent are returned.
     pub async fn control_records(

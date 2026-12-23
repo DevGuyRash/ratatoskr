@@ -229,9 +229,22 @@ pub fn render(proposal: &Proposal) -> Result<String> {
             ))
         }
         CeremonyClass::BridgeProposedOperation => {
-            let p: Operation = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
+            let Proposed {
+                operation: p,
+                asked_by,
+            } = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
+            let asked_by = match asked_by {
+                Some(account) => {
+                    account.validate()?;
+                    format!(
+                        " Asked for by {}, who has no enrolled device to confirm it on; the space's policy routes it to you.",
+                        account.asserted_name()
+                    )
+                }
+                None => String::new(),
+            };
             Ok(format!(
-                "Confirm bridge-proposed operation {} as {}. Arguments (canonical JSON): {}. Execute only under this principal's current effective authority.",
+                "Confirm bridge-proposed operation {} as {}.{asked_by} Arguments (canonical JSON): {}. Execute only under this principal's current effective authority.",
                 p.name,
                 proposal.principal,
                 serde_json::to_string(&p.args).map_err(malformed)?
@@ -287,6 +300,20 @@ impl Operation {
         Ok(())
     }
 }
+/// What a proposal of a typed operation decides: the operation, and, where the space's policy
+/// routed it to an approver, whose words they were.
+#[derive(Serialize, Deserialize)]
+struct Proposed {
+    #[serde(flatten)]
+    operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_by: Option<Account>,
+}
+/// How long a linked principal has to confirm what their own account just typed.
+const OWN_LIFETIME: DurationMs = DurationMs::from_mins(5);
+/// How long an approver has, who was not the one typing.
+const ROUTED_LIFETIME: DurationMs = DurationMs::from_hours(1);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     proposal: Proposal,
@@ -335,12 +362,14 @@ impl ConfirmedOperation {
     }
 }
 impl Identities {
-    /// `principal` is the linked principal or a policy-routed approver. Platform data is
-    /// never itself authority. Without one, the surface returns ceremony-required and lapses.
+    /// `principal` is the linked principal, or an approver the space's policy routes the operation
+    /// of the account `asked_by` to. Platform data is never itself authority. Without a principal,
+    /// the surface returns ceremony-required and the operation lapses.
     pub async fn propose_operation(
         &self,
         principal: Option<PrincipalId>,
         operation: Operation,
+        asked_by: Option<Account>,
         now: Timestamp,
         rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
@@ -352,9 +381,17 @@ impl Identities {
             id: ProposalId::from_bytes(id),
             class: CeremonyClass::BridgeProposedOperation,
             principal,
-            decision: serde_json::to_vec(&operation).map_err(malformed)?,
+            expiry: now.saturating_add(if asked_by.is_some() {
+                ROUTED_LIFETIME
+            } else {
+                OWN_LIFETIME
+            }),
+            decision: serde_json::to_vec(&Proposed {
+                operation,
+                asked_by,
+            })
+            .map_err(malformed)?,
             created_at: now,
-            expiry: now.saturating_add(DurationMs::from_mins(5)),
         };
         self.store
             .put(
