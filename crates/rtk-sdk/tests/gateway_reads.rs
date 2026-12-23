@@ -282,7 +282,7 @@ where
     let request = rtk_types::RequestId::from_bytes([83; 16]);
     member
         .endpoint
-        .prepare_l3_read(declaration, request, recipients.clone())
+        .prepare_l3_read(declaration.clone(), request, recipients.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -440,6 +440,32 @@ where
             Some(outcome) => assert_eq!(quote, rtk_api::dto::QuoteView::Hidden { outcome }),
         }
     }
+    // A link's reader has no right of its own to lose, so the gateway's decides, and the space has
+    // to be one that still takes part in anything.
+    let declaration = rtk_sdk::services::links::machine::Declaration {
+        scope: rtk_proto::ApprovalScope::Resolved(vec![(allowed.seq, allowed.header_digest)]),
+        ..declaration
+    };
+    let read = async |request| {
+        member
+            .endpoint
+            .prepare_l3_read(
+                declaration.clone(),
+                RequestId::from_bytes([request; 16]),
+                recipients.clone(),
+            )
+            .await
+            .map(drop)
+            .map_err(|error| error.outcome())
+    };
+    assert_eq!(read(84).await, Ok(()));
+    let closed = member.endpoint.close_space(space).await.unwrap();
+    client.wait_accepted(closed, WAIT).await.unwrap();
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Closed
+    })
+    .await;
+    assert_eq!(read(85).await, Err(Outcome::PolicyDenied));
     client.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

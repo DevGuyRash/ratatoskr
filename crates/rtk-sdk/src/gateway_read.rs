@@ -112,10 +112,11 @@ impl DelegatedEndpoint {
         self.endpoint
             .run_changed(move |ctx| {
                 recipients.validate()?;
-                let body = match content(ctx, message, &recipients.gateway)? {
-                    Ok(body) => body,
-                    Err(outcome) => return Ok(Err(outcome)),
-                };
+                let body =
+                    match content(ctx, message, &recipients.gateway, crate::delegate::require)? {
+                        Ok(body) => body,
+                        Err(outcome) => return Ok(Err(outcome)),
+                    };
                 let disclosure = record(
                     ctx,
                     message.space,
@@ -216,7 +217,7 @@ impl crate::Endpoint {
                     seq: *seq,
                     header_digest: *header_digest,
                 };
-                match content(ctx, message, &recipients.gateway)? {
+                match content(ctx, message, &recipients.gateway, require_own_read)? {
                     Ok(body) => bodies.push(view(ctx, message, &body)?),
                     Err(outcome) => return Ok(Err(outcome)),
                 }
@@ -467,10 +468,25 @@ fn record(
     )?;
     Ok(disclosure)
 }
+/// What [`crate::delegate::require`] asks besides the delegate, for a read that this endpoint
+/// makes on its own authority: a link's reader holds a credential of the link and no right.
+fn require_own_read(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
+    crate::space::require_sendable(&record)?;
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+/// The body of `message` for a read through the gateway, once `authorize` allows the read and
+/// nothing else forbids it.
 fn content(
     ctx: &Ctx<'_>,
     message: MessageRef,
     gateway: &GatewayDeclaration,
+    authorize: impl FnOnce(&Ctx<'_>, &OperationRequest) -> Result<()>,
 ) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
     let held =
         crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
@@ -482,7 +498,7 @@ fn content(
         thread: Some(held.header.statement.thread),
         ..OperationRequest::new(GATEWAY_READ, Vec::new())
     };
-    crate::delegate::require(ctx, &operation)?;
+    authorize(ctx, &operation)?;
     let record = crate::space::load(ctx.tx, message.space)?;
     let rules = record.policy.rules(ctx.principal()?);
     if !gateway.independent()
