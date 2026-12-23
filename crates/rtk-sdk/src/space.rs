@@ -3379,7 +3379,7 @@ pub(crate) fn check_admission(
         AdmissionRight::Admit => Some(&policy.admit_holders),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
-        AdmissionRight::AutoAdmit => Some(("admit", &policy.admit_holders)),
+        AdmissionRight::AutoAdmit => Some(&policy.admit_holders),
     };
     if holders.is_some_and(|holders| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
@@ -3507,11 +3507,12 @@ fn admission_policy(
     }
 }
 
-/// The right an admission is made under. Whoever stands in for a missing holder uses none.
+/// The right an admission is made under. The space's admission agent uses `admit` (§13.2), and
+/// whoever stands in for a missing holder uses none.
 fn right_name(right: AdmissionRight) -> Option<&'static str> {
     match right {
-        AdmissionRight::Admit => Some("admit"),
-        AdmissionRight::Invite | AdmissionRight::AutoAdmit => Some("invite"),
+        AdmissionRight::Admit | AdmissionRight::AutoAdmit => Some("admit"),
+        AdmissionRight::Invite => Some("invite"),
         AdmissionRight::StandIn => None,
     }
 }
