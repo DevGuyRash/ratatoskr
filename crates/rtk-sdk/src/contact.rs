@@ -274,7 +274,8 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
     };
     Ok(IntroductionCard {
         key,
-        principal: IdentityCard::own(ctx)?,
+        principal: IdentityCard::of(ctx, principal)?
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?,
     })
 }
 

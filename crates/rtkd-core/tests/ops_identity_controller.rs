@@ -699,10 +699,13 @@ async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identi
         .unwrap()
 }
 
-fn invite(f: &Fixture) -> MemberRequest {
-    MemberRequest {
+fn invite(f: &Fixture) -> InviteRequest {
+    InviteRequest {
         space: f.space,
-        principal: f.members[2].principal(),
+        target: PrincipalTarget::Id {
+            principal: f.members[2].principal(),
+        },
+        note: None,
     }
 }
 

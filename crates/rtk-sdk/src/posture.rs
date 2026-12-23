@@ -152,7 +152,7 @@ pub(crate) fn floor(
 }
 /// Check a posture and keep it: classifier and deployment facts authenticated by the principal's
 /// pinned org root.
-pub(crate) fn keep(ctx: &crate::endpoint::Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+pub(crate) fn keep(ctx: &Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
     let value = &signed.statement;
     let facts = crate::facts::load(ctx.tx, value.principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
