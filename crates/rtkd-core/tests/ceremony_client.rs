@@ -77,6 +77,16 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
         &approval,
         &rtk_authority::render_approval(&statement).unwrap(),
     );
+    // What names its subject by an ID alone is nobody's to approve unseen, an organization's either.
+    let unseen = ControllerStatement {
+        body: ControllerStatementBody::Veto { change: [5; 32] },
+        ..statement.clone()
+    };
+    assert!(rtk_authority::render_approval(&unseen).is_err());
+    assert_eq!(
+        refused(&rtk_authority::approval_proposal(&unseen, PERSON).unwrap()),
+        Outcome::Malformed
+    );
     approval.id = ProposalId::from_bytes([8; 16]);
     assert_eq!(
         refused(&approval),

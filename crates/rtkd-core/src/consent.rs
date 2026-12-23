@@ -98,6 +98,13 @@ pub(crate) async fn review(
     let Some(code) = code else {
         return Ok(Some(render(&shown, endpoint.now(), &expected)));
     };
+    // The agent whose consent it is holds the same credential there (§17.5).
+    if runtime.is_installed() {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install the next version is signed on the person's own device: `rtkd device sign` there, then `rtk consent replace`",
+        ));
+    }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(Error::denied("the code does not belong to this version"));
     }

@@ -129,7 +129,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
 
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
-    let installation = Arc::new(Installation::load()?);
+    let installation = Arc::new(Installation::for_service()?);
     if rtk_ipc::current_user_id() != installation.custodian_uid() {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
@@ -283,7 +283,7 @@ pub struct ServicePeer {
 impl ServicePeer {
     /// The custodian installed for `service`, which this process runs as.
     pub fn open(service: Service) -> Result<Self> {
-        let installation = Installation::load()?;
+        let installation = Installation::for_service()?;
         if rtk_ipc::current_user_id() != installation.service_uid(service)? {
             return Err(Error::denied(
                 "an installed service runs only as its own user",

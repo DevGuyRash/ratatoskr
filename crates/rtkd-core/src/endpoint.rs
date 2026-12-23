@@ -70,6 +70,9 @@ pub struct EndpointRuntime {
     /// identity maintenance publishes (§4.1, §25 F2).
     #[cfg(target_os = "linux")]
     custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
+    /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
+    /// the service made. Whoever calls it has a credential the operator's agents hold too.
+    installed: bool,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
@@ -472,6 +475,7 @@ impl EndpointRuntime {
             own_space: Default::default(),
             #[cfg(target_os = "linux")]
             custodian: Default::default(),
+            installed: false,
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
@@ -496,14 +500,20 @@ impl EndpointRuntime {
 
     /// Publish `custodian` as this device's from now on.
     #[cfg(target_os = "linux")]
-    pub fn with_installed_custodian(self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+    pub fn with_installed_custodian(mut self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
+        self.installed = true;
         self
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         self.custodian.get()
+    }
+    /// Whether this is a runtime of an installed service, where nobody's own word is worth more than
+    /// their agents' and what a person decides needs root or their own device.
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed
     }
     /// The remote broker this daemon attaches to, if any: the one its configuration names, or
     /// the one an installed service's administrator provisioned for it.
@@ -1153,6 +1163,7 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        runtime.installed = owner.installed;
         runtime.trust = Some(trust);
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
         Ok(runtime)

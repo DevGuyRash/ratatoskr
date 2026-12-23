@@ -380,19 +380,7 @@ pub async fn answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-/// Whether this daemon is an installed service, whose first second device only root admits.
-fn root_admits(runtime: &EndpointRuntime) -> bool {
-    #[cfg(target_os = "linux")]
-    let installed = runtime.installed_custodian().is_some();
-    #[cfg(not(target_os = "linux"))]
-    let installed = {
-        let _ = runtime;
-        false
-    };
-    installed
-}
-
-/// As root, admit the first device of the installed `service` (§17.5): the answer that device
+/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that device
 /// printed comes on the input, and what to carry back is printed. This executable is root's own,
 /// where `rtk` may lie in a directory the agents write to.
 #[cfg(target_os = "linux")]
@@ -400,7 +388,7 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
     use rtk_api::{dto::EnrollLink, ops::Enroll};
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
-            "only root admits a system install's first device",
+            "only root admits the device of a system install",
         ));
     }
     let answer = read().await?;
@@ -452,7 +440,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     // credential is their agents' too, so the word has to be root's (§17.5, §20.1), also when an
     // admission that was cut off is finished: an agent that linked its own would decide everything
     // from then on.
-    if root_admits(runtime) && !crate::api::by_administrator() {
+    if runtime.is_installed() && !crate::api::by_administrator() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
             "root admits the device of a system install: `sudo /opt/ratatoskr/rtkd device admit --service NAME --code CODE`, with the answer on its input",
@@ -606,8 +594,8 @@ async fn change_controllers(
     }
     drop_replaced(runtime).await?;
     let mut note = "The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".to_owned();
-    if !root_admits(runtime) {
-        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes the first device from root alone.");
+    if !runtime.is_installed() {
+        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes a device from root alone.");
     }
     Ok((note, None))
 }
