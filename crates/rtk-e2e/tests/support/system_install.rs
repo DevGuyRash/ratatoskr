@@ -1,6 +1,8 @@
 //! What happens inside the guest: the administrator, the operator, the agent under the
 //! operator's own user, another user, the service identities, and the platform.
 use crate::{common, installed_workers, support::Process};
+#[path = "authority.rs"]
+mod authority;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -578,6 +580,8 @@ pub fn guest() {
             "rtkd-run",
             "rtkd-custodian-bridge-slack",
             "rtkd-bridge-slack",
+            "rtkd-custodian-bridge-discord",
+            "rtkd-bridge-discord",
         ] {
             let (_, status, _) = run(
                 Command::new("/usr/bin/journalctl").args(["-o", "cat", "-n", "40", "-u", unit])
@@ -1047,7 +1051,12 @@ async fn proof(report: &mut Report) {
     use_once();
     let broken = env.path("rtkd-broken");
     fs::copy("/usr/bin/true", &broken).unwrap();
-    let failed = install(&release.options(&broken, true));
+    // The failed version also names another operator, whose account must not keep the services'
+    // credentials when the previous version comes back.
+    let failed = install(&with(
+        release.options(&broken, true),
+        &["--operator", "other"],
+    ));
     assert_eq!(failed["reply"]["status"], "reported", "{failed}");
     assert!(
         failed["reply"]["reason"]
@@ -1060,7 +1069,13 @@ async fn proof(report: &mut Report) {
         fs::read("/opt/ratatoskr/rtkd").unwrap(),
         fs::read(&next).unwrap()
     );
-    earns_sc2("endpoint");
+    for service in ["endpoint", "bridge-slack"] {
+        earns_sc2(service);
+        refused(
+            &rtk(OTHER, &["--service", service, "daemon", "status"], b""),
+            "failed",
+        );
+    }
     use_once();
     // An earlier release is installed again only on the signers' word that it may be.
     let mut unsigned = release.options(&next, true);
@@ -1079,7 +1094,11 @@ async fn proof(report: &mut Report) {
     installed(&release.options(&rtkd, true));
     earns_sc2("endpoint");
     use_once();
-    report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version back when the new one does not come up");
+    report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
+
+    // ---- A bridge whose identity another organization makes ----
+    organized_bridge(&release, &rtkd).await;
+    report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
 
     // ---- The operator's agents ----
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
@@ -1152,6 +1171,175 @@ async fn proof(report: &mut Report) {
     runs_as("rtkd-run.service", "rtk-endpoint");
     result(rtk(0, &["install", "--system", "--uninstall"], b""));
     report.step("removal leaves no service, account, key or file, keeps what the administrator added, and allows a new installation");
+}
+
+/// The administrator adds a bridge for the members of an organization that runs its own identity
+/// authority, the operator enrolls it there, and a person of the organization approves it on
+/// their own device. The organization holds its controllers, declares it and publishes its
+/// custodian: no key of this machine's own organization takes part.
+async fn organized_bridge(release: &Release, rtkd: &Path) {
+    use authority::{Org, enroll_approver, start_enrollment_host};
+    use rtkd_core::roles::{AuthorityRequest, AuthorityResponse};
+    const BRIDGE: &str = "bridge-discord";
+    let mut org = Org::new();
+    let (provision, kt) = org.enrollment_broker();
+    let host = start_enrollment_host(&org).await;
+    let files = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: Vec<u8>| {
+        let path = files.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let person = files.path().join("person");
+    fs::create_dir(&person).unwrap();
+    for (name, bytes) in [
+        ("remote-broker.rce", rtk_codec::to_vec(&provision).unwrap()),
+        ("kt-trust.rce", rtk_codec::to_vec(&kt).unwrap()),
+    ] {
+        fs::write(person.join(name), bytes).unwrap();
+    }
+    let human = enroll_approver(&mut org, &host, &person).await;
+
+    let configuration = file(
+        "bridge",
+        b"operator = \"Acme Bridges\"\nspaces = []\nworkspace = \"guild\"\ntarget = \"mirror\"\n"
+            .to_vec(),
+    );
+    installed(&with(
+        release.options(rtkd, true),
+        &[
+            "--bridge",
+            &format!("discord={configuration}"),
+            "--broker",
+            &format!(
+                "{BRIDGE}={}",
+                file("broker", rtk_codec::to_vec(&provision).unwrap())
+            ),
+            "--kt-trust",
+            &format!("{BRIDGE}={}", file("kt", rtk_codec::to_vec(&kt).unwrap())),
+        ],
+    ));
+    let ask = |arguments: &[&str]| {
+        let mut all = vec!["--service", BRIDGE];
+        all.extend(arguments);
+        rtk(OPERATOR, &all, b"")
+    };
+    let begun = result(ask(&["enroll"]));
+    let pending = &begun["pending_device_code"];
+    let ticket = pending["ticket"].as_str().unwrap();
+    let principal: rtk_types::PrincipalId =
+        serde_json::from_value(pending["principal"].clone()).unwrap();
+    // The organization's approval service holds one of the controllers.
+    let managed = org.command(rtk_authority::ProvisionApprovalKey {
+        principal,
+        accountable_operator: human.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    host.call(AuthorityRequest::ProvisionApprovalKey(managed))
+        .await
+        .unwrap();
+    let (AuthorityResponse::Controllers(controllers), None) = host
+        .call(AuthorityRequest::OrgManagedControllers(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("the provisioned controller set")
+    };
+    let mut plan = org.agent_plan(5, *controllers);
+    plan.principal = principal;
+    plan.kind = rtk_proto::PrincipalKind::Service;
+    let approve = |plan: &rtk_authority::EnrollmentPlan, code: &str| {
+        let selection = json!({"device": begun["device"], "plan": plan}).to_string();
+        let mut child = Command::new(program("rtk"))
+            .env_clear()
+            .args(["--json", "--state-dir"])
+            .arg(&person)
+            .args([
+                "enroll",
+                "--approve-device-code",
+                ticket,
+                "--args",
+                &selection,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The person reads what the device shows and types back its digest.
+        let mut input = child.stdin.take().unwrap();
+        let _ = writeln!(input, "{code}");
+        let mut shown = String::new();
+        let mut lines =
+            std::io::BufRead::lines(std::io::BufReader::new(child.stderr.take().unwrap()));
+        for line in lines.by_ref().map_while(Result::ok) {
+            shown.push_str(&line);
+            shown.push('\n');
+            if let Some((_, digest)) = line.split_once("To approve, type CONFIRM ") {
+                writeln!(input, "CONFIRM {digest}").unwrap();
+                break;
+            }
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {shown}"));
+        (reply, shown)
+    };
+    let code = begun["code"].as_str().unwrap();
+    // A service that names nobody who operates it is not a bridge (§17.6).
+    let (nameless, _) = approve(&plan, code);
+    refused(&nameless, "policy-denied");
+    plan.key_custody = rtk_types::KeyCustody::OperatedBy("Acme Bridges".parse().unwrap());
+    let (approved, shown) = approve(&plan, code);
+    result(approved);
+    assert!(shown.contains("Enroll this service."), "{shown}");
+    let enrolled = result(ask(&["enroll", "--poll-device-code", ticket]));
+    assert!(enrolled["credential"].is_string(), "{enrolled}");
+
+    // The organization declares where its controllers are, so the bridge gets its own space.
+    let up = eventually("the bridge to attach", || {
+        let up = ask(&["up"]);
+        (up["reply"]["status"] == "completed")
+            .then(|| up.clone())
+            .ok_or_else(|| up.to_string())
+    });
+    assert_eq!(result(up)["principal"], pending["principal"]);
+    earns_sc2(BRIDGE);
+    let (AuthorityResponse::Lookup(found), None) = host
+        .call(AuthorityRequest::Lookup(
+            rtk_kt::LookupIdentifier::Principal(principal),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("the organization's KT entry of the bridge")
+    };
+    let rtk_kt::LookupResult::Found(found) = *found else {
+        panic!("the bridge is not in the organization's KT log")
+    };
+    let entry = &found.entry;
+    assert_eq!(
+        entry.credentials.last().unwrap().kind,
+        rtk_proto::PrincipalKind::Service
+    );
+    assert!(
+        matches!(
+            entry.custodian_keys.as_slice(),
+            [certificate] if certificate.custodian_class == rtk_types::CustodianClass::Sc2
+        ),
+        "{entry:?}"
+    );
+    assert!(
+        entry
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, rtk_kt::KtAttribute::CustodianConformance { .. }))
+    );
+    // It shares nothing with the other services: the installation carries on without it.
+    host.stop().await;
+    systemctl(&["stop", "rtkd-bridge-discord.service"]);
 }
 
 /// The human's device for `service`'s principal, on a machine of its own.
