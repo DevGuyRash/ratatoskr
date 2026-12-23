@@ -153,8 +153,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     published
 }
 
-/// Journal where this device stands (§12.9): the machine it runs on, that it serves agents, the
-/// controller keys of its principal's set it holds, and its installed custodian. The principal's
+/// Journal where this device stands (§12.6, §12.9): the machine it runs on, the classes it gives
+/// its agents, the controller keys of its principal's set it holds, and its installed custodian. The principal's
 /// identity authority declares the device's class from it, whoever that authority is.
 pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
     // A runtime assembled around an SDK endpoint knows nothing of the daemon's keys.
@@ -170,7 +170,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            true,
+            crate::platform::device_classes(runtime.device()),
             keys,
         )
         .await

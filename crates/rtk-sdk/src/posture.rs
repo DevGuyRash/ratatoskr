@@ -53,7 +53,33 @@ impl Statement for MemberPosture {
         }
     }
 }
+/// What is known of `device` now: what its org declared, with the classes the device published
+/// itself where the org's identity authority speaks for the rest (§12.6).
 pub(crate) fn current(
+    tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
+    device: DeviceId,
+    now: Timestamp,
+) -> Result<Option<MemberPosture>> {
+    let Some(mut posture) = declared(tx, trust, device, now)? else {
+        return Ok(None);
+    };
+    if let Some(issued) = &posture.issued
+        && let Ok(key) = crate::receive::verdict(crate::facts::device_key(
+            tx,
+            now,
+            trust,
+            posture.principal,
+            device,
+        ))?
+    {
+        posture.declaration =
+            crate::declaration::with_stated(posture.declaration, issued, device, &key);
+    }
+    Ok(Some(posture))
+}
+/// What the org itself declared of `device`, as it was signed.
+pub(crate) fn declared(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
     device: DeviceId,
