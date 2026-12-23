@@ -331,6 +331,20 @@ fn departed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     Ok(record.is_none_or(|record| record.state == crate::space::SpaceState::Removed))
 }
 
+/// How long to wait before a message that the outbox gave up on for `outcome` is sent again, after
+/// `failures` earlier ones. Nothing if it must not be: it was for the members of a time before this
+/// endpoint was removed, or it was burned.
+fn resend_after(outcome: &Outcome, failures: u32) -> Option<DurationMs> {
+    if matches!(
+        outcome,
+        Outcome::NotAdmitted | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
+    ) {
+        return None;
+    }
+    let wait = RESEND.as_millis().saturating_mul(1 << failures.min(20));
+    Some(DurationMs::from_millis(wait.min(MAX_RESEND.as_millis())))
+}
+
 /// Give a deposit up: there is no space of this endpoint for it to reach. What the custodian holds
 /// of a secret goes with it, because its creator is told of it nowhere.
 fn give_up(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<()> {
@@ -714,15 +728,10 @@ impl BrokerClient {
                     .endpoint
                     .run(move |ctx| {
                         crate::outbox::forget_body(ctx.tx, outbox.key())?;
-                        // It was for the members of a time before this endpoint was removed.
-                        if outcome == Outcome::NotAdmitted {
+                        let Some(wait) = resend_after(&outcome, taking.failures) else {
                             return give_up(ctx, id, &taking);
-                        }
-                        let wait = RESEND
-                            .as_millis()
-                            .saturating_mul(1 << taking.failures.min(20))
-                            .min(MAX_RESEND.as_millis());
-                        let retry = ctx.now.saturating_add(DurationMs::from_millis(wait));
+                        };
+                        let retry = ctx.now.saturating_add(wait);
                         let failures = taking.failures.saturating_add(1);
                         let held = Taking { failures, ..taking };
                         put(ctx, id, &held, Stage::Redeemed { retry })
@@ -1059,5 +1068,25 @@ impl Endpoint {
             ctx.tx.put(DESCRIPTOR, info.link.as_bytes(), &info)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_sent_again_ever_more_rarely_and_never_against_a_final_verdict() {
+        let after = |failures| resend_after(&Outcome::PolicyDenied, failures);
+        assert_eq!(after(0), Some(DurationMs::from_mins(1)));
+        assert_eq!(after(3), Some(DurationMs::from_mins(8)));
+        assert_eq!(after(u32::MAX), Some(DurationMs::from_days(1)));
+        for verdict in [
+            Outcome::NotAdmitted,
+            Outcome::TargetBurned,
+            Outcome::BurnedBeforeDelivery,
+        ] {
+            assert_eq!(resend_after(&verdict, 0), None);
+        }
     }
 }
