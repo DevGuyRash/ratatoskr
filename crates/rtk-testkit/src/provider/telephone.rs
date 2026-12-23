@@ -352,9 +352,9 @@ impl Telephone {
             task.abort();
         }
     }
-    /// How loud `frequency` is in what the telephone plays over the next `time`: a tone gives its
-    /// amplitude.
-    pub async fn hears(&self, frequency: f64, time: Duration) -> f64 {
+    /// How loud each of `frequencies` is in what the telephone plays over the next `time`: a tone
+    /// gives its amplitude.
+    pub async fn hears<const N: usize>(&self, frequencies: [f64; N], time: Duration) -> [f64; N] {
         self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -362,9 +362,9 @@ impl Telephone {
         tokio::time::sleep(time).await;
         let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
         if heard.is_empty() {
-            return 0.0;
+            return [0.0; N];
         }
-        loudness(&heard, 8000.0, frequency)
+        frequencies.map(|frequency| loudness(&heard, 8000.0, frequency))
     }
 }
 

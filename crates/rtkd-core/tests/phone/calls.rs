@@ -238,14 +238,39 @@ impl Line {
     async fn talks(&self, telephone: &Telephone) {
         awaited("everyone to hear everyone", || async {
             let time = Duration::from_secs(2);
-            let (alice, bob, heard) = tokio::join!(
+            let (alice, bob, [heard]) = tokio::join!(
                 hums(&self.r.alice, &self.call, ALICE, time),
                 hums(&self.r.bob, &self.call, BOB, time),
-                telephone.hears(ALICE, time),
+                telephone.hears([ALICE], time),
             );
-            alice.from(self.bridge(), PERSON) > LOUD
-                && bob.from(self.bridge(), PERSON) > LOUD
-                && heard > LOUD
+            let (alice, bob) = (
+                alice.from(self.bridge(), PERSON),
+                bob.from(self.bridge(), PERSON),
+            );
+            let everyone = alice > LOUD && bob > LOUD && heard > LOUD;
+            if !everyone {
+                for (who, daemon) in [
+                    ("alice", &self.r.alice),
+                    ("bob", &self.r.bob),
+                    ("bridge", &self.r.bridge_daemon),
+                ] {
+                    let status = daemon.call::<ops::CallMediaStatus>(&self.call).await.reply;
+                    if let Reply::Completed { result } = status {
+                        eprintln!(
+                            "{who}: connected {} held {:?} voice {:?}",
+                            result.connected, result.held, result.voice
+                        );
+                    } else {
+                        eprintln!("{who}: {status:?}");
+                    }
+                }
+                eprintln!(
+                    "telephone heard by Alice at {alice:.0} and by Bob at {bob:.0}, Alice heard on it at \
+                     {heard:.0}, line open: {}",
+                    telephone.connected()
+                );
+            }
+            everyone
         })
         .await;
     }
@@ -317,10 +342,10 @@ async fn person() {
         .await;
     telephone.presses('5');
     let time = Duration::from_secs(3);
-    let (alice, _, heard) = tokio::join!(
+    let (alice, _, [heard]) = tokio::join!(
         hums(&r.alice, &line.call, ALICE, time),
         hums(&r.bob, &line.call, BOB, time),
-        telephone.hears(ALICE, time),
+        telephone.hears([ALICE], time),
     );
     assert!(alice.from(line.bridge(), PERSON) < QUIET && heard < QUIET);
     line.carried(false).await;
@@ -369,13 +394,18 @@ async fn person() {
         alice.from(r.base.carol.device, CAROL) > LOUD
     })
     .await;
-    let time = Duration::from_secs(3);
-    let (_, _, withheld) = tokio::join!(
-        hums(&r.alice, &line.call, ALICE, time),
-        hums(&carol, &line.call, CAROL, time),
-        telephone.hears(CAROL, time),
-    );
-    assert!(withheld < QUIET, "{withheld}");
+    // Both talk at once: the telephone plays Alice and never Carol.
+    awaited("Alice on the telephone while Carol talks", || async {
+        let time = Duration::from_secs(3);
+        let (_, _, [agreed, withheld]) = tokio::join!(
+            hums(&r.alice, &line.call, ALICE, time),
+            hums(&carol, &line.call, CAROL, time),
+            telephone.hears([ALICE, CAROL], time),
+        );
+        assert!(withheld < QUIET, "{withheld}");
+        agreed > LOUD
+    })
+    .await;
     completed(carol.call::<ops::CallLeave>(&line.call).await.reply);
 
     // Bob records. The person is told, as everyone in the space is.

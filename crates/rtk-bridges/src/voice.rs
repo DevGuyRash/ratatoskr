@@ -319,8 +319,10 @@ impl<T: PlatformTransport> Bridge<T> {
             .consent_projections(config.space, speakers.clone())
             .await
             .map_err(mapped)?;
-        // A voice has no policy of its own as a message does: its speaker's projection decides.
+        // A voice has no policy of its own as a message does, so nothing here narrows it: its
+        // speaker's projection decides.
         let policy = DerivativePolicy {
+            cross_post: rtk_proto::DerivativeValue::Allow,
             bridge_platforms: [config.platform.name().to_owned()].into(),
             ..Default::default()
         };
