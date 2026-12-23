@@ -1626,7 +1626,7 @@ impl Endpoint {
                 };
                 if facts::load(ctx.tx, peer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                     .active_devices()
                     .next()
                     .is_none()
@@ -2621,19 +2621,8 @@ pub(crate) fn invite_requested(
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
-    // Whoever approves a request into a host-confidential space first compares a short code with
-    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
-    // approves none there. A host-independent admission rule needs no person to compare (§13.2).
-    let policy = load(ctx.tx, space)?.policy;
-    let org = facts::load(ctx.tx, invitee)?.map(|facts| facts.credential.statement.org);
-    let me = ctx.principal()?;
-    let by_rule = org.is_some_and(|org| crate::auto_admit::permits(&policy, me, org));
-    if !by_rule
-        && (policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            || view(ctx, space)?.label == ConfidentialityLabel::HostConfidential)
-    {
-        return Err(Outcome::CapabilityAbsent.into());
-    }
+    let record = load(ctx.tx, space)?;
+    crate::auto_admit::judge_request(ctx, &record, invitee, &record.policy)?;
     invite_with_intent(ctx, space, invitee, None, Some(intent), false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
@@ -3355,7 +3344,7 @@ fn accept_from_airlock(
     let me = ctx.principal()?;
     let devices = facts::load(ctx.tx, me)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proposal,
         &confirmation,
@@ -3461,6 +3450,7 @@ pub(crate) fn check_admission(
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let kt = candidate_facts.kt_evidence(
+        tx,
         candidate.device,
         &crate::space_management::admission_trust(&trust.kt, record)?,
         trust,
@@ -3521,7 +3511,7 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set_with_trust(now, trust)?,
+        device_set: candidate_facts.device_set_with_trust(tx, now, trust)?,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         // The deployment's own log may have no witnesses for the space to require (§7.6).
@@ -3532,7 +3522,7 @@ pub(crate) fn check_admission(
         },
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
+        committer_device_set: committer_facts.device_set_with_trust(tx, now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
         label: record.policy.label,
@@ -3712,6 +3702,9 @@ fn admit_device(
             .policy
             .invitation_right(me.principal, requested.is_some(), ctx.now)?
     };
+    if let Some(right) = right_name(admission_right) {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let replaces = readmission.then_some(candidate.device);
     if let Some(intent) = requested {
         crate::join::verify_intent(
@@ -3725,6 +3718,13 @@ fn admit_device(
         if intent.statement.device != offer.certificate.statement.device {
             return Err(Outcome::PolicyDenied.into());
         }
+        // The invitation may have waited for days; it carries the policy it was approved under.
+        crate::auto_admit::judge_request(
+            ctx,
+            &record,
+            candidate.principal,
+            &offer.invitation.statement.policy,
+        )?;
     }
     // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
     // members judge it by.
@@ -3909,6 +3909,9 @@ pub(crate) fn remove_device(
     } else {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     };
+    if let Some(right) = right {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();

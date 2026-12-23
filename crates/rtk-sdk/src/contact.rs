@@ -308,6 +308,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
     };
     let trust = &ctx.inner.trust;
     Ok(verdict(facts.kt_evidence(
+        ctx.tx,
         device,
         &trust.kt,
         trust,

@@ -50,6 +50,33 @@ pub use schema::{
     PredicateSpec, ProjectedValue, Projection, ReviewState,
 };
 
+/// A typed use's parameters as a caller writes them in JSON (§7.11 "Typed parameters"): text,
+/// integers and booleans. The gate binds a document by its digest and a provider call by its
+/// reservation's (§14.3); the caller names neither.
+pub fn typed_parameters(
+    given: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<ParamMap> {
+    use rtk_secrets::policy::Parameter;
+    let unusable = || crate::Error::malformed("typed secret use parameter");
+    given
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "content_sha256" || name == "reservation_sha256" {
+                return Err(schema::outside());
+            }
+            let value = match value {
+                serde_json::Value::String(text) => Parameter::Text(text),
+                serde_json::Value::Bool(flag) => Parameter::Boolean(flag),
+                serde_json::Value::Number(number) => {
+                    Parameter::Integer(number.as_i64().ok_or_else(unusable)?)
+                }
+                _ => return Err(unusable()),
+            };
+            Ok((name, value))
+        })
+        .collect()
+}
+
 /// What an adapter plans from: the operation, its typed parameters and document, and the
 /// creator-signed clause they were admitted under. Never the credential.
 pub struct PlanInput<'a> {

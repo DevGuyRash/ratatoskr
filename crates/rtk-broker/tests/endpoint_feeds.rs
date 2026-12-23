@@ -152,6 +152,17 @@ async fn incremental(env: Env) {
     )
     .unwrap();
 
+    // A certified enrollment status is in the reader's own scope and is no event of it: the burns
+    // and revocations beside it still arrive. Taking the status ends the session it is about.
+    open_or_refusal::<AuthorityAck>(
+        &alice
+            .call(&env.org.principal_status(bob_id.principal, 1, false))
+            .await,
+    )
+    .unwrap();
+    drop(bob);
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+
     // A burn no longer fails the feed: its notice is the burn head's evidence.
     let full = feeds(&mut bob, &broker.key, &[space], &[]).await.unwrap();
     assert!(full.feeds.is_some(), "a complete snapshot claims its heads");

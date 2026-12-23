@@ -51,13 +51,17 @@ pub struct Cli {
     /// State directory used when a daemon is started by this invocation.
     #[arg(long, global = true, env = "RTK_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Operate this service of the Linux system install (`endpoint` or `bridge-<platform>`) as
+    /// its operator: socket, credential and identities come from the installation.
+    #[arg(long, global = true, env = "RTK_SERVICE", conflicts_with_all = ["start_daemon", "api_token_stdin"])]
+    pub service: Option<String>,
     /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
     #[arg(
         long,
         global = true,
         env = "RTK_AGENT",
         value_name = "NAME",
-        conflicts_with = "api_token_stdin"
+        conflicts_with_all = ["api_token_stdin", "service"]
     )]
     pub agent: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
@@ -356,6 +360,16 @@ pub enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// This endpoint's custodian key: read it, or rotate it.
+    Custodian {
+        #[command(subcommand)]
+        command: CustodianCommand,
+    },
+    /// The org's pinned root: read it, or follow a change `rtkd org-root` signed.
+    OrgRoot {
+        #[command(subcommand)]
+        command: OrgRootCommand,
+    },
     Recover(JsonArgs),
     #[command(args_conflicts_with_subcommands = true)]
     Report {
@@ -421,8 +435,84 @@ pub struct LinkCreateArgs {
     pub args: Option<String>,
 }
 
+/// The steps of keeping and using a recovery code (§4.6). The code itself is shown and typed only
+/// in `rtkd recovery`, on a device that hosts no agent. `@FILE` reads a text from a file.
+#[derive(Args, Debug)]
+#[group(multiple = false, conflicts_with_all = ["approve_device_code", "device_code", "poll_device_code", "add_device", "admit_device", "new_device", "issue_ticket", "ticket", "args"])]
+pub struct RecoveryArgs {
+    /// Propose releasing this principal's recovery code to the client that shows this key
+    /// (`rtkd recovery save` on your second device).
+    #[arg(long, value_name = "KEY")]
+    pub recovery_setup: Option<String>,
+    /// Release the code, sealed, to the client that signed this confirmation.
+    #[arg(long, value_name = "CONFIRMATION")]
+    pub recovery_code: Option<String>,
+    /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub recover: Option<rtk_types::PrincipalId>,
+    /// On the new device: take part with what `rtkd recovery use` printed, and print the
+    /// admission for whoever enrolled the principal.
+    #[arg(long, value_name = "PROOF")]
+    pub recovery_proof: Option<String>,
+    /// Where the principal was enrolled: admit the new device and print its approval.
+    #[arg(long, value_name = "ADMISSION")]
+    pub admit_recovery: Option<String>,
+    /// On the new device: take on the identity this approval returns.
+    #[arg(long, value_name = "APPROVAL")]
+    pub recovered: Option<String>,
+}
+
+impl RecoveryArgs {
+    fn step(&self) -> Result<Option<rtk_api::dto::EnrollLink>, SurfaceError> {
+        use rtk_api::dto::{EnrollLink, Rce};
+        fn carried<T: serde::Serialize + serde::de::DeserializeOwned>(
+            text: &str,
+        ) -> Result<Rce<T>, SurfaceError> {
+            let text = match text.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
+                None => text.to_owned(),
+            };
+            serde_json::from_value(Value::String(text.trim().to_owned()))
+                .map_err(|_| SurfaceError::Malformed)
+        }
+        Ok(Some(if let Some(key) = &self.recovery_setup {
+            serde_json::from_value(serde_json::json!({
+                "step": "recovery-setup",
+                "recipient": key.trim(),
+            }))
+            .map_err(|_| SurfaceError::Malformed)?
+        } else if let Some(confirmation) = &self.recovery_code {
+            EnrollLink::RecoveryCode {
+                confirmation: carried(confirmation)?,
+            }
+        } else if let Some(principal) = self.recover {
+            EnrollLink::RecoverDevice { principal }
+        } else if let Some(proof) = &self.recovery_proof {
+            let proof: rtk_identity::RecoveryProof = carried(proof)?
+                .decode()
+                .map_err(|_| SurfaceError::Malformed)?;
+            EnrollLink::RecoverWithKey {
+                certificate: Rce::new(&proof.certificate).map_err(|_| SurfaceError::Malformed)?,
+                rotation: Rce::new(&proof.rotation).map_err(|_| SurfaceError::Malformed)?,
+            }
+        } else if let Some(admission) = &self.admit_recovery {
+            EnrollLink::AdmitRecovery {
+                admission: carried(admission)?,
+            }
+        } else if let Some(approval) = &self.recovered {
+            EnrollLink::Install {
+                approval: carried(approval)?,
+            }
+        } else {
+            return Ok(None);
+        }))
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
+    #[command(flatten)]
+    pub recovery: RecoveryArgs,
     /// Confirm the agent's public ticket on a separately enrolled human device.
     /// Supply the expected device and enrollment plan via --args @FILE.
     #[arg(long, value_name="TICKET", requires="args", conflicts_with_all=["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "api_token_stdin", "start_daemon", "socket"])]
@@ -433,6 +523,17 @@ pub struct EnrollArgs {
     /// Check approval and install this device using the public ticket from --device-code.
     #[arg(long, value_name="TICKET", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub poll_device_code: Option<String>,
+    /// Print the text to carry to a second device (`rtkd device join` there), which will hold this
+    /// principal's controller keys away from its agents (§12.9).
+    #[arg(long, conflicts_with_all = ["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub add_device: bool,
+    /// Link the second device that answered with this text (`@FILE` reads it) and move the
+    /// controllers to the keys it made. Needs the code it shows.
+    #[arg(long, value_name = "ANSWER", requires = "code", conflicts_with_all = ["add_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub admit_device: Option<String>,
+    /// With `--admit-device`: the code the second device shows.
+    #[arg(long, requires = "admit_device")]
+    pub code: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -458,10 +559,28 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
+    /// Install, upgrade or remove the Linux system install, as root. The options after it are
+    /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
+    /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
+    /// Install the executable only, and register no service that starts at login.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    pub no_service: bool,
+    /// Stop and remove this user's service and installed executables. The state directory keeps
+    /// the identity, its keys and its messages.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        requires = "system",
+        value_name = "INSTALLER OPTIONS"
+    )]
+    pub installer: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args, Debug)]
@@ -691,6 +810,9 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes.
+    /// Messages in a space you share still arrive.
+    Block { principal: rtk_types::PrincipalId },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -698,6 +820,7 @@ impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -719,6 +842,8 @@ simple_group!(LocatorCommand { Rotate => LocatorRotate });
 simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
+simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
+simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
@@ -1014,6 +1139,13 @@ fn generated_request_id() -> RequestId {
     RequestId::from_bytes(bytes)
 }
 
+/// A step of the caller's person about its consent, which the daemon takes in its own shell path.
+fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
+    let mut invocation = Invocation::new(operation, Vec::new());
+    invocation.decision = Some(crate::session::Decision::Consent(step));
+    invocation
+}
+
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
@@ -1021,11 +1153,23 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
-        let link = match &args.poll_device_code {
-            Some(ticket) => EnrollLink::PollDeviceCode {
+        let recovery = args.recovery.step()?;
+        let link = match (&args.poll_device_code, &args.admit_device) {
+            _ if recovery.is_some() => recovery.ok_or(SurfaceError::Malformed)?,
+            (Some(ticket), _) => EnrollLink::PollDeviceCode {
                 ticket: ticket.clone(),
             },
-            None => EnrollLink::DeviceCode,
+            (None, Some(answer)) => EnrollLink::AdmitDevice {
+                answer: match answer.strip_prefix('@') {
+                    Some(path) => {
+                        std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?
+                    }
+                    None => answer.clone(),
+                },
+                code: args.code.clone().ok_or(SurfaceError::Malformed)?,
+            },
+            (None, None) if args.add_device => EnrollLink::InviteDevice,
+            (None, None) => EnrollLink::DeviceCode,
         };
         let request = EnrollRequest {
             new_device: false,
@@ -1550,6 +1694,119 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
     read_trust_bundle(&path)
 }
 
+/// The user install's service in `state` (PRD §17.5): registered and started once the daemon has
+/// put the verified executable in place, or removed with it.
+async fn install_service(state: &Path, remove: bool) -> Value {
+    let done = async {
+        let service = rtkd_core::user_service::UserService::new(state)?;
+        if remove {
+            service.remove().await
+        } else {
+            service.register()?;
+            service.start().await
+        }
+    };
+    match done.await {
+        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            }),
+        Err(error) => {
+            // The error's own text begins with its outcome.
+            let text = error.to_string();
+            let outcome = error.outcome();
+            let reason = text
+                .strip_prefix(&format!("{outcome}: "))
+                .unwrap_or(&text)
+                .to_owned();
+            reported(OperationId::Install, outcome, Some(&reason))
+        }
+    }
+}
+
+/// How this account operates a service of the Linux system install (§17.5).
+#[cfg(target_os = "linux")]
+use rtkd_core::service::Access;
+#[cfg(not(target_os = "linux"))]
+struct Access {
+    socket: PathBuf,
+    server_uid: u32,
+    custodian_uid: u32,
+    authorization: Zeroizing<String>,
+}
+fn installed_service(name: &str) -> rtkd_core::Result<Access> {
+    #[cfg(target_os = "linux")]
+    {
+        Access::load(rtkd_core::service::Service::parse(name)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        Err(rtkd_core::Error::refused(
+            Outcome::CapabilityAbsent,
+            "system service installation on this platform",
+        ))
+    }
+}
+
+/// `rtk install --system` is the native installer in `rtkd`, run here by the same user with the
+/// same options: root installs, anyone else is refused before anything changes.
+#[cfg(target_os = "linux")]
+async fn install_system(options: &[std::ffi::OsString]) -> Value {
+    let run = tokio::process::Command::new(crate::daemon_binary())
+        .args(["install", "--system"])
+        .args(options)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+    let Ok(output) = run else {
+        return reported(
+            OperationId::Install,
+            Outcome::TargetUnavailable,
+            Some("rtkd is not beside this command"),
+        );
+    };
+    if output.status.success() {
+        return ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            });
+    }
+    // The installer ends with `outcome: reason`; anything a system tool said comes before it.
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let last = diagnostics.trim_end().lines().last().unwrap_or_default();
+    match last.split_once(": ") {
+        Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
+            if let Some((before, _)) = diagnostics.trim_end().rsplit_once('\n') {
+                eprintln!("{before}");
+            }
+            reported(
+                OperationId::Install,
+                outcome.parse().unwrap_or(Outcome::Failed),
+                Some(reason),
+            )
+        }
+        _ => {
+            eprint!("{diagnostics}");
+            reported(OperationId::Install, Outcome::Failed, Some("installer"))
+        }
+    }
+}
+
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
     let pins = read_trust_bundle(source).map_err(|error| match error {
         Outcome::PolicyInputStale => Outcome::TargetUnavailable,
@@ -2071,11 +2328,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
-            ConsentCommand::Review { code } => {
-                let mut invocation = Invocation::new(operation, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Consent { code });
-                Ok(Some(invocation))
-            }
+            ConsentCommand::Review { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Review { code },
+            ))),
+            ConsentCommand::Block { principal } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Block { principal },
+            ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
@@ -2147,6 +2407,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command } => generic(operation, command.request().1).map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
+        Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
+        Command::Custodian { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
@@ -2303,6 +2565,8 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Enroll(_) => OperationId::Enroll,
         Command::Device { command } => command.request().0,
         Command::Key { command } => command.request().0,
+        Command::OrgRoot { command } => command.request().0,
+        Command::Custodian { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
         Command::Report { command, .. } => command
             .as_ref()
@@ -2668,6 +2932,7 @@ async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
     route: &str,
+    installed_custodian: Option<u32>,
 ) -> Result<IngestAnswer, SurfaceError> {
     // Explicit operator provisioning remains authoritative. Otherwise the authenticated
     // daemon's direct-custodian plan uses its one-shot, owner-only token handoff.
@@ -2702,8 +2967,17 @@ async fn stream_secret_plan(
         .open(&token_path)
         .map_err(|_| SurfaceError::Authentication)?;
     let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
+    // An installed custodian leaves the token in a directory of its own, which this account can
+    // neither list nor write; its socket admits this account alone.
     #[cfg(unix)]
-    if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o777 != 0o600 {
+    let handed = match installed_custodian {
+        Some(custodian) => metadata.uid() == custodian && metadata.mode() & 0o022 == 0,
+        None => {
+            metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o777 == 0o600
+        }
+    };
+    #[cfg(unix)]
+    if !handed {
         return Err(SurfaceError::Authentication);
     }
     if !metadata.is_file() || metadata.len() > 4096 {
@@ -2713,14 +2987,16 @@ async fn stream_secret_plan(
     file.take(4096)
         .read_to_string(&mut token)
         .map_err(|_| SurfaceError::Authentication)?;
-    std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    if installed_custodian.is_none() {
+        std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    }
     stream_secret_plan_to(
         value,
         plan,
         route,
         &token,
         &trusted_socket,
-        expected_uid_from_environment(),
+        installed_custodian.unwrap_or_else(expected_uid_from_environment),
     )
     .await
 }
@@ -2945,6 +3221,15 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    #[cfg(target_os = "linux")]
+    if let Command::Install(args) = &cli.command
+        && args.system
+        && args.args.is_none()
+    {
+        let value = install_system(&args.installer).await;
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if let Command::Daemon {
         command: DaemonCommand::Run,
     } = &cli.command
@@ -2961,6 +3246,20 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let mut registers_service = false;
+    if let Command::Install(args) = &cli.command {
+        if args.remove {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = install_service(&state, true).await;
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service = cli.service.is_none()
+            && !args.system
+            && !args.no_service
+            && args.args.is_none()
+            && args.kt_trust.is_none();
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -2975,10 +3274,24 @@ where
         }
     };
     let operation = invocation.operation;
-    let socket = cli
-        .socket
-        .clone()
-        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let installed = match cli.service.as_deref().map(installed_service).transpose() {
+        Ok(installed) => installed,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    let socket = match (&installed, &cli.socket) {
+        (Some(installed), _) => installed.socket.clone(),
+        (None, Some(socket)) => socket.clone(),
+        (None, None) => socket_from_environment(cli.state_dir.as_deref()),
+    };
+    let server_uid = installed
+        .as_ref()
+        .map_or_else(expected_uid_from_environment, |installed| {
+            installed.server_uid
+        });
     // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
     // workspace as a new device proceeds on a machine it is not bound to, and the workspace
     // acts only through the daemon of the device it refers to.
@@ -3112,7 +3425,9 @@ where
             }
         };
     }
-    let authorization = if cli.api_token_stdin {
+    let authorization = if let Some(installed) = &installed {
+        Some(installed.authorization.clone())
+    } else if cli.api_token_stdin {
         match auth_from_stdin() {
             Ok(value) => Some(value),
             Err(error) => {
@@ -3124,6 +3439,7 @@ where
     } else {
         authorization_from_environment()
     };
+    let service_socket = socket.clone();
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
@@ -3136,13 +3452,9 @@ where
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
-        SurfaceClient::new(
-            socket,
-            expected_uid_from_environment(),
-            authorization.as_str().to_owned(),
-        )
+        SurfaceClient::new(socket, server_uid, authorization.as_str().to_owned())
     } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+        SurfaceClient::new(socket, server_uid, "")
     } else {
         let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
             name,
@@ -3312,7 +3624,8 @@ where
             } else {
                 "imports"
             };
-            match stream_secret_plan(secret_value, &plan, route).await {
+            let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
+            match stream_secret_plan(secret_value, &plan, route, custodian).await {
                 Ok(answer) => {
                     if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
                         value = reported(operation, error.outcome(), Some("custodian ingestion"));
@@ -3404,6 +3717,21 @@ where
         {
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
+        }
+        if registers_service && value["reply"]["status"] == "completed" {
+            // The service takes the state over from the daemon this command started.
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
+            }
+            let state = daemon_state_for_socket(&service_socket, cli.state_dir.as_deref(), false);
+            value = match state {
+                Ok(state) => install_service(&state, false).await,
+                Err(error) => reported(
+                    operation,
+                    error.outcome(),
+                    Some("the service's state directory"),
+                ),
+            };
         }
         if !shown {
             emit_line(render(&value, cli.json));
@@ -3552,7 +3880,10 @@ mod tests {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
             system: false,
+            no_service: false,
+            remove: false,
             args: None,
+            installer: Vec::new(),
         })
         .unwrap();
         assert_eq!(invocation.operation, OperationId::Install);

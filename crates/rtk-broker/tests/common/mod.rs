@@ -196,6 +196,8 @@ impl Org {
                     .unwrap(),
                 ),
                 probationary,
+                generation: 0,
+                signers: None,
             },
         }
     }
@@ -2219,6 +2221,34 @@ pub fn commit(
         consents,
         rests_on: None,
     }
+}
+
+/// The commit that adds `invitee`, with its device's permission for the sequencer to validate.
+pub fn permitted_commit(
+    owner: &Identity,
+    invitee: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    sequencer: rtk_proto::BrokerId,
+) -> rtk_broker::wire::MembershipCommit {
+    let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
+    let consent = commit.consents[0].clone();
+    commit.permissions.push(
+        Signed::sign(
+            rtk_broker::identity_admission::JournalPermission {
+                principal: invitee.principal,
+                org: invitee.credential.statement.org,
+                device: invitee.device,
+                space,
+                sequencer,
+                expires: consent.statement.expiry,
+                consent: Some(consent),
+            },
+            &invitee.key,
+        )
+        .unwrap(),
+    );
+    commit
 }
 
 /// Send a root request of effect class `class` and claim it with the same client; the request.

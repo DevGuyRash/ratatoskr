@@ -1,5 +1,5 @@
 # Private repository: manual dispatch only; automatic CI is disabled until explicitly re-enabled.
-# Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, the pinned Rust toolchain,
+# Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, QEMU and open /dev/kvm (rtk-e2e system_install), the pinned Rust toolchain,
 # network access to locked Cargo dependencies, cargo-deny, cargo-auditable, cargo-audit (binary-scanning), cargo-vet, and a current advisory DB.
 # No system tools are installed by this workflow. Missing prerequisites fail closed.
 # JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.

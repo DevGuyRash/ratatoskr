@@ -778,13 +778,20 @@
     "reply": {
       "result": {
         "controller_set": "BARrZXlzAgdlZDI1NTE5jBEr8+T1Gs8ipHWtDaT4570gKD/IGOKWNuX5FTU1aW0HZWQyNTUxOUSSOaWwHCE29sGEAezoScbPSV2Bzt6fecthy559rnN6B3ZlcnNpb24BDXVzZV90aHJlc2hvbGQBEGNoYW5nZV90aHJlc2hvbGQC",
+        "custody": [
+          {
+            "basis": "held by device device:aaaaaaaaaaaaaaaaaaaaaaaaaa on another machine",
+            "key": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+            "separation": "CC-1"
+          }
+        ],
         "pending": [
           "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.get/2"
+    "schema": "cli.json.controller.get/3"
   },
   "controller.revert": {
     "operation": "controller.revert",
@@ -807,6 +814,36 @@
       "status": "completed"
     },
     "schema": "cli.json.controller.veto/3"
+  },
+  "custodian.get": {
+    "operation": "custodian.get",
+    "reply": {
+      "result": {
+        "earlier": [
+          "3333333333333333333333333333333333333333333333333333333333333333"
+        ],
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "published": null,
+        "statement_key": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.custodian.get/1"
+  },
+  "custodian.rotate": {
+    "operation": "custodian.rotate",
+    "reply": {
+      "result": {
+        "earlier": [
+          "3333333333333333333333333333333333333333333333333333333333333333"
+        ],
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "published": null,
+        "statement_key": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.custodian.rotate/1"
   },
   "daemon.start": {
     "operation": "daemon.start",
@@ -991,6 +1028,7 @@
         "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "principal_kind": "service",
+        "approved": false,
         "key_custody": "operated-by Example Org",
         "destinations": [
           {
@@ -1021,6 +1059,7 @@
             "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "principal_kind": "service",
+            "approved": false,
             "key_custody": "operated-by Example Org",
             "destinations": [
               {
@@ -1219,7 +1258,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/4"
+    "schema": "cli.json.enroll/6"
   },
   "evidence": {
     "operation": "evidence",
@@ -8604,6 +8643,40 @@
     },
     "schema": "cli.json.notify.remove/2"
   },
+  "org-root.apply": {
+    "operation": "org-root.apply",
+    "reply": {
+      "result": {
+        "compromised_since": null,
+        "generation": 1,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signer_threshold": 1,
+        "signers": [
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.apply/1"
+  },
+  "org-root.get": {
+    "operation": "org-root.get",
+    "reply": {
+      "result": {
+        "compromised_since": null,
+        "generation": 1,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signer_threshold": 1,
+        "signers": [
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.get/1"
+  },
   "pair": {
     "operation": "pair",
     "reply": {
@@ -10132,6 +10205,11 @@
           "enforcement": "X1",
           "unavailable": []
         },
+        "consent": {
+          "state": "self-reviewed",
+          "due": 7776000000,
+          "explanation": "reviewed here"
+        },
         "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "embedded_broker": true,
         "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -10160,7 +10238,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/5"
+    "schema": "cli.json.up/6"
   },
   "wake.quiet-hours": {
     "operation": "wake.quiet-hours",

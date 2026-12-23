@@ -17630,7 +17630,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.controller.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -26285,7 +26285,7 @@
   },
   {
     "name": "enroll",
-    "description": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
+    "description": "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.",
     "inputSchema": {
       "$defs": {
         "DurationMs": {
@@ -26340,6 +26340,44 @@
               },
               "required": [
                 "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the daemon's machine: the text to carry to the person's second device\n(`rtkd device join`), which will hold the principal's controller keys (§12.9).",
+              "properties": {
+                "step": {
+                  "const": "invite-device",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the daemon's machine: link the second device that answered, change the controllers to\nthe keys made on it and destroy the ones here. The result has the text to carry back.",
+              "properties": {
+                "answer": {
+                  "description": "The text the second device answered.",
+                  "type": "string"
+                },
+                "code": {
+                  "description": "The code the second device shows, typed by the person who compared it.",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "admit-device",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "answer",
+                "code"
               ],
               "type": "object"
             },
@@ -26748,7 +26786,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/4:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
