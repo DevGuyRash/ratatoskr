@@ -250,6 +250,7 @@ fn read_operation(space: SpaceId, thread: ThreadId) -> OperationRequest {
 impl DelegatedEndpoint {
     /// A message of a thread the delegate may read. Everything else is `not-found`, whether or
     /// not it exists.
+    #[cfg(feature = "surface")]
     pub async fn message_view(&self, message: MessageRef) -> Result<rtk_api::dto::MessageView> {
         let read = self
             .endpoint

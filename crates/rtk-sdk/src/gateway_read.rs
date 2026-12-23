@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
+use crate::GATEWAY_READ;
 const READS: &str = "gateway-read-disclosures";
 
 /// Declaration supplied by the operator, never by the delegate request body.
