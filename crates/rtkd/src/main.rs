@@ -6,10 +6,10 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
-#[cfg(all(any(unix, windows), feature = "broker"))]
-mod server;
 #[cfg(any(unix, windows))]
 mod release;
+#[cfg(all(any(unix, windows), feature = "broker"))]
+mod server;
 
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
@@ -507,7 +507,7 @@ fn main() {
             std::process::exit(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
         }
     }
-    let code = match entry() {
+    let code = match rtk_env::on_main_stack(entry) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("{}", error);
