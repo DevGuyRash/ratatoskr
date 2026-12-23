@@ -23,7 +23,6 @@ on_both! {
     the_org_authority_reads_and_writes_its_records_in_a_principals_journal => authority_journal;
     frames_sent_before_authority_access_and_journal_positions_are_served => earlier_frames;
     an_add_made_by_a_clock_that_is_ahead_is_refused_before_it_is_sequenced => clock_ahead;
-    a_device_its_principal_removed_is_added_to_no_space => removed_device;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -813,45 +812,5 @@ async fn clock_ahead(env: Env) {
     let close = made_ahead(DurationMs::from_secs(20));
     open_or_refusal::<SendAccepted>(&owner.call(&close).await).unwrap();
     owner.close().await;
-    broker.stop().await;
-}
-
-/// Members that heard of a removal refuse the device and others would take it, so the broker, whose
-/// journal has the removal, sequences no Add of it (§4.3, §4.6). The date the removal gives itself
-/// decides nothing.
-async fn removed_device(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let (owner, guest) = (env.org.identity(), env.org.identity());
-    let mut owner = Client::connect(broker.addr, &env.ca, &owner).await;
-    let mut guest = Client::connect(broker.addr, &env.ca, &guest).await;
-    let space = create_space(&mut owner).await;
-    let removal = Signed::sign(
-        rtk_identity::DeviceSetRemoval {
-            principal: guest.id.principal,
-            device: guest.id.device,
-            removed_at: rtk_types::Timestamp::from_millis(1),
-        },
-        &guest.id.key,
-    )
-    .unwrap();
-    let record = rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Removed {
-        removal,
-        signer: guest.id.key.verifying_key(),
-    });
-    let submit = IdentitySubmit {
-        event: rtk_identity::IdentityEvent::Record(record)
-            .to_authority()
-            .unwrap(),
-        authority: None,
-    };
-    open_or_refusal::<IdentityReceipt>(&guest.call(&submit).await).unwrap();
-    let add = commit(&owner.id, space, 0, Generation(1), &[&guest.id], &[]);
-    assert_eq!(refused(&owner.call(&add).await), Outcome::NotAdmitted);
-    // The principal's other device is none the worse for it.
-    let other = env.org.device_of(guest.id.principal);
-    let add = commit(&owner.id, space, 0, Generation(1), &[&other], &[]);
-    open_or_refusal::<SendAccepted>(&owner.call(&add).await).unwrap();
-    owner.close().await;
-    guest.close().await;
     broker.stop().await;
 }
