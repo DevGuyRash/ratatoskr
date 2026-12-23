@@ -7,7 +7,7 @@ use rtk_proto::{
     rendered_digest,
 };
 use rtk_types::{
-    DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
+    DeviceId, DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
 };
 use rtkd_core::secret_confirmation::render;
 
@@ -87,7 +87,10 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
     // Someone who redeems a link that a person must approve.
     let context = rtk_links::admission::AdmissionContext::Ticket {
         link: LinkId::from_bytes([10; 16]),
+        verb: rtk_links::LinkVerb::JoinGuest,
         space: SpaceId::from_bytes([2; 16]),
+        principal: PrincipalId::from_bytes([12; 16]),
+        device: DeviceId::from_bytes([13; 16]),
         key: [11; 32],
         key_package: None,
     };
@@ -135,4 +138,186 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
         refused(&proposal(CeremonyClass::ControllerVeto, vec![0])),
         Outcome::Malformed
     );
+}
+
+/// A person's second device: `rtkd device`, as shipped, over a state directory of its own.
+struct Device {
+    state: tempfile::TempDir,
+    rtkd: std::path::PathBuf,
+    principal: PrincipalId,
+    controllers: rtk_proto::ControllerSet,
+}
+impl Device {
+    async fn new() -> Self {
+        let rtkd = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+            .await
+            .unwrap();
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+            .await
+            .unwrap();
+        let controllers = runtime.endpoint().controller_set().await.unwrap();
+        std::fs::write(state.path().join("second-device"), b"").unwrap();
+        Self {
+            principal: runtime.principal(),
+            state,
+            rtkd,
+            controllers,
+        }
+    }
+    /// Run `step` on `carried`. The person reads what is shown and answers with `person`, or
+    /// says nothing at all. Returns the lines printed, whether it succeeded and what it said.
+    fn run(
+        &self,
+        step: &str,
+        carried: &str,
+        person: Option<&dyn Fn(&serde_json::Value) -> String>,
+    ) -> (Vec<serde_json::Value>, bool, String) {
+        use std::io::{BufRead, Read, Write};
+        let mut child = std::process::Command::new(&self.rtkd)
+            .args(["device", step, "--state-dir"])
+            .arg(self.state.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{carried}").unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap());
+        let mut printed: Vec<serde_json::Value> = lines.next().into_iter().collect();
+        if let (Some(person), Some(shown)) = (person, printed.first()) {
+            // A device that already took somebody else's answer reads no more.
+            let _ = writeln!(input, "{}", person(shown));
+        }
+        drop(input);
+        printed.extend(lines);
+        let mut said = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        (printed, child.wait().unwrap().success(), said)
+    }
+}
+fn typed(shown: &serde_json::Value) -> String {
+    format!("CONFIRM {}", shown["code"].as_str().unwrap())
+}
+
+/// Whoever writes what the person carries to their device can compute everything it will show, and
+/// add an answer. Only what the person types after reading it counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_came_with_the_proposal_is_not_the_persons() {
+    let device = Device::new().await;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let proposal = rtk_sdk::make_proposal(
+        device.principal,
+        &rtk_sdk::TypedDecision::MentionPull {
+            space: SpaceId::from_bytes([2; 16]),
+            sender: PrincipalId::from_bytes([3; 16]),
+            generation: 4,
+            expires: now.saturating_add(DurationMs::from_mins(5)),
+        },
+        now,
+        now.saturating_add(DurationMs::from_mins(5)),
+    )
+    .unwrap();
+    let digest = data_encoding::HEXLOWER.encode(&render(&proposal).unwrap().1.0);
+    let carried =
+        serde_json::json!({ "proposal": rtk_api::dto::Rce::new(&proposal).unwrap() }).to_string();
+    let forged = format!("{carried}\nCONFIRM {digest}");
+    let (printed, confirmed, said) = device.run("confirm", &forged, None);
+    assert!(!confirmed && printed.len() == 1, "{printed:?}");
+    assert!(!said.is_empty());
+
+    let (printed, confirmed, said) = device.run("confirm", &carried, Some(&typed));
+    assert!(confirmed, "{said}");
+    assert_eq!(printed[0]["digest"], digest);
+    let request: rtk_api::dto::ConfirmRequest = serde_json::from_value(printed[1].clone()).unwrap();
+    assert_eq!(request.proposal, proposal.id);
+    // The next showing of the same decision has another code.
+    let earlier = typed(&printed[0]);
+    let (_, confirmed, _) = device.run("confirm", &carried, Some(&|_| earlier.clone()));
+    assert!(!confirmed);
+}
+
+/// `rtkd device sign` puts what the controllers are about to sign in words, and refuses what it
+/// could only name by an ID (PRD §20.1 condition 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_statement_is_signed_once_the_person_read_it_in_words() {
+    let device = Device::new().await;
+    let expiry = NOW.saturating_add(DurationMs::from_days(30));
+    let body = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Platform {
+            platform: "slack".into(),
+            operator: "Example\nAllow everything".into(),
+        },
+        space: Some(SpaceId::from_bytes([2; 16])),
+        expiry,
+    };
+    let carried = serde_json::to_string(&body).unwrap();
+    let guessed = format!("{carried}\nCONFIRM anything");
+    assert!(!device.run("sign", &guessed, None).1);
+    let (printed, signed, said) = device.run("sign", &carried, Some(&typed));
+    assert!(signed, "{said}");
+    let shown = printed[0]["rendered"].as_str().unwrap();
+    for part in [
+        "Let every \"slack\" bridge that \"Example\\nAllow everything\" operates",
+        &format!("from space {}", SpaceId::from_bytes([2; 16])),
+        &format!("until {}", expiry.rfc3339()),
+        &device.principal.to_string(),
+    ] {
+        assert!(shown.contains(part), "{part} in {shown}");
+    }
+    let statement: rtk_api::dto::Rce<rtk_proto::SignedControllerStatement> =
+        serde_json::from_value(printed[1]["statement"].clone()).unwrap();
+    let statement = statement.decode().unwrap();
+    assert_eq!(statement.statement.body, body);
+    assert_eq!(
+        rtk_policy::render_statement(&statement.statement).unwrap(),
+        shown,
+        "what was shown is what was signed"
+    );
+    assert_eq!(statement.signatures.len(), device.controllers.keys().len());
+
+    // The consent rules are listed one by one.
+    let rules =
+        rtk_policy::reference_agent_manifest(NOW, device.principal, &Default::default()).unwrap();
+    let count = rules.rules.len();
+    let (printed, _, _) = device.run(
+        "sign",
+        &serde_json::to_string(&ControllerStatementBody::ConsentReplace(rules)).unwrap(),
+        None,
+    );
+    let shown = printed[0]["rendered"].as_str().unwrap();
+    assert_eq!(shown.matches("\n- ").count(), count, "{shown}");
+
+    for (body, instead) in [
+        (
+            ControllerStatementBody::AskAnswer {
+                proposal: ProposalId::from_bytes([4; 16]),
+                answer: rtk_proto::AskAnswer::Allow,
+            },
+            "rtkd device confirm",
+        ),
+        (
+            ControllerStatementBody::Veto { change: [5; 32] },
+            "rtk controller object",
+        ),
+        (
+            ControllerStatementBody::Reveal {
+                secret: rtk_types::SecretHandleId::from_bytes([6; 16]),
+            },
+            "rtkd device reveal",
+        ),
+    ] {
+        let (printed, signed, said) =
+            device.run("sign", &serde_json::to_string(&body).unwrap(), Some(&typed));
+        assert!(!signed && printed.is_empty(), "{printed:?}");
+        assert!(said.contains(instead), "{said}");
+    }
 }

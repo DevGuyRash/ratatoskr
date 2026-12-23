@@ -99,7 +99,10 @@ pub enum Command {
         command: Option<InboxCommand>,
     },
     #[command(args_conflicts_with_subcommands = true)]
+    /// Ask to join a listed space with `--args`, or redeem a join link: `rtk join <URL>`.
     Join {
+        #[command(flatten)]
+        link: JoinLinkArgs,
         #[command(flatten)]
         args: JsonArgs,
         #[command(subcommand)]
@@ -433,6 +436,18 @@ pub struct LinkCreateArgs {
     pub args: Option<String>,
 }
 
+/// A join link to redeem (§13.5). The URL goes to the daemon as a private transfer, and never into
+/// a request body.
+#[derive(Args, Debug)]
+pub struct JoinLinkArgs {
+    /// The join link's whole URL, with its fragment; `@FILE` reads it.
+    #[arg(conflicts_with = "args")]
+    pub url: Option<String>,
+    /// Read the passphrase of an L2 link from this file.
+    #[arg(long, requires = "url")]
+    pub passphrase_file: Option<PathBuf>,
+}
+
 /// The steps of keeping and using a recovery code (§4.6). The code itself is shown and typed only
 /// in `rtkd recovery`, on a device that hosts no agent. `@FILE` reads a text from a file.
 #[derive(Args, Debug)]
@@ -547,6 +562,13 @@ pub struct EnrollArgs {
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// Redeem an enrollment link as this device's new identity (`@FILE` reads the URL). Compare
+    /// the code it shows with the link's creator, then run it again to finish.
+    #[arg(long, value_name = "URL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "device_code", "poll_device_code"])]
+    pub link: Option<String>,
+    /// With `--link`: read the passphrase of an L2 link from this file.
+    #[arg(long, requires = "link")]
+    pub passphrase_file: Option<PathBuf>,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -757,7 +779,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -813,7 +835,7 @@ simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cance
 simple_group!(DirectoryCommand { Search => DirectorySearch, Card => DirectoryCard, List => DirectoryList, Edit => DirectoryEdit, Unlist => DirectoryUnlist });
 simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => AvailabilityList });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
-simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
+simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Moderate => MessageModerate, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
 simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
@@ -1110,6 +1132,27 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bytes = json_arguments(args.args.as_deref())?;
+    if let Some(url) = &args.link {
+        // `--args` carries what a human's first device adds: the recipient of its recovery code,
+        // and the ceremony's confirmation and authentication.
+        let mut step: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref())?;
+        step.insert("step".into(), "redeem-link".into());
+        step.insert(
+            "link".into(),
+            serde_json::to_value(link).map_err(|_| SurfaceError::Malformed)?,
+        );
+        let request = serde_json::json!({
+            "new_device": false, "principal": null, "display_name": "", "org": null, "link": step,
+        });
+        let mut invocation = Invocation::new(
+            OperationId::Enroll,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        );
+        invocation.uploads = uploads;
+        return Ok(invocation);
+    }
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
@@ -1470,6 +1513,72 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
     );
     invocation.uploads = uploads;
     invocation.passphrase = passphrase;
+    Ok(invocation)
+}
+
+/// A link to redeem: its URL and passphrase travel as private transfers.
+fn redeemed_link(
+    url: &str,
+    passphrase_file: Option<&Path>,
+) -> Result<(JoinLinkInput, Vec<crate::transfer::Upload>), SurfaceError> {
+    let url = match url.strip_prefix('@') {
+        Some(path) => {
+            Zeroizing::new(std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?)
+        }
+        None => Zeroizing::new(url.to_owned()),
+    };
+    let parsed =
+        rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
+    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+        .map_err(|_| SurfaceError::Malformed)?;
+    let mut uploads = Vec::new();
+    let mut upload = |bytes: Zeroizing<Vec<u8>>| {
+        let id = crate::transfer::transfer_id();
+        uploads.push(crate::transfer::Upload {
+            id,
+            source: crate::transfer::Source::Bytes(bytes),
+        });
+        id
+    };
+    let credential_transfer = upload(Zeroizing::new(url.trim().as_bytes().to_vec()));
+    let passphrase_transfer = match passphrase_file {
+        None => None,
+        Some(path) => {
+            let mut bytes = read_secret_value_with_capacity(Some(path), Some(4096))?;
+            while bytes
+                .last()
+                .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+            {
+                bytes.pop();
+            }
+            Some(upload(Zeroizing::new(bytes.to_vec())))
+        }
+    };
+    let link = JoinLinkInput {
+        link: public.id(),
+        credential_transfer,
+        passphrase_transfer,
+    };
+    Ok((link, uploads))
+}
+
+/// `rtk join <URL>` (§13.5).
+fn join_link_invocation(
+    url: &str,
+    passphrase_file: Option<&Path>,
+) -> Result<Invocation, SurfaceError> {
+    let (link, uploads) = redeemed_link(url, passphrase_file)?;
+    let request = JoinRequest {
+        space: None,
+        link: Some(link),
+        note: String::new(),
+        introduction: None,
+    };
+    let mut invocation = Invocation::new(
+        OperationId::Join,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.uploads = uploads;
     Ok(invocation)
 }
 
@@ -2141,7 +2250,15 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 .map_err(|_| SurfaceError::Malformed)
             }
         }
-        Command::Join { args, command } => {
+        Command::Join {
+            link:
+                JoinLinkArgs {
+                    url: Some(url),
+                    passphrase_file,
+                },
+            ..
+        } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
+        Command::Join { args, command, .. } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
         Command::Interrupt { args, command } => {

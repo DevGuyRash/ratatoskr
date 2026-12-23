@@ -1,0 +1,205 @@
+//! The parties of a join by link (PRD §13.8): the space's creator, a member, and strangers with
+//! sessions of their own.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+
+use crate::common::{self, Member, WAIT, eventually};
+use crate::world::*;
+use rtk_crypto::KeyStore;
+use rtk_policy::Right;
+use rtk_proto::{CeremonyDecision, Payload, PrincipalKind, Signed};
+use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
+use rtk_sdk::{BrokerClient, Compose, Endpoint, JoinStatus, LinkRedemption, SdkError};
+use rtk_types::{
+    DurationMs, HasOutcome, LinkId, LinkLevel, Outcome, ProposalId, SpaceId, ThreadId,
+};
+
+pub fn request(world: &World, space: SpaceId, threads: &[ThreadId], approve: bool) -> LinkCreate {
+    LinkCreate {
+        space,
+        level: LinkLevel::L1,
+        verb: rtk_links::LinkVerb::JoinGuest,
+        mode: rtk_links::RetrievalMode::Once,
+        messages: Vec::new(),
+        expiry: world.pki.now().saturating_add(DurationMs::from_mins(30)),
+        rights: Default::default(),
+        paste: false,
+        drop: None,
+        shortener: None,
+        join: Some(JoinSpec {
+            threads: threads.iter().copied().collect(),
+            approve_on_redeem: approve,
+            uses: 1,
+            projection: None,
+        }),
+        enroll: None,
+    }
+}
+
+pub async fn create(world: &World, input: LinkCreate) -> (LinkId, String) {
+    let prepared = world
+        .alice
+        .endpoint
+        .prepare_link(input, world.origin(), None)
+        .await
+        .unwrap();
+    let created = world.client.create_link(prepared.link).await.unwrap();
+    let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+    let url = credential.share_url().unwrap().to_string();
+    (created.summary.declaration.link, url)
+}
+
+/// A space of Alice's with a second thread, and Bob in it.
+pub async fn room(world: &World) -> (SpaceId, ThreadId, Member, BrokerClient) {
+    let space = bare_space(world).await;
+    let thread = world
+        .alice
+        .endpoint
+        .create_thread(space, "guests".into())
+        .await
+        .unwrap();
+    let (bob, client) = second_member(world, space, 312).await;
+    (space, thread, bob, client)
+}
+
+/// Somebody the space never met, with its own session.
+pub async fn stranger(world: &World, seed: u64) -> (Member, BrokerClient) {
+    let member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
+    let client = session(world, &member).await;
+    (member, client)
+}
+
+pub async fn redeem(world: &World, who: &Member, url: &str) -> Result<LinkRedemption, SdkError> {
+    let ticket = who
+        .endpoint
+        .open_join_ticket(url, None, &world.holder())
+        .await?;
+    Ok(who.endpoint.redeem_join_ticket(ticket).await?.1)
+}
+
+/// What the join driver of each endpoint does, until `done`.
+pub async fn drive<F: Future<Output = bool>>(
+    parties: &[(&Endpoint, &BrokerClient)],
+    what: &str,
+    mut done: impl FnMut() -> F,
+) {
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        for (endpoint, client) in parties {
+            endpoint.drive_pending_joins(client).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn status(who: &Endpoint, redemption: &LinkRedemption) -> JoinStatus {
+    let progress = who.join_progress(redemption.request).await.unwrap();
+    progress.expect("a stored exchange").status
+}
+
+/// The creator's human compares codes on another device and decides.
+pub async fn decide(
+    world: &World,
+    link: LinkId,
+    seen: &LinkRedemption,
+    decision: CeremonyDecision,
+) {
+    let endpoint = &world.alice.endpoint;
+    let waiting = endpoint.link_redeemers(link).await.unwrap();
+    let waiting = waiting
+        .iter()
+        .find(|waiting| waiting.device == seen.device)
+        .expect("the redeemer waits");
+    assert_eq!(waiting.code, seen.code, "both sides show one code");
+    let proposal = waiting.proposal.expect("a decision to take");
+    confirm(world, proposal, &seen.code, decision).await;
+}
+
+/// The creator's human answers `proposal`, which has to show `code`, on another device.
+pub async fn confirm(world: &World, proposal: ProposalId, code: &str, decision: CeremonyDecision) {
+    let endpoint = &world.alice.endpoint;
+    let rendered = endpoint.proposal(proposal).await.unwrap();
+    assert!(rendered.text.contains(code), "{}", rendered.text);
+    let key = world
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: world.alice.device,
+            confirmed_at: endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    endpoint
+        .confirm_redemption(proposal, confirmation)
+        .await
+        .unwrap();
+}
+
+/// `who` redeems the link and is admitted, with the code compared if the link asks for it.
+pub async fn admit(world: &World, link: LinkId, url: &str, who: &Member, client: &BrokerClient) {
+    let redemption = redeem(world, who, url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let parties = [(&who.endpoint, client), (alice, &world.client)];
+    drive(&parties, "the redemption reaches its creator", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+            || status(&who.endpoint, &redemption).await == JoinStatus::Admitted
+    })
+    .await;
+    if !alice.link_redeemers(link).await.unwrap().is_empty() {
+        assert!(who.endpoint.space_info(redemption.space).await.is_err());
+        decide(world, link, &redemption, CeremonyDecision::Confirm).await;
+    }
+    let space = redemption.space;
+    drive(&parties, "the guest joins", || async {
+        // Its controller may want to be asked before it joins a stranger's space.
+        for held in who.endpoint.airlock().await.unwrap() {
+            if held.space == space {
+                common::accept_from_airlock(who, space).await;
+            }
+        }
+        status(&who.endpoint, &redemption).await == JoinStatus::Admitted
+    })
+    .await;
+}
+
+pub fn text(space: SpaceId, thread: ThreadId, text: &str) -> Compose {
+    let body = rtk_proto::TextPayload {
+        text: text.into(),
+        supersedes: None,
+    };
+    Compose::new(space, thread, Payload::Text(body))
+}
+
+pub async fn hears(at: &Member, from: &Member, client: &BrokerClient, compose: Compose) {
+    let space = compose.space;
+    let sent = from.endpoint.send(compose).await.unwrap();
+    let seq = client.wait_accepted(sent, WAIT).await.unwrap();
+    eventually(&at.endpoint, || async {
+        let history = at.endpoint.history(space).await.unwrap();
+        history.iter().any(|entry| {
+            entry.message.seq == seq && entry.status == rtk_sdk::HistoryStatus::Validated
+        })
+    })
+    .await;
+}
+
+pub fn rights(names: &[&str]) -> BTreeSet<Right> {
+    let right = |name: &&str| Right::new(*name).unwrap();
+    names.iter().map(right).collect()
+}
+
+pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
+    result.err().expect("refused").outcome()
+}

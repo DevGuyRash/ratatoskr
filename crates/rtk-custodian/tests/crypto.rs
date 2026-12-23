@@ -1348,7 +1348,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
             uses: Some(4),
             narrowing: rtk_codec::to_vec(&RelayNarrowing {
                 child: child.clone(),
-                token: creator.token(&parent, &b_cell_key.verifying_key(), env_a.now()),
             })
             .unwrap(),
             request_id: RequestId::from_bytes(random16()),
@@ -1363,7 +1362,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         recipient_attested: false,
         recipient_enforcement: EnforcementClass::X1,
         recipient_is_agent: true,
-        register: None,
     };
 
     // A child that widens the parent is refused and moves nothing.
@@ -1962,6 +1960,23 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         before.1,
         "no rotation mints leakage budget"
     );
+
+    // A policy names the key it was signed for, and the custodian remembers 32 of those. The
+    // rotation that would forget this secret's is refused, and the secret stays what it was.
+    while custodian.identity().earlier.last() != Some(&first)
+        || custodian.identity().earlier.len() < 32
+    {
+        rotate(&custodian, &device, &env).await;
+    }
+    let present = custodian.identity().custodian_key;
+    let next = custodian.next_key().await.unwrap();
+    let refused = custodian
+        .rotate_key(&rotation(&device, present, next, env.now()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::PolicyDenied);
+    assert_eq!(custodian.identity().custodian_key, present);
+    custodian.explain(counted.handle).await.unwrap();
 }
 
 /// §4.5: only the certifying device's word for exactly this custodian's keys rotates it, and a

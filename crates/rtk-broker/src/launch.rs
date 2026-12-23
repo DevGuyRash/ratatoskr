@@ -607,7 +607,8 @@ where
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
     .postgres(postgres)
-    .enrollment(enrollment);
+    .enrollment(enrollment)
+    .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
         None => broker,

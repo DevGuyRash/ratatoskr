@@ -1275,7 +1275,7 @@ pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
 
 /// A space's sequencing state, read and written under its fence in every sequenced
 /// transaction (§19: decisions re-read stored state under the lock).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SpaceState {
     /// The next sequence number (mirrors the store's own counter; checked on every append).
     pub(crate) next_seq: rtk_types::Seq,
@@ -1287,6 +1287,68 @@ pub(crate) struct SpaceState {
     pub(crate) policy_generation: rtk_types::Generation,
     /// The authority-journal position through which notices have been sequenced.
     pub(crate) noticed_through: u64,
+    /// The latest controls of members that could change authority when they were sequenced. A space
+    /// without any keeps the shape stored before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) changes: Option<AuthorityChanges>,
+}
+
+impl<'de> Deserialize<'de> for SpaceState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            next_seq: rtk_types::Seq,
+            epoch: u64,
+            roster_version: u64,
+            policy_generation: rtk_types::Generation,
+            noticed_through: u64,
+            #[serde(default)]
+            changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
+        }
+        let fields: Fields = crate::wire::compat::fields(deserializer)?;
+        Ok(Self {
+            next_seq: fields.next_seq,
+            epoch: fields.epoch,
+            roster_version: fields.roster_version,
+            policy_generation: fields.policy_generation,
+            noticed_through: fields.noticed_through,
+            changes: fields.changes.0,
+        })
+    }
+}
+
+/// Where the latest control that may have changed authority was sequenced, and the latest one of any
+/// other device: what a commit has to have seen, whoever its committer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthorityChanges {
+    pub(crate) last: (rtk_types::Seq, DeviceId),
+    pub(crate) other: Option<(rtk_types::Seq, DeviceId)>,
+}
+
+impl AuthorityChanges {
+    /// `device` sent one at `seq`, after all of `earlier`.
+    pub(crate) fn then(earlier: Option<Self>, seq: rtk_types::Seq, device: DeviceId) -> Self {
+        let other = earlier.and_then(|earlier| {
+            if earlier.last.1 == device {
+                earlier.other
+            } else {
+                Some(earlier.last)
+            }
+        });
+        Self {
+            last: (seq, device),
+            other,
+        }
+    }
+    /// Where the latest one of a device other than `committer` is.
+    pub(crate) fn beside(&self, committer: DeviceId) -> Option<rtk_types::Seq> {
+        if self.last.1 == committer {
+            self.other.map(|(seq, _)| seq)
+        } else {
+            Some(self.last.0)
+        }
+    }
 }
 
 impl Default for SpaceState {
@@ -1297,6 +1359,7 @@ impl Default for SpaceState {
             roster_version: 0,
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
+            changes: None,
         }
     }
 }
@@ -1421,6 +1484,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             }
             AuthorityEvent::Burn(notice) => {
                 tx.burn_ciphertext(notice.seq).await?;
+                crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await
             }
             AuthorityEvent::PolicyGeneration {

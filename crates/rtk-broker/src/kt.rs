@@ -31,12 +31,11 @@ use rtk_types::{OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::context::Shared;
+use crate::error::{BrokerError, BrokerResult};
 use crate::journal::ServingMode;
 use crate::keys::BrokerKeys;
 use crate::space::run_compute;
 use crate::wire::{decode, encode};
-
-use crate::error::{BrokerError, BrokerResult};
 
 /// One publication in the authority journal.
 #[derive(Clone, Serialize, Deserialize)]
@@ -407,5 +406,67 @@ where
             tracing::error!(%error, "the KT log is not known to be complete and is not served");
             false
         }
+    }
+}
+
+/// List a principal as the org's own authority names it: under a certificate the org's live root
+/// gave the authority, for a device nobody revoked, and after the announcement of the recovery
+/// that admitted the device is journaled (§4.6).
+pub(crate) async fn list<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    listing: crate::Listing,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
+    let crate::Listing {
+        authority,
+        device,
+        entry,
+        recovery,
+    } = listing;
+    let org = authority.org;
+    let trust = crate::org_root::trust(shared, org).await?;
+    let (root, authorities) = trust.current()?;
+    if !authorities.contains(&authority)
+        || authority.verify(root, shared.now()).is_err()
+        || shared
+            .is_revoked(entry.principal, device)
+            .await
+            .unwrap_or(true)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return Err(refused());
+    }
+    if let Some(record) = recovery {
+        crate::identity::announce(shared, entry.principal, record).await?;
+    }
+    // An entry the authority changed since follows the one held; none held requires absence.
+    let current = held(shared, entry.principal).await?;
+    if current.as_ref() == Some(&entry) {
+        return Ok(());
+    }
+    let previous = current
+        .as_ref()
+        .map(crate::wire::kt_entry_digest)
+        .transpose()?;
+    let published = publish(
+        shared,
+        Replaces::Exactly(org, previous),
+        LookupIdentifier::Principal(entry.principal),
+        entry.clone(),
+        shared.now(),
+    )
+    .await;
+    match published {
+        // A racing retry may have published the very same entry before this attempt.
+        Err(BrokerError::Refused(Outcome::CasConflict))
+            if held(shared, entry.principal).await?.as_ref() == Some(&entry) =>
+        {
+            Ok(())
+        }
+        published => published.map(|_| ()),
     }
 }

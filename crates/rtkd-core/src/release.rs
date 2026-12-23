@@ -25,40 +25,6 @@ pub struct ReleasePackage {
     pub artifact: Vec<u8>,
 }
 
-/// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
-/// program was verified before it was written, and nothing replaced it since.
-pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::ReleaseArtifact> {
-    let database = state.join("release.db");
-    let destination = destination.to_owned();
-    crate::custody::pool()?
-        .submit(move || {
-            if !database.is_file() || !destination.is_file() {
-                return Err(Error::refused(
-                    Outcome::TargetUnavailable,
-                    "no verified release is installed",
-                ));
-            }
-            let accepted = rtk_kt::ReleaseChannel::accepted_at(&database)
-                .map_err(domain)?
-                .ok_or_else(|| {
-                    Error::refused(
-                        Outcome::TargetUnavailable,
-                        "no verified release is installed",
-                    )
-                })?;
-            if rtk_crypto::sha256(&std::fs::read(&destination)?) != accepted.digest {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "the installed program is not the release that was verified",
-                ));
-            }
-            Ok(accepted)
-        })
-        .map_err(domain)?
-        .await
-        .map_err(domain)?
-}
-
 /// The largest package, and so the largest executable, the channel delivers.
 const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 /// What the release's signers, log and witnesses say about an artifact delivered beside it, for an
@@ -100,6 +66,40 @@ pub(crate) fn accept(
         update.consistency_proof = proof.to_vec();
     }
     channel.accept(&update, artifact, now).map_err(domain)
+}
+
+/// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
+/// program was verified before it was written, and nothing replaced it since.
+pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::ReleaseArtifact> {
+    let database = state.join("release.db");
+    let destination = destination.to_owned();
+    crate::custody::pool()?
+        .submit(move || {
+            if !database.is_file() || !destination.is_file() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "no verified release is installed",
+                ));
+            }
+            let accepted = rtk_kt::ReleaseChannel::accepted_at(&database)
+                .map_err(domain)?
+                .ok_or_else(|| {
+                    Error::refused(
+                        Outcome::TargetUnavailable,
+                        "no verified release is installed",
+                    )
+                })?;
+            if rtk_crypto::sha256(&std::fs::read(&destination)?) != accepted.digest {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the installed program is not the release that was verified",
+                ));
+            }
+            Ok(accepted)
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)?
 }
 
 fn domain(error: impl HasOutcome) -> Error {
