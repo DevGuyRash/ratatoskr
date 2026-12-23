@@ -4563,10 +4563,10 @@ where
         return exit_code;
     }
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
-    let least = if operation == OperationId::LinkPost {
-        70
-    } else {
-        1
+    let least = match operation {
+        OperationId::LinkPost => 70,
+        OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
+        _ => 1,
     };
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
@@ -4588,16 +4588,29 @@ where
         Some(_) => crate::delegate::Interrupts::listen().ok(),
         None => None,
     };
+    let begun = std::time::Instant::now();
     let bodies = loop {
-        let result = match await_with_daemon_shutdown(
-            &mut lease,
-            client.call(operation.spec(), &invocation.arguments, call_timeout),
-        )
-        .await
-        {
+        let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
+        let call = async {
+            match operation {
+                OperationId::Up => crate::patiently("The installation is being set up", call).await,
+                _ => call.await,
+            }
+        };
+        let result = match await_with_daemon_shutdown(&mut lease, call).await {
             Ok(result) => result,
             Err(()) => return 130,
         };
+        // One step of it met a limit of its own. What is done is kept, and the next call goes on.
+        if operation == OperationId::Up
+            && begun.elapsed() < call_timeout
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["outcome"] == Outcome::TimedOut.to_string()
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         if operation == OperationId::DirectorySearch
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)
@@ -4621,7 +4634,13 @@ where
     let bodies = match bodies {
         Ok(bodies) => bodies,
         Err(error) => {
-            let value = reported(operation, error.outcome(), Some("local client"));
+            let reason = match operation {
+                OperationId::Up => {
+                    "the installation is not finished: `rtk up` goes on where it stopped"
+                }
+                _ => "local client",
+            };
+            let value = reported(operation, error.outcome(), Some(reason));
             emit_line(render(&value, cli.json));
             if let Some(lease) = lease {
                 lease.shutdown().await;

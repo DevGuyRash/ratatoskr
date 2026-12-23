@@ -1575,7 +1575,7 @@ async fn run(
         Some(Supervisor::start_in(
             plan,
             RestartPolicy {
-                start_timeout: std::time::Duration::from_secs(30),
+                start_timeout: rtkd_core::supervisor::START_PATIENCE,
                 ..Default::default()
             },
             Arc::new(rtk_env::SystemClock),
@@ -1721,9 +1721,11 @@ async fn run(
         // Every start reopens an installation's local broker: the links it serves live until
         // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
         // resuming never recreates a missing store.
+        let mut resume_again = false;
         let resumed = if endpoint.remote_broker(&config)?.is_none() {
             endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
-                tracing::warn!(outcome = %error.outcome(), "local broker unavailable, endpoint remains offline");
+                tracing::warn!(target: "rtk_service", %error, "the installation's broker did not start; trying again");
+                resume_again = true;
                 false
             })
         } else {
@@ -1819,6 +1821,26 @@ async fn run(
                     }
                 })
             });
+        let resuming = resume_again.then(|| {
+            let context = context.clone();
+            tokio::spawn(async move {
+                let mut pause = std::time::Duration::from_secs(5);
+                loop {
+                    tokio::select! {
+                        () = context.lifecycle.shutdown.cancelled() => return,
+                        () = tokio::time::sleep(pause) => {}
+                    }
+                    let Ok(runtime) = context.endpoint() else { return };
+                    match runtime.resume_embedded_broker().await {
+                        Ok(_) => break,
+                        Err(error) => tracing::debug!(%error, "the installation's broker did not start"),
+                    }
+                    pause = (pause * 2).min(std::time::Duration::from_secs(60));
+                }
+                context.agents.attach().await;
+                context.lifecycle.introductions.notify_one();
+            })
+        });
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -1982,7 +2004,7 @@ async fn run(
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }
-        for task in [reattach, enrollment].into_iter().flatten() {
+        for task in [reattach, enrollment, resuming].into_iter().flatten() {
             let _ = task.await;
         }
         context.gateway.shutdown().await;

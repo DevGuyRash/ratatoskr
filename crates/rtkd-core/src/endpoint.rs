@@ -1165,14 +1165,35 @@ impl EndpointRuntime {
             Some(LocalBroker { directory, port }),
             None,
         );
-        if let Err(error) = session
+        let started = std::time::Instant::now();
+        while let Err(error) = session
             .client
             .connected(std::time::Duration::from_secs(15))
             .await
         {
-            return Err(
-                crate::renewal::session_refusal(self, error, "embedded broker session").await,
-            );
+            // On a slow computer the process may still be on its way to its first answer.
+            let on_its_way = match &*session.client.status().borrow() {
+                rtk_sdk::ClientStatus::Connecting | rtk_sdk::ClientStatus::Disconnected(None) => {
+                    true
+                }
+                rtk_sdk::ClientStatus::Disconnected(Some(outcome)) => matches!(
+                    outcome,
+                    rtk_types::Outcome::TargetUnavailable | rtk_types::Outcome::TimedOut
+                ),
+                _ => false,
+            };
+            let alive = match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => false,
+            };
+            if !(on_its_way && alive) || started.elapsed() >= crate::supervisor::START_PATIENCE {
+                return Err(crate::renewal::session_refusal(
+                    self,
+                    error,
+                    "embedded broker session",
+                )
+                .await);
+            }
         }
         if session
             .child

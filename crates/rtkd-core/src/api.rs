@@ -887,7 +887,13 @@ pub async fn named_local_agent(
     if !valid_agent_name(name) {
         return Err(Error::malformed("agent name"));
     }
-    let (status, _, body) = local_post(
+    let deadline = if create {
+        crate::supervisor::START_PATIENCE
+    } else {
+        REQUEST_DEADLINE
+    };
+    let (status, _, body) = local_post_within(
+        deadline,
         socket,
         uid,
         token,
@@ -1024,7 +1030,31 @@ pub(crate) async fn local_post(
     payload: zeroize::Zeroizing<Vec<u8>>,
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
-    tokio::time::timeout(REQUEST_DEADLINE, async {
+    let deadline = REQUEST_DEADLINE;
+    local_post_within(
+        deadline,
+        socket,
+        uid,
+        token,
+        path,
+        content_type,
+        payload,
+        limit,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn local_post_within(
+    deadline: Duration,
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    content_type: &'static str,
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    limit: usize,
+) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
+    tokio::time::timeout(deadline, async {
         let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
@@ -2070,7 +2100,12 @@ async fn execute<E: ApiExecutor>(
             Asking::Delegate(live) => Box::pin(crate::ops::delegate::serve(live, request)).await,
         }
     };
-    let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
+    // Founding an installation goes on as long as it gets on.
+    let deadline = match id {
+        rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
+        _ => REQUEST_DEADLINE,
+    };
+    let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.context())?,
