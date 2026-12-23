@@ -824,6 +824,30 @@ fn typed_command(text: &str) -> Option<Operation> {
         args: serde_json::json!({"text": args.trim()}),
     })
 }
+/// A Telegram command: `/name words`, or `/name@bot words` in a group with more than one bot, where
+/// one for another bot is only text. What Telegram itself sends when someone opens the bot is a
+/// question about what to say.
+fn telegram_command(text: &str, bot: &str, direct: bool) -> Option<Operation> {
+    let (command, words) = text
+        .strip_prefix('/')?
+        .split_once(char::is_whitespace)
+        .unwrap_or((&text[1..], ""));
+    let name = match command.split_once('@') {
+        Some((name, to)) if to.eq_ignore_ascii_case(bot) => name,
+        Some(_) => return None,
+        None => command,
+    };
+    let (name, words) = match name {
+        "start" | "help" if direct => (crate::start::START, ""),
+        "start" | "help" => return None,
+        name => (name, words.trim()),
+    };
+    let operation = Operation {
+        name: name.into(),
+        args: serde_json::json!({"text": words}),
+    };
+    operation.validate().is_ok().then_some(operation)
+}
 /// `talk <handle>`, said to the bridge itself (PRD §17.6 "Start talking").
 fn start_request(text: &str) -> Option<Operation> {
     let (word, rest) = text.trim().split_once(char::is_whitespace)?;
@@ -866,7 +890,12 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         Platform::Slack => {
             json.pointer("/event/channel_type").and_then(|v| v.as_str()) == Some("im")
         }
-        Platform::Discord => json.get("bridge_direct") == Some(&serde_json::Value::Bool(true)),
+        Platform::Discord | Platform::Matrix => {
+            json.get("bridge_direct") == Some(&serde_json::Value::Bool(true))
+        }
+        Platform::Telegram => {
+            json.pointer("/message/chat/type").and_then(|v| v.as_str()) == Some("private")
+        }
         Platform::Sms | Platform::Email => true,
         Platform::Teams => {
             json.pointer("/conversation/conversationType")
@@ -979,45 +1008,37 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             None,
         ),
         Platform::Telegram => {
-            let message = json
-                .get("message")
-                .or_else(|| json.pointer("/callback_query/message"))
-                .ok_or(Error(Outcome::Malformed))?;
-            let user = json
-                .pointer("/callback_query/from/id")
-                .or_else(|| message.pointer("/from/id"))
-                .ok_or(Error(Outcome::Malformed))?;
-            let user = if let Some(s) = user.as_str() {
-                s.to_owned()
-            } else {
-                user.as_u64().ok_or(Error(Outcome::Malformed))?.to_string()
+            let text = json
+                .pointer("/message/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let operation = match json.get("pressed") {
+                Some(pressed) => Some(Operation {
+                    name: "telegram.action".into(),
+                    args: pressed.clone(),
+                }),
+                None => telegram_command(&text, text_at(json, "/bridge_account")?, direct),
             };
             (
                 id_at(json, "/bridge_workspace")?,
-                user,
-                id_at(message, "/chat/id")?,
-                id_at(message, "/chat/id")?,
-                message
-                    .get("text")
-                    .or_else(|| message.get("caption"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                json.pointer("/callback_query/data")
-                    .and_then(|v| v.as_str())
-                    .map(|s| Operation {
-                        name: "telegram.action".into(),
-                        args: serde_json::json!({"data":s}),
-                    }),
+                id_at(json, "/message/from/id")?,
+                id_at(json, "/message/chat/id")?,
+                id_at(json, "/message/chat/id")?,
+                text,
+                operation,
             )
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     };
     let operation = operation.or_else(|| {
         let typed = match platform {
-            Platform::Github | Platform::Discord | Platform::Sms | Platform::Teams => {
-                typed_command(&text)
-            }
+            Platform::Github
+            | Platform::Discord
+            | Platform::Sms
+            | Platform::Teams
+            | Platform::Matrix
+            | Platform::Telegram => typed_command(&text),
             _ => None,
         };
         let typed = typed.filter(|operation| operation.validate().is_ok());
@@ -1158,9 +1179,6 @@ pub(crate) fn connection_event(
             )
         }
         Platform::Matrix => {
-            if json.get("type").and_then(|v| v.as_str()) == Some("m.room.encrypted") {
-                return Err(Outcome::CapabilityAbsent.into());
-            }
             let id = id_at(&json, "/event_id")?;
             let at = json
                 .get("origin_server_ts")
@@ -1177,32 +1195,24 @@ pub(crate) fn connection_event(
             )
         }
         Platform::Telegram => {
-            let message = json
-                .get("message")
-                .or_else(|| json.pointer("/callback_query/message"))
-                .ok_or(Error(Outcome::Malformed))?;
-            if json
-                .pointer("/callback_query/from/is_bot")
-                .or_else(|| message.pointer("/from/is_bot"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let stamp = if json.get("callback_query").is_some() {
-                i64::try_from(now.as_millis() / 1000).map_err(malformed)?
-            } else {
-                message
-                    .get("date")
+            // A press is as old as the read that brings it; the message is the one it is under.
+            if json.get("pressed").is_none() {
+                let stamp = json
+                    .pointer("/message/date")
                     .and_then(|v| v.as_i64())
-                    .ok_or(Error(Outcome::Malformed))?
-            };
-            if !connection_fresh(stamp, now) {
-                return Err(Outcome::SignatureInvalid.into());
+                    .ok_or(Error(Outcome::Malformed))?;
+                if !connection_fresh(stamp, now) {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
             }
             (
                 id_at(&json, "/update_id")?,
-                id_at(message, "/message_id")?,
+                // Telegram numbers messages within a chat.
+                format!(
+                    "{}/{}",
+                    id_at(&json, "/message/chat/id")?,
+                    id_at(&json, "/message/message_id")?
+                ),
                 serde_json::to_vec(&json).map_err(malformed)?,
             )
         }

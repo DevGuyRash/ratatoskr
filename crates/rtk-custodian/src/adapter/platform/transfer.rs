@@ -2,7 +2,7 @@ use super::*;
 use rtk_net::{HttpRequest, Limits, SendProgress};
 use serde_json::{Value, json};
 
-fn segment(s: &str) -> String {
+pub(super) fn segment(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 fn repo(s: &str) -> Result<String> {
@@ -119,10 +119,10 @@ fn download_path(platform: &str, account: &str, url: &url::Url, media: bool) -> 
     };
     if allowed { Ok(()) } else { Err(outside()) }
 }
-fn json_bytes(v: &Value) -> Result<Vec<u8>> {
+pub(super) fn json_bytes(v: &Value) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|_| outside())
 }
-fn object(status: u16, body: &[u8]) -> Result<Value> {
+pub(super) fn object(status: u16, body: &[u8]) -> Result<Value> {
     if !(200..300).contains(&status) {
         return Err(fixed_error());
     }
@@ -145,14 +145,19 @@ fn slack_response(body: &[u8]) -> Result<()> {
     }
     Err(fixed_error())
 }
-fn field(v: &Value, name: &str) -> Result<String> {
+pub(super) fn field(v: &Value, name: &str) -> Result<String> {
     v.pointer(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 4096)
         .map(str::to_owned)
         .ok_or_else(fixed_error)
 }
-fn multipart(files: &[File], payload: Option<&Value>) -> Result<(String, Vec<u8>)> {
+/// A form of text `fields`, then `files`, each under `name`, whose `[]` takes the file's number.
+pub(super) fn multipart(
+    fields: &[(&str, &str)],
+    files: &[File],
+    name: &str,
+) -> Result<(String, Vec<u8>)> {
     // Delimiter is selected from the file hashes and rejected if present in any part.
     let mut seed = Vec::new();
     for f in files {
@@ -162,28 +167,30 @@ fn multipart(files: &[File], payload: Option<&Value>) -> Result<(String, Vec<u8>
         "rtk-{}",
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&seed))
     );
+    let within = |part: &[u8]| {
+        part.windows(boundary.len())
+            .any(|bytes| bytes == boundary.as_bytes())
+    };
     let mut body = Vec::new();
-    if let Some(payload) = payload {
-        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n").as_bytes());
-        body.extend(json_bytes(payload)?);
-        body.extend(b"\r\n");
-    }
-    for (index, file) in files.iter().enumerate() {
-        if file
-            .bytes
-            .windows(boundary.len())
-            .any(|b| b == boundary.as_bytes())
-            || file.name.contains(['"', '\\'])
-            || file.media_type.contains(['"', '\\'])
-        {
+    for (name, value) in fields {
+        if within(value.as_bytes()) {
             return Err(outside());
         }
-        let name = if payload.is_some() {
-            format!("files[{index}]")
+        let kind = if *name == "payload_json" {
+            "Content-Type: application/json\r\n"
         } else {
-            "file".into()
+            ""
         };
-        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",file.name,file.media_type).as_bytes());
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n{kind}\r\n{value}\r\n").as_bytes());
+    }
+    for (index, file) in files.iter().enumerate() {
+        if within(&file.bytes) || file.media_type.contains(['"', '\\']) {
+            return Err(outside());
+        }
+        // A quote would end the name early; the name is only what the reader sees.
+        let shown = file.name.replace(['"', '\\'], "_");
+        let name = name.replace("[]", &format!("[{index}]"));
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{shown}\"\r\nContent-Type: {}\r\n\r\n",file.media_type).as_bytes());
         body.extend(&file.bytes);
         body.extend(b"\r\n");
     }
@@ -299,7 +306,10 @@ impl Custodian {
             .map_err(|e| {
                 if matches!(
                     plan.request,
-                    Request::Download { .. } | Request::TelegramFile { .. }
+                    Request::Download { .. }
+                        | Request::TelegramFile { .. }
+                        | Request::Poll { .. }
+                        | Request::Messages { .. }
                 ) && e.kind == rtk_net::ErrorKind::ResponseTooLarge
                 {
                     Error::from(Outcome::Overloaded)
@@ -467,14 +477,35 @@ impl Custodian {
                 return Ok((status, reply));
             }
             let conversation = field(&object(status, &reply)?, "/id")?;
-            let mut opened = plan.clone();
-            match &mut opened.request {
-                Request::Post { target, .. }
-                | Request::Upload { target, .. }
-                | Request::Delete { target, .. } => *target = conversation,
-                _ => return Err(outside()),
-            }
-            return Box::pin(self.platform_transfer(&opened, dest, value, received)).await;
+            return Box::pin(self.platform_transfer(
+                &addressed(plan, conversation)?,
+                dest,
+                value,
+                received,
+            ))
+            .await;
+        }
+        // A Matrix user ID begins with `@`; every other address there is a room.
+        if let Request::Post { target, .. }
+        | Request::Upload { target, .. }
+        | Request::Delete { target, .. } = &plan.request
+            && plan.platform == "matrix"
+            && target.starts_with('@')
+        {
+            let room = match self
+                .matrix_room(plan, dest, value, received, target)
+                .await?
+            {
+                Ok(room) => room,
+                Err(refused) => return Ok(refused),
+            };
+            return Box::pin(self.platform_transfer(
+                &addressed(plan, room)?,
+                dest,
+                value,
+                received,
+            ))
+            .await;
         }
         match &plan.request {
             Request::PostMedia { target, text, urls } => {
@@ -556,35 +587,21 @@ impl Custodian {
                 )
                 .await
             }
+            Request::Poll { cursor } if plan.platform == "matrix" => {
+                self.matrix_sync(plan, dest, value, received, cursor.as_deref())
+                    .await
+            }
             Request::Poll { cursor } => {
-                let path = match plan.platform.as_str() {
-                    "matrix" => format!(
-                        "/_matrix/client/v3/sync?timeout=5000{}",
-                        cursor
-                            .as_ref()
-                            .map(|s| format!("&since={}", segment(s)))
-                            .unwrap_or_default()
-                    ),
-                    "telegram" => format!(
-                        "/getUpdates?timeout=5&limit=16{}",
-                        cursor
-                            .as_ref()
-                            .map(|s| format!("&offset={}", segment(s)))
-                            .unwrap_or_default()
-                    ),
-                    _ => return Err(outside()),
-                };
-                self.platform_http(
-                    plan,
-                    dest,
-                    value,
-                    received,
-                    "GET",
-                    &path,
-                    "application/json",
-                    vec![],
-                )
-                .await
+                self.telegram_updates(plan, dest, value, received, cursor.as_deref())
+                    .await
+            }
+            Request::Messages { room, from, to } => {
+                self.matrix_messages(plan, dest, value, received, room, from, to)
+                    .await
+            }
+            Request::Delete { post, .. } if plan.platform == "telegram" => {
+                self.telegram_delete(plan, dest, value, received, post)
+                    .await
             }
             Request::Delete { target, post } => {
                 let (method, path, body) = match plan.platform.as_str() {
@@ -629,13 +646,6 @@ impl Custodian {
                             effect_id(plan)?
                         ),
                         json_bytes(&json!({}))?,
-                    ),
-                    "telegram" => (
-                        "POST",
-                        "/deleteMessage".into(),
-                        json_bytes(
-                            &json!({"chat_id":target,"message_id":post.parse::<u64>().map_err(|_|outside())?}),
-                        )?,
                     ),
                     _ => return Err(Outcome::CapabilityAbsent.into()),
                 };
@@ -720,6 +730,16 @@ impl Custodian {
                 text,
                 files,
             } => {
+                if plan.platform == "matrix" {
+                    return self
+                        .matrix_post(plan, dest, value, received, target, text, files)
+                        .await;
+                }
+                if plan.platform == "telegram" {
+                    return self
+                        .telegram_post(plan, dest, value, received, target, text, files)
+                        .await;
+                }
                 if plan.platform == "discord" && !files.is_empty() {
                     let attachments: Vec<_> = files
                         .iter()
@@ -727,7 +747,11 @@ impl Custodian {
                         .map(|(i, f)| json!({"id":i,"filename":f.name}))
                         .collect();
                     let payload = json!({"content":text,"attachments":attachments,"allowed_mentions":{"parse":[]}});
-                    let (content_type, body) = multipart(files, Some(&payload))?;
+                    let (content_type, body) = multipart(
+                        &[("payload_json", payload.to_string().as_str())],
+                        files,
+                        "files[]",
+                    )?;
                     return self
                         .platform_http(
                             plan,
@@ -832,47 +856,6 @@ impl Custodian {
                             "application/x-www-form-urlencoded",
                         )
                     }
-                    "matrix" => {
-                        for (i, uploaded) in uploads.iter().enumerate() {
-                            let payload = json_bytes(
-                                &json!({"org.ratatoskr.bridge":true,"msgtype":"m.file","body":files[i].name,"url":field(uploaded,"/url")?,"info":{"mimetype":files[i].media_type,"size":files[i].bytes.len()}}),
-                            )?;
-                            self.platform_http(
-                                plan,
-                                dest,
-                                value,
-                                received,
-                                "PUT",
-                                &format!(
-                                    "/_matrix/client/v3/rooms/{}/send/m.room.message/{}-file-{i}",
-                                    segment(target),
-                                    effect_id(plan)?
-                                ),
-                                "application/json",
-                                payload,
-                            )
-                            .await
-                            .map_err(|_| Error::unknown("matrix file publication ambiguous"))?;
-                        }
-                        (
-                            format!(
-                                "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-                                segment(target),
-                                effect_id(plan)?
-                            ),
-                            json_bytes(
-                                &json!({"org.ratatoskr.bridge":true,"msgtype":"m.text","body":text}),
-                            )?,
-                            "application/json",
-                        )
-                    }
-                    "telegram" => (
-                        "/sendMessage".into(),
-                        json_bytes(
-                            &json!({"chat_id":target,"text":text,"link_preview_options":{"is_disabled":true}}),
-                        )?,
-                        "application/json",
-                    ),
                     _ => return Err(outside()),
                 };
                 let result = self
@@ -881,11 +864,7 @@ impl Custodian {
                         dest,
                         value,
                         received,
-                        if plan.platform == "matrix" {
-                            "PUT"
-                        } else {
-                            "POST"
-                        },
+                        "POST",
                         &path,
                         content_type,
                         body,
@@ -911,53 +890,25 @@ impl Custodian {
     ) -> Result<Value> {
         match plan.platform.as_str() {
             "matrix" => {
-                let (status, bytes) = self
-                    .platform_http(
-                        plan,
-                        dest,
-                        value,
-                        received,
-                        "POST",
-                        &format!("/_matrix/media/v3/upload?filename={}", segment(&file.name)),
-                        &file.media_type,
-                        file.bytes.clone(),
-                    )
+                let (status, body) = self
+                    .matrix_upload(plan, dest, value, received, file)
                     .await?;
-                Ok(json!({"url":field(&object(status,&bytes)?,"/content_uri")?}))
+                Ok(json!({"url": field(&object(status, &body)?, "/content_uri")?}))
             }
             "telegram" => {
-                let (content_type, body) = multipart(std::slice::from_ref(file), None)?;
-                let marker = b"name=\"file\"";
-                let at = body
-                    .windows(marker.len())
-                    .position(|b| b == marker)
-                    .ok_or_else(outside)?;
-                let mut renamed = body[..at].to_vec();
-                renamed.extend(b"name=\"document\"");
-                renamed.extend(&body[at + marker.len()..]);
-                let boundary = content_type.split("boundary=").nth(1).ok_or_else(outside)?;
-                if target.contains(['\r', '\n']) {
-                    return Err(outside());
-                }
-                let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{target}\r\n").into_bytes();
-                body.extend(renamed);
-                let (status, bytes) = self
-                    .platform_http(
+                let (status, body) = self
+                    .telegram_post(
                         plan,
                         dest,
                         value,
                         received,
-                        "POST",
-                        "/sendDocument",
-                        &content_type,
-                        body,
+                        target,
+                        "",
+                        std::slice::from_ref(file),
                     )
                     .await?;
-                let response = object(status, &bytes)?;
-                if response.get("ok") != Some(&Value::Bool(true)) {
-                    return Err(fixed_error());
-                }
-                Ok(json!({"id":response.pointer("/result/message_id").ok_or_else(fixed_error)?}))
+                let reply = object(status, &body)?;
+                Ok(json!({"id": reply.pointer("/result/message_id").ok_or_else(fixed_error)?}))
             }
             "slack" => {
                 let body = url::form_urlencoded::Serializer::new(String::new())
@@ -1087,7 +1038,7 @@ impl Custodian {
                 )
             }
             "sms" => {
-                let (content_type, body) = multipart(std::slice::from_ref(file), None)?;
+                let (content_type, body) = multipart(&[], std::slice::from_ref(file), "file")?;
                 let (status, bytes) = self
                     .platform_http(
                         plan,
@@ -1105,7 +1056,11 @@ impl Custodian {
             }
             "discord" => {
                 let payload = json!({"attachments":[{"id":0,"filename":file.name}],"allowed_mentions":{"parse":[]}});
-                let (content_type, body) = multipart(std::slice::from_ref(file), Some(&payload))?;
+                let (content_type, body) = multipart(
+                    &[("payload_json", payload.to_string().as_str())],
+                    std::slice::from_ref(file),
+                    "files[]",
+                )?;
                 let (status, bytes) = self
                     .platform_http(
                         plan,
@@ -1128,7 +1083,19 @@ impl Custodian {
     }
 }
 
-fn effect_id(plan: &PlatformPlan) -> Result<String> {
+/// The same request, to `conversation`.
+fn addressed(plan: &PlatformPlan, conversation: String) -> Result<PlatformPlan> {
+    let mut opened = plan.clone();
+    match &mut opened.request {
+        Request::Post { target, .. }
+        | Request::Upload { target, .. }
+        | Request::Delete { target, .. } => *target = conversation,
+        _ => return Err(outside()),
+    }
+    Ok(opened)
+}
+
+pub(super) fn effect_id(plan: &PlatformPlan) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(
         &plan
             .effect

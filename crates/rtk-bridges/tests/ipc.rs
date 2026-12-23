@@ -179,11 +179,18 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             let handle = SecretHandleId::from_bytes([3; 16]);
             if platform == "matrix-encrypted" {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        Some("7".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
                 assert!(batch.events.is_empty());
-                assert_eq!(batch.next_cursor, "cursor-2");
+                assert_eq!(batch.next_cursor.as_deref(), Some("cursor-2"));
                 assert_eq!(batch.skipped, vec![Outcome::CapabilityAbsent]);
                 return;
             }
@@ -222,7 +229,14 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 command.event.unwrap()
             } else {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        Some("7".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(batch.events.len(), 1);
@@ -231,12 +245,12 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     if platform == "matrix" { 2 } else { 1 }
                 );
                 assert_eq!(
-                    batch.next_cursor,
-                    if platform == "matrix" {
+                    batch.next_cursor.as_deref(),
+                    Some(if platform == "matrix" {
                         "cursor-1"
                     } else {
                         "8"
-                    }
+                    })
                 );
                 batch.events.into_iter().next().unwrap()
             };

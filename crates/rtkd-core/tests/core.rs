@@ -606,7 +606,7 @@ fn a_system_installation_requires_root_before_mutation() {
 #[test]
 fn bridge_roles_are_limited_to_the_specified_platforms() {
     for platform in [
-        "email", "slack", "github", "discord", "sms", "teams", "voice",
+        "email", "slack", "github", "discord", "sms", "teams", "voice", "matrix", "telegram",
     ] {
         let role = ProcessRole::parse(&["bridge".into(), platform.into()]).unwrap();
         assert_eq!(role.name(), format!("bridge-{platform}"));
@@ -615,7 +615,7 @@ fn bridge_roles_are_limited_to_the_specified_platforms() {
             vec![std::ffi::OsString::from("bridge"), platform.into()]
         );
     }
-    for platform in ["matrix", "telegram"] {
+    for platform in ["xmpp", "irc"] {
         assert_eq!(
             ProcessRole::parse(&["bridge".into(), platform.into()])
                 .unwrap_err()
