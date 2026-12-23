@@ -17,7 +17,7 @@ use rtk_proto::{
     ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
 };
 use rtk_sdk::ConsentUnderReview;
-use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
+use rtk_types::{Outcome, PrincipalId, Timestamp};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 

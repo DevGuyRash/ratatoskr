@@ -3119,6 +3119,7 @@ async fn a_persons_second_device_is_let_in_by_the_first() {
             },
             world.pki.now(),
         )
+        .await
         .unwrap();
     let client = connect(&world, &second);
     client.connected(WAIT).await.unwrap();

@@ -183,18 +183,18 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         // what the log shows of it anyway.
         (Err(error), Some((principal, device, key))) => {
             let Ok(record) = service.principal(principal).await else {
-                return Err(error);
+                return Err(error.into());
             };
             let certificate = &record.enrollment.certificate.statement;
             if (certificate.device, certificate.device_key) != (device, key) {
-                return Err(error);
+                return Err(error.into());
             }
             (
                 AuthorityResponse::Enrolled(Box::new(record.enrollment)),
                 None,
             )
         }
-        (Err(error), None) => return Err(error),
+        (Err(error), None) => return Err(error.into()),
     };
     let (AuthorityResponse::DeviceCodeResult(Some(result)) | AuthorityResponse::Enrolled(result)) =
         response
@@ -419,6 +419,7 @@ async fn certified<P: JournalApplier, J: JournalStore>(
         return Err(denied());
     };
     Ok(AuthorityResponse::Certified {
+        recoveries: announcements(&record),
         renewal: Box::new(rtk_identity::CredentialRenewal {
             credential: record.enrollment.credential,
             authority: record.authority_certificate,

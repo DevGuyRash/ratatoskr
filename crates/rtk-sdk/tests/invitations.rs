@@ -211,6 +211,7 @@ impl Team {
                 },
                 self.world.pki.now(),
             )
+            .await
             .unwrap();
         let client = self.world.client(&device).await;
         let first = device.endpoint.drive_introductions(&client, None).await;

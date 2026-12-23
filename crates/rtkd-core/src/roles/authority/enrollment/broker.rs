@@ -214,13 +214,14 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                             renewal,
                             device,
                             entry,
+                            recoveries,
                         }),
                         None,
                     ) => Some(Listing {
                         authority: renewal.authority,
                         device,
                         entry: *entry,
-                        recovery: None,
+                        recoveries,
                     }),
                     _ => None,
                 };
