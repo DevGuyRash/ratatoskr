@@ -587,6 +587,15 @@ async fn changed_terms_are_asked_again() {
 
     let alice = &team.members[ALICE].endpoint;
     let policy = alice.managed_policy(team.space).await.unwrap();
+    // Who was asked to join under the template's floor is not moved to a lower one.
+    let mut lower = policy.policy.clone();
+    lower.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let lower = rtk_sdk::space_management::PolicyChange {
+        policy: Some(lower),
+        ..Default::default()
+    };
+    let refused = alice.change_space_policy(team.space, policy.generation, lower);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
     let (id, _) = alice
         .change_space_policy(
             team.space,
