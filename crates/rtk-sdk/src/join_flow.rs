@@ -935,6 +935,9 @@ impl Endpoint {
                                         consume: Box::new(consume),
                                     }
                                 } else {
+                                    if withdrawn(ctx, request)? {
+                                        return Err(Outcome::NotAdmitted.into());
+                                    }
                                     // What was approved is the KeyPackage the request named.
                                     let asked =
                                         crate::join::pending_request(ctx, Some(space), request)?;
