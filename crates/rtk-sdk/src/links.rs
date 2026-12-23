@@ -308,6 +308,13 @@ struct Saved {
     ended_at: Option<Timestamp>,
 }
 
+impl Saved {
+    /// Whether the link serves no more, as far as its creator knows.
+    fn over(&self, now: Timestamp) -> bool {
+        self.ended.is_some() || self.draft.expiry <= now
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum EndedBy {
     Revoked,
@@ -929,7 +936,7 @@ impl Endpoint {
             Ok(ctx
                 .tx
                 .get::<Saved>(RECORD, link.as_bytes())?
-                .is_some_and(|saved| saved.ended.is_some() || saved.draft.expiry <= ctx.now))
+                .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }

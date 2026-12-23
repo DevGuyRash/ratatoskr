@@ -1546,22 +1546,25 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = async {
-        let mut answer = shared
+    // A stalled link service, or an answer that is long in coming, never holds the request past
+    // shutdown.
+    let mut answer = tokio::select! {
+        answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch))
-            .await?;
-        while let LinkAnswer::Later(later) = answer {
-            answer = later.await;
-        }
-        Ok::<_, BrokerError>(answer)
-    };
-    // A stalled link service never holds the request past shutdown.
-    let answer = tokio::select! {
-        answer = served => answer,
+            .run(id.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
+    while let Ok(LinkAnswer::Later {
+        answer: later,
+        meanwhile,
+    }) = answer
+    {
+        answer = Ok(tokio::select! {
+            answer = later => answer,
+            () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
+        });
+    }
     match answer {
         Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
@@ -1590,7 +1593,7 @@ where
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later(_)) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
     }
 }
 
