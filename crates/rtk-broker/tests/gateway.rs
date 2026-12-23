@@ -7,7 +7,7 @@ use rtk_links::{
     LinkLevel, LinkVerb, RetrievalMode,
     deposits::{self, DepositAccept, DepositHead, DepositPoll, DepositResult},
     dropbox::{Deposit, DepositAcceptance},
-    gateway::PostRequest,
+    gateway::{PostAnswer, PostRequest},
     machine::*,
 };
 use rtk_proto::{EvidenceEvent, Frame, LedgerId, Scope, Signed};
@@ -682,8 +682,22 @@ async fn post_scenario(env: Env) {
         corr: 0,
         body: rtk_codec::to_vec(&package).unwrap(),
     });
-    // The gateway waits for its answer; the receiver takes the deposit meanwhile over a session
-    // of its own, like any other deposit in the queue.
+    // The gateway is answered while the post still waits, so its session goes on.
+    let post = |answer: &Frame| rtk_codec::from_slice::<PostAnswer>(&answer.body).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), client.call_frame(frame.clone()))
+        .await
+        .expect("a post that waits holds up nothing");
+    assert_eq!(post(&reply), PostAnswer::Waiting);
+    let claim = Signed::sign(request.clone(), &identity.key).unwrap();
+    let standing = Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::STANDING.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&claim).unwrap(),
+    };
+    let ask = client.corr_frame(standing.clone());
+    assert_eq!(post(&client.call_frame(ask).await), PostAnswer::Waiting);
+    // The receiver takes the deposit over a session of its own, like any other in the queue.
     let mut receiver = Client::connect_offering(
         broker.addr,
         &env.ca,
@@ -725,20 +739,32 @@ async fn post_scenario(env: Env) {
         ));
         receiver.close().await;
     };
-    let (reply, ()) = tokio::join!(client.call_frame(frame.clone()), take);
-    assert!(
-        !reply.is::<rtk_proto::Refused>(),
-        "{:?}",
-        reply.open::<rtk_proto::Refused>()
-    );
-    let permit: Signed<rtk_links::gateway::PostPermit> =
-        rtk_codec::from_slice(&reply.body).unwrap();
+    take.await;
+    let ask = client.corr_frame(standing);
+    let PostAnswer::Redeemed(permit) = post(&client.call_frame(ask).await) else {
+        panic!("the receiver took it")
+    };
     assert_eq!(permit.verify(&broker.key).unwrap().request, request);
     // The same request again is the redemption it already had.
     let replay = client.corr_frame(frame);
-    let again: Signed<rtk_links::gateway::PostPermit> =
-        rtk_codec::from_slice(&client.call_frame(replay).await.body).unwrap();
+    let PostAnswer::Redeemed(again) = post(&client.call_frame(replay).await) else {
+        panic!("a repeated post is the same deposit")
+    };
     assert_eq!(again.verify(&broker.key).unwrap().redemption, 1);
+    // A post that this gateway never made stands nowhere.
+    let other = PostRequest {
+        request: rtk_types::RequestId::from_bytes(random16()),
+        ..request
+    };
+    let other = Signed::sign(other, &identity.key).unwrap();
+    let ask = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::STANDING.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&other).unwrap(),
+    });
+    let refused = client.call_frame(ask).await.open::<rtk_proto::Refused>();
+    assert_eq!(refused.unwrap().outcome, Outcome::NotFound);
 
     // A live member and declared gateway loses both read and evidence access when read is
     // removed from its current role, even though its device/session remains valid.
@@ -851,8 +877,9 @@ async fn a_restarted_broker_deletes_what_lapsed_unasked() {
     let package = Signed::sign(GatewayPost { claim, deposit }, &identity.key).unwrap();
     let package = rtk_codec::to_vec(&package).unwrap();
     let frame = client.corr_frame(op(rtk_broker::gateway::POST, package));
-    let answer = tokio::time::timeout(Duration::from_secs(3), client.call_frame(frame)).await;
-    assert!(answer.is_err(), "nobody took it");
+    let answer = client.call_frame(frame).await;
+    let answer: PostAnswer = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(answer, PostAnswer::Waiting);
     let waits = async || {
         rtk_links::queue::first_lapse(&primary, space)
             .await

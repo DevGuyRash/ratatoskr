@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 const READS: &str = "gateway-read-disclosures";
+/// How long a gateway asks after its post: a little longer than the broker keeps one that nobody
+/// takes, so that the answer is certain while the broker is there.
+const POST_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
 
 /// Declaration supplied by the operator, never by the delegate request body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,26 +564,69 @@ impl crate::BrokerClient {
     }
 
     /// Queue a deposit this gateway sealed for the receiver of a drop box it serves (§13.5), and
-    /// wait for the receiver to take it. The claim is stable across retries.
+    /// ask until the receiver took it. The claim is stable across retries.
+    ///
+    /// `not-found` says that nothing was or will be redeemed for it, and `outcome-unknown` that it
+    /// may be. After any other error nothing was queued.
     pub async fn gateway_post(
         &self,
         claim: rtk_links::gateway::PostRequest,
         deposit: rtk_links::dropbox::Deposit,
     ) -> Result<Signed<rtk_links::gateway::PostPermit>> {
-        let claim = self
+        use rtk_links::gateway::PostAnswer;
+        let unknown = || SdkError::from(Outcome::OutcomeUnknown { reason: None });
+        let capability: rtk_types::CapabilityId = "link.l3"
+            .parse()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        let request = claim.clone();
+        let signed = self
             .endpoint
-            .run(move |ctx| Ok(Signed::sign(claim, ctx.inner.keys().signing())?))
+            .run(move |ctx| Ok(Signed::sign(request, ctx.inner.keys().signing())?))
             .await?;
-        let response = self
+        let package = rtk_broker::gateway::GatewayPost {
+            claim: signed,
+            deposit,
+        };
+        let deadline = tokio::time::Instant::now() + POST_WAIT;
+        let mut answer = self
             .domain_request(
-                "link.l3"
-                    .parse()
-                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                capability.clone(),
                 rtk_broker::gateway::POST.into(),
-                rtk_broker::gateway::GatewayPost { claim, deposit },
+                package,
             )
-            .await?;
-        Ok(rtk_codec::from_slice(&response.body)?)
+            .await
+            .map_err(|error| match error.outcome() {
+                // It was on its way when the answer or the connection was lost.
+                Outcome::TimedOut | Outcome::TargetUnavailable => unknown(),
+                _ => error,
+            })?;
+        let mut pause = std::time::Duration::from_millis(100);
+        loop {
+            match rtk_codec::from_slice(&answer.body).map_err(|_| unknown())? {
+                PostAnswer::Redeemed(permit) => return Ok(permit),
+                PostAnswer::Waiting => {}
+            }
+            answer = loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(unknown());
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
+                let asked = self
+                    .domain_request(
+                        capability.clone(),
+                        rtk_broker::gateway::STANDING.into(),
+                        claim.clone(),
+                    )
+                    .await;
+                match asked {
+                    Ok(answer) => break answer,
+                    Err(error) if error.outcome() == Outcome::NotFound => return Err(error),
+                    // It is queued, so a fault on the way to the answer is none.
+                    Err(_) => {}
+                }
+            };
+        }
     }
 }
 

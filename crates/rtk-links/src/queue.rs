@@ -127,6 +127,14 @@ fn redeemed_key(id: [u8; 32]) -> StoreResult<DedupKey> {
     tagged("ratatoskr.link.deposit-redeemed/1", &id)
 }
 
+/// A gateway's post is named by its request, so that a repeated one is the same deposit.
+fn gateway_key(claim: &PostRequest, gateway: PrincipalId) -> StoreResult<DedupKey> {
+    tagged(
+        "ratatoskr.gateway.post/1",
+        &(claim.link, gateway, claim.request),
+    )
+}
+
 async fn load_queue<T: ApplyTxn>(tx: &mut T, space: SpaceId) -> StoreResult<Queue> {
     Ok(tx
         .get_sequenced(StateTable::Registers, queue_key(space)?)
@@ -302,14 +310,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                         .as_ref()
                         .is_some_and(|gateway| gateway.principal == principal) =>
             {
-                (
-                    tagged(
-                        "ratatoskr.gateway.post/1",
-                        &(deposit.link, principal, claim.request),
-                    )?
-                    .0,
-                    claim.expiry,
-                )
+                (gateway_key(claim, principal)?.0, claim.expiry)
             }
             _ => return Err(Error::hidden()),
         };
@@ -446,6 +447,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .get(&id)
             .filter(|waiting| waiting.expires > now)
             .map(|_| Standing::Waiting))
+    }
+
+    /// Where the post of `gateway` stands that `claim` names, whose signature the caller verified.
+    pub async fn gateway_standing(
+        &self,
+        claim: &PostRequest,
+        gateway: PrincipalId,
+    ) -> Result<Option<Standing>> {
+        self.deposit_standing(gateway_key(claim, gateway)?.0).await
     }
 
     /// What waits for `receiver`, oldest first within a link and every link in turn, so that a

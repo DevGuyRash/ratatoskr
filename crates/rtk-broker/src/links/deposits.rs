@@ -83,7 +83,7 @@ impl Posters {
     }
 
     /// Something waits in `space`.
-    fn note(&self, space: SpaceId) {
+    pub(crate) fn note(&self, space: SpaceId) {
         let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
         spaces.insert(space);
     }
