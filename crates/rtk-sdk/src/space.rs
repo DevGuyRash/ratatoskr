@@ -1874,7 +1874,10 @@ fn growth_separation(record: &SpaceRecord) -> crate::ceremony::Separation {
 /// Whether a ceremony about a space with this policy needs a separated channel.
 fn separation_for(policy: &SpacePolicy) -> crate::ceremony::Separation {
     if policy.label == ConfidentialityLabel::HostConfidential
-        || policy.policy.floor.max_separation < rtk_types::ControllerSeparation::Cc3
+        // The template floor binds multi-party spaces (F1). A person whose only interface is a
+        // shell decides about their own direct space there, labeled (§20.1).
+        || policy.kind == SpaceKind::Group
+            && policy.policy.floor.max_separation < rtk_types::ControllerSeparation::Cc3
     {
         crate::ceremony::Separation::Required
     } else {

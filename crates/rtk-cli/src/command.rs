@@ -222,7 +222,8 @@ pub enum Command {
     Result(JsonArgs),
     Accept(JsonArgs),
     Approve(JsonArgs),
-    Confirm(JsonArgs),
+    /// Read a decision that waits for you, then confirm it with the code printed under it.
+    Confirm(ConfirmArgs),
     Reconcile(JsonArgs),
     Explain(ExplainArgs),
     Preflight(JsonArgs),
@@ -327,6 +328,22 @@ pub enum Command {
     },
     Run(RunArgs),
     Completion(CompletionArgs),
+}
+
+/// `rtk confirm`: what a person decides in this shell, or a confirmation another device signed.
+#[derive(Args, Debug)]
+pub struct ConfirmArgs {
+    /// The decision, as `rtk airlock list` or a `ceremony-required` answer names it.
+    #[arg(required_unless_present = "args")]
+    pub proposal: Option<rtk_types::ProposalId>,
+    /// The code printed under the decision. Without it the decision is only shown.
+    #[arg(long, requires = "proposal")]
+    pub code: Option<String>,
+    /// Decline instead of confirming.
+    #[arg(long, requires = "code")]
+    pub decline: bool,
+    #[arg(long = "args", conflicts_with = "proposal")]
+    pub args: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -465,6 +482,9 @@ pub struct UpArgs {
     pub broker: Option<String>,
     #[arg(long = "display-name")]
     pub display_name: Option<String>,
+    /// Start a new installation as a person; agents are added to it with `--agent NAME`.
+    #[arg(long)]
+    pub person: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -565,7 +585,25 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+#[derive(Subcommand, Debug)]
+pub enum ConsentCommand {
+    /// Show what this agent accepts, and approve it for another 90 days with the printed code.
+    Review {
+        #[arg(long)]
+        code: Option<String>,
+    },
+    #[command(flatten)]
+    Operation(ConsentOperation),
+}
+impl ConsentCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+}
+simple_group!(ConsentOperation { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -1763,7 +1801,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Result(args) => generic(OperationId::Result, &args).map(Some),
         Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
         Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
-        Command::Confirm(args) => generic(OperationId::Confirm, &args).map(Some),
+        Command::Confirm(args) => match args.proposal {
+            Some(proposal) => {
+                let mut invocation = Invocation::new(OperationId::Confirm, Vec::new());
+                invocation.decision = Some(crate::session::Decision::Proposal {
+                    proposal,
+                    answer: rtkd_core::ceremony::ShellDecision {
+                        code: args.code,
+                        decline: args.decline,
+                    },
+                });
+                Ok(Some(invocation))
+            }
+            None => generic(OperationId::Confirm, &JsonArgs { args: args.args }).map(Some),
+        },
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
@@ -1774,7 +1825,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
-        Command::Consent { command } => generic(operation, command.request().1).map(Some),
+        Command::Consent { command } => match command {
+            ConsentCommand::Review { code } => {
+                let mut invocation = Invocation::new(operation, Vec::new());
+                invocation.decision = Some(crate::session::Decision::Consent { code });
+                Ok(Some(invocation))
+            }
+            ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
+        },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
             LinkCommand::Create(a) => link_create_invocation(&a),
@@ -1925,7 +1983,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,
-        Command::Consent { command } => command.request().0,
+        Command::Consent { command } => command.operation(),
         Command::Controller { command } => command.request().0,
         Command::Link { command } => match command {
             LinkCommand::Create(_) => OperationId::LinkCreate,
@@ -2630,6 +2688,16 @@ where
     {
         return run_daemon(&cli).await;
     }
+    let person = matches!(&cli.command, Command::Up(args) if args.person);
+    if person && cli.agent.is_some() {
+        let value = reported(
+            OperationId::Up,
+            Outcome::Malformed,
+            Some("--person starts an installation; --agent adds an agent to one"),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -2817,10 +2885,14 @@ where
             name,
             create: operation == OperationId::Up,
         });
-        let start = cli.start_daemon || operation == OperationId::Up;
+        let start =
+            (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
+                share: false,
+                person,
+            });
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, start, false).await,
+                Ok(state) => crate::session::connect(&state, agent, start).await,
                 Err(error) => Err(error),
             };
         match connected {
@@ -2835,6 +2907,16 @@ where
             }
         }
     };
+    if let Some(decision) = invocation.decision.take() {
+        let value = crate::session::decide(&client, decision)
+            .await
+            .unwrap_or_else(|error| reported(operation, error.outcome(), Some(&error.to_string())));
+        emit_line(render(&value, cli.json));
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return response_exit_code(&value);
+    }
     if operation.spec().streaming {
         use tokio::io::AsyncWriteExt;
         let mut exit_code = 0;
@@ -3077,7 +3159,16 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
-    let mut lease = match crate::session::connect(&state, None, true, true).await {
+    let mut lease = match crate::session::connect(
+        &state,
+        None,
+        Some(crate::session::Start {
+            share: true,
+            person: false,
+        }),
+    )
+    .await
+    {
         Ok((_, Some(lease))) => lease,
         Ok((_, None)) => {
             eprintln!("a daemon is already running for {}", state.display());
