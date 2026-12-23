@@ -795,16 +795,15 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     say(&ada, &space, "welcome back");
     hears(&new, "welcome back");
     // Whoever has the lost computer gets nothing with it any more.
+    let list = json!({ "principal": petra_id }).to_string();
+    let devices = || {
+        let listed = new.done(&["device", "list", "--args", &list]);
+        listed["items"].as_array().unwrap().len()
+    };
+    let before = devices();
     let revoke = json!({ "device": lost }).to_string();
     new.done(&["device", "revoke", "--args", &revoke]);
-    let list = json!({ "principal": petra_id }).to_string();
-    let devices = new.done(&["device", "list", "--args", &list]);
-    assert!(
-        !devices["items"]
-            .to_string()
-            .contains(lost.as_str().unwrap()),
-        "{devices}"
-    );
+    assert_eq!(devices(), before - 1);
     new_daemon.stop();
     ada_daemon.stop();
     running.stop();
