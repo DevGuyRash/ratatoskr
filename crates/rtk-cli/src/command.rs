@@ -3322,16 +3322,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             },
             SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
                 match args.space {
-                    Some(space) => Ok(Invocation::new(
-                        operation,
-                        serde_json::json!({ "space": parse_id::<rtk_types::SpaceId>(&space)? })
-                            .to_string()
-                            .into_bytes(),
-                    )),
-                    None => Ok(Invocation::new(
-                        operation,
-                        json_arguments(args.args.as_deref())?,
-                    )),
+                    Some(space) => parse_id::<rtk_types::SpaceId>(&space).map(|space| {
+                        let request = serde_json::json!({ "space": space });
+                        Invocation::new(operation, request.to_string().into_bytes())
+                    }),
+                    None => json_arguments(args.args.as_deref())
+                        .map(|arguments| Invocation::new(operation, arguments)),
                 }
             }
             SpaceCommand::Other(command) => generic(operation, command.request().1),
