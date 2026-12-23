@@ -545,6 +545,26 @@ fn revalidate_at(
     }
 }
 
+/// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
+/// A message for others and one it refused were delivered, as far as they were meant to be (§8.5).
+fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
+    let header = &held.header.statement;
+    let never_came = held.sender_certificate.is_none()
+        && held.refused_at.is_none()
+        && header.sender_device != ctx.inner.device
+        && crate::ops::addressed(
+            ctx.tx,
+            &space::load(ctx.tx, header.space)?,
+            header,
+            ctx.principal()?,
+        )?;
+    Ok(if never_came {
+        Outcome::BurnedBeforeDelivery
+    } else {
+        Outcome::TargetBurned
+    })
+}
+
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's
@@ -569,11 +589,7 @@ pub(crate) fn retention_gate(
         return Ok(Err(Outcome::TargetMismatch));
     }
     match held.status {
-        // Its content never came: it was burned before this endpoint received it.
-        MessageStatus::Burned if held.sender_certificate.is_none() => {
-            return Ok(Err(Outcome::BurnedBeforeDelivery));
-        }
-        MessageStatus::Burned => return Ok(Err(Outcome::TargetBurned)),
+        MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
         _ => {}
     }

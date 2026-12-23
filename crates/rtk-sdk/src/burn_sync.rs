@@ -151,9 +151,7 @@ impl BrokerClient {
                                     space,
                                     tombstone.statement.seq,
                                 )?
-                                // Without content there is nothing to delete, and the notice in
-                                // the log is judged on its own.
-                                .is_some_and(|held| held.has_content())
+                                .is_some()
                                     && !crate::facts::has_verified_tombstone(
                                         ctx.tx, tombstone,
                                     )? =>
@@ -164,6 +162,15 @@ impl BrokerClient {
                                     Some(annotation),
                                 ) {
                                     Ok(verified) => verified,
+                                    // The log says who may burn. Until it is applied up to the
+                                    // burn, a right given since may be missing here.
+                                    Err(SdkError::Retention(
+                                        rtk_retention::Error::Contradicted(_),
+                                    )) if crate::receive::applied_until(ctx.tx, space)?
+                                        .is_some_and(|at| at <= tombstone.statement.time) =>
+                                    {
+                                        return Err(Outcome::PolicyInputStale.into());
+                                    }
                                     Err(SdkError::Retention(
                                         rtk_retention::Error::Contradicted(_),
                                     )) => {
