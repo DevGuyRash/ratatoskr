@@ -731,7 +731,7 @@ pub(crate) fn receive_anchor(
     let complete = anchor.missed.is_empty();
     if agrees == Some(false) && complete {
         if gaps.before(anchor.epoch).is_empty() {
-            return conflict(ctx, space, anchor.epoch);
+            return conflict(ctx, space, author.principal, anchor.epoch);
         }
         // This device misses a control and cannot say who is right. It stops, and states nothing
         // that would halt the others.
@@ -769,10 +769,11 @@ pub(crate) fn receive_anchor(
 /// committer signed) and the anchor just received, which stays in the history naming its signer.
 /// The space is contradicted here (§7.7). A device whose own state is confirmed first states its
 /// side, because a newcomer that was misled may have heard only the other.
-fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, signer: PrincipalId, epoch: u64) -> Result<()> {
     if space::load(ctx.tx, space)?.state != SpaceState::Active {
         return Ok(());
     }
+    crate::contradiction::concerns(ctx, space, signer)?;
     if admission(ctx.tx, space, ctx.inner.device)?.is_some() {
         return space::contradict_with(ctx, space, "newcomer-state");
     }

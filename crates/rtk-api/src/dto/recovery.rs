@@ -28,6 +28,10 @@ pub struct ContradictionView {
     /// SHA-256 of the evidence this device keeps, in hex.
     pub evidence_digest: String,
     pub fault: ForkFault,
+    /// Whose statement or act this device disagreed with. Where `fault` names nobody, that does not
+    /// show which of them is wrong.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub disputed_with: Vec<PrincipalId>,
     /// What members can do now, in words.
     pub guidance: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
@@ -89,8 +93,9 @@ pub struct EvidenceGapView {
 pub struct RecoveredFromView {
     #[schemars(with = "Via<SpaceId>")]
     pub source: SpaceId,
-    #[schemars(with = "Via<PrincipalId>")]
-    pub excluded: PrincipalId,
+    /// The member who can't be admitted, where the evidence named one.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub excluded: Option<PrincipalId>,
     /// The last position of the source both sides agreed on.
     #[schemars(with = "Via<Seq>")]
     pub agreed: Seq,
@@ -126,12 +131,13 @@ pub enum SpaceRecoverRequest {
         #[serde(default)]
         space: Option<SpaceId>,
     },
-    /// Propose a new space without the member the evidence names. The result has the proposer's
-    /// own proposal to confirm and one invitation text for each other member.
+    /// Propose a new space for the members who go on. The result has the proposer's own proposal to
+    /// confirm and one invitation text for each other member.
     Propose {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
-        /// Who goes on; every other member when absent.
+        /// Who goes on. When absent, everybody but the member the evidence names; where it names
+        /// nobody, this has to be given.
         #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
         #[serde(default)]
         members: Option<Vec<PrincipalId>>,

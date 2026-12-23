@@ -75,6 +75,15 @@ pub struct PublicHeader {
     /// The previous link in the sender's chain (§8.6).
     pub prev_link: ChainLink,
 }
+impl PublicHeader {
+    /// The moderators a report is made to (§9.4); nothing when this is no report made to anybody.
+    pub fn reports_to(&self) -> Option<&BTreeSet<PrincipalId>> {
+        match (&self.kind, &self.audience) {
+            (Kind::Report, Audience::Principals(moderators)) => Some(moderators),
+            _ => None,
+        }
+    }
+}
 
 impl PublicHeader {
     /// Check the header's own invariants (§6.3, §6.4): `wake_targets` is empty when
@@ -164,13 +173,6 @@ pub enum Audience {
     /// An explicit subset of principals.
     Principals(BTreeSet<PrincipalId>),
 }
-impl Audience {
-    /// Whether it is an explicit subset with `principal` in it.
-    pub fn names(&self, principal: PrincipalId) -> bool {
-        matches!(self, Self::Principals(principals) if principals.contains(&principal))
-    }
-}
-
 /// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

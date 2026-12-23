@@ -551,3 +551,97 @@ async fn a_commit_refused_for_what_the_host_damaged_names_nobody() {
     assert_eq!(fork.response, None, "{}", fork.kind);
     a.close().await;
 }
+
+/// PRD §7.7: the times a host signs prove nothing against a member. An administrator whose role
+/// runs out later removes somebody, and the host stamps that commit, or the grant of the role
+/// before it, so that the right does not count when the commit is judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_is_not_blamed_for_the_times_the_host_signs() {
+    for (seed, late_commit) in [(7601, true), (7611, false)] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+        let dave = Member::enroll(&pki, seed + 3, PrincipalKind::Human).await;
+        let all = [&alice, &bob, &carol, &dave];
+        for (at, one) in all.iter().enumerate() {
+            for other in &all[at + 1..] {
+                introduce(one, other).await;
+            }
+        }
+        let clients =
+            all.map(|member| BrokerClient::start(member.endpoint.clone(), broker.connector()));
+        for client in &clients {
+            client.connected(WAIT).await.unwrap();
+        }
+        let [a, b, c, _] = &clients;
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        for member in [&bob, &carol, &dave] {
+            join(&pki, &alice, a, member, space).await;
+        }
+        let at_most = |member: &Member| {
+            let endpoint = member.endpoint.clone();
+            async move { endpoint.space_info(space).await.unwrap().cursor }
+        };
+        let head = at_most(&alice).await;
+        common::eventually(&carol.endpoint, || async { at_most(&carol).await >= head }).await;
+        // Carol reads the rest as the host hands it to her.
+        c.close().await;
+        let read = at_most(&carol).await;
+        let expires = pki
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_mins(2));
+        let role = alice
+            .endpoint
+            .write_role(
+                space,
+                rtk_sdk::RoleWrite {
+                    role: "deputy".into(),
+                    expected: rtk_types::Generation(0),
+                    rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+                    constraints: Default::default(),
+                    holders: [bob.principal].into(),
+                    parents: vec![],
+                    expires: Some(expires),
+                    reason: "while Alice is away".into(),
+                    stop: Default::default(),
+                },
+                rtk_sdk::RoleMutation::Create,
+            )
+            .await
+            .unwrap();
+        let role = a.wait_accepted(role, WAIT).await.unwrap();
+        common::eventually(&bob.endpoint, || async { at_most(&bob).await >= role }).await;
+        let removal = bob
+            .endpoint
+            .remove_device(space, dave.device)
+            .await
+            .unwrap();
+        let removal = b.wait_accepted(removal, WAIT).await.unwrap();
+        for mut delivery in broker.log(space).await {
+            let seq = delivery.annotation.statement.seq;
+            if seq <= read || seq > removal {
+                continue;
+            }
+            if seq == removal || (seq == role && !late_commit) {
+                let mut stamped = delivery.annotation.statement.clone();
+                stamped.delivered_at = expires.saturating_add(rtk_types::DurationMs::from_mins(1));
+                delivery.annotation = Signed::sign(stamped, &pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(delivery).await.unwrap();
+        }
+        let trouble = carol.endpoint.trouble(space).await.unwrap();
+        let (fork, _) = trouble
+            .contradiction
+            .expect("Carol can't accept the commit");
+        assert_eq!(fork.response, None, "{}: {late_commit}", fork.kind);
+        for client in clients {
+            client.close().await;
+        }
+    }
+}

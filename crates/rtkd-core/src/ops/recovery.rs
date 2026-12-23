@@ -84,6 +84,7 @@ async fn status(
                 evidence: fork.kind,
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
+                disputed_with: trouble.disputed_with.iter().copied().collect(),
                 guidance: guidance.into(),
                 acknowledged_at,
             }
@@ -141,7 +142,7 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
         ),
         None => (
             ForkFault::Unattributed,
-            "PRD §7.7: the evidence does not show who conflicted, so nobody can be excluded for it. Compare what the other members see over another channel; to go on, start a new space with the members you agree with.",
+            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
         ),
     }
 }
@@ -181,6 +182,21 @@ async fn recover(
         } => {
             let me = runtime.principal();
             let source = endpoint.space_info(space).await.map_err(domain)?;
+            let refused = if source.state != rtk_sdk::SpaceState::Contradicted {
+                Some(
+                    "PRD §7.7: this space is not stopped here; `rtk space create` starts another one",
+                )
+            } else if members.is_none()
+                && let (ForkFault::Unattributed, guidance) =
+                    respond(endpoint.fork_response(space).await.ok())
+            {
+                Some(guidance)
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                return crate::api::reported(operation, Outcome::PolicyDenied, None, Some(reason));
+            }
             let members: Option<std::collections::BTreeSet<_>> =
                 members.map(|members| members.into_iter().chain([me]).collect());
             // Whoever is left alone goes on alone: no other template describes that.

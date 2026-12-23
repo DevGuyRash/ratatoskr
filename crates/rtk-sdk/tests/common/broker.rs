@@ -802,10 +802,8 @@ where
                     let state = self.inner.state.lock().await;
                     state.sessions.get(&session).map(|handle| handle.principal)
                 };
-                let mut through = cursor.after;
                 for item in items {
                     let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
-                    through = item.seq;
                     let deliver = match principal {
                         Some(principal) => routed(&deliver, principal),
                         None => deliver,
@@ -825,7 +823,8 @@ where
                         0,
                         &CursorEnd {
                             space: cursor.space,
-                            through: head.max(through.min(head)),
+                            // As the product's broker: where the space stands.
+                            through: head,
                         },
                     )
                     .ok()?,

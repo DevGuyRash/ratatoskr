@@ -593,6 +593,55 @@ impl SpacePolicy {
         })
     }
 
+    /// Whether `principal` holds a role that confers `right`, itself or through its parents,
+    /// expired or not.
+    fn named_in_role_with(&self, principal: PrincipalId, right: &str) -> bool {
+        let held = |role: &&Signed<crate::governance::RoleEdit>| {
+            role.statement.holders.contains(&principal)
+        };
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut next: Vec<_> = self.roles.values().filter(held).collect();
+        while let Some(role) = next.pop() {
+            let role = &role.statement;
+            if crate::governance::covers(&role.rights, right) {
+                return true;
+            }
+            if seen.insert(&role.role) {
+                next.extend(role.parents.iter().filter_map(|name| self.roles.get(name)));
+            }
+        }
+        false
+    }
+
+    /// Whether anything in this policy gives `principal` `space:admin`, whenever it begins or ends
+    /// and whatever restricts it: whoever this is false for never had a claim to it.
+    pub(crate) fn ever_administers(&self, principal: PrincipalId) -> bool {
+        const ADMIN: &str = "space:admin";
+        let covers = |rights: &BTreeSet<Right>| crate::governance::covers(rights, ADMIN);
+        let given = self.authority.get(&principal);
+        self.creator == principal
+            || self.rights.get(&principal).is_some_and(covers)
+            || given.is_some_and(|given| {
+                let rules = &given.statement.rules;
+                rules.rights.as_ref().is_some_and(covers)
+                    || rules
+                        .grants
+                        .iter()
+                        .any(|grant| covers(&[grant.right.clone()].into()))
+            })
+            || self.named_in_role_with(principal, ADMIN)
+            || self.grants.iter().any(|issuance| {
+                let issuance = &issuance.statement;
+                issuance
+                    .grantee()
+                    .is_none_or(|grantee| grantee == principal)
+                    && issuance
+                        .grants
+                        .iter()
+                        .any(|grant| covers(&[grant.right.clone()].into()))
+            })
+    }
+
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
         Right::new(right).is_ok_and(|right| {
             !self
@@ -2798,7 +2847,7 @@ fn invite_with_intent(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == invitee)
+        .is_some_and(|r| r.excluded == Some(invitee))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -3692,7 +3741,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == candidate.principal)
+        .is_some_and(|r| r.excluded == Some(candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4515,7 +4564,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
-    crate::contradiction::administrators(ctx, space, commit.delivered_at, true)?;
+    crate::contradiction::administrators(ctx, space, true)?;
     let record = load(ctx.tx, space)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
@@ -4698,7 +4747,7 @@ pub(crate) fn commit_accepted(
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
-        crate::contradiction::administrators(ctx, space, at, true)?;
+        crate::contradiction::administrators(ctx, space, true)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             let by_link = welcome.invitation.statement.link.is_some();
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
@@ -4934,7 +4983,7 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, &adds, removes)?;
-        crate::contradiction::administrators(ctx, space, admitted_at, true)?;
+        crate::contradiction::administrators(ctx, space, true)?;
     }
     Ok(())
 }
@@ -4965,11 +5014,14 @@ pub(crate) fn contradict_after(
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&ctx.now.as_millis().to_be_bytes());
-    ctx.tx.put(kind::CONTRADICTION, &key, &evidence.to_owned())
+    ctx.tx
+        .put(kind::CONTRADICTION, &key, &evidence.to_owned())?;
+    crate::contradiction::mark(ctx, space, false)
 }
 
 /// Move a space to `contradicted`: stop sending and automation there, keep the evidence (§7.7).
 pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    crate::contradiction::mark(ctx, space, false)?;
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
     store(ctx.tx, &record)?;

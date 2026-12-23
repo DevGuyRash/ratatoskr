@@ -521,13 +521,39 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Reinitialize(recovery) => {
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
-            text.push_str(&format!("Go on from the contradicted space {} in a new space {}, without principal {}, whose own signatures show that it conflicted (evidence {}).\n", plan.source, plan.destination, recovery.excluded, hex(&recovery.evidence)));
+            text.push_str(&format!(
+                "Go on from space {} in a new space {}.\n",
+                plan.source, plan.destination
+            ));
+            text.push_str(&match (&recovery.named, recovery.kind.is_empty()) {
+                (Some(named), _) => format!("This device holds evidence of its own ({}, {}) that principal {named} conflicted.\n", recovery.kind, hex(&recovery.evidence)),
+                (None, false) => format!("The evidence this device holds ({}, {}) does not show who conflicted. Whether to go on with these members is your decision.\n", recovery.kind, hex(&recovery.evidence)),
+                (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
+            });
+            if let Some(named) = recovery
+                .named
+                .filter(|named| plan.survivors.contains(named))
+            {
+                text.push_str(&format!("Principal {named} goes on all the same.\n"));
+            }
+            if let Some(excluded) = plan.excluded {
+                text.push_str(&format!(
+                    "Principal {excluded} stays out and can't be invited to the new space.\n"
+                ));
+                if recovery.named != Some(excluded) {
+                    text.push_str(if recovery.proven {
+                        "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
+                    } else {
+                        "Only the proposer says that they conflicted. This device has no evidence of it.\n"
+                    });
+                }
+            }
             text.push_str(&format!("Principal {} creates the new space and owns it: they alone administer it at first, whoever administered the old one.\nMembers who go on:\n", recovery.owner));
             for member in &plan.survivors {
                 text.push_str(&format!("  {member}\n"));
             }
             if !recovery.left_out.is_empty() {
-                text.push_str("Members who are left out although no evidence names them:\n");
+                text.push_str("Members who are left out, and can be invited later:\n");
                 for member in &recovery.left_out {
                     text.push_str(&format!("  {member}\n"));
                 }

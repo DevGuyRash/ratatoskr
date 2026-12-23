@@ -2010,8 +2010,20 @@ where
                 }
             }
             let mut outbox = session.outbox.lock().await;
+            // A space this broker does not know the caller in, as after a restore from before it
+            // joined, does not keep it from the others. A read of that space is what tells it.
+            let (mut unknown, mut resumed) = (None, false);
             for cursor in local {
-                outbox.subscribe(shared, session, cursor).await?;
+                match outbox.subscribe(shared, session, cursor).await {
+                    Ok(()) => resumed = true,
+                    Err(error) if error.outcome() == Outcome::NotFound => unknown = Some(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = unknown
+                && !resumed
+            {
+                return Err(error);
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -3198,7 +3210,7 @@ where
     check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
-    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
+    let (recipient, last) = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
         after: read.after,
         reply,
@@ -3213,6 +3225,8 @@ where
         .primary
         .read_space_from(read.space, from, max)
         .await?;
+    // Fewer than it asked for: there is nothing more to read.
+    let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
         || shared
             .journals
@@ -3236,6 +3250,7 @@ where
     let mut wanted = Vec::new();
     for item in items {
         if size >= budget {
+            whole = false;
             break;
         }
         size = size.saturating_add(item.ciphertext.len());
@@ -3251,6 +3266,16 @@ where
             }
             wanted.push((item.seq, item.generation, record, class));
         }
+    }
+    // At the end of the log the answer is where the space stands, also when that is before the
+    // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
+    // rows would not do, because a burned one is gone.
+    if whole {
+        through = if read.after > last {
+            last
+        } else {
+            through.max(last)
+        };
     }
     if recovery_burns.is_none() && !wanted.is_empty() {
         let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();

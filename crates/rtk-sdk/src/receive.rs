@@ -385,6 +385,13 @@ fn judge_item(
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
+    // A report goes to the declared moderator and nobody else: whoever it is made to is all that
+    // can burn it besides its author.
+    if header.kind == rtk_types::Kind::Report
+        && !crate::reporting::addressed_to_moderator(&record.policy, &header)
+    {
+        return Err(Rejection::Step(4, Outcome::PolicyDenied));
+    }
     if record.policy.is_guest(sender.principal) {
         crate::join_link::guest_says(&opened.body().payload).map_err(at_step(4))?;
     }
@@ -1125,6 +1132,9 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
                     .put(BURNED_AHEAD, &seq_key(burn.space, burn.seq), &statement.seq)?;
             }
         }
+        // While the broker's record is short, what it sequences next follows a history this device
+        // may not share. It is read once the two are found to be one.
+        _ if crate::contradiction::lost(ctx.tx, statement.space)? => return Ok(Taken::Held),
         _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => {
             ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
             return Ok(Taken::Held);
@@ -1147,16 +1157,19 @@ fn equivocation(
     second: &SignedAnnotation,
 ) -> Result<()> {
     let statement = &first.statement;
-    let record = space::load(ctx.tx, statement.space)?;
-    if record.state == SpaceState::Contradicted {
+    let state = space::load(ctx.tx, statement.space)?.state;
+    if matches!(state, SpaceState::Leaving | SpaceState::Removed) {
         return Ok(());
     }
+    let key = seq_key(statement.space, statement.seq);
+    if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
+        return Ok(());
+    }
+    // Kept also where the space stopped for something else: on a broker that signed two histories
+    // no other way out holds.
     tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
-    ctx.tx.put(
-        kind::EQUIVOCATION,
-        &seq_key(statement.space, statement.seq),
-        &(first.clone(), second.clone()),
-    )?;
+    ctx.tx
+        .put(kind::EQUIVOCATION, &key, &(first.clone(), second.clone()))?;
     space::contradict_with(ctx, statement.space, "broker-signed-sequence-conflict")
 }
 
@@ -1284,6 +1297,10 @@ fn burned_ahead(
 /// Returns whether anything was applied.
 fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -> Result<bool> {
     let mut applied = false;
+    // Nothing is applied on a record of the broker's that may be of another history.
+    if crate::contradiction::lost(ctx.tx, space)? {
+        return Ok(applied);
+    }
     loop {
         let record = space::load(ctx.tx, space)?;
         let position = Seq(record.cursor.0.saturating_add(1));

@@ -211,6 +211,9 @@ pub(crate) fn apply(
         _ => true,
     };
     let before = crate::newcomer::state_size(ctx, space)?;
+    if changes_rights {
+        crate::contradiction::administrators(ctx, space, false)?;
+    }
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
             crate::andon::apply(ctx, space, author.principal, name, bytes)?;
@@ -253,8 +256,7 @@ pub(crate) fn apply(
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
-        let at = annotation.statement.delivered_at;
-        crate::contradiction::administrators(ctx, space, at, false)?;
+        crate::contradiction::administrators(ctx, space, false)?;
         // What a member may do changed: a participant that lost `call:join` leaves the call here.
         #[cfg(feature = "calls")]
         crate::calls::authority_changed(ctx, space)?;
