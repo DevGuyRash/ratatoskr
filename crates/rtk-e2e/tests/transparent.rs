@@ -82,8 +82,10 @@ impl Forum<'_> {
                 text: text.into(),
                 idempotency_key: RequestId::from_bytes(key),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: vec![],
                 refs: vec![],
                 attachments: vec![],
                 wake: WakeLevel::None,
@@ -261,7 +263,15 @@ async fn a_forum_works_through_the_shipped_programs_and_says_who_reads_it() {
     );
 
     // Its administrator moderates: the post is gone here, in search and in the feed.
-    rtk(&daemon, &["burn"], &BurnRequest { message: question }).await;
+    rtk(
+        &daemon,
+        &["burn"],
+        &BurnRequest {
+            message: question,
+            preserve_for_report: None,
+        },
+    )
+    .await;
     assert!(forum.search("mondays", "newest").await.is_empty());
     assert_eq!(forum.fed().await, ["Welcome to the parser forum"]);
     // Nobody but the operator's moderators hides a post from the public only.
@@ -327,8 +337,10 @@ async fn a_sealed_space_never_becomes_transparent_or_asks_its_host_to_search_it(
             text: secret.into(),
             idempotency_key: RequestId::from_bytes([9; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: vec![],
             refs: vec![],
             attachments: vec![],
             wake: WakeLevel::None,

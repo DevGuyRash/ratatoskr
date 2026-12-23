@@ -2488,7 +2488,7 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
 async fn members_that_each_missed_a_control_settle_it_between_them() {
     for (seed, role) in [(10_171, false), (10_181, true)] {
         let clock = clock_at(0);
-        let t = team_on(Pki::new(clock.clone()), seed).await;
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
         t.away().await;
         let hers = if role {
             let write = write("unheard", 0, &["send"], &[t.alice.principal]);

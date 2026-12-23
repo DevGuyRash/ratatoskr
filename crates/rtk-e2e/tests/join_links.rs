@@ -47,8 +47,10 @@ fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> Mes
         text: text.into(),
         idempotency_key: RequestId::from_bytes([key; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,
@@ -283,8 +285,11 @@ async fn confirmed(
     String,
     Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
 ) {
-    let view = daemon.call::<ops::ProposalGet>(&ProposalRequest { proposal });
-    let view = completed(view.await).proposal.decode().unwrap();
+    let request = ProposalRequest { proposal };
+    let view = completed(daemon.call::<ops::ProposalGet>(&request).await)
+        .proposal
+        .decode()
+        .unwrap();
     let rendered = rtk_sdk::render_proposal(&view).unwrap();
     let confirmation = rtk_proto::Signed::sign(
         rtk_proto::CeremonyConfirmation {
