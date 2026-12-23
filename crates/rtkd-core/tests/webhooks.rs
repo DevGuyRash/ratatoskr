@@ -208,7 +208,7 @@ impl Running {
         // Alice's daemon reaches its broker over a road that can be cut.
         let port = rtk_testkit::free_port();
         let broker = Road::to(base.world.port, port).await;
-        let client = Arc::new(rtk_sdk::BrokerClient::start(
+        let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             base.alice.endpoint.clone(),
             base.world.connector_at(port),
         ));
@@ -218,6 +218,7 @@ impl Running {
             .close()
             .await;
         base.a.connected(sdk::WAIT).await.unwrap();
+        base.a.flush();
         let sink = WebhookSink::start(&base.world.ca).await;
         let road = Road::to(sdk::port_of(&sink.url()), base.world.hook_port).await;
         let state = rtk_testkit::private_tempdir().unwrap();
