@@ -75,8 +75,8 @@ pub(crate) enum Breaks {
     Nothing,
 }
 /// A commit of `space` was rejected. Its committer is named only for what it `breaks`, and only
-/// when this device misses nothing of the state that rests on. Anything else can be the broker's doing: it can damage or withhold what
-/// a member needs to judge an honest commit.
+/// when this device misses nothing of the state that rests on. Anything else can be the broker's
+/// doing: it can damage or withhold what a member needs to judge an honest commit.
 pub(crate) fn reject_commit(
     ctx: &mut Ctx<'_>,
     space: SpaceId,

@@ -114,6 +114,8 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .start()
     .await

@@ -87,6 +87,20 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    custody: endpoint
+                        .endpoint()
+                        .controller_custody(endpoint.principal(), endpoint.device())
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|key| {
+                            Ok(rtk_api::dto::ControllerCustodyView {
+                                key: key.key.id().map_err(domain)?.into(),
+                                separation: key.basis.separation(),
+                                basis: key.basis.label(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 },
             )
         }
@@ -943,6 +957,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             .collect(),
         untrusted_note: request.note,
         expires: request.expires,
+        approved: request.approved,
     }
 }
 

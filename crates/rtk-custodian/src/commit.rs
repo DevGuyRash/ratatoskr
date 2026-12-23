@@ -652,13 +652,16 @@ impl Durable {
         &self,
         keys: &CustodianKeys,
         changes: Changes,
+        seeds: Option<Vec<u8>>,
         counter: u64,
         rng: &mut dyn Rng,
     ) -> Result<Option<PendingCommit>> {
         if changes.is_empty() {
             return Ok(None);
         }
-        self.prepare(keys, changes, None, counter, rng).map(Some)
+        let mut pending = self.prepare(keys, changes, None, counter, rng)?;
+        pending.prepared.write.seeds = seeds;
+        Ok(Some(pending))
     }
 
     /// Fence off the previous holder: compare-and-set the head's fencing token from the value

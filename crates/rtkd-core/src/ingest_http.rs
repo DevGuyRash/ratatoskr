@@ -40,7 +40,15 @@ pub struct HttpImport {
 pub struct HttpImportPlan {
     pub request: RequestId,
 }
+/// Who the listener admits: the gate, which plans an import, and the local creator, who streams
+/// its value (§17.5). They are one user unless a system install separates them.
+#[derive(Clone, Copy)]
+pub(crate) struct Users {
+    pub gate: u32,
+    pub creator: u32,
+}
 struct Shared {
+    users: Users,
     custodian: Custodian,
     tokens: TokenRegistry,
     principal: PrincipalId,
@@ -57,7 +65,7 @@ impl HttpIngest {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bind(
         socket: &FsPath,
-        uid: u32,
+        users: Users,
         tokens: TokenRegistry,
         principal: PrincipalId,
         custodian: Custodian,
@@ -66,8 +74,12 @@ impl HttpIngest {
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
-            listener: PeerListener::bind(socket, uid).await?,
+            #[cfg(unix)]
+            listener: PeerListener::bind_for(socket, &[users.gate, users.creator]).await?,
+            #[cfg(windows)]
+            listener: PeerListener::bind(socket, users.gate).await?,
             shared: Arc::new(Shared {
+                users,
                 custodian,
                 tokens,
                 principal,
@@ -95,8 +107,9 @@ impl HttpIngest {
                 _ = &mut expires => break,
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { tasks.shutdown().await; return Err(Error::refused(Outcome::Failed, "custodian HTTP connection")); } },
                 accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
-                    if let Ok((stream, _)) = accepted {
-                        let router = router.clone();
+                    if let Ok((stream, peer)) = accepted {
+                        // The kernel's word on who sent each request of this connection.
+                        let router = router.clone().layer(axum::Extension(Sender(peer.uid)));
                         let stop = self.shared.stop.clone();
                         tasks.spawn(async move {
                             let mut builder = hyper::server::conn::http1::Builder::new();
@@ -114,7 +127,15 @@ impl HttpIngest {
         Ok(())
     }
 }
-fn authorized(shared: &Shared, request: &Request) -> bool {
+/// The user a request came from.
+#[derive(Clone, Copy)]
+struct Sender(u32);
+/// Whether `request` carries the lease's credential and comes from `user`: a value is only the
+/// creator's to stream, and only the gate plans one.
+fn authorized(shared: &Shared, request: &Request, user: u32) -> bool {
+    if request.extensions().get::<Sender>().map(|sender| sender.0) != Some(user) {
+        return false;
+    }
     let headers = request.headers();
     headers.get_all(header::AUTHORIZATION).iter().count() == 1
         && !headers.contains_key(header::ORIGIN)
@@ -136,7 +157,7 @@ fn refused(outcome: Outcome) -> Response {
     answer(IngestAnswer::Refused(outcome))
 }
 async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.gate) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let bytes =
@@ -182,7 +203,7 @@ async fn upload(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.creator) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(id) = id.parse::<RequestId>() else {
@@ -212,7 +233,7 @@ async fn upload(
 /// Stage a custody backup for a restore (§7.9, §7.11 "Backups"): only ciphertext arrives here,
 /// and only into a custodian that holds no secret.
 async fn stage_restore(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.gate) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(bytes) =
@@ -235,7 +256,7 @@ async fn restore(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.creator) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(id) = id.parse::<RequestId>() else {

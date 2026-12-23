@@ -501,23 +501,19 @@ fn content(
         }),
         // The next two need the endpoint's keys or identity: `held_view` reads them from the held
         // message, and a copy claims nothing about what was reported or introduced.
-        Payload::Report(bytes) => {
-            match rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(&bytes) {
-                Ok((reason, packets)) => Content::with_text(
-                    reason,
-                    MessageContent::Report {
-                        reported: packets
-                            .iter()
-                            .map(|packet| ReportedMessage::Unverified {
-                                source: packet.source,
-                                outcome: Outcome::NotVisible,
-                            })
-                            .collect(),
-                    },
-                ),
-                Err(_) => Content::typed(MessageContent::Malformed),
-            }
-        }
+        Payload::Report(bytes) => match rtk_codec::from_slice::<crate::ReportBundle>(&bytes) {
+            Ok(bundle) => Content::typed(MessageContent::Report {
+                reported: bundle
+                    .reported
+                    .iter()
+                    .map(|packet| ReportedMessage::Unverified {
+                        source: packet.source,
+                        outcome: Outcome::NotVisible,
+                    })
+                    .collect(),
+            }),
+            Err(_) => Content::typed(MessageContent::Malformed),
+        },
         Payload::Introduction(bytes) => introduced(&bytes, false),
     })
 }
