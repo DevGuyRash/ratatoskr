@@ -155,7 +155,8 @@
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "seq": 0,
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-    }
+    },
+    "preserve_for_report": true
   },
   "call.end": {
     "announcement": {
@@ -716,9 +717,42 @@
     "note": "stand-up"
   },
   "report": {
+    "context": [],
     "messages": [],
     "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "reason": ""
+  },
+  "report.declare": {
+    "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "report.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "report.offer": {
+    "expires": 1000,
+    "host_operated": false,
+    "retention": 86400000,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "report.preserve": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "report.read": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "report.recipients": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "reputation.inspect": {
     "cursor": null,
@@ -998,6 +1032,21 @@
       "ceiling": null,
       "floor": 0
     },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.recover": {
+    "carry": [
+      {
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 0,
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "members": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "step": "propose"
+  },
+  "space.recovery": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.remove": {
