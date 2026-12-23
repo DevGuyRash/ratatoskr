@@ -683,7 +683,7 @@ async fn register_ingest(
             Some("no reviewed record of this sender (PRD §25 E4)"),
         );
     };
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     let broker = rtk_net::Destination::parse(&broker).map_err(domain)?;
     if profile.placement == IngestPlacement::I2 {
         return register_host_ingest(
