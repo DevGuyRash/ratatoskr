@@ -27,8 +27,15 @@ enum DeviceStep {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Show the proposal `rtk proposal get` printed, and sign it once its code is typed back.
+    /// Show the proposal `rtk proposal get` printed, of any kind but a reveal, and sign it once its
+    /// code is typed back.
     Confirm {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Read a secret's value here and nowhere else: prints a key for `rtk secret reveal`, confirms
+    /// the proposal that printed, and shows the value the same command then seals to the key.
+    Reveal {
         #[arg(long)]
         state_dir: PathBuf,
     },
@@ -391,6 +398,9 @@ fn entry() -> Result<()> {
                 DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
                 DeviceStep::Confirm { state_dir } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
+                }
+                DeviceStep::Reveal { state_dir } => {
+                    rtkd_core::secret_confirmation::confirm_device(&state_dir, true).await
                 }
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
             }

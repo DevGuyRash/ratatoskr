@@ -956,7 +956,8 @@ pub fn scan_endpoint(scanner: &CanaryScanner, pid: u32) {
     assert!(mappings > 10, "scan covers heap, stacks and image mappings");
 }
 
-/// The confirming device's reveal session (`rtkd secret-confirm --reveal`): it hands out the
+/// The confirming device's reveal session (`rtkd device reveal`), given what `rtk secret reveal`
+/// prints, as a person carries it over: it hands out the
 /// key it generated, confirms the reveal proposal made for that key, and finally shows the value
 /// sealed to it. Its captures live in the confirming device's own directory, apart from the
 /// importing daemon's.
@@ -970,8 +971,8 @@ impl RevealDevice {
         let command = fixture.phone.command(
             &fixture.binary,
             &[
-                "secret-confirm",
-                "--reveal",
+                "device",
+                "reveal",
                 "--state-dir",
                 fixture.phone.state.to_str().unwrap(),
             ],
@@ -1015,12 +1016,10 @@ impl RevealDevice {
             .try_into()
             .unwrap()
     }
-    fn send<T: serde::Serialize>(&mut self, value: &T) {
-        let bytes = rtk_codec::to_vec(value).unwrap();
-        self.stdin
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .unwrap();
-        self.stdin.write_all(&bytes).unwrap();
+    fn send<T: serde::Serialize>(&mut self, field: &str, value: &T) {
+        let artifact = serde_json::json!({ field: Rce::new(value).unwrap() });
+        let line = serde_json::json!({"reply": {"status": "completed", "result": artifact}});
+        writeln!(self.stdin, "{line}").unwrap();
         self.stdin.flush().unwrap();
     }
     /// Show the device the proposal, play the human typing back the rendered code, and return
@@ -1029,7 +1028,7 @@ impl RevealDevice {
         &mut self,
         proposal: &rtk_proto::Proposal,
     ) -> (serde_json::Value, ConfirmRequest) {
-        self.send(proposal);
+        self.send("proposal", proposal);
         let rendered = self.line();
         self.stdin
             .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
@@ -1041,7 +1040,7 @@ impl RevealDevice {
     /// Hand the device a proposal, then stay silent with its input still open. Returns how long
     /// the device waited after rendering it before it gave up, and its diagnostics.
     pub fn lapse(mut self, proposal: &rtk_proto::Proposal) -> (Duration, String) {
-        self.send(proposal);
+        self.send("proposal", proposal);
         self.line();
         let rendered = std::time::Instant::now();
         loop {
@@ -1061,7 +1060,7 @@ impl RevealDevice {
     }
     /// Hand the device the sealed value; it opens and shows it on its own output.
     pub fn show(mut self, sealed: &rtk_proto::SecretEnvelope) -> serde_json::Value {
-        self.send(sealed);
+        self.send("sealed", sealed);
         let shown = self.line();
         assert!(self.process.child.wait().unwrap().success());
         shown
