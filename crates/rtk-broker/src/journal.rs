@@ -992,9 +992,12 @@ where
                 .collect();
             match journal.scopes().await {
                 Ok(listed) => scopes.extend(listed),
-                Err(_) => {
-                    failures.push((kind, Scope::Deployment, RestoreFailure::Unavailable));
-                    healths.push((kind, JournalHealth::unavailable()));
+                Err(error) => {
+                    let health = JournalHealth::unreadable(&error);
+                    for failure in health.failures() {
+                        failures.push((kind, Scope::Deployment, failure.clone()));
+                    }
+                    healths.push((kind, health));
                     continue;
                 }
             }
@@ -1187,7 +1190,7 @@ where
 
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
-        StoreError::Invalid(_) | StoreError::Backend(_) => {
+        StoreError::Invalid(_) | StoreError::Forged(_) | StoreError::Backend(_) => {
             BrokerError::refused(Outcome::JournalUnavailable)
         }
         other => BrokerError::from(other),
