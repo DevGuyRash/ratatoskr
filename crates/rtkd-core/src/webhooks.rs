@@ -248,7 +248,8 @@ pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
             },
         )
         .map(Some)
-        .map_err(|_| Error::malformed("webhook registration record")),
+        // One from before a change of layout says so: it is to be registered again.
+        .map_err(|error| Error::refused(error.outcome(), "webhook registration record")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -883,7 +884,6 @@ pub(crate) async fn retire(
     hook.removed = true;
     save(&context.state_dir, id, &Hook::Egress(Box::new(hook)))
 }
-/// Drop this endpoint's own copies of what a finished delivery carried (PRD §8).
 /// What is known of a delivery that nobody repeats any more: of its last request, and of each
 /// earlier one that may have arrived once the later ones are known not to have. The one still
 /// unknown becomes the job's own, for a reconciler to name.
@@ -902,6 +902,7 @@ async fn settle(runner: &EffectRunner, carrier: SpaceId, job: &mut Job) -> Resul
         return Ok(standing);
     }
 }
+/// Drop this endpoint's own copies of what a finished delivery carried (PRD §8).
 async fn forget(
     context: &DispatchContext,
     endpoint: &Endpoint,

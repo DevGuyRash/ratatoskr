@@ -379,7 +379,8 @@ pub enum EffectStanding {
     /// reconciler confirmed that it was not done. Only here may another request carry the effect: a
     /// second request has no history of the first, and would do it again.
     NotDone,
-    /// Its one call was started and nothing is on record of how it ended.
+    /// A call was started, and nothing on record says that it did not happen: neither how the last
+    /// one ended nor, where it may be repeated, how an earlier one did.
     Started,
     /// Its outcome is unknown, and a reconciler is asked for it.
     AwaitsReconciler,
@@ -2839,14 +2840,17 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
             Resolution::Abandoned => EffectStanding::Ended,
         });
     }
+    // Each attempt of an effect that may be repeated is counted once an earlier one may have
+    // happened. What became of the last one says nothing about that one.
+    let earlier = log.duplicates > 0;
     match log.outcome.as_ref().map(|outcome| outcome.statement.status) {
         Some(OutcomeStatus::Done) => return Ok(EffectStanding::Done),
-        Some(OutcomeStatus::FailedDefinite) => return Ok(EffectStanding::Ended),
-        Some(OutcomeStatus::Unknown) | None => {}
+        Some(OutcomeStatus::FailedDefinite) if !earlier => return Ok(EffectStanding::Ended),
+        Some(OutcomeStatus::FailedDefinite | OutcomeStatus::Unknown) | None => {}
     }
     Ok(if pending_reconciliation(ctx, &log)?.is_some() {
         EffectStanding::AwaitsReconciler
-    } else if log.call_started == Some(attempt) && log.not_sent != Some(attempt) {
+    } else if earlier || log.call_started == Some(attempt) && log.not_sent != Some(attempt) {
         EffectStanding::Started
     } else {
         EffectStanding::NotDone
@@ -2854,23 +2858,26 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
 }
 
 fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
-    if log.result.is_some()
-        || log.resolutions.last().is_some_and(|resolution| {
-            log.record
-                .as_ref()
-                .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
-        })
-    {
+    if log.resolutions.last().is_some_and(|resolution| {
+        log.record
+            .as_ref()
+            .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
+    }) {
         return Ok(None);
     }
-    if log.evidence_gap {
-        return Ok(Some(true));
-    }
+    // Handed over as it stands now, also where the last attempt has a result and an earlier one
+    // has none.
     let pending: Option<u64> = ctx
         .tx
         .get(RECONCILE_PENDING, &log_key(log.space, log.request))?;
     if pending == Some(log.revision) {
-        return Ok(Some(false));
+        return Ok(Some(log.evidence_gap));
+    }
+    if log.result.is_some() {
+        return Ok(None);
+    }
+    if log.evidence_gap {
+        return Ok(Some(true));
     }
     Ok(log
         .outcome
