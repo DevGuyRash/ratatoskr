@@ -105,6 +105,40 @@ impl Guest {
         stop(self.client).await;
     }
 }
+/// Complete the recording ceremony for a call `member` is in, on its separated device, and return
+/// the announcement it queued.
+pub async fn confirm_recording(member: &Member, message: MessageRef) -> rtk_sdk::OutboxId {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::*;
+    let id = member
+        .endpoint
+        .propose_call_recording(message, member.principal)
+        .await
+        .unwrap();
+    let key = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: id,
+            class: CeremonyClass::DestinationGrowth,
+            decision: CeremonyDecision::Confirm,
+            rendered: member.endpoint.proposal(id).await.unwrap().digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    member
+        .endpoint
+        .approve_with_ceremony(id, confirmation)
+        .await
+        .unwrap()
+}
 impl Team {
     /// Enroll a human member as `seed`, introduce it to every member (the team and the guests
     /// admitted before it) and admit it through the ordinary invite / commit / welcome flow,
@@ -157,6 +191,28 @@ impl Team {
         let pending = inviter.endpoint.admit(offer).await.unwrap();
         client.wait_accepted(pending.commit, WAIT).await.unwrap();
         inviter.endpoint.welcome(pending).await.unwrap()
+    }
+    /// `guest` comes back from a disk snapshot and is admitted again under a fresh leaf (§4.6).
+    pub async fn restore(&self, mut guest: Guest, snapshot: &[u8]) -> Guest {
+        stop(guest.client).await;
+        guest.member.restore(&self.pki, snapshot).await;
+        let (client, gate) = self.client_of(&guest.member).await;
+        let endpoint = &guest.member.endpoint;
+        let request = endpoint
+            .rejoin_request(self.space, self.a.principal)
+            .await
+            .unwrap();
+        let removal = self.a.endpoint.readmit_remove(&request).await.unwrap();
+        self.ac.wait_accepted(removal, WAIT).await.unwrap();
+        let pending = self.a.endpoint.readmit_add(request).await.unwrap();
+        self.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let welcome = self.a.endpoint.welcome(pending).await.unwrap();
+        endpoint.accept_welcome(welcome).await.unwrap();
+        Guest {
+            member: guest.member,
+            client,
+            gate,
+        }
     }
     /// Whether `member` holds the space as `contradicted`.
     pub async fn contradicted(&self, member: &Member) -> bool {
@@ -255,8 +311,15 @@ impl Team {
     }
     /// The team on `pki`, whose clock a test may drive.
     pub async fn on(pki: Pki) -> Self {
+        let clock = pki.clock.clone();
+        Self::with_a_on(pki, clock).await
+    }
+    /// The same, with A's device on a clock of its own.
+    pub async fn with_a_on(mut pki: Pki, clock: std::sync::Arc<dyn rtk_env::Clock>) -> Self {
         let broker = pki.sqlite_broker();
+        let shared = std::mem::replace(&mut pki.clock, clock);
         let a = Member::enroll(&pki, 15001, PrincipalKind::Human).await;
+        pki.clock = shared;
         let b = Member::enroll(&pki, 15002, PrincipalKind::Human).await;
         introduce(&a, &b).await;
         let gate = Gate::new();
@@ -433,19 +496,7 @@ impl Team {
         let id = self
             .a
             .endpoint
-            .call_command(
-                self.space,
-                self.thread,
-                CallCommand::Start {
-                    id: CallId([7; 16]),
-                    forwarder: "127.0.0.1:41001".parse().unwrap(),
-                    bandwidth: Bandwidth {
-                        downlink_bps: 160_000,
-                        stream_bps: 80_000,
-                    },
-                    mode: SpeakingMode::Hidden,
-                },
-            )
+            .call_command(self.space, self.thread, start_command())
             .await
             .unwrap();
         self.ac.wait_accepted(id, WAIT).await.unwrap();
@@ -584,6 +635,19 @@ impl Team {
     pub async fn close(self) {
         stop(self.ac).await;
         stop(self.bc).await;
+    }
+}
+
+/// The announcement of a hidden call for up to three participants.
+pub fn start_command() -> CallCommand {
+    CallCommand::Start {
+        id: CallId([7; 16]),
+        forwarder: "127.0.0.1:41001".parse().unwrap(),
+        bandwidth: Bandwidth {
+            downlink_bps: 160_000,
+            stream_bps: 80_000,
+        },
+        mode: SpeakingMode::Hidden,
     }
 }
 

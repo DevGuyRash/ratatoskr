@@ -1672,10 +1672,11 @@ async fn handle_frame(
         if let Some(id) = inflight.sends.remove(&frame.corr) {
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
-            let annotation = accepted.annotation;
+            let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
             let taken = match endpoint
                 .run_changed(move |ctx| {
+                    outbox::note_wake(ctx.tx, id, wake)?;
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await

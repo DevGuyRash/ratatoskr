@@ -3695,9 +3695,9 @@ pub(crate) fn commit_accepted(
         let current: BTreeSet<DeviceId> = snapshot.members.iter().map(|m| m.device).collect();
         let adds: Vec<DeviceId> = current.difference(&before).copied().collect();
         let removes: Vec<DeviceId> = before.difference(&current).copied().collect();
-        #[cfg(feature = "calls")]
-        crate::calls::commit_applied(ctx.tx, space, snapshot.epoch, &adds, &removes)?;
         let at = annotation.statement.delivered_at;
+        #[cfg(feature = "calls")]
+        crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
@@ -3877,9 +3877,9 @@ pub(crate) fn record_commit(
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
     let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
-    #[cfg(feature = "calls")]
-    crate::calls::commit_applied(ctx.tx, space, summary.to_epoch, &adds, &removes)?;
     store(ctx.tx, &record)?;
+    #[cfg(feature = "calls")]
+    crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     if record.state != SpaceState::Removed {
         let at = (seq, admitted_at);
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, &adds, &removes)?;
