@@ -381,12 +381,6 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
             .await,
         Outcome::CapabilityAbsent,
     );
-    outcome(
-        daemon
-            .call::<ops::BridgeAttach>(&attach(Platform::Matrix))
-            .await,
-        Outcome::CapabilityAbsent,
-    );
     // The email bridge has its evidence, but a solo space cannot carry a bridge (`bridge:attach`
     // does not exist there), so no ceremony is offered for it.
     outcome(

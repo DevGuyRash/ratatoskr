@@ -185,7 +185,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                 if platform=="telegram" {
                     assert!(seen.authorization.is_none());
                     assert!(seen.path.starts_with(&format!("/bot{value}/")));
-                    return Reply::Json(200,json!({"ok":true,"result":{"message_id":1}}));
+                    return Reply::Json(200,json!({"ok":true,"result":{"message_id":1,"chat":{"id":-1}}}));
                 }
                 if seen.path=="/tenant/oauth2/v2.0/token" {
                     // The Teams credential is the bot's client secret; only this exchange sees it.
