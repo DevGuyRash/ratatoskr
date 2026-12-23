@@ -51,6 +51,10 @@ rtk --start-daemon --json message search --args '{"query":"Hello from my solo sp
 
 Look for `reply.status` equal to `completed` and your message in the search results. If delivery is still in progress, repeat the search without resending. A successful send means the broker accepted it. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and `reply.outcome` before retrying.
 
+### Keep it running
+
+A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the release's `distribution.rce` in the state directory and its signers in `daemon.toml`, run `rtk --start-daemon install`. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. A build of your own is not a signed release, so `rtk install` refuses it.
+
 ### Reopen, share or stop
 
 - **Reopen** the same identity with `--start-daemon`. Each command starts and stops its own daemon. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
@@ -60,7 +64,7 @@ Look for `reply.status` equal to `completed` and your message in the search resu
 
 ## Install the agent plugin
 
-The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the endpoint with `rtk --json up` and check the host's `PATH` and `RTK_STATE_DIR`. Only one agent session can own a given state directory at a time. For concurrent sessions, connect both clients to a shared daemon as described above. Choose your client and register this checkout from its root.
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the endpoint with `rtk --json up` and check the host's `PATH` and `RTK_STATE_DIR`. Only one agent session can own a given state directory at a time. For concurrent sessions, install the [user service](#keep-it-running) or connect both clients to a shared daemon as described above. Choose your client and register this checkout from its root.
 
 **Codex**
 

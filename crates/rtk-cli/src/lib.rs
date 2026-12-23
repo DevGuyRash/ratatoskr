@@ -544,6 +544,19 @@ pub fn daemon_state_for_socket(
     }
 }
 
+/// The credential of the user service `rtk install` registered for the state directory that
+/// `socket` belongs to (PRD §17.5), so that its user's commands need none of their own. With
+/// `running`, only when a daemon serves that socket: otherwise the caller starts one itself.
+pub async fn service_authorization(socket: &Path, running: bool) -> Option<Zeroizing<String>> {
+    let state = daemon_state_for_socket(socket, None, true).ok()?;
+    let service = rtkd_core::user_service::UserService::new(&state).ok()?;
+    let authorization = service.authorization().ok()??;
+    if running && rtk_ipc::connect_stream(socket).await.is_err() {
+        return None;
+    }
+    Some(Zeroizing::new(authorization.as_str().to_owned()))
+}
+
 /// An owned daemon started by a surface for an isolated user install or test session.
 pub struct DaemonLease {
     child: Child,

@@ -533,7 +533,11 @@ pub async fn configured_server(
     start_daemon: bool,
 ) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
     let socket = socket_from_environment(state_dir);
-    if let Some(token) = authorization_from_environment() {
+    let token = match authorization_from_environment() {
+        Some(token) => Some(token),
+        None => rtk_cli::service_authorization(&socket, start_daemon).await,
+    };
+    if let Some(token) = token {
         return Ok((
             McpServer::new(Some(SurfaceClient::new(
                 socket,
