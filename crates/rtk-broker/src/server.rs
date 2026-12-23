@@ -1531,7 +1531,14 @@ where
     let body = if post {
         match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
             Ok(body) => body,
-            Err(_) => return closing(not_found()),
+            Err(BodyRefused::TooLarge) => return closing(not_found()),
+            // Nobody looked at anything yet, so this is no word on the link, whatever its ID.
+            Err(BodyRefused::Stalled) => {
+                return closing(overloaded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                ));
+            }
         }
     } else {
         Bytes::new()
@@ -1589,14 +1596,12 @@ where
             );
             response
         }
-        Ok(LinkAnswer::Busy) => overloaded(
+        // An error is the pool's: the service was not asked.
+        Ok(LinkAnswer::Busy) | Err(_) => overloaded(
             StatusCode::SERVICE_UNAVAILABLE,
             rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
         ),
-        Err(BrokerError::Overloaded { retry_after }) => {
-            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
-        }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) => not_found(),
     }
 }
 

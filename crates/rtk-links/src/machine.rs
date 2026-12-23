@@ -736,6 +736,13 @@ impl NewLink {
     }
 }
 impl LinkRecord {
+    /// The hash of the bearer credential that posts to this link: a drop box's, at L1 and L2.
+    pub fn deposit_credential(&self) -> Option<[u8; 32]> {
+        self.credential_hash.filter(|_| {
+            self.declaration.verb == LinkVerb::Post
+                && matches!(self.declaration.level, LinkLevel::L1 | LinkLevel::L2)
+        })
+    }
     pub fn declaration(&self) -> &Declaration {
         &self.declaration
     }

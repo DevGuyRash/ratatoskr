@@ -7,7 +7,7 @@ use rtk_crypto::{KeyClass, StatementClass};
 use rtk_links::{
     gateway::{PostRequest, ReadRequest},
     machine::ActionFacts,
-    queue::Standing,
+    queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
 use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
@@ -231,7 +231,7 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let facts = facts(&shared, row.declaration()).await?;
                 let claim = package.claim.statement.clone();
-                let (id, _) = store
+                let posted = store
                     .post_through_gateway(
                         package.claim,
                         request.caller.certificate.statement.clone(),
@@ -241,11 +241,17 @@ where
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
+                let unknown = || BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
+                let id = match posted {
+                    PostResult::Refused => return Err(BrokerError::not_found()),
+                    PostResult::InDoubt => return Err(unknown()),
+                    PostResult::Stands(id, _) => id,
+                };
                 // It is in the queue: only its receiver or its link's end makes it a refusal.
-                let unknown = |_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
-                let posted = Posted::new(&self.posters, space, link, id, false).map_err(unknown)?;
+                let posted =
+                    Posted::new(&self.posters, space, link, id, false).map_err(|_| unknown())?;
                 let Some(Standing::Redeemed { redemption, .. }) =
-                    posted.screened(&shared).await.map_err(unknown)?
+                    posted.screened(&shared).await.map_err(|_| unknown())?
                 else {
                     return Err(BrokerError::not_found());
                 };

@@ -15,12 +15,11 @@ use rtk_links::{
         DepositReject, PENDING_CONTENT, SecretDepositSubmission,
     },
     dropbox::{Deposit, DepositCredential, DepositorAuthorization},
-    machine::LinkRecord,
-    queue::{Admission, Posting, Standing},
+    queue::{Admission, PostResult, Posting, Standing},
     serving::BrokerSigner,
 };
-use rtk_proto::Signed;
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, RestoreDecision};
+use rtk_proto::{Scope, Signed};
+use rtk_store::{JournalApplier, JournalKind, JournalStore, PrimaryStore, RestoreDecision};
 use rtk_types::{LinkId, Outcome, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -249,7 +248,7 @@ where
                 if !recovered && let Ok(scopes) = shared.journals.authority.scopes().await {
                     recovered = true;
                     for scope in scopes {
-                        if let rtk_proto::Scope::Space(space) = scope {
+                        if let Scope::Space(space) = scope {
                             self.posters.note(space);
                         }
                     }
@@ -377,60 +376,129 @@ where
         }
     }
 
+    /// The space of the drop box `link`, for whoever holds the credential that hashes to
+    /// `credential`. This one look proves the credential, and takes the same path for every link
+    /// ID, whether there is such a link or not.
+    async fn proven_space(
+        &self,
+        shared: &Shared<P, J>,
+        link: LinkId,
+        credential: [u8; 32],
+    ) -> BrokerResult<Option<SpaceId>> {
+        rtk_env::failpoint!("broker.deposit_credential")
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        shared
+            .journals
+            .primary
+            .state(
+                JournalKind::Authority,
+                Scope::Deployment,
+                super::credential_key(link, credential)?,
+            )
+            .await?
+            .map(|space| crate::wire::decode(&space))
+            .transpose()
+    }
+
     /// `POST` of age ciphertext (or, for a secret box, a [`SecretDepositSubmission`]) with the
     /// descriptor's bearer credential (§13.5).
-    pub(super) async fn public_deposit(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        signer: &BrokerSigner<'_>,
-        row: LinkRecord,
-        request: LinkRequest,
-    ) -> BrokerResult<LinkAnswer> {
-        let d = row.declaration();
-        let factor = request
+    ///
+    /// "Not found" is a verdict: this returns it where it looked and decided. Whatever keeps it
+    /// from deciding is an error, whose meaning [`told`] owns. Until the credential is proven
+    /// nothing here depends on the link, and from the commit on nothing is an error any more.
+    pub(super) async fn public_deposit(&self, request: LinkRequest) -> BrokerResult<LinkAnswer> {
+        let Some(link) = super::link_named(&request.id) else {
+            return Ok(LinkAnswer::NotFound);
+        };
+        let credential = request
             .authorization
             .as_deref()
             .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or_else(BrokerError::not_found)?;
-        let factor = DepositCredential::parse(factor).map_err(|e| BrokerError::from_outcome(&e))?;
-        let posting = if d.receiver.as_ref().is_some_and(|r| r.secret) {
-            let submission: SecretDepositSubmission = crate::wire::decode(&request.body)?;
-            known_depositor(shared, &submission.authorization).await?;
-            Posting {
+            .and_then(|value| DepositCredential::parse(value).ok());
+        let Some(credential) = credential else {
+            return Ok(LinkAnswer::NotFound);
+        };
+        let shared = self.shared()?;
+        let Some(space) = self.proven_space(&shared, link, credential.hash()).await? else {
+            return Ok(LinkAnswer::NotFound);
+        };
+        self.warm(&shared, space).await?;
+        let store = store(&shared, space, &RestoreDecision::Serve)?;
+        let found = store
+            .find(link)
+            .await
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+        let Some(row) = found else {
+            return Ok(LinkAnswer::NotFound);
+        };
+        let d = row.declaration();
+        let secret = d.receiver.as_ref().is_some_and(|r| r.secret);
+        let (posting, depositor_stands) = if secret {
+            let Ok(submission) = crate::wire::decode::<SecretDepositSubmission>(&request.body)
+            else {
+                return Ok(LinkAnswer::NotFound);
+            };
+            let stands = depositor_stands(&shared, &submission.authorization).await?;
+            let posting = Posting {
                 deposit: submission.deposit,
                 authorization: Some(submission.authorization),
                 introduction: Some(submission.introduction),
-            }
+            };
+            (posting, stands)
         } else {
-            Posting {
-                deposit: Deposit::from_age(d, None, request.body.to_vec())
-                    .map_err(|e| BrokerError::from_outcome(&e))?,
+            let Ok(deposit) = Deposit::from_age(d, None, request.body.to_vec()) else {
+                return Ok(LinkAnswer::NotFound);
+            };
+            let posting = Posting {
+                deposit,
                 authorization: None,
                 introduction: None,
-            }
+            };
+            (posting, true)
         };
-        if posting.deposit.link != d.link || posting.deposit.ciphertext.len() > MAX_CIPHERTEXT {
-            return Err(BrokerError::not_found());
+        if posting.deposit.link != link || posting.deposit.ciphertext.len() > MAX_CIPHERTEXT {
+            return Ok(LinkAnswer::NotFound);
         }
-        let secret = posting.deposit.secret;
-        let facts = facts(shared, d).await?;
-        let (id, _) = store(shared, d.space, &RestoreDecision::Serve)?
+        let facts = facts(&shared, d).await?;
+        let signer = BrokerSigner {
+            id: shared.broker_id(),
+            key: shared.keys.signing(),
+            compute: shared.journals.compute().clone(),
+        };
+        let posted = store
             .post_deposit(
                 posting,
-                Admission::Bearer(&factor),
+                Admission::Bearer {
+                    credential: &credential,
+                    depositor_stands,
+                },
                 super::ip_class(request.client),
                 &facts,
-                signer,
+                &signer,
             )
             .await
             .map_err(|e| BrokerError::from_outcome(&e))?;
-        // From here on the deposit is the receiver's to take: nothing that goes wrong is told as
-        // a refusal.
-        let Ok(posted) = Posted::new(&self.posters, d.space, d.link, id, secret) else {
-            return Ok(LinkAnswer::Served(pending()));
+        Ok(match posted {
+            PostResult::Refused => LinkAnswer::NotFound,
+            PostResult::InDoubt => LinkAnswer::Served(pending()),
+            PostResult::Stands(id, _) => self.when_decided(shared.clone(), space, link, id, secret),
+        })
+    }
+
+    /// What the poster of the deposit `id` is told once its receiver decided. The deposit is the
+    /// receiver's to take: nothing that goes wrong from here on is a refusal.
+    fn when_decided(
+        &self,
+        shared: Arc<Shared<P, J>>,
+        space: SpaceId,
+        link: LinkId,
+        id: [u8; 32],
+        secret: bool,
+    ) -> LinkAnswer {
+        let Ok(posted) = Posted::new(&self.posters, space, link, id, secret) else {
+            return LinkAnswer::Served(pending());
         };
-        let shared = shared.clone();
-        Ok(LinkAnswer::Later {
+        LinkAnswer::Later {
             answer: Box::pin(async move {
                 posted
                     .answer(&shared)
@@ -438,17 +506,25 @@ where
                     .unwrap_or_else(|_| LinkAnswer::Served(pending()))
             }),
             meanwhile: pending(),
-        })
+        }
     }
 }
 
-/// A secret deposit names its depositor, whom the receiver has to authenticate against the log
-/// this broker serves. One the log does not show, or whose device did not sign, can never be
-/// imported, so it takes no place in the box.
-async fn known_depositor<P, J>(
+/// What the poster of a deposit is told. A poster takes "not found" for the word that nothing was
+/// or will be redeemed, and may then seal its content again, which is another deposit. So an error
+/// never says that, whatever its outcome: it means that this request queued nothing, and that the
+/// same ciphertext may be posted again.
+pub(super) fn told(answer: BrokerResult<LinkAnswer>) -> LinkAnswer {
+    answer.unwrap_or(LinkAnswer::Busy)
+}
+
+/// Whether the depositor a secret deposit names is one the receiver can authenticate against the
+/// log this broker serves. One the log does not show, or whose device did not sign or is revoked,
+/// can never be imported, so its deposit takes no place in the box.
+async fn depositor_stands<P, J>(
     shared: &Arc<Shared<P, J>>,
     authorization: &Signed<DepositorAuthorization>,
-) -> BrokerResult<()>
+) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -468,8 +544,25 @@ where
         }))
     })
     .await?;
-    if !signed || shared.is_revoked(depositor, device).await? {
-        return Err(BrokerError::not_found());
+    Ok(signed && !shared.is_revoked(depositor, device).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outcome of an error does not say whether anybody looked: a wrong credential and an
+    /// actor that failed to load are both `not-found`.
+    #[test]
+    fn an_error_is_never_told_as_a_verdict() {
+        for outcome in [
+            Outcome::NotFound,
+            Outcome::Malformed,
+            Outcome::PolicyDenied,
+            Outcome::Fenced,
+        ] {
+            let answer = told(Err(BrokerError::refused(outcome)));
+            assert!(matches!(answer, LinkAnswer::Busy));
+        }
     }
-    Ok(())
 }

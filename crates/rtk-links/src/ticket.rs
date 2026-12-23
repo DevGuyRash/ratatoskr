@@ -38,7 +38,8 @@ impl TicketCredential {
     pub fn expose_for_redemption(&self) -> Zeroizing<String> {
         Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
     }
-    pub(crate) fn hash(&self) -> [u8; 32] {
+    /// What a broker keeps of the credential.
+    pub fn hash(&self) -> [u8; 32] {
         sha256(self.0.as_ref())
     }
     pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {

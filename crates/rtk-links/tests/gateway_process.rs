@@ -126,7 +126,7 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         }
         let result = async {
             let claim = request.statement.clone();
-            let (id, _) = store
+            let posted = store
                 .post_through_gateway(
                     request,
                     gateway_cert.clone(),
@@ -135,6 +135,9 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
                     &broker,
                 )
                 .await?;
+            let queue::PostResult::Stands(id, _) = posted else {
+                return Err(Error::new(Outcome::NotFound, "refused"));
+            };
             let taken = store
                 .accept_deposit(
                     id,
