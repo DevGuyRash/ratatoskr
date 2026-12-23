@@ -31,20 +31,10 @@ pub(crate) struct Admitted {
     pub class: EffectClass,
     pub stance: E3Stance,
     pub duplicate_tolerant: bool,
-    /// For an E2 operation: how long its external system keeps a key, and where it answers for
-    /// one, both from the verified manifest.
-    pub keyed: Option<Keyed>,
     /// The response statuses the operation's verified manifest accepts as its effect done.
     pub completion: std::collections::BTreeSet<u16>,
     /// The grants this invocation was admitted under.
     pub grants: Vec<AdmittedGrant>,
-}
-
-/// An external system's idempotency contract (§10.2), as the operator's signed manifest states.
-#[derive(Clone)]
-pub(crate) struct Keyed {
-    pub retention: rtk_types::DurationMs,
-    pub lookup: String,
 }
 
 /// One grant an invocation was admitted under: the request that made it, what it confers, and
@@ -64,19 +54,13 @@ impl Admitted {
     }
 }
 
-impl Admitted {
-    /// Only a system whose contract the verified manifest states keeps keys and answers for
-    /// them; whatever else the guest names is E3 (§10.2).
-    fn declaration(&self) -> ExternalDeclaration {
-        ExternalDeclaration {
-            durable_external_keys: self.keyed.is_some(),
-            external_lookup: self.keyed.is_some(),
-            external_retention: self
-                .keyed
-                .as_ref()
-                .map_or(rtk_types::DurationMs::ZERO, |keyed| keyed.retention),
-            duplicate_tolerant: self.duplicate_tolerant,
-        }
+fn declaration(duplicate_tolerant: bool) -> ExternalDeclaration {
+    // A guest-chosen origin offers no durable keys or lookup, so it never earns E2 (§10.2).
+    ExternalDeclaration {
+        durable_external_keys: false,
+        external_lookup: false,
+        external_retention: rtk_types::DurationMs::ZERO,
+        duplicate_tolerant,
     }
 }
 
@@ -85,11 +69,12 @@ struct NetworkSystem {
     target: String,
     body: Zeroizing<Vec<u8>>,
     message: MessageRef,
+    duplicate_tolerant: bool,
     completion: std::collections::BTreeSet<u16>,
 }
 impl ExternalSystem for NetworkSystem {
     fn declaration(&self) -> ExternalDeclaration {
-        self.http.declaration()
+        declaration(self.duplicate_tolerant)
     }
     fn target(&self) -> &str {
         &self.target
@@ -120,8 +105,8 @@ impl ExternalSystem for NetworkSystem {
             result => result,
         }
     }
-    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        self.http.lookup(permit).await
+    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+        LookupAnswer::Unknown
     }
 }
 
@@ -152,8 +137,7 @@ async fn run(
         || context.scope != admitted.scope
         || context.class != admitted.class
         || context.stance != admitted.stance
-        || (admitted.class == EffectClass::E2) != admitted.keyed.is_some()
-        || !matches!(admitted.class, EffectClass::E2 | EffectClass::E3)
+        || admitted.class != EffectClass::E3
     {
         return Err(Outcome::PolicyDenied);
     }
@@ -163,14 +147,6 @@ async fn run(
         return Err(Outcome::PolicyDenied);
     }
     let origin = destination.origin().as_str().to_owned();
-    // A key is only known to the system it was sent to: asking another one would answer
-    // "not done" for an effect that was.
-    if let Some(keyed) = &admitted.keyed
-        && rtk_net::Destination::parse(&keyed.lookup)
-            .map_or(true, |lookup| lookup.origin() != destination.origin())
-    {
-        return Err(Outcome::PolicyDenied);
-    }
     // Authority is decided first, at the action boundary: the request, and a grant that
     // confers exactly this origin, must verify now. A name no held grant confers is never
     // resolved, because a lookup is itself a way to send data out (§16.2), and it is never
@@ -233,13 +209,14 @@ async fn run(
             },
             EffectTarget {
                 effect_url: call.network.destination.clone(),
-                lookup_url: admitted.keyed.as_ref().map(|keyed| keyed.lookup.clone()),
-                declaration: admitted.declaration(),
+                lookup_url: None,
+                declaration: declaration(admitted.duplicate_tolerant),
             },
         ),
         target: call.network.destination.clone(),
         body,
         message: admitted.message,
+        duplicate_tolerant: admitted.duplicate_tolerant,
         completion: admitted.completion.clone(),
     };
     let runner = EffectRunner::new(endpoint.clone());

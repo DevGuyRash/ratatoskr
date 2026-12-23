@@ -28,9 +28,7 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     Ok(match question {
-        SecurityQuestion::DeviceOrigin { device } => {
-            device_origin(&runtime, device).await?
-        }
+        SecurityQuestion::DeviceOrigin { device } => device_origin(&runtime, device).await?,
         SecurityQuestion::Growth { space } => SecurityAnswer::pre_send(
             endpoint
                 .growth_since_last_send(space)
@@ -209,31 +207,29 @@ async fn visibility(
             "whether the broker still shows this space as it was: it has not been told of the change yet"
                 .to_owned()
         });
-    Ok(
-        match runtime
-            .endpoint()
-            .space_visibility(space)
-            .await
-            .map_err(domain)?
-        {
-            HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
-            HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
-                card: Box::new(public_card(*card)?),
-            }),
-            held => {
-                let (handles, mut unknown) = live_handles(runtime, space).await;
-                unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
-                if held == HeldVisibility::ListingPending {
-                    unknown.push(
-                        "the public card: this space is to be listed and none is published yet"
-                            .to_owned(),
-                    );
-                }
-                SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
+    Ok(match runtime
+        .endpoint()
+        .space_visibility(space)
+        .await
+        .map_err(domain)?
+    {
+        HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
+        HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
+            card: Box::new(public_card(*card)?),
+        }),
+        held => {
+            let (handles, mut unknown) = live_handles(runtime, space).await;
+            unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
+            if held == HeldVisibility::ListingPending {
+                unknown.push(
+                    "the public card: this space is to be listed and none is published yet"
+                        .to_owned(),
+                );
             }
+            SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
         }
-        .without(wider),
-    )
+    }
+    .without(wider))
 }
 
 fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {

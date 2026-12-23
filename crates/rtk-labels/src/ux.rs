@@ -371,7 +371,11 @@ fn when(at: Timestamp) -> String {
     let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
     let of_year = day - (365 * year + year / 4 - year / 100);
     let shifted = (5 * of_year + 2) / 153;
-    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
     format!(
         "{:04}-{month:02}-{:02} {:02}:{:02} UTC",
         era * 400 + year + u64::from(month <= 2),

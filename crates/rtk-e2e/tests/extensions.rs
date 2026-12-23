@@ -28,7 +28,6 @@ fn operation(name: &str, rights: &[&str]) -> OperationDescriptor {
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
-        lookup: None,
         approval_required: false,
         human_ceremony: false,
         completion: BTreeSet::new(),
@@ -1371,17 +1370,6 @@ fn network_module(
     tag: u8,
     completion: &[u16],
 ) -> ExtensionPackage {
-    keyed_module(calls, origins, tag, completion, None)
-}
-/// [`network_module`], whose operations are E2 when `lookup` names where their external system
-/// answers for an idempotency key, which it keeps for 30 days.
-fn keyed_module(
-    calls: &[(&str, &str, u32)],
-    origins: &[String],
-    tag: u8,
-    completion: &[u16],
-    lookup: Option<&str>,
-) -> ExtensionPackage {
     let mut exports = String::new();
     let mut operations = Vec::new();
     let mut offset = 0;
@@ -1409,11 +1397,6 @@ fn keyed_module(
         op.export = (*name).into();
         op.effect_class = None;
         op.completion = completion.iter().copied().collect();
-        if let Some(lookup) = lookup {
-            op.effect_class = Some(EffectClass::E2);
-            op.external_retention = Some(DurationMs::from_days(30));
-            op.lookup = Some(lookup.into());
-        }
         operations.push(op);
         offset += 1024;
     }
@@ -2037,114 +2020,6 @@ async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh
     drop(e.daemon.process.take());
 }
 
-/// PRD §16.4, §10.2: an extension operation whose manifest states an external system's
-/// idempotency contract is E2. An answer lost after the system acted is looked up by the key,
-/// so the effect ends done, once, with nothing left for a reconciler.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_e2_operation_looks_up_an_effect_whose_answer_was_lost() {
-    use rtk_testkit::{Disposition, ExternalFake, ExternalMode, TestCa};
-    let ca = TestCa::new();
-    let fake = ExternalFake::start(
-        &ca,
-        ExternalMode::Conforming {
-            retention: std::time::Duration::from_secs(30 * 24 * 3600),
-        },
-    )
-    .await;
-    let origin = origin_of(&fake.effect_url());
-    let module = keyed_module(
-        &[("pinned", &fake.effect_url(), 4096)],
-        std::slice::from_ref(&origin),
-        b'1',
-        &[200],
-        Some(&fake.outcome_url("")),
-    );
-    let (e, installation) = installed(Budgets::default(), vec![module], &ca, &origin).await;
-    for (tag, disposition) in [
-        (10, None),
-        (20, Some(Disposition::DropAfter)),
-        (30, Some(Disposition::FailAfter(503))),
-    ] {
-        let before = fake.counts();
-        if let Some(disposition) = disposition {
-            fake.queue(disposition);
-        }
-        let (request, grants) = e.network_call(&installation, &origin, tag).await;
-        let Reply::Completed { result } = e.invoke(request, grants).await else {
-            panic!("{disposition:?}: the external contract establishes the outcome")
-        };
-        assert!(result.completion.is_some(), "{disposition:?}");
-        let after = fake.counts();
-        assert_eq!(after.performed - before.performed, 1, "{disposition:?}");
-        assert_eq!(after.duplicates, 0, "{disposition:?}");
-        assert_eq!(
-            after.lookups - before.lookups,
-            u64::from(disposition.is_some()),
-            "{disposition:?}"
-        );
-    }
-    let answer = completed(
-        e.daemon
-            .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
-            .await,
-    );
-    assert_eq!(
-        answer.text(),
-        "No effect with an unknown outcome is recorded here."
-    );
-}
-
-/// The contract is the operator's to state in full: a system that forgets keys before the last
-/// redrive is E3 (§10.2), and one that answers at an origin the module does not declare, or
-/// nowhere, has no lookup.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_e2_operation_without_a_sufficient_contract_is_refused_when_the_catalog_loads() {
-    use rtk_types::HasOutcome;
-    let origin = "https://example.com".to_owned();
-    let build = |lookup: Option<&str>, retention| {
-        let mut op = operation("test.ext.run", &["test:run"]);
-        op.effect_class = Some(EffectClass::E2);
-        op.external_retention = Some(retention);
-        op.lookup = lookup.map(Into::into);
-        let definition = manifest(
-            Side::Endpoint,
-            [Capability::Network {
-                origin: origin.clone(),
-            }],
-            vec![op],
-        );
-        ExtensionPackage::sign(definition, wat::parse_str(ECHO).unwrap(), &signer())
-    };
-    let month = DurationMs::from_days(30);
-    assert!(build(Some("https://elsewhere.example/outcome/"), month).is_err());
-    for (package, expected) in [
-        (build(None, month), Outcome::Malformed),
-        (
-            build(
-                Some("https://example.com/outcome/"),
-                DurationMs::from_days(7),
-            ),
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::DedupRetention,
-            },
-        ),
-    ] {
-        let state = tempfile::tempdir().unwrap();
-        provision_runtime(
-            state.path(),
-            Runtime::Wasmi,
-            vec![package.unwrap()],
-            Budgets::default(),
-            Default::default(),
-        );
-        let refused = rtkd_core::endpoint::EndpointRuntime::open(state.path())
-            .await
-            .err()
-            .expect("the catalog is refused");
-        assert_eq!(refused.outcome(), expected, "{refused}");
-    }
-}
-
 /// PRD §20: "A reconciliation inbox that lists every `outcome-unknown` effect". The daemon is
 /// killed between an external call and the record of how it ended, the one state in which no
 /// process can say what happened. The shipped CLI and the local API name the effect with its
@@ -2237,7 +2112,10 @@ async fn a_removed_extension_is_stopped_and_no_longer_declared() {
     assert!(declares().await);
     let (request, grants) = n.call(10).await;
     let args = serde_json::json!({"space": n.e.space, "namespace": "test.net"}).to_string();
-    let (status, removed) = n.e.daemon.cli(&["ext", "remove", "--args", &args], None).await;
+    let (status, removed) =
+        n.e.daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
     assert!(status.success(), "{removed}");
     assert_eq!(
         removed["reply"]["result"]["instance"],
@@ -2249,7 +2127,10 @@ async fn a_removed_extension_is_stopped_and_no_longer_declared() {
         Reply::Reported { .. }
     ));
     assert!(n.sink.deliveries().is_empty(), "nothing of it runs");
-    let (status, again) = n.e.daemon.cli(&["ext", "remove", "--args", &args], None).await;
+    let (status, again) =
+        n.e.daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
     assert!(!status.success());
     assert_eq!(again["reply"]["outcome"], "not-found", "{again}");
 

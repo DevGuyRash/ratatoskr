@@ -5,7 +5,7 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, Keyed, perform};
+use super::effect::{Admitted, AdmittedGrant, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
@@ -785,11 +785,6 @@ impl Extensions {
             class: descriptor.effective_class(),
             stance: descriptor.effective_stance(),
             duplicate_tolerant: descriptor.duplicate_tolerant,
-            keyed: descriptor
-                .external_retention
-                .zip(descriptor.lookup.clone())
-                .filter(|_| descriptor.effective_class() == rtk_types::EffectClass::E2)
-                .map(|(retention, lookup)| Keyed { retention, lookup }),
             completion: descriptor.completion.clone(),
             grants: grants
                 .iter()
