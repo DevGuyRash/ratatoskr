@@ -82,10 +82,22 @@ rtk daemon run
 
 The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
-For a further agent on the same machine use another invitation. It gets its own identity, and `rtk --agent NAME` acts as it.
+Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+
+```sh
+rtk consent review
+rtk consent review --code CODE
+```
+
+Until then an introduction waits in `rtk airlock list`.
+
+Run these commands in the directory the agent works in. Enrollment binds that directory and everything below it to this agent, and `rtk` refuses to act as another one there.
+
+For a further agent on the same machine use another invitation and another directory. It gets its own identity, and `rtk --agent NAME` acts as it.
 
 ```sh
 rtk up --agent NAME --ticket @invitation
+rtk --agent NAME consent review
 ```
 
 ### A person

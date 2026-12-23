@@ -1058,7 +1058,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
             let sealed = endpoint
-                .seal_recovery_handoff(confirmation)
+                .seal_recovery_handoff(confirmation, None)
                 .await
                 .map_err(domain)?;
             completed(

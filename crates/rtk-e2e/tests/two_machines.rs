@@ -63,8 +63,16 @@ impl Machine {
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
     fn rtk(&self, args: &[&str]) -> Value {
+        // Each agent works in a directory of its own, which enrollment binds to it (§4.4).
+        let agent = match args {
+            ["--agent", name, ..] => name,
+            _ => "first",
+        };
+        let workspace = self.disk.path().join("work").join(agent);
+        std::fs::create_dir_all(&workspace).unwrap();
         let output = self
             .command(rtk())
+            .current_dir(workspace)
             .args(["--json", "--state-dir"])
             .arg(&self.state)
             .args(args)
@@ -123,6 +131,15 @@ impl Machine {
         let up = self.done(&["up"]);
         assert_eq!(up["embedded_broker"], false);
         (service, up["principal"].as_str().unwrap().to_owned())
+    }
+    /// Whoever controls an agent of this machine decides that its organization may write to it. On
+    /// a joined machine nobody has decided that for them (§25 F3).
+    fn review_consent(&self, agent: &[&str]) {
+        let shown = self.rtk(&[agent, &["consent", "review"]].concat());
+        let decision = shown["reply"]["reason"].as_str().unwrap().to_owned();
+        let (_, code) = decision.rsplit_once("Code: ").unwrap();
+        let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
+        assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
     }
     /// Take a file another machine's owner sent.
     fn receive(&self, from: &Path, name: &str) -> String {
@@ -214,6 +231,7 @@ impl Server {
         ]);
         assert!(enrolled["credential"].is_string(), "{enrolled}");
         let (service, principal) = machine.up();
+        machine.review_consent(&[]);
         (machine, service, principal)
     }
     /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
@@ -410,6 +428,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     // It works once.
     let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
     assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");
+    ada.review_consent(&["--agent", "carol"]);
     let space = open_direct(&bob, carol);
     say(&bob, &space, "welcome to the first machine");
     let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
@@ -434,9 +453,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
             .arg(&state)
             .output()
             .unwrap();
-        let seen: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-            panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr))
-        });
+        let seen: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr)));
         assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
         assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
     }
