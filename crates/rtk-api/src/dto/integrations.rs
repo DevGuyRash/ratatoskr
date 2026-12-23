@@ -741,6 +741,52 @@ pub struct GatewayView {
     pub delegates: Vec<PrincipalId>,
 }
 
+/// The gateway release this installation holds. It was verified before it was written, and it is
+/// verified again each time it is started.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayInstallView {
+    /// The release's number in the gateway's own version line.
+    pub version: u64,
+    /// SHA-256 of the installed program, in hex.
+    pub digest: String,
+    /// The running gateway keeps its earlier release until it is stopped and started.
+    pub restart_required: bool,
+}
+
+/// The hosted assistants whose tools are classified by examination (§25 A1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HostedAssistant {
+    Grokbot,
+    Muse,
+    Dots,
+}
+
+/// Record a dated examination of a hosted assistant at the running gateway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayExamineRequest {
+    pub assistant: HostedAssistant,
+    /// The release authority's signed examination record, as its published file holds it. Null
+    /// records that this operator's own check failed, which closes the assistant's access and
+    /// needs no signature.
+    pub record: Option<serde_json::Value>,
+}
+
+/// What an assistant has been shown to do, never what it is assumed to do.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayExaminationView {
+    pub assistant: HostedAssistant,
+    pub reach: String,
+    pub enforcement: String,
+    pub wake: String,
+    /// Whether the gateway accepts a delegate credential for this assistant now.
+    pub delegates_permitted: bool,
+    /// When a contract violation last put it back on the floor.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub demoted_at: Option<Timestamp>,
+}
+
 /// Create a scoped delegate with explicit class; credentials use a separate handoff.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

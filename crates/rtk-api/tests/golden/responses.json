@@ -9598,5 +9598,32 @@
       "status": "completed"
     },
     "schema": "cli.json.backup.read/1"
+  },
+  "gateway.install": {
+    "operation": "gateway.install",
+    "reply": {
+      "result": {
+        "version": 1,
+        "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "restart_required": false
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.gateway.install/1"
+  },
+  "gateway.examine": {
+    "operation": "gateway.examine",
+    "reply": {
+      "result": {
+        "assistant": "muse",
+        "reach": "not shown (2026-12-23T00:00:00Z)",
+        "enforcement": "not yet examined",
+        "wake": "not yet examined",
+        "delegates_permitted": false,
+        "demoted_at": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.gateway.examine/1"
   }
 }
