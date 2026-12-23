@@ -340,6 +340,48 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
     )?;
     Ok(true)
 }
+/// The broker's record of `space` was read to its end after a loss. Whether that settles the loss:
+/// every position from where the record had ended up to this device's cursor has to hold what this
+/// device was shown there. Either that item came `again`, or a notice says that it burned
+/// meanwhile. As long as one position is open the space stays held: a record that is only as long
+/// as before can be another one. A space that stopped waits for nothing.
+pub(crate) fn recovered(ctx: &mut Ctx<'_>, space: SpaceId, again: &BTreeSet<Seq>) -> Result<bool> {
+    if let Some(end) = lost_from(ctx.tx, space)?
+        && !settled_since(ctx, space, end, again)?
+        && space::load(ctx.tx, space)?.state == SpaceState::Active
+    {
+        return Ok(false);
+    }
+    caught_up(ctx, Some(space))?;
+    Ok(true)
+}
+fn settled_since(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    end: u64,
+    again: &BTreeSet<Seq>,
+) -> Result<bool> {
+    let record = space::load(ctx.tx, space)?;
+    // What came before this device's stay is none of its record.
+    let first = end.saturating_add(1).max(record.joined_at.0);
+    let burns = crate::receive::burns_from(ctx.tx, space, Seq(first))?;
+    for seq in (first..=record.cursor.0).map(Seq) {
+        let settled = if again.contains(&seq) {
+            crate::receive::shown(ctx.tx, space, seq)?.is_some()
+        } else if let Some((burn, notice)) = burns.get(&seq) {
+            matches!(
+                crate::receive::burned_item(ctx, notice, burn)?,
+                crate::receive::BurnedItem::Same
+            )
+        } else {
+            false
+        };
+        if !settled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 /// The broker's record reaches as far as this device's again.
 pub(crate) fn caught_up(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<()> {
     ctx.tx.delete(REGRESSION, &regression_key(space))

@@ -392,8 +392,11 @@ fn alter_notice(bytes: &mut Vec<u8>, signature: bool) {
     let _: rtk_broker::wire::NoticeDeliver = rtk_codec::from_slice(bytes).unwrap();
 }
 
-async fn notice_repeat(signature: bool) {
-    let (pki, _broker, member, space) = holder(8110 + u64::from(signature)).await;
+/// A notice that comes again is compared with the broker's annotation of the first one. If that
+/// was damaged here, the difference is this device's fault and no evidence against the broker.
+#[tokio::test]
+async fn a_repeated_broker_notice_is_compared_with_the_signed_annotation_kept() {
+    let (pki, _broker, member, space) = holder(8110).await;
     let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
     let original = notice(
         &pki,
@@ -407,38 +410,32 @@ async fn notice_repeat(signature: bool) {
     );
     member
         .endpoint
-        .apply_initial_broker_notice(original)
+        .apply_initial_broker_notice(original.clone())
         .await
         .unwrap();
-    let (key, bytes) = row(&member, "native-broker-notice");
-    let honest = rtk_codec::from_slice(&bytes).unwrap();
-    let damage = DamagedBody::record_changed(&member, "native-broker-notice", key, |b| {
-        alter_notice(b, signature)
+    let key = damage::DamagedBody::message_key(original.annotation.statement.message_ref());
+    let damage = DamagedBody::record_changed(&member, "sequenced-annotation", key, |b| {
+        let mut kept: rtk_proto::SignedAnnotation = rtk_codec::from_slice(b).unwrap();
+        kept.statement.header_digest.0[0] ^= 1;
+        *b = rtk_codec::to_vec(&kept).unwrap();
     });
     storage(
         member
             .endpoint
-            .apply_initial_broker_notice(honest)
+            .apply_initial_broker_notice(original.clone())
             .await
             .unwrap_err(),
     );
     damage.lift();
     member
         .endpoint
-        .apply_initial_broker_notice(rtk_codec::from_slice(&bytes).unwrap())
+        .apply_initial_broker_notice(original)
         .await
         .unwrap();
-    assert!(member.endpoint.space_info(space).await.unwrap().cursor.0 > 0);
-}
-
-#[tokio::test]
-async fn broker_notice_repeat_checks_the_stored_signature() {
-    notice_repeat(true).await;
-}
-
-#[tokio::test]
-async fn broker_notice_repeat_checks_the_stored_payload_digest() {
-    notice_repeat(false).await;
+    assert_eq!(
+        member.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
 }
 
 async fn pending_notice(

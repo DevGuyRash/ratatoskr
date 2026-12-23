@@ -1526,7 +1526,9 @@ where
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
     /// from the space that its rotation landed. Nothing else is open to the previous key. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
-    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended.
+    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
+    /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
+    /// right before that commit, follows the new stay: the commit is all that is left of the old.
     fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -1535,21 +1537,23 @@ where
             entry.principal == caller.principal
                 && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
         };
+        let member = self
+            .roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| is_caller(entry));
         let left = self
             .roster
             .departed
             .get(&caller.device)
-            .filter(|left| after < left.until && is_caller(&left.entry));
+            .filter(|left| after < left.until && is_caller(&left.entry))
+            .filter(|left| {
+                after.0.saturating_add(1) != left.until.0
+                    || member.is_none_or(|entry| entry.joined_at != left.until)
+            });
         let (entry, until) = match left {
             Some(left) => (&left.entry, Some(left.until)),
-            None => (
-                self.roster
-                    .members
-                    .get(&caller.device)
-                    .filter(|entry| is_caller(entry))
-                    .ok_or_else(BrokerError::not_found)?,
-                None,
-            ),
+            None => (member.ok_or_else(BrokerError::not_found)?, None),
         };
         Ok(Recipient {
             device: caller.device,
