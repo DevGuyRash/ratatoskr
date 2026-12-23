@@ -168,7 +168,7 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     let shared = async || {
         owner
             .endpoint
-            .shared_secrets(space, creator.principal)
+            .shared_secrets(space, creator.principal, Default::default())
             .await
             .unwrap()
     };
@@ -270,6 +270,72 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
         async |gift: rtk_sdk::SecretGift| agent.endpoint.secret_given(gift.handle).await.unwrap();
     assert_eq!(given(over).await, None);
     assert_eq!(given(stands).await.unwrap().gift, stands);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// A `secret` message that may be sequenced already, because only the broker's answer was lost,
+/// stays in its sender's chain when the secret ends: taking it out would make the next message a
+/// contradiction for every other member (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7351, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7352, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (creators, agents) = (start(&creator), start(&agent));
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, (&creator, &creators), &[&agent]).await;
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let (payload, gift) = sealed(&creator, space, 1, 1, &[&agent]).await;
+    let compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Secret(payload));
+
+    broker.drop_next_acceptance();
+    let secret = creator.endpoint.send(compose).await.unwrap();
+    eventually(&agent.endpoint, || async {
+        agent
+            .endpoint
+            .secret_given(gift.handle)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle)
+        .await
+        .unwrap();
+    // Longer than any delay before a send is tried again.
+    clock.advance(rtk_types::DurationMs::from_mins(2));
+    creators.flush();
+    creators.wait_accepted(secret, WAIT).await.unwrap();
+    let text = creator
+        .endpoint
+        .send_text(space, thread, "after the end".into())
+        .await
+        .unwrap();
+    creators.wait_accepted(text, WAIT).await.unwrap();
+    let text = creator.endpoint.sent_ref(text).await.unwrap();
+    eventually(&agent.endpoint, || async {
+        agent.endpoint.visible_message(text).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        agent.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
     for client in [creators, agents] {
         client.close().await;
     }

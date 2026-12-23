@@ -95,17 +95,20 @@ pub(crate) async fn end(
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
     secret_state::remove_rotation(state, handle)?;
-    context
-        .endpoint()?
-        .endpoint()
-        .withdraw_secret(space, handle)
-        .await
-        .map_err(domain)?;
+    let withdrawn = match context.endpoint() {
+        Ok(endpoint) => endpoint
+            .endpoint()
+            .withdraw_secret(space, handle)
+            .await
+            .map_err(domain),
+        Err(error) => Err(error),
+    };
     let stopped = stop(context, handle, &end).await;
     let published = publish(context, handle, &mut end).await;
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));
+    withdrawn?;
     Ok(Ending { stopped, published })
 }
 
@@ -180,11 +183,7 @@ pub(crate) async fn end_all_in(
             handles.insert(record.policy.handle);
         }
     }
-    for (handle, end) in secret_state::all_ends(&context.state_dir)? {
-        if end.space == space && end.published.is_none() {
-            handles.insert(handle);
-        }
-    }
+    handles.extend(ending_in(context, space)?);
     let mut unpublished = Ok(());
     for handle in handles {
         let _write = secret_state::lock(handle).await;
@@ -455,13 +454,26 @@ pub(crate) async fn burning(
         })
 }
 
-/// The secrets here that stand now, once every end known here reached the custodian: what a backup
-/// of its custody may hold.
+/// The secrets in `space` this principal ended whose end is not published yet: a departure that
+/// could not publish them is asked for again.
+pub(crate) fn ending_in(
+    context: &DispatchContext,
+    space: SpaceId,
+) -> Result<BTreeSet<SecretHandleId>> {
+    Ok(secret_state::all_ends(&context.state_dir)?
+        .into_iter()
+        .filter(|(_, end)| end.space == space && end.published.is_none())
+        .map(|(handle, _)| handle)
+        .collect())
+}
+
+/// The secrets here that stand now, each with its generation, once every end known here reached
+/// the custodian: what a backup of its custody may hold.
 pub(crate) async fn standing_here(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
-) -> Result<BTreeSet<SecretHandleId>> {
+) -> Result<BTreeSet<(SecretHandleId, Generation)>> {
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     if let Err(error) = settle(context, endpoint, custodian, &mut Told::new()).await {
@@ -487,7 +499,7 @@ pub(crate) async fn standing_here(
                 SecretStanding::Stands { .. }
             )
         {
-            stands.insert(gift.handle);
+            stands.insert((gift.handle, gift.generation));
         }
     }
     Ok(stands)

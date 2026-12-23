@@ -796,15 +796,6 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
         state(&bob, space).await == SpaceState::Rejoining
     })
     .await;
-    // It cannot just walk away: its old leaf would stay, and with it a gift it knows nothing of.
-    b.connected(WAIT).await.unwrap();
-    assert_eq!(
-        bob.endpoint
-            .abandon_rejoin(space)
-            .await
-            .map_err(|error| error.outcome()),
-        Err(Outcome::NotAdmitted)
-    );
     returned((&bob, &b), &[(&alice, &a)], &[space]).await;
     let after = given.after;
     assert!(
@@ -834,6 +825,44 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
         SecretStanding::Stands { .. }
     ));
     for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A device that was removed after its backup finds nobody to readmit it. It can give the space up,
+/// though it was not alone there, and its other work goes on (§4.6 step 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_since_its_backup_can_give_the_space_up() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7195).await;
+    let mut bob = member(&world, 7196).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let backup = bob.snapshot();
+    let removal = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Removed
+    })
+    .await;
+    close_broker_client(b).await;
+    bob.restore(&world.pki, &backup).await;
+    let b = world.client(&bob).await;
+    assert_eq!(state(&bob, space).await, SpaceState::Rejoining);
+    assert!(!bob.endpoint.abandon_rejoin(space).await.unwrap());
+    assert_eq!(state(&bob, space).await, SpaceState::Removed);
+    eventually(&bob.endpoint, || async {
+        let _ = bob.endpoint.drive_rejoin(&b).await;
+        !bob.endpoint.resync_pending().await.unwrap()
+    })
+    .await;
+    for client in [a, b] {
         close_broker_client(client).await;
     }
 }

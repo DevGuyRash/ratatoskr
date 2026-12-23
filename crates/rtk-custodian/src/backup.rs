@@ -121,13 +121,14 @@ impl Custodian {
     /// Back up this custodian's keys and the secrets it holds, sealed to `recovery`, on the
     /// user's opt-in with the exact declaration (`ceremony-required` otherwise). A revoked,
     /// burned or expired secret, any with a partitioned budget slice, and any not named in
-    /// `standing` is left out: only the endpoint knows whether an end is on its way here. Returns
+    /// `standing` with its generation is left out: only the endpoint knows whether an end, or a
+    /// newer value, is on its way here. Returns
     /// the backup and the secrets in it, with their spaces.
     pub async fn backup_custody(
         &self,
         recovery: X25519Public,
         declaration: &str,
-        standing: &std::collections::BTreeSet<SecretHandleId>,
+        standing: &std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     ) -> Result<(CustodyBackup, Vec<(SecretHandleId, SpaceId)>)> {
         let keys = self.inner.keys.backup(recovery, declaration)?;
         let now = self.now();
@@ -141,7 +142,9 @@ impl Custodian {
                         || record.envelope.is_some() && !backed_up
                     {
                         retired.push(policy.handle);
-                    } else if record.envelope.is_some() && standing.contains(&policy.handle) {
+                    } else if record.envelope.is_some()
+                        && standing.contains(&(policy.handle, policy.generation))
+                    {
                         kept.push(record.clone());
                     }
                 }

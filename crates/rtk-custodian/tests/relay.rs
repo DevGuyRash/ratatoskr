@@ -824,6 +824,8 @@ async fn a_retired_generation_is_gone_and_only_a_later_one_comes_in() {
 
     let mut second = first.clone();
     second.generation = rtk_types::Generation(2);
+    // A generated value is independent of the one before it, and so is its lineage (R-IND′).
+    second.lineage = rtk_types::LineageId::from_bytes(random16());
     let renewed = seal(&creator, &second, &[&b]).await;
     b.custodian.accept(renewed, facts()).await.unwrap();
     // The end of the first generation, told late, does not touch the second.
