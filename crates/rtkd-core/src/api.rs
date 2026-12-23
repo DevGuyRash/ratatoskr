@@ -1504,7 +1504,11 @@ pub(crate) fn reported_with_retry(
             "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
             "reason": reason }
     });
-    validate(operation, &value)?;
+    if let Err(error) = validate(operation, &value) {
+        // The caller must learn of the refusal, and whoever reads the log of which one it was.
+        tracing::error!(target: "rtk_service", ?operation, %outcome, ?reason, "a refusal outside its operation's contract");
+        return Err(error);
+    }
     Ok(value)
 }
 pub fn completed<T: serde::Serialize>(operation: OperationId, result: T) -> Result<Value> {
@@ -1558,7 +1562,7 @@ async fn execute<E: ApiExecutor>(
     .await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), None)?,
+        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.context())?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

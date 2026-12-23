@@ -553,12 +553,6 @@ fn authorize_creation(
     intersection.ok_or_else(|| Outcome::PolicyDenied.into())
 }
 
-/// Whether `op` is the typed request that creates a link (`link:create:L<level>`).
-pub(crate) fn is_creation(op: &str) -> bool {
-    op.strip_prefix("link:create:")
-        .is_some_and(|level| matches!(level, "L0" | "L1" | "L2" | "L3"))
-}
-
 /// Whether the author of `reference` still allows a snapshot of it (§12.9, §8.8). A paste's
 /// note is the creator's own explicit act in its own note-to-self space: it allows the
 /// snapshot it was written to make for as long as the paste lives, though a published
