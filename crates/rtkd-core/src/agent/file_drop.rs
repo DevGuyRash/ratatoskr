@@ -36,7 +36,6 @@ pub(super) async fn run(
     let mut changes = agent.runtime.endpoint().changes();
     let principal = agent.runtime.principal();
     loop {
-        changes.mark_unchanged();
         let (written, outcome) = match pass(&agent, &directory, activates).await {
             Ok(written) => (written, None),
             Err(error) => {
@@ -56,6 +55,9 @@ pub(super) async fn run(
             .lifecycle
             .adapters
             .update(principal, |adapter| adapter.file_drop = Some(view));
+        // A pass changes the inbox itself, by opening what it writes. Seen as news, that would
+        // start the next pass at once and never end; what arrived meanwhile waits one tick.
+        changes.mark_unchanged();
         tokio::select! {
             () = stop.cancelled() => return,
             _ = changes.changed() => {}
@@ -113,7 +115,12 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
         if written.messages >= MAX_FILES {
             break;
         }
-        if unread.limited_views {
+        // What a gate holds is not asked for again: it says so once.
+        let open = matches!(
+            entry.state,
+            InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_)
+        );
+        if unread.limited_views || !open {
             written.withheld += 1;
             continue;
         }
