@@ -27,8 +27,15 @@ enum DeviceStep {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Show the proposal `rtk proposal get` printed, and sign it once its code is typed back.
+    /// Show the proposal `rtk proposal get` printed, of any kind but a reveal, and sign it once its
+    /// code is typed back.
     Confirm {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Read a secret's value here and nowhere else: prints a key for `rtk secret reveal`, confirms
+    /// the proposal that printed, and shows the value the same command then seals to the key.
+    Reveal {
         #[arg(long)]
         state_dir: PathBuf,
     },
@@ -90,6 +97,9 @@ enum Command {
         /// Reopen an existing local sequencer for one CLI-owned session (§17.5).
         #[arg(long)]
         resume_embedded: bool,
+        /// Let later `rtk` commands of this account use this daemon while it runs.
+        #[arg(long)]
+        share_token: bool,
         /// Receive the initial client's fresh 32-byte token seed through a private stdin pipe.
         #[arg(long)]
         token_stdin: bool,
@@ -266,6 +276,9 @@ struct InstallArgs {
     /// A service's remote broker and its pinned trust.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
+    /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
+    #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
+    kt_trust: Vec<String>,
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -388,6 +401,9 @@ fn entry() -> Result<()> {
                 DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
                 DeviceStep::Confirm { state_dir } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
+                }
+                DeviceStep::Reveal { state_dir } => {
+                    rtkd_core::secret_confirmation::confirm_device(&state_dir, true).await
                 }
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
             }
@@ -615,6 +631,7 @@ fn entry() -> Result<()> {
             state_dir,
             config,
             resume_embedded,
+            share_token,
             token_stdin,
             ..
         } => {
@@ -634,11 +651,19 @@ fn entry() -> Result<()> {
             };
             #[cfg(any(unix, windows))]
             {
-                runtime()?.block_on(run(state_dir, config, seed, resume_embedded, None, None))
+                runtime()?.block_on(run(
+                    state_dir,
+                    config,
+                    seed,
+                    resume_embedded,
+                    share_token,
+                    None,
+                    None,
+                ))
             }
             #[cfg(not(any(unix, windows)))]
             {
-                let _ = (state_dir, config, seed, resume_embedded);
+                let _ = (state_dir, config, seed, resume_embedded, share_token);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "local IPC construction",
@@ -747,7 +772,7 @@ fn entry() -> Result<()> {
                 let mut seed = zeroize::Zeroizing::new([0; 32]);
                 std::io::stdin().lock().read_exact(&mut *seed)?;
                 let daemon = daemon_config(&state_dir)?;
-                runtime()?.block_on(run(state_dir, daemon, seed, false, Some(role), None))
+                runtime()?.block_on(run(state_dir, daemon, seed, false, false, Some(role), None))
             }
             #[cfg(not(all(any(unix, windows), feature = "notify")))]
             {
@@ -804,6 +829,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     let state = service.state();
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
     rtkd_core::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
+    rtkd_core::service::adopt(service, "kt-trust", &state.join("kt-trust.rce"))?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
@@ -811,7 +837,8 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
         state,
         config,
         seed,
-        service == Service::Endpoint,
+        false,
+        false,
         bridge,
         Some((service, custodian)),
     ))
@@ -890,6 +917,7 @@ fn install(args: InstallArgs) -> Result<()> {
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
+            kt_trust: named(args.kt_trust, Service::parse)?,
         }
         .apply()
     }
@@ -992,6 +1020,14 @@ impl rtkd_core::api::ApiExecutor for Control {
     ) -> Result<rtkd_core::api::MintedAgent> {
         self.context.mint_agent(caller).await
     }
+    async fn named_agent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        name: String,
+        create: bool,
+    ) -> Result<rtkd_core::api::AgentCredential> {
+        self.context.named_agent(caller, name, create).await
+    }
     async fn revoke_agent(
         &self,
         caller: rtkd_core::api::ApiCaller,
@@ -1016,6 +1052,7 @@ async fn run(
     config: rtkd_core::config::DaemonConfig,
     seed: zeroize::Zeroizing<[u8; 32]>,
     resume_embedded: bool,
+    share_token: bool,
     bridge: Option<BridgeRole>,
     installed: Option<InstalledCustodian>,
 ) -> Result<()> {
@@ -1176,6 +1213,7 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        rtkd_core::consent::apply(&endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
         if let Some(relying_party) = config.webauthn()? {
@@ -1199,17 +1237,23 @@ async fn run(
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
-        // Only up can bootstrap a local installation. Missing stores must not be recreated
-        // when a caller is just opening an existing endpoint for a single command.
-        let embedded_broker = if resume_embedded && endpoint.remote_broker(&config)?.is_none() {
+        // Every start reopens an installation's local broker: the links it serves live until
+        // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
+        // resuming never recreates a missing store.
+        let resumed = if endpoint.remote_broker(&config)?.is_none() {
             endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
                 tracing::warn!(outcome = %error.outcome(), "local broker unavailable, endpoint remains offline");
                 false
             })
-        } else { false };
+        } else {
+            false
+        };
+        // Only a one-command session must see its broker accept a send before it ends.
+        let embedded_broker = resumed && resume_embedded;
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
+        let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
-            endpoint: Some(Arc::new(endpoint)),
+            endpoint: Some(endpoint.clone()),
             config: config_store,
             classes,
             running,
@@ -1221,8 +1265,13 @@ async fn run(
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir)
-                .await?,
+            agents: rtkd_core::api::AgentDirectory::open(
+                bootstrap.id(),
+                &tokens,
+                &state_dir,
+                endpoint,
+            )
+            .await?,
             caller: None,
             lifecycle: Default::default(),
         });
@@ -1230,6 +1279,8 @@ async fn run(
             .agents
             .configure_operational_defaults(config.operational())
             .await?;
+        context.agents.apply_consent(config.consent()).await?;
+        context.agents.attach().await;
         context.resume_joins().await;
         context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
@@ -1237,8 +1288,9 @@ async fn run(
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
         // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let (notify, bridges, bridge_service) = match bridge {
+        let (notify, bridges, webhooks, bridge_service) = match bridge {
             Some(role) => (
+                None,
                 None,
                 None,
                 Some(rtkd_core::bridge_role::BridgeServiceWorker::start(
@@ -1250,9 +1302,13 @@ async fn run(
             None => (
                 Some(rtkd_core::notify_worker::NotifyWorker::start(
                     context.clone(),
-                    custodian_peer,
+                    custodian_peer.clone(),
                 )),
                 Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                Some(rtkd_core::webhooks::WebhookWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                )),
                 None,
             ),
         };
@@ -1262,6 +1318,7 @@ async fn run(
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
                 runtime,
+                context.agents.clone(),
                 context.lifecycle.shutdown.clone(),
             ))
         });
@@ -1283,6 +1340,10 @@ async fn run(
             ),
             None => (socket, caller),
         };
+        // Published before the socket exists: whoever reaches the socket finds the token.
+        let _shared = share_token
+            .then(|| rtkd_core::api::SharedToken::publish(&state_dir, &bootstrap))
+            .transpose()?;
         let api = LocalApi::bind(
             &socket,
             caller,
@@ -1302,6 +1363,9 @@ async fn run(
             None
         };
         let admission = tokio::spawn(context.clone().run_admission());
+        let readmission = tokio::spawn(context.clone().run_readmission());
+        let introductions = tokio::spawn(context.clone().run_introductions());
+        let archives = tokio::spawn(context.clone().run_archives());
         let reminders = tokio::spawn(context.clone().run_reminders());
         let secrets = tokio::spawn(context.clone().run_secret_reception());
         let mut signal_result = Ok(());
@@ -1362,6 +1426,9 @@ async fn run(
             if let Some(notify) = notify {
                 notify.shutdown().await;
             }
+            if let Some(webhooks) = webhooks {
+                webhooks.shutdown().await;
+            }
             if let Some(bridges) = bridges {
                 bridges.shutdown().await;
             }
@@ -1376,6 +1443,9 @@ async fn run(
             let _ = attaching.await;
         }
         let _ = admission.await;
+        let _ = readmission.await;
+        let _ = introductions.await;
+        let _ = archives.await;
         let _ = reminders.await;
         let _ = secrets.await;
         if let Some(maintenance) = maintenance {
@@ -1383,6 +1453,7 @@ async fn run(
         }
         context.gateway.shutdown().await;
         operator_runtime.stop_monitoring().await;
+        context.agents.stop_monitoring().await;
         api_result?;
         signal_result.map_err(Error::from)
     }

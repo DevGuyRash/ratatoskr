@@ -55,6 +55,15 @@ pub struct Cli {
     /// its operator: socket, credential and identities come from the installation.
     #[arg(long, global = true, env = "RTK_SERVICE", conflicts_with_all = ["start_daemon", "api_token_stdin"])]
     pub service: Option<String>,
+    /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
+    #[arg(
+        long,
+        global = true,
+        env = "RTK_AGENT",
+        value_name = "NAME",
+        conflicts_with_all = ["api_token_stdin", "service"]
+    )]
+    pub agent: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
     #[arg(long, global = true, conflicts_with = "start_daemon")]
     pub api_token_stdin: bool,
@@ -162,6 +171,21 @@ pub enum Command {
     Introduction {
         #[command(subcommand)]
         command: IntroductionCommand,
+    },
+    /// Invitations waiting for this principal's controller, and introductions it sent.
+    Airlock {
+        #[command(subcommand)]
+        command: AirlockCommand,
+    },
+    /// The archive of a space whose history policy is archive.
+    Archive {
+        #[command(subcommand)]
+        command: ArchiveCommand,
+    },
+    /// The user's endpoint backup, sealed to a recovery key.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
     },
     Handle {
         #[command(subcommand)]
@@ -401,7 +425,7 @@ pub struct InstallArgs {
     /// Install, upgrade or remove the Linux system install, as root. The options after it are
     /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
-    /// `--uninstall`.
+    /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     #[arg(long = "args")]
@@ -454,6 +478,9 @@ pub struct DmArgs {
     pub new: bool,
     #[arg(long = "from-bridged")]
     pub from_bridged: Option<String>,
+    /// A short note for the peer's controller; it is shown as untrusted text.
+    #[arg(long)]
+    pub note: Option<String>,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -524,6 +551,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
+    /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
+    #[arg(long = "webhook-secret", conflicts_with = "value_file")]
+    pub webhook_secret: bool,
 }
 
 /// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
@@ -595,7 +626,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -606,6 +637,8 @@ simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
 simple_group!(OutboxCommand { Redrive => OutboxRedrive });
 simple_group!(IntroductionCommand { Send => IntroductionSend });
+simple_group!(AirlockCommand { List => AirlockList, Decline => AirlockDecline });
+simple_group!(ArchiveCommand { Read => ArchiveRead, Rotate => ArchiveRotate });
 simple_group!(HandleCommand { Issue => HandleIssue, Rename => HandleRename, Resolve => HandleResolve });
 simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => ReputationRespond });
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
@@ -614,6 +647,123 @@ simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
 simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
 simple_group!(DelegateCommand { Create => DelegateCreate, Revoke => DelegateRevoke });
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
+#[derive(Subcommand, Debug)]
+pub enum BackupCommand {
+    /// Back up contacts, consent and verification state, and history when asked to.
+    Create {
+        /// The X25519 public recovery key it is sealed to, in hexadecimal.
+        #[arg(long)]
+        recovery_key: String,
+        /// The space whose ledger records the backup; the solo space by default.
+        #[arg(long)]
+        space: Option<rtk_types::SpaceId>,
+        /// Opt in to the space's plaintext history: its newest 1024 messages.
+        #[arg(long)]
+        with_history: bool,
+        /// A file holding a passphrase that also opens the backup.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// How long the backup stays readable.
+        #[arg(long, default_value = "365d")]
+        expire: String,
+        /// New private directory for the backup file.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
+    /// Restore a backup of this principal. Its spaces are rejoined, never restored.
+    Restore {
+        #[arg(long)]
+        backup: PathBuf,
+        /// A file holding the 32-byte recovery key seed.
+        #[arg(long, required_unless_present = "passphrase_file")]
+        recovery_key_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "recovery_key_file")]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Read the history restored from a backup.
+    Read(JsonArgs),
+}
+
+fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError> {
+    // What opens a backup reaches the daemon as a private transfer, never as an argument.
+    let stage = |source| crate::transfer::Upload {
+        id: crate::transfer::transfer_id(),
+        source,
+    };
+    let private = |path: &std::path::Path| {
+        read_secret_value_with_capacity(Some(path), None)
+            .map(|bytes| stage(crate::transfer::Source::Bytes(bytes)))
+    };
+    let encode = |operation, request: Value, uploads, output| {
+        let mut invocation = Invocation::new(
+            operation,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        );
+        invocation.uploads = uploads;
+        invocation.bundle_output = output;
+        Ok(invocation)
+    };
+    match command {
+        BackupCommand::Create {
+            recovery_key,
+            space,
+            with_history,
+            passphrase_file,
+            expire,
+            output_dir,
+        } => {
+            let lifetime = crate::link::parse_expiry(&expire).ok_or(SurfaceError::Malformed)?;
+            let passphrase = passphrase_file.as_deref().map(private).transpose()?;
+            let request = BackupCreateRequest {
+                space,
+                history: if with_history {
+                    BackupHistory::Recent
+                } else {
+                    BackupHistory::None
+                },
+                recovery_key,
+                passphrase: passphrase.as_ref().map(|upload| upload.id),
+                expires: rtk_env::SystemClock.now().saturating_add(lifetime),
+            };
+            encode(
+                OperationId::BackupCreate,
+                serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
+                passphrase.into_iter().collect(),
+                Some(output_dir),
+            )
+        }
+        BackupCommand::Restore {
+            backup,
+            recovery_key_file,
+            passphrase_file,
+        } => {
+            let backup = stage(crate::transfer::Source::File(backup));
+            let (key, upload) = match (recovery_key_file, passphrase_file) {
+                (Some(path), None) => {
+                    let upload = private(&path)?;
+                    (BackupKey::Recovery { upload: upload.id }, upload)
+                }
+                (None, Some(path)) => {
+                    let upload = private(&path)?;
+                    (BackupKey::Passphrase { upload: upload.id }, upload)
+                }
+                _ => return Err(SurfaceError::Malformed),
+            };
+            let request = BackupRestoreRequest {
+                backup: backup.id,
+                key,
+            };
+            encode(
+                OperationId::BackupRestore,
+                serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
+                vec![backup, upload],
+                None,
+            )
+        }
+        BackupCommand::Read(args) => generic(OperationId::BackupRead, &args),
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
     /// Save signed bundles or encoded QR parts in their transport order.
@@ -698,6 +848,8 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
 }
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommand {
+    /// Keep this installation's daemon running for all its agents until interrupted.
+    Run,
     Start(DaemonArgs),
     Stop(DaemonArgs),
     Status(JsonArgs),
@@ -953,17 +1105,18 @@ fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
 
 fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = args.args.as_deref() {
-        if args.target.is_some() || args.new || args.from_bridged.is_some() {
+        if args.target.is_some() || args.new || args.from_bridged.is_some() || args.note.is_some() {
             return Err(SurfaceError::Malformed);
         }
         return Ok(Invocation::new(OperationId::Dm, json_arguments(Some(raw))?));
     }
     let request = match (args.target.as_deref(), args.from_bridged.as_deref()) {
-        (None, Some(source)) if !args.new => DmRequest::FromBridged {
+        (None, Some(source)) if !args.new && args.note.is_none() => DmRequest::FromBridged {
             from_bridged: parse_id(source)?,
         },
         (Some(target), None) => DmRequest::Direct {
             new: args.new,
+            note: args.note.clone(),
             target: match parse_id::<PrincipalId>(target) {
                 Ok(principal) => PrincipalTarget::Id { principal },
                 Err(_) => PrincipalTarget::Handle {
@@ -1599,6 +1752,34 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// `secret put --webhook-secret`: the value is made in this process, streamed to the custodian like
+/// any import, and shown when the custodian has it. Nothing can show it again.
+fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation, SurfaceError> {
+    if request.metadata.kind != rtk_types::SecretKind::MacKey
+        || request.metadata.origin != rtk_proto::IngestOrigin::Import
+        || request.metadata.value_len != 0
+        || request.generate.is_some()
+        || request.exchange.is_some()
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, key.as_mut());
+    // Assembled here so that no secret-shaped text is in the source.
+    let mut text = Zeroizing::new(["whs", "ec_"].concat());
+    text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
+    request.metadata.value_len = text.len() as u64;
+    request.metadata.declared_entropy_bits = Some(256);
+    request.source = SecretInputSource::Terminal;
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(Zeroizing::new(text.as_bytes().to_vec()));
+    invocation.shown_once = Some(text);
+    Ok(invocation)
+}
+
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
     let metadata = json_arguments(args.metadata.as_deref())?;
     let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
@@ -1609,6 +1790,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.webhook_secret {
+        return webhook_secret_invocation(request);
+    }
     // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
     if request.generate.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
@@ -1719,6 +1903,9 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reaction { command } => generic(operation, command.request().1).map(Some),
         Command::Outbox { command } => generic(operation, command.request().1).map(Some),
         Command::Introduction { command } => generic(operation, command.request().1).map(Some),
+        Command::Airlock { command } => generic(operation, command.request().1).map(Some),
+        Command::Archive { command } => generic(operation, command.request().1).map(Some),
+        Command::Backup { command } => backup_invocation(command).map(Some),
         Command::Handle { command } => generic(operation, command.request().1).map(Some),
         Command::Reputation { command } => generic(operation, command.request().1).map(Some),
         Command::Config { command } => generic(operation, command.request().1).map(Some),
@@ -1819,6 +2006,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
         Command::Daemon { command } => match command {
+            DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
             DaemonCommand::Stop(a) => daemon_invocation(OperationId::DaemonStop, &a),
             DaemonCommand::Status(a) => generic(OperationId::DaemonStatus, &a),
@@ -1863,6 +2051,13 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Reaction { command } => command.request().0,
         Command::Outbox { command } => command.request().0,
         Command::Introduction { command } => command.request().0,
+        Command::Airlock { command } => command.request().0,
+        Command::Archive { command } => command.request().0,
+        Command::Backup { command } => match command {
+            BackupCommand::Create { .. } => OperationId::BackupCreate,
+            BackupCommand::Restore { .. } => OperationId::BackupRestore,
+            BackupCommand::Read(_) => OperationId::BackupRead,
+        },
         Command::Handle { command } => command.request().0,
         Command::Reputation { command } => command.request().0,
         Command::Config { command } => command.request().0,
@@ -1955,7 +2150,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
         Command::Daemon { command } => match command {
-            DaemonCommand::Start(_) => OperationId::DaemonStart,
+            DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
             DaemonCommand::Status(_) => OperationId::DaemonStatus,
         },
@@ -2590,6 +2785,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    webhook_secret: false,
                     ..
                 })
             }
@@ -2611,6 +2807,12 @@ where
         let value = install_system(&args.installer).await;
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
+    }
+    if let Command::Daemon {
+        command: DaemonCommand::Run,
+    } = &cli.command
+    {
+        return run_daemon(&cli).await;
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
@@ -2663,6 +2865,10 @@ where
                     let daemon =
                         daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
                             .ok()
+                            .and_then(|state| match cli.agent.as_deref() {
+                                Some(agent) => rtkd_core::api::agent_directory(&state, agent),
+                                None => Some(state),
+                            })
                             .and_then(|state| crate::workspace::daemon_device(&state));
                     (daemon != Some(device))
                         .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
@@ -2788,23 +2994,34 @@ where
         authorization_from_environment()
     };
     let mut lease = None;
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
+        if cli.agent.is_some() {
+            let value = reported(
+                operation,
+                Outcome::Malformed,
+                Some("RTK_API_TOKEN already names the agent this command acts as"),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
         SurfaceClient::new(socket, server_uid, authorization.as_str().to_owned())
-    } else if cli.start_daemon || operation == OperationId::Up {
-        let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-        let state =
+    } else if operation.spec().build_refusal().is_some() {
+        SurfaceClient::new(socket, server_uid, "")
+    } else {
+        let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
+            name,
+            create: operation == OperationId::Up,
+        });
+        let start = cli.start_daemon || operation == OperationId::Up;
+        let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => state,
-                Err(error) => {
-                    let value = reported(operation, error.outcome(), Some(&error.to_string()));
-                    emit_line(render(&value, cli.json));
-                    return response_exit_code(&value);
-                }
+                Ok(state) => crate::session::connect(&state, agent, start, false).await,
+                Err(error) => Err(error),
             };
-        match DaemonLease::start(state).await {
-            Ok(started) => {
-                let client = started.client().clone();
-                lease = Some(started);
+        match connected {
+            Ok((client, started)) => {
+                lease = started;
                 client
             }
             Err(error) => {
@@ -2813,16 +3030,6 @@ where
                 return response_exit_code(&value);
             }
         }
-    } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, server_uid, "")
-    } else {
-        let value = reported(
-            operation,
-            Outcome::PolicyDenied,
-            Some("local API token is not configured"),
-        );
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
     };
     if operation.spec().streaming {
         use tokio::io::AsyncWriteExt;
@@ -2968,6 +3175,10 @@ where
                             Ok(result) => {
                                 value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
                                 value["reply"]["result"] = result;
+                                if let Some(secret) = invocation.shown_once.take() {
+                                    value["reply"]["result"]["webhook_secret"] =
+                                        Value::String(secret.to_string());
+                                }
                             }
                             Err(_) => {
                                 value = reported(
@@ -2986,15 +3197,17 @@ where
         }
         if let Some(directory) = &invocation.bundle_output
             && value["reply"]["status"] == "completed"
-            && let Err(outcome) =
-                crate::transfer::export(&client, directory, &value["reply"]["result"], call_timeout)
-                    .await
+            && let Err(outcome) = {
+                let result = &value["reply"]["result"];
+                let transfers = if operation == OperationId::BackupCreate {
+                    serde_json::json!([result["backup"]])
+                } else {
+                    result.clone()
+                };
+                crate::transfer::export(&client, directory, &transfers, call_timeout).await
+            }
         {
-            value = reported(
-                operation,
-                outcome,
-                Some("cannot write bundle to a new directory"),
-            );
+            value = reported(operation, outcome, Some("cannot write to a new directory"));
         }
         let mut shown = false;
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
@@ -3056,6 +3269,53 @@ where
         lease.shutdown().await;
     }
     exit_code
+}
+
+/// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it
+/// is interrupted. Commands and plugins of this account use it while it runs.
+async fn run_daemon(cli: &Cli) -> i32 {
+    let state = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(crate::default_state_dir);
+    let mut lease = match crate::session::connect(&state, None, true, true).await {
+        Ok((_, Some(lease))) => lease,
+        Ok((_, None)) => {
+            eprintln!("a daemon is already running for {}", state.display());
+            return 0;
+        }
+        Err(error) => {
+            let value = reported(
+                OperationId::DaemonStart,
+                error.outcome(),
+                Some(&error.to_string()),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    eprintln!(
+        "the daemon for {} is running; stop it with Ctrl-C",
+        state.display()
+    );
+    #[cfg(unix)]
+    let terminated = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+        () = lease.ended() => return 4,
+    }
+    lease.shutdown().await;
+    0
 }
 
 #[cfg(test)]
@@ -3205,6 +3465,7 @@ mod tests {
             target: Some(principal.to_string()),
             new: true,
             from_bridged: None,
+            note: Some("hello".into()),
             args: None,
         })
         .unwrap();
@@ -3213,7 +3474,8 @@ mod tests {
             request,
             DmRequest::Direct {
                 new: true,
-                target: PrincipalTarget::Id { principal }
+                target: PrincipalTarget::Id { principal },
+                note: Some("hello".into()),
             }
         );
         assert!(

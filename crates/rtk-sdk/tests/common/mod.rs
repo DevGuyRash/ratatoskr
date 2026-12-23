@@ -64,7 +64,14 @@ pub struct Pki {
 }
 
 impl Pki {
-    pub async fn install_posture(&self, endpoint: &Endpoint) {
+    /// The org's declaration of `endpoint`'s device: controllers apart from its agents, which run
+    /// at `enforcement`.
+    pub async fn posture(
+        &self,
+        endpoint: &Endpoint,
+        generation: u64,
+        enforcement: rtk_types::EnforcementClass,
+    ) -> Signed<rtk_sdk::MemberPosture> {
         let identity = endpoint.identity().await.unwrap();
         let controllers = identity
             .credential
@@ -80,28 +87,30 @@ impl Pki {
                 on_agent_host: false,
             })
             .collect();
-        endpoint
-            .record_posture(
-                Signed::sign(
-                    rtk_sdk::MemberPosture {
-                        principal: identity.credential.statement.principal_id,
-                        device: endpoint.device(),
-                        generation: Generation(1),
-                        at: self.now(),
-                        expires: identity.credential.statement.expiry,
-                        declaration: rtk_policy::MemberDeclaration {
-                            controller_separation: rtk_types::ControllerSeparation::Cc1,
-                            ..Default::default()
-                        },
-                        controllers,
-                        issued: None,
-                    },
-                    &self.root,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        Signed::sign(
+            rtk_sdk::MemberPosture {
+                principal: identity.credential.statement.principal_id,
+                device: endpoint.device(),
+                generation: Generation(generation),
+                at: self.now(),
+                expires: identity.credential.statement.expiry,
+                declaration: rtk_policy::MemberDeclaration {
+                    enforcement,
+                    controller_separation: rtk_types::ControllerSeparation::Cc1,
+                    ..Default::default()
+                },
+                controllers,
+                issued: None,
+            },
+            &self.root,
+        )
+        .unwrap()
+    }
+    pub async fn install_posture(&self, endpoint: &Endpoint) {
+        let posture = self
+            .posture(endpoint, 1, rtk_types::EnforcementClass::X0)
+            .await;
+        endpoint.record_posture(posture).await.unwrap();
     }
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let mut rng = SeededRng::from_u64(4242);

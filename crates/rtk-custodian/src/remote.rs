@@ -75,7 +75,7 @@ impl RemoteClient {
                 rtk_codec::from_slice_with_limits(&greeting, FRAME_LIMITS)?;
             let statement = statement.verify(&self.expected.statement_key)?;
             if statement.custodian_key != self.expected.custodian_key
-                || statement.earned != CustodianClass::Sc1
+                || statement.earned_once_published != CustodianClass::Sc1
             {
                 return Err(Outcome::UnsupportedForRecipient.into());
             }

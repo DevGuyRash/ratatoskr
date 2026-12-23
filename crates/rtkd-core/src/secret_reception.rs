@@ -34,7 +34,7 @@ impl DispatchContext {
         let mut refreshed: Option<tokio::time::Instant> = None;
         while !stop.is_cancelled() {
             if !certified {
-                certified = state_custodian(&self, &endpoint, &custodian).await;
+                certified = state_custodian(&endpoint, &custodian).await;
             }
             if let Err(error) = receive(&self, &endpoint, &custodian).await {
                 tracing::warn!(target: "rtk_service", %error, "received secrets wait");
@@ -60,31 +60,25 @@ impl DispatchContext {
 }
 
 /// Certify a managed or remote custodian for this principal's KT entry, at the class it earns
-/// toward any caller (§4.1, §17.5), and state the enforcement class its agents use secrets at. An
-/// installed one is certified each maintenance round, where its construction is checked.
-async fn state_custodian(
-    context: &DispatchContext,
-    endpoint: &EndpointRuntime,
-    custodian: &CustodianPeer,
-) -> bool {
+/// toward any caller (§4.1, §17.5). An installed one is certified each maintenance round, where
+/// its construction is checked.
+async fn state_custodian(endpoint: &EndpointRuntime, custodian: &CustodianPeer) -> bool {
     let stated = async {
-        let sdk = endpoint.endpoint();
-        sdk.state_secret_enforcement(context.current_classes().await.enforcement)
-            .await
-            .map_err(domain)?;
         let Some(class) = custodian.published_class() else {
             return Ok(());
         };
         let info = custodian.describe().await?;
         let statement = &info.conformance.statement;
-        sdk.certify_custodian(
-            info.identity.custodian_key,
-            info.identity.statement_key,
-            class,
-            statement.digest().map_err(domain)?,
-        )
-        .await
-        .map_err(domain)
+        endpoint
+            .endpoint()
+            .certify_custodian(
+                info.identity.custodian_key,
+                info.identity.statement_key,
+                class,
+                statement.digest().map_err(domain)?,
+            )
+            .await
+            .map_err(domain)
     };
     match stated.await {
         Ok(()) => true,

@@ -152,6 +152,15 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
 pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
     save_in(state, ROTATIONS, record.policy.handle, record)
 }
+/// Drop the record of a secret that was never created: its value was refused.
+pub(crate) fn remove(state: &Path, handle: SecretHandleId) -> Result<()> {
+    let directory = state.join(RECORDS);
+    match std::fs::remove_file(directory.join(format!("{handle}.rce"))) {
+        Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
 /// Drop a rotation once its generation is the active record.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
@@ -253,6 +262,43 @@ fn wrap(keys: &FileKeyStore, handle: SecretHandleId, seed: &[u8; 32]) -> Result<
         seed,
     )
     .map_err(super::custody::domain)
+}
+
+#[cfg(all(any(unix, windows), feature = "notify"))]
+const WEBHOOK: &[u8] = b"ratatoskr.daemon.webhook-signing-key";
+/// A webhook signing seed (§17.3), kept wrapped beside its registration.
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) fn wrap_webhook(
+    keys: &FileKeyStore,
+    registration: rtk_types::RegistrationId,
+    seed: &[u8; 32],
+) -> Result<HpkeEnvelope> {
+    rtk_crypto::hpke_seal(
+        &wrapping_key(keys)?.public_key(),
+        WEBHOOK,
+        registration.as_bytes(),
+        seed,
+    )
+    .map_err(super::custody::domain)
+}
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) fn open_webhook(
+    keys: &FileKeyStore,
+    registration: rtk_types::RegistrationId,
+    sealed: &HpkeEnvelope,
+) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    let seed = rtk_crypto::hpke_open(
+        &wrapping_key(keys)?,
+        WEBHOOK,
+        registration.as_bytes(),
+        sealed,
+    )
+    .map_err(super::custody::domain)?;
+    let seed: &[u8; 32] = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::malformed("webhook signing seed"))?;
+    Ok(zeroize::Zeroizing::new(*seed))
 }
 
 /// The creator's per-secret policy issuer, opened from its wrapped seed and checked against the

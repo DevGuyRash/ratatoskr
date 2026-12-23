@@ -1018,6 +1018,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cms"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b77c319abfd5219629c45c34c89ba945ed3c5e49fcde9d16b6c3885f118a730"
+dependencies = [
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
+ "x509-cert",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5867,6 +5879,7 @@ dependencies = [
  "age",
  "bytes",
  "clap",
+ "data-encoding",
  "http",
  "http-body-util",
  "hyper",
@@ -5917,7 +5930,9 @@ dependencies = [
  "argon2",
  "chacha20poly1305 0.10.1",
  "ciborium",
+ "cms",
  "data-encoding",
+ "der 0.7.10",
  "ed25519-dalek 2.2.0",
  "hkdf 0.13.0",
  "hmac 0.13.0",
@@ -5935,7 +5950,10 @@ dependencies = [
  "rsa",
  "rtk-codec",
  "rtk-env",
+ "rtk-testkit",
  "rtk-types",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "sha2 0.11.0",
  "ssh-key 0.6.7",
@@ -5947,6 +5965,7 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "x25519-dalek 2.0.1",
+ "x509-cert",
  "zeroize",
 ]
 
@@ -5985,6 +6004,7 @@ dependencies = [
  "rtk-secrets",
  "rtk-testkit",
  "rtk-types",
+ "rtk-webhooks",
  "rusqlite",
  "russh",
  "rustls",
@@ -6295,7 +6315,9 @@ dependencies = [
  "proptest",
  "rtk-codec",
  "rtk-crypto",
+ "rtk-env",
  "rtk-proto",
+ "rtk-testkit",
  "rtk-types",
  "serde",
  "serde_bytes",
@@ -6682,8 +6704,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "data-encoding",
+ "ed25519-dalek 2.2.0",
  "flate2",
  "futures",
+ "hmac 0.13.0",
  "hyper",
  "hyper-util",
  "memchr",
@@ -6698,12 +6722,14 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tokio-tungstenite",
  "url",
  "zeroize",
 ]
@@ -6836,7 +6862,9 @@ dependencies = [
  "bytes",
  "data-encoding",
  "deadpool-postgres",
+ "ed25519-dalek 2.2.0",
  "futures",
+ "hmac 0.13.0",
  "http",
  "http-body-util",
  "hyper",
@@ -6885,6 +6913,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2 0.11.0",
  "ssh-key 0.6.7",
  "tempfile",
  "thiserror 2.0.21",
@@ -6895,6 +6924,7 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]

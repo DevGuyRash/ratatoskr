@@ -47,6 +47,24 @@ pub struct Round {
 }
 
 impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, F> {
+    async fn reader(&self, attachments: &[RegistrationId]) -> Option<RegistrationId> {
+        let mut pair = None;
+        for id in attachments {
+            let Ok(registration) = self.bridge.registration(*id).await else {
+                continue;
+            };
+            if !registration.is_live(self.bridge.clock.now()).await {
+                continue;
+            }
+            match registration.is_pair().await {
+                Ok(false) => return Some(*id),
+                Ok(true) => pair = pair.or(Some(*id)),
+                Err(_) => {}
+            }
+        }
+        pair
+    }
+
     pub async fn round(&self) -> Round {
         let mut round = Round {
             handoffs: Vec::new(),
@@ -63,6 +81,9 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             Ok(attachments) => attachments,
             Err(_) => return round,
         };
+        // One platform connection serves every attachment, so one of them reads it for all: the
+        // attachment itself while there is one, and otherwise a pair a platform user started.
+        let reader = self.reader(&attachments).await;
         for id in attachments {
             let registration = match self.bridge.registration(id).await {
                 Ok(registration) => registration,
@@ -82,15 +103,18 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                 continue;
             }
             let mirror = self.bridge.mirror_pass(&registration).await;
-            let inbound = self
-                .bridge
-                .inbound_pass(
-                    &registration,
-                    &self.source,
-                    &self.files,
-                    &*self.bridge.client,
-                )
-                .await;
+            let inbound = if reader == Some(id) {
+                self.bridge
+                    .inbound_pass(
+                        &registration,
+                        &self.source,
+                        &self.files,
+                        &*self.bridge.client,
+                    )
+                    .await
+            } else {
+                Ok(InboundReport::default())
+            };
             let dialogue = self.bridge.serve_dialogue(&registration).await;
             // Platform users' requests to start talking were taken by the inbound pass; they are
             // answered once the attachment is ready, in order.

@@ -10,8 +10,8 @@ use crate::context::Shared;
 use crate::{BrokerError, BrokerResult, ServiceRequest};
 use rtk_links::{
     deposits::{
-        DepositCommitted, DepositLanded, DepositPoll, DepositResult, DepositScreen, DepositStatus,
-        DepositTask, MAX_TASKS, SecretDepositSubmission,
+        DepositCommitted, DepositLanded, DepositPoll, DepositReject, DepositResult, DepositScreen,
+        DepositStatus, DepositTask, MAX_TASKS, SecretDepositSubmission,
     },
     dropbox::{Deposit, DepositCredential, ScreenedDeposit},
     machine::LinkRecord,
@@ -33,6 +33,10 @@ const LAND_WAIT: Duration = Duration::from_secs(30);
 const MAX_LIVE_JOBS: usize = 128;
 /// Deposits being screened at once, across the broker.
 const MAX_SCREENING: usize = 128;
+/// Live jobs one link keeps, so that one holder of a box's URL cannot take the whole space's.
+const MAX_LINK_JOBS: usize = 8;
+/// The response to a deposit that was redeemed but has not yet landed in the space.
+pub(crate) const PENDING_CONTENT: &str = rtk_links::deposits::PENDING_CONTENT;
 /// The most ciphertext a deposit carries (one broker frame, with room for the envelope).
 const MAX_CIPHERTEXT: usize = 700 * 1024;
 /// The most job bytes one poll returns.
@@ -47,9 +51,12 @@ struct Job {
     landed: Option<rtk_proto::SignedAnnotation>,
 }
 
+/// What the receiving endpoint answered: its screened message, or why it refuses the deposit.
+type Answer = Result<(ScreenedDeposit, rtk_proto::DeviceCertificate), Outcome>;
+
 struct Pending {
     link: LinkId,
-    screen: Option<tokio::sync::oneshot::Sender<(ScreenedDeposit, rtk_proto::DeviceCertificate)>>,
+    screen: Option<tokio::sync::oneshot::Sender<Answer>>,
     landed: Arc<tokio::sync::Notify>,
 }
 
@@ -129,6 +136,7 @@ where
     // The records stay for authenticated receipt replay; only live work is polled, so a
     // finished or timed-out job never exhausts new deposits.
     let mut retired = Vec::new();
+    let mut same_link = 0;
     for id in &ids {
         let inactive = match tx
             .get_sequenced(StateTable::Registers, job_key(*id))
@@ -137,7 +145,12 @@ where
             None => true,
             Some(bytes) => {
                 let old: Job = crate::wire::decode(&bytes)?;
-                old.landed.is_some() || old.failed.is_some() || old.expires <= shared.now()
+                let inactive =
+                    old.landed.is_some() || old.failed.is_some() || old.expires <= shared.now();
+                if !inactive && old.task.declaration.link == job.task.declaration.link {
+                    same_link += 1;
+                }
+                inactive
             }
         };
         if inactive {
@@ -148,7 +161,10 @@ where
         ids.remove(&id);
     }
     let active = job.landed.is_none() && job.failed.is_none() && job.expires > shared.now();
-    if active && !ids.contains(&job.task.id) && ids.len() >= MAX_LIVE_JOBS {
+    if active
+        && !ids.contains(&job.task.id)
+        && (ids.len() >= MAX_LIVE_JOBS || same_link >= MAX_LINK_JOBS)
+    {
         return Err(BrokerError::refused(Outcome::Overloaded));
     }
     if active {
@@ -190,6 +206,8 @@ async fn status<P: JournalApplier, J: JournalStore>(
         .map_err(|e| BrokerError::from_outcome(&e))?
     {
         let screened: ScreenedDeposit = crate::wire::decode(&bytes)?;
+        // The ordinal was reserved, not taken: after this job gave it up, another deposit may
+        // have been redeemed under it.
         if screened.header.statement.request_id != job.task.request
             || screened.receipt.statement.deposit_digest
                 != job
@@ -198,9 +216,7 @@ async fn status<P: JournalApplier, J: JournalStore>(
                     .digest()
                     .map_err(|e| BrokerError::from_outcome(&e))?
         {
-            return Err(BrokerError::refused(Outcome::OutcomeUnknown {
-                reason: None,
-            }));
+            return Ok(unredeemed(job, now));
         }
         let receipt = store
             .redemption_receipt(job.task.declaration.link, job.ordinal)
@@ -212,13 +228,17 @@ async fn status<P: JournalApplier, J: JournalStore>(
             receipt,
         });
     }
+    Ok(unredeemed(job, now))
+}
+
+fn unredeemed(job: &Job, now: Timestamp) -> DepositResult {
     if let Some(outcome) = &job.failed {
-        return Ok(DepositResult::Failed(outcome.clone()));
+        DepositResult::Failed(outcome.clone())
+    } else if job.expires <= now {
+        DepositResult::Failed(Outcome::TimedOut)
+    } else {
+        DepositResult::Pending
     }
-    if job.expires <= now {
-        return Ok(DepositResult::Failed(Outcome::TimedOut));
-    }
-    Ok(DepositResult::Pending)
 }
 
 impl<P, J> Handler<P, J>
@@ -226,7 +246,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    /// The four lifecycle ops of a receiving endpoint. Each is bound to the caller being the
+    /// The five lifecycle ops of a receiving endpoint. Each is bound to the caller being the
     /// deposit's receiver, so another member of the space can neither read nor answer a task.
     pub(super) async fn deposit_op(
         &self,
@@ -269,8 +289,9 @@ where
                     {
                         continue;
                     }
-                    if bytes.saturating_add(raw.len()) > MAX_POLL_BYTES {
-                        break;
+                    // A large task that does not fit must not hide the smaller ones.
+                    if !tasks.is_empty() && bytes.saturating_add(raw.len()) > MAX_POLL_BYTES {
+                        continue;
                     }
                     bytes += raw.len();
                     tasks.push(job.task);
@@ -307,8 +328,34 @@ where
                     .and_then(|pending| pending.screen.take())
                     .ok_or_else(BrokerError::not_found)?;
                 sender
-                    .send((q.screened, caller.certificate.statement.clone()))
+                    .send(Ok((q.screened, caller.certificate.statement.clone())))
                     .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+                Ok(rtk_codec::to_vec(&())?)
+            }
+            rtk_links::deposits::REJECT => {
+                let q = super::verified::<DepositReject>(request)?;
+                let store = self.member_store(shared, caller, q.space, restore).await?;
+                let mut job = load_job(shared, q.space, q.task).await?;
+                require_receiver(&job, request, q.link)?;
+                if matches!(
+                    status(&store, &job, shared.now()).await?,
+                    DepositResult::Committed { .. }
+                ) {
+                    return Err(BrokerError::not_found());
+                }
+                job.failed = Some(q.outcome.clone());
+                save_job(shared, q.space, &job).await?;
+                // A poster still waiting on this task is told now.
+                if let Some(sender) = self
+                    .slots
+                    .0
+                    .lock()
+                    .map_err(|_| BrokerError::Failed("deposit screening lock"))?
+                    .get_mut(&q.task)
+                    .and_then(|pending| pending.screen.take())
+                {
+                    let _ = sender.send(Err(q.outcome));
+                }
                 Ok(rtk_codec::to_vec(&())?)
             }
             rtk_links::deposits::STATUS => {
@@ -420,9 +467,16 @@ where
                 &factor,
             )
             .await?;
-        Ok(crate::router::LinkResponse {
-            content_type: "application/vnd.ratatoskr.deposit-receipt".into(),
-            body: rtk_codec::to_vec(&committed)?.into(),
+        Ok(match committed {
+            Some(committed) => crate::router::LinkResponse {
+                content_type: "application/vnd.ratatoskr.deposit-receipt".into(),
+                body: rtk_codec::to_vec(&committed)?.into(),
+            },
+            // Redeemed, so no uniform not-found: the poster must not take it for a refusal.
+            None => crate::router::LinkResponse {
+                content_type: PENDING_CONTENT.into(),
+                body: Default::default(),
+            },
         })
     }
 
@@ -437,7 +491,7 @@ where
         authorization: Option<Signed<rtk_links::dropbox::DepositorAuthorization>>,
         request_id: RequestId,
         factor: &DepositCredential,
-    ) -> BrokerResult<DepositCommitted> {
+    ) -> BrokerResult<Option<DepositCommitted>> {
         let d = row.declaration();
         deposit
             .check(d)
@@ -458,7 +512,7 @@ where
             return Err(BrokerError::refused(Outcome::Overloaded));
         }
         let id = job_id(d.link, request_id)?;
-        let (mut job, fresh) = match load_job(shared, d.space, id).await {
+        let earlier = match load_job(shared, d.space, id).await {
             Ok(job) => {
                 if job.task.deposit != deposit
                     || job.task.declaration != *d
@@ -466,35 +520,9 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
-                (job, false)
+                Some(job)
             }
-            Err(error) if error.outcome() == Outcome::NotFound => (
-                Job {
-                    task: DepositTask {
-                        authorization,
-                        id,
-                        declaration: d.clone(),
-                        deposit: deposit.clone(),
-                        request: request_id,
-                    },
-                    ordinal: row
-                        .redemptions()
-                        .checked_add(1)
-                        .ok_or(BrokerError::refused(Outcome::Overloaded))?,
-                    // A secret value waits for its custodian; plain content only for a screen.
-                    expires: if deposit.secret {
-                        d.expiry
-                    } else {
-                        shared
-                            .now()
-                            .saturating_add(rtk_types::DurationMs::from_secs(30))
-                            .min(d.expiry)
-                    },
-                    failed: None,
-                    landed: None,
-                },
-                true,
-            ),
+            Err(error) if error.outcome() == Outcome::NotFound => None,
             Err(error) => return Err(error),
         };
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -522,20 +550,48 @@ where
             id,
             slots: self.slots.0.clone(),
         };
-        if fresh {
-            // The row was read before this link's in-memory reservation: another request may
-            // have committed meanwhile, so reserve the next current ordinal now.
-            job.ordinal = store
-                .inspect(d.link)
-                .await
-                .map_err(|error| BrokerError::from_outcome(&error))?
-                .redemptions()
-                .checked_add(1)
-                .ok_or(BrokerError::refused(Outcome::Overloaded))?;
-        }
-        let now_status = status(store, &job, shared.now()).await?;
+        let committed_before = match &earlier {
+            Some(job) => matches!(
+                status(store, job, shared.now()).await?,
+                DepositResult::Committed { .. }
+            ),
+            None => false,
+        };
+        // Only a redeemed job is replayed. One that was refused, or that lapsed because the
+        // receiver was away, reserved nothing: the same ciphertext is tried afresh.
+        let job = match earlier {
+            Some(job) if committed_before => job,
+            _ => Job {
+                task: DepositTask {
+                    authorization,
+                    id,
+                    declaration: d.clone(),
+                    deposit: deposit.clone(),
+                    request: request_id,
+                },
+                // Read under this link's reservation: no other deposit can take it meanwhile.
+                ordinal: store
+                    .inspect(d.link)
+                    .await
+                    .map_err(|error| BrokerError::from_outcome(&error))?
+                    .redemptions()
+                    .checked_add(1)
+                    .ok_or(BrokerError::refused(Outcome::Overloaded))?,
+                // A secret value waits for its custodian; plain content only for a screen.
+                expires: if deposit.secret {
+                    d.expiry
+                } else {
+                    shared
+                        .now()
+                        .saturating_add(rtk_types::DurationMs::from_secs(30))
+                        .min(d.expiry)
+                },
+                failed: None,
+                landed: None,
+            },
+        };
         save_job(shared, d.space, &job).await?;
-        match now_status {
+        match status(store, &job, shared.now()).await? {
             DepositResult::Failed(outcome) => return Err(BrokerError::refused(outcome)),
             DepositResult::Committed { .. } => {}
             DepositResult::Pending => {
@@ -550,6 +606,9 @@ where
                                 Outcome::TargetUnavailable,
                                 "receiver screening disconnected",
                             )
+                        })?
+                        .map_err(|outcome| {
+                            rtk_links::Error::new(outcome, "the receiver refused the deposit")
                         })
                 };
                 let current = facts(shared, d).await?;
@@ -586,6 +645,7 @@ where
                                 reason: None,
                             }));
                         }
+                        let mut job = job.clone();
                         job.failed = Some(error.outcome());
                         save_job(shared, d.space, &job).await?;
                         return Err(BrokerError::from_outcome(&error));
@@ -593,24 +653,27 @@ where
                 }
             }
         }
+        // The deposit is redeemed. Whatever happens from here, it is not a refusal.
         let deadline = tokio::time::Instant::now() + LAND_WAIT;
         loop {
             let notified = landed.notified();
-            let job = load_job(shared, d.space, id).await?;
+            let Ok(job) = load_job(shared, d.space, id).await else {
+                return Ok(None);
+            };
             if let Some(annotation) = job.landed.clone() {
-                let DepositResult::Committed { receipt, .. } =
-                    status(store, &job, shared.now()).await?
+                let Ok(DepositResult::Committed { receipt, .. }) =
+                    status(store, &job, shared.now()).await
                 else {
-                    return Err(BrokerError::not_found());
+                    return Ok(None);
                 };
-                return Ok(DepositCommitted {
+                return Ok(Some(DepositCommitted {
                     annotation,
                     receipt,
-                });
+                }));
             }
-            tokio::time::timeout_at(deadline, notified)
-                .await
-                .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Ok(None);
+            }
         }
     }
 }

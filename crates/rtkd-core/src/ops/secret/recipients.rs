@@ -4,7 +4,7 @@
 use super::*;
 use rtk_sdk::SecretRecipient;
 use rtk_secrets::custody::{CarryMode, ClassBasis, Custody, RecipientPath, check_recipient};
-use rtk_types::{EnforcementClass, PrincipalId, SpaceId};
+use rtk_types::{PrincipalId, SpaceId};
 
 /// How long a recipient's endpoint has to answer. One that is away answers when it returns, and
 /// the caller asks again.
@@ -34,13 +34,9 @@ pub(super) async fn custodians(
     Ok(found)
 }
 
-/// Whether `recipient`, using secrets at `enforcement`, meets the custody floor of every use of
+/// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
-fn floor(
-    policy: &UsePolicy,
-    recipient: &SecretRecipient,
-    enforcement: EnforcementClass,
-) -> Result<()> {
+fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
     let evidence = rtk_custodian::adapter::observed_capabilities(policy);
     for clause in &policy.uses {
         let path = RecipientPath {
@@ -50,7 +46,7 @@ fn floor(
                 CarryMode::S2Bound
             },
             agent: recipient.agent,
-            enforcement,
+            enforcement: recipient.enforcement,
             custody: Custody {
                 class: recipient.class,
                 basis: ClassBasis::Declared,
@@ -65,20 +61,17 @@ fn floor(
     Ok(())
 }
 
-/// Ask each recipient whether it takes a secret of `policy` from this principal, once its
-/// custodian's class allows one. The enforcement class each answered with, in the same order.
+/// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
+/// own endpoint's answer, whether it takes one from this principal.
 pub(super) async fn admit(
     client: &rtk_sdk::BrokerClient,
     space: SpaceId,
     policy: &UsePolicy,
     recipients: &[SecretRecipient],
-) -> Result<Vec<EnforcementClass>> {
-    if recipients.is_empty() {
-        return Ok(Vec::new());
-    }
-    // What KT alone rules out is refused without asking anyone.
+) -> Result<()> {
+    // What is known of a recipient without it is decided without asking anyone.
     for recipient in recipients {
-        floor(policy, recipient, EnforcementClass::X1)?;
+        floor(policy, recipient)?;
     }
     let devices = recipients
         .iter()
@@ -97,13 +90,8 @@ pub(super) async fn admit(
         .secret_consents(space, devices, offered, ANSWER)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
-    let mut classes = Vec::with_capacity(consents.len());
-    for (recipient, consent) in recipients.iter().zip(consents) {
-        if let Some(outcome) = consent.refusal {
-            return Err(Error::refused(outcome, "secret recipient consent"));
-        }
-        floor(policy, recipient, consent.enforcement)?;
-        classes.push(consent.enforcement);
+    match consents.into_iter().find_map(|consent| consent.refusal) {
+        Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
+        None => Ok(()),
     }
-    Ok(classes)
 }

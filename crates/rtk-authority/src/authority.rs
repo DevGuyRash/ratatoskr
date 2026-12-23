@@ -72,6 +72,17 @@ pub struct EnrollmentPlan {
     pub credential_expiry: Timestamp,
     pub recovery_key: Option<VerifyingKey>,
 }
+impl EnrollmentPlan {
+    /// Whether a device without a screen of its own may enroll as this: an agent, or a service
+    /// that tells every member who operates it, as a bridge does (§4.2, §17.6).
+    pub fn is_headless(&self) -> bool {
+        match self.kind {
+            PrincipalKind::Agent => true,
+            PrincipalKind::Service => matches!(self.key_custody, KeyCustody::OperatedBy(_)),
+            _ => false,
+        }
+    }
+}
 /// Public first-device decision. The recovery secret stays on the enrolling device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanEnrollment {

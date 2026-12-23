@@ -5,8 +5,7 @@
 //! from its principal's KT entry, proven at a fresh witnessed head. What it accepts comes from its
 //! own endpoint, which alone holds its consent manifest: the sealer offers the uses the secret
 //! allows in a sealed control message, and the recipient's endpoint answers whether it would take
-//! such a secret from this sender, with the enforcement class its agents run at. The answer names
-//! no rule. It stands for `consent-freshness`, and without a current one nothing is sealed.
+//! such a secret from this sender. The answer names no rule. It stands for `consent-freshness`, and without a current one nothing is sealed.
 //! The recipient's endpoint applies its manifest again when the secret arrives.
 use crate::endpoint::Ctx;
 use crate::space::SpaceRecord;
@@ -34,7 +33,6 @@ const ANSWERED: &str = "secret-consent-answered";
 const RECEIVED: &str = "received-secret";
 /// The secrets of others this device's custodian holds, by handle: their generation.
 const HELD: &str = "held-secret";
-const ENFORCEMENT: &[u8] = b"secret-enforcement";
 /// An offer read later than this is history: whoever sent it no longer waits.
 const OFFER_AGE: DurationMs = DurationMs::from_mins(5);
 /// One sender's repeated offer of the same uses is answered at most this often.
@@ -74,8 +72,6 @@ struct Answer {
     secret: [u8; 32],
     /// Why such a secret would be refused, or nothing.
     refusal: Option<Outcome>,
-    /// The enforcement class on the answering device's path of use (§12.6).
-    enforcement: EnforcementClass,
 }
 
 /// A recipient's standing answer to an offer.
@@ -83,8 +79,6 @@ struct Answer {
 pub struct SecretConsent {
     /// Why it would refuse such a secret, or nothing.
     pub refusal: Option<Outcome>,
-    /// The enforcement class its agents use secrets at.
-    pub enforcement: EnforcementClass,
     /// When the space's sequencer delivered the answer.
     pub at: Timestamp,
 }
@@ -99,6 +93,9 @@ pub struct SecretRecipient {
     /// The key the custodian signs relays, reservations and use-ledger entries with.
     pub statement_key: VerifyingKey,
     pub class: CustodianClass,
+    /// What stands between the device's agents and their uses, as the device itself declared it
+    /// (§12.6); X0, to which no S2 secret is sealed, without a current declaration.
+    pub enforcement: EnforcementClass,
 }
 
 /// Whether `class` hands the credential to a tool or its destination outside a reviewed adapter.
@@ -237,10 +234,6 @@ pub(crate) fn answer(
         sender,
         secret,
         refusal,
-        enforcement: ctx
-            .tx
-            .get(kind::SINGLETON, ENFORCEMENT)?
-            .unwrap_or(EnforcementClass::X0),
     };
     let queued = crate::outbox::queue(ctx, control(record, ANSWER, &answer)?);
     // One this principal may not send is no answer; the offer itself stands in the space.
@@ -269,7 +262,6 @@ pub(crate) fn answered(
         &consent_key(space, device, &answer.secret),
         &SecretConsent {
             refusal: answer.refusal,
-            enforcement: answer.enforcement,
             at: annotation.statement.delivered_at,
         },
     )
@@ -339,6 +331,7 @@ fn custodians(entry: &KtEntry) -> Vec<SecretRecipient> {
                     custodian_key: certificate.custodian_key,
                     statement_key,
                     class: certificate.custodian_class,
+                    enforcement: EnforcementClass::X0,
                 },
             ))
         })
@@ -348,13 +341,6 @@ fn custodians(entry: &KtEntry) -> Vec<SecretRecipient> {
 }
 
 impl Endpoint {
-    /// State the enforcement class this device's agents use secrets at, as its driver observed
-    /// it. Until it is stated the device answers X0, which no S2 secret is sealed to.
-    pub async fn state_secret_enforcement(&self, class: EnforcementClass) -> Result<()> {
-        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, ENFORCEMENT, &class))
-            .await
-    }
-
     /// The custodian to seal a secret for `principal` to in `space` (§7.11): the strongest its KT
     /// entry publishes for one of its devices there, other than this device. `not-admitted` for a
     /// principal without a device in the space, `unsupported-for-recipient` for one without a
@@ -371,10 +357,20 @@ impl Endpoint {
         }
         let entry = self.proven_kt_entry(principal, source).await?;
         let here = self.device();
-        custodians(&entry)
+        let mut found = custodians(&entry)
             .into_iter()
             .find(|found| found.device != here && info.devices.contains(&found.device))
-            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))
+            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+        let device = found.device;
+        let declared = self
+            .run(move |ctx| crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now))
+            .await?;
+        if let Some(posture) = declared
+            && posture.principal == principal
+        {
+            found.enforcement = posture.declaration.enforcement;
+        }
+        Ok(found)
     }
 
     /// The statement key `principal`'s KT entry publishes for `custodian`: what a relay, a

@@ -58,7 +58,7 @@ pub(crate) fn signed(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Signed<Memb
     tx.get(POSTURE, device.as_bytes())
 }
 /// A posture another member presents for `device`, checked at the sequenced time `at`: signed
-/// by the org root of its principal or the identity authority it certified, and current then. Every member decides alike from it, where
+/// for the org of its principal and current then. Every member decides alike from it, where
 /// a posture looked up in its own store would depend on what that member happened to record.
 pub(crate) fn presented(
     tx: &Tx<'_>,
@@ -73,12 +73,42 @@ pub(crate) fn presented(
     crate::declaration::verify(value, &root)
         .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?;
     let posture = &value.statement;
-    if posture.device != device || posture.at > at || at >= posture.expires {
+    if posture.device != device
+        || posture.at > at
+        || at >= posture.expires
+        || !crate::declaration::bases_match(posture)
+    {
         return Err(Outcome::SeparationRequired.into());
     }
     Ok(posture.clone())
 }
+/// What is known of `device` now: what its org declared, with the classes the device published
+/// itself where the org's identity authority speaks for the rest (§12.6).
 pub(crate) fn current(
+    tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
+    device: DeviceId,
+    now: Timestamp,
+) -> Result<Option<MemberPosture>> {
+    let Some(mut posture) = declared(tx, trust, device, now)? else {
+        return Ok(None);
+    };
+    if let Some(issued) = &posture.issued
+        && let Ok(key) = crate::receive::verdict(crate::facts::device_key(
+            tx,
+            now,
+            trust,
+            posture.principal,
+            device,
+        ))?
+    {
+        posture.declaration =
+            crate::declaration::with_stated(posture.declaration, issued, device, &key);
+    }
+    Ok(Some(posture))
+}
+/// What the org itself declared of `device`, as it was signed.
+pub(crate) fn declared(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
     device: DeviceId,

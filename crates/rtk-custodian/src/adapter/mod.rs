@@ -221,6 +221,19 @@ pub(crate) fn admission_metadata<'a>(
     }
 }
 
+/// Whether a new journaled attempt may repeat a call whose answer was lost: only a whole webhook
+/// event whose registration accepts a second delivery, or whose sink keys by the event ID (§17.3).
+pub(crate) fn repeats(operation: &OperationManifest, params: &ParamMap) -> bool {
+    match operation.name {
+        "deliver_keyed_event" => true,
+        "deliver_event" => matches!(
+            params.get("repeat"),
+            Some(rtk_secrets::policy::Parameter::Boolean(true))
+        ),
+        _ => false,
+    }
+}
+
 /// The custodian's signature or MAC over adapter-built bytes, under the manifest's scheme.
 #[cfg_attr(not(feature = "adapter-crypto"), allow(unused_variables))]
 pub(crate) fn sign(

@@ -2,11 +2,14 @@
 //! already enrolled confirming device. It renders first, waits for an explicit digest-matching
 //! human decision on that device's private channel, then returns signed metadata only. A reveal
 //! also generates the key the value is sealed to, and shows the value only here.
+//!
+//! It is the ceremony client for every proposal a daemon makes ([`render`]): each is shown in the
+//! words of the library that checks the confirmation, so what is confirmed is what is carried out.
 use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
-use rtk_types::{MraClass, Outcome, UseClass};
+use rtk_types::{HasOutcome, MraClass, Outcome, UseClass};
 use std::{
     io::{Read, Write},
     path::Path,
@@ -103,9 +106,13 @@ impl DeviceInput {
             }
         }
     }
-    /// The proposal to confirm: a length-prefixed RCE record, or the JSON line `rtk proposal get`
-    /// printed on the daemon's machine.
-    async fn proposal(&mut self, what: &'static str) -> Result<rtk_proto::Proposal> {
+    /// An artifact of the daemon's: a length-prefixed RCE record, or the JSON line in which `rtk`
+    /// printed it as `field` on the daemon's machine.
+    async fn artifact<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
+        &mut self,
+        field: &str,
+        what: &'static str,
+    ) -> Result<T> {
         let deadline = tokio::time::Instant::now() + PROTOCOL_WAIT;
         self.fill(1, deadline, what).await?;
         // No record is long enough for its size to begin with this byte.
@@ -115,13 +122,14 @@ impl DeviceInput {
         let line = self.text(1024 * 1024, what).await?;
         let value: serde_json::Value =
             serde_json::from_slice(&line).map_err(|_| Error::malformed(what))?;
-        let proposal = value
-            .pointer("/reply/result/proposal")
-            .or_else(|| value.get("proposal"))
+        let artifact = value
+            .pointer("/reply/result")
+            .unwrap_or(&value)
+            .get(field)
             .ok_or_else(|| Error::malformed(what))?;
-        serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Proposal>>(proposal.clone())
+        serde_json::from_value::<rtk_api::dto::Rce<T>>(artifact.clone())
             .ok()
-            .and_then(|proposal| proposal.decode().ok())
+            .and_then(|artifact| artifact.decode().ok())
             .ok_or_else(|| Error::malformed(what))
     }
     pub(crate) async fn line(&mut self, deadline: tokio::time::Instant) -> Result<Vec<u8>> {
@@ -218,7 +226,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         return confirm_reveal(&endpoint, keys.as_ref(), &key).await;
     }
     let mut input = DeviceInput::stdin();
-    let proposal = input.proposal("confirmation proposal").await?;
+    let proposal: rtk_proto::Proposal = input.artifact("proposal", "confirmation proposal").await?;
     if proposal.principal != endpoint.principal() || endpoint.endpoint().now() >= proposal.expiry {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -226,18 +234,8 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         ));
     }
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation {
-        // Every other decision has one owner of its wording, the library both sides render with.
-        let rendered = rtk_sdk::render_proposal(&proposal).map_err(super::custody::domain)?;
-        return confirm(
-            &endpoint,
-            &key,
-            &mut input,
-            &proposal,
-            &rendered.text,
-            rendered.digest,
-            &[],
-        )
-        .await;
+        let (text, digest) = render(&proposal)?;
+        return confirm(&endpoint, &key, &mut input, &proposal, &text, digest, &[]).await;
     }
     let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
@@ -281,6 +279,60 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         &endpoint, &key, &mut input, &proposal, &text, digest, &grants,
     )
     .await
+}
+
+/// The words and digest of a decision that is confirmed as it stands, from the library that will
+/// check the confirmation. An activation's also cover the grants the confirming device signs
+/// ([`crate::ops::secret::render_activation`]), and a reveal's the key it generates
+/// ([`crate::ops::secret::render_reveal`]).
+pub fn render(proposal: &rtk_proto::Proposal) -> Result<(String, rtk_proto::RenderedDigest)> {
+    use rtk_proto::CeremonyClass;
+    // Everything the endpoint itself asks a person is one of its typed decisions.
+    let unknown = match rtk_sdk::render_proposal(proposal) {
+        Ok(rendered) => return Ok((rendered.text, rendered.digest)),
+        Err(error) => super::custody::domain(error),
+    };
+    if unknown.outcome() != Outcome::Malformed {
+        return Err(unknown);
+    }
+    let bytes = proposal.decision.as_slice();
+    let text = match proposal.class {
+        // An organization's manifest review and approvals (§12.9, §25 F1).
+        CeremonyClass::ConsentLoosening => {
+            rtk_codec::from_slice::<rtk_authority::ReviewedManifest>(bytes)
+                .ok()
+                .filter(|review| review.proposal().is_ok_and(|own| own.id == proposal.id))
+                .and_then(|review| review.render().ok())
+        }
+        CeremonyClass::HumanApproval => {
+            rtk_codec::from_slice::<rtk_proto::ControllerStatement>(bytes)
+                .ok()
+                .filter(|statement| {
+                    rtk_authority::approval_proposal(statement, proposal.principal)
+                        .is_ok_and(|own| own.id == proposal.id)
+                })
+                .and_then(|statement| rtk_authority::render_approval(&statement).ok())
+        }
+        // Someone who asks to join, or redeems a link: both sides compare the code it shows.
+        CeremonyClass::HostConfidentialJoin | CeremonyClass::ApproveOnRedeem => {
+            rtk_codec::from_slice::<rtk_links::admission::AdmissionContext>(bytes)
+                .ok()
+                .and_then(|context| rtk_links::admission::render_ceremony(&context).ok())
+        }
+        #[cfg(feature = "notify")]
+        CeremonyClass::PlatformAccountLink | CeremonyClass::BridgeProposedOperation => {
+            rtk_bridges::identity::render(proposal).ok()
+        }
+        CeremonyClass::SecretReveal => {
+            return Err(Error::malformed(
+                "a reveal is made for a key this device generates: use `rtkd device reveal`",
+            ));
+        }
+        _ => None,
+    }
+    .ok_or(unknown)?;
+    let digest = rtk_proto::rendered_digest(proposal, &text).map_err(super::custody::domain)?;
+    Ok((text, digest))
 }
 
 /// Show the decision and its code, wait for the person to type the code back, and print the signed
@@ -364,12 +416,8 @@ async fn confirm_reveal(
     )?;
     output.flush()?;
     let mut input = DeviceInput::stdin();
-    let proposal: rtk_proto::Proposal = input
-        .record(
-            tokio::time::Instant::now() + PROTOCOL_WAIT,
-            "secret reveal proposal",
-        )
-        .await?;
+    let proposal: rtk_proto::Proposal =
+        input.artifact("proposal", "secret reveal proposal").await?;
     let decision: crate::ops::secret::RevealDecision = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret reveal decision"))?;
     // A proposal for any other key would let whoever relayed it read the value.
@@ -449,9 +497,7 @@ async fn confirm_reveal(
         serde_json::to_string(&request).map_err(|_| Error::malformed("secret reveal reply"))?
     )?;
     output.flush()?;
-    let sealed: rtk_proto::SecretEnvelope = input
-        .record(tokio::time::Instant::now() + PROTOCOL_WAIT, "sealed reveal")
-        .await?;
+    let sealed: rtk_proto::SecretEnvelope = input.artifact("sealed", "sealed reveal").await?;
     if sealed.device != endpoint.device() || sealed.custodian_key != reveal_key.public_key() {
         return Err(Error::refused(
             Outcome::DecryptFailed,

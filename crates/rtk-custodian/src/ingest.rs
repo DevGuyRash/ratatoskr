@@ -581,6 +581,11 @@ impl Custodian {
             .open_envelope(pending.staged.clone(), staged_policy)
             .await?;
         let bundle = bundle.unwrap_or_else(|| pending.bundle.clone());
+        let version = pending.version;
+        let importer = self
+            .read(move |state, _| Ok(state.registry.version(version).map(|v| v.importer)))
+            .await?
+            .unwrap_or(pending.principal);
         let payload = self
             .seal_payload(
                 &value,
@@ -588,7 +593,7 @@ impl Custodian {
                 &pending.recipients,
                 &pending.display_name,
                 pending.origin,
-                pending.principal,
+                importer,
             )
             .await?;
         self.transact(|txn, _| {
@@ -604,11 +609,98 @@ impl Custodian {
         })
     }
 
-    /// Validate, register and seal one value (all creation paths).
+    /// Validate, register and seal one value the creator supplies or has made.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create(
         &self,
         creator: &CreatorContext,
+        request: IngestRequest,
+        value: SecretValue,
+        estimated: Option<u32>,
+        independent: bool,
+        issuer_expires: Option<Timestamp>,
+        exposure: Vec<String>,
+    ) -> Result<IngestAnswer> {
+        let importer = creator.principal;
+        self.create_from(
+            creator,
+            importer,
+            request,
+            value,
+            estimated,
+            independent,
+            issuer_expires,
+            exposure,
+        )
+        .await
+    }
+
+    /// The receiver's age recipient for the secret drop box its creator names `drop_box` (§13.5): derived from this
+    /// custodian's own key, which alone opens what is sealed to it.
+    pub fn drop_box_recipient(&self, drop_box: &[u8; 32]) -> Result<String> {
+        Ok(self.inner.keys.drop_box(drop_box)?.recipient())
+    }
+
+    /// Import one deposit of a secret drop box: `ciphertext` as the depositor posted it, under
+    /// the box's declared policy, with creation path `import` and `depositor` recorded as the
+    /// importer (§13.5, §7.11). Like every import it is usable only after the creator's
+    /// activation. The same deposit imported again is the same pending secret.
+    pub async fn import_deposit(
+        &self,
+        creator: &CreatorContext,
+        mut request: IngestRequest,
+        drop_box: &[u8; 32],
+        depositor: rtk_types::PrincipalId,
+        ciphertext: &[u8],
+    ) -> IngestAnswer {
+        let imported: Result<IngestAnswer> = async {
+            if request.origin != IngestOrigin::Import {
+                return Err(Error::policy("a deposit is an import"));
+            }
+            let value = self
+                .inner
+                .keys
+                .drop_box(drop_box)?
+                .open_sealed(ciphertext)
+                .map_err(|_| Error::new(Outcome::DecryptFailed, "deposit does not open"))?;
+            if value.is_empty() || value.len() as u64 > crate::serve::MAX_VALUE_BYTES {
+                return Err(Error::malformed("deposited value size"));
+            }
+            let bundle = PolicyBundle::decode(&request.policy)?;
+            let handle = bundle.policy.handle;
+            if self
+                .read(move |state, _| Ok(state.pending.contains_key(&handle)))
+                .await?
+            {
+                return Ok(IngestAnswer::PendingActivation {
+                    exposure: Vec::new(),
+                });
+            }
+            request.value_len = value.len() as u64;
+            let estimated =
+                crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy);
+            self.create_from(
+                creator,
+                depositor,
+                request,
+                SecretValue::new(value),
+                Some(estimated),
+                false,
+                None,
+                vec!["the depositor, and whatever it ran before sealing the value".to_owned()],
+            )
+            .await
+        }
+        .await;
+        imported.unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
+    }
+
+    /// Validate, register and seal one value (all creation paths).
+    #[allow(clippy::too_many_arguments)]
+    async fn create_from(
+        &self,
+        creator: &CreatorContext,
+        importer: rtk_types::PrincipalId,
         request: IngestRequest,
         value: SecretValue,
         estimated: Option<u32>,
@@ -743,6 +835,7 @@ impl Custodian {
                         Some(&proof),
                         now,
                     )?;
+                    txn.registry_mut().record_importer(version, importer);
                     txn.verifier = Some(verifier);
                     if let Some(ledger) = txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
                     {
@@ -773,7 +866,7 @@ impl Custodian {
                         &request.recipients,
                         &request.display_name,
                         request.origin,
-                        creator.principal,
+                        importer,
                     )
                     .await?;
                 Ok(IngestAnswer::Sealed {

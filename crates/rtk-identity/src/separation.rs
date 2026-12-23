@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{ControllerKeyId, ControllerSet, KeyMaterial, Signed, Statement};
-use rtk_types::{ControllerSeparation, DeviceId, PrincipalId, Timestamp};
+use rtk_types::{
+    ControllerSeparation, DeviceId, EnforcementClass, PrincipalId, Timestamp, WakeTier,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::ControllerKeyInfo;
@@ -31,6 +33,9 @@ pub const CONTROLLER_HOLDING: StatementClass = StatementClass::new(
     "ratatoskr.identity.controller-holding",
     KeyClass::Controller,
 );
+/// A device's word on what Ratatoskr can stop its agents from doing, and how it is woken.
+pub const DEVICE_CLASSES: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-classes", KeyClass::Device);
 /// The identity authority's statement of the controller keys its services hold.
 pub const ORG_CONTROLLER_CUSTODY: StatementClass = StatementClass::new(
     "ratatoskr.identity.org-controller-custody",
@@ -105,6 +110,26 @@ impl Statement for ControllerHolding {
     }
 }
 
+/// The classes a member publishes of its own device (§12.6). Only the device can know them, so
+/// they carry its signature wherever they are shown, and no authority repeats them as its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceClasses {
+    /// The device.
+    pub device: DeviceId,
+    /// What stands between its agents and their effects.
+    pub enforcement: EnforcementClass,
+    /// The effect paths of its agents that pass no gate.
+    pub unmediated_paths: BTreeSet<String>,
+    /// How promptly it can be reached.
+    pub wake_tier: WakeTier,
+}
+
+impl Statement for DeviceClasses {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_CLASSES
+    }
+}
+
 /// What a device states about itself, signed by its device key. The latest one a device's
 /// principal journaled is what holds; the earlier ones say which keys were once there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +145,9 @@ pub struct DeviceStanding {
     pub serves_agents: bool,
     /// The controller keys it holds, each signing for it.
     pub controllers: Vec<Signed<ControllerHolding>>,
+    /// Its classes, for whoever reads them apart from this statement; none where it serves no
+    /// agent.
+    pub classes: Option<Signed<DeviceClasses>>,
     /// When it was stated.
     pub at: Timestamp,
 }
@@ -142,6 +170,14 @@ impl DeviceStanding {
             .map_err(|_| IdentityError::SignatureInvalid)?;
         if standing.principal != principal || standing.controllers.len() > MAX_KEYS {
             return Err(IdentityError::PolicyDenied);
+        }
+        if let Some(classes) = &standing.classes {
+            let stated = classes
+                .verify(key)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if stated.device != standing.device || stated.unmediated_paths.len() > MAX_KEYS {
+                return Err(IdentityError::PolicyDenied);
+            }
         }
         for holding in &standing.controllers {
             let held = holding

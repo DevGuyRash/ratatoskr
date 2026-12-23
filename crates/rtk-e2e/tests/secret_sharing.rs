@@ -43,7 +43,8 @@ use rtk_testkit::{
     canary::{Canary, CanaryScanner},
 };
 use rtk_types::{
-    CustodianClass, DurationMs, Outcome, PrincipalId, RequestId, SecretHandleId, SpaceId,
+    CustodianClass, DurationMs, EnforcementClass, Outcome, PrincipalId, RequestId, SecretHandleId,
+    SpaceId,
 };
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
@@ -175,6 +176,7 @@ impl Party {
             &member,
             client.clone(),
             state.path().to_owned(),
+            false,
             peer,
             None,
         )
@@ -635,6 +637,20 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
         &mut [&mut person, &mut b, &mut c, &mut d, &mut bare],
     )
     .await;
+    // What each agent's device declares of itself: its agents' uses pass a gate (§12.6).
+    for party in [&b, &c, &d, &bare] {
+        let declared = world
+            .pki
+            .posture(party.endpoint(), 2, EnforcementClass::X1)
+            .await;
+        for reader in [&person, &b, &c, &d, &bare] {
+            reader
+                .endpoint()
+                .record_posture(declared.clone())
+                .await
+                .unwrap();
+        }
+    }
     for party in [&b, &c, &d, &bare] {
         // The person's other device, whose declaration says agents cannot reach it.
         party

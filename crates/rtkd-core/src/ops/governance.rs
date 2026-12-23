@@ -199,6 +199,13 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
+            if let rtk_sdk::TypedDecision::IntroductionAccept(_)
+            | rtk_sdk::TypedDecision::AirlockAsk(_) =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                return accept_invitation(operation, &endpoint, input.proposal, confirmation).await;
+            }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
@@ -815,6 +822,41 @@ pub async fn join_read(
         OperationId::RequestGet,
         join_view(progress),
     )?))
+}
+
+/// The answer reaches the inviter through the exchange the invitation came by.
+async fn accept_invitation(
+    operation: OperationId,
+    endpoint: &Arc<EndpointRuntime>,
+    proposal: rtk_types::ProposalId,
+    confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+) -> Result<Value> {
+    let sdk = endpoint.endpoint();
+    let space = sdk
+        .airlock()
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .find(|item| item.proposal == proposal)
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
+        .space;
+    if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
+        sdk.decline_from_airlock(space).await.map_err(domain)?;
+        return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
+    }
+    match sdk
+        .accept_from_airlock(space, confirmation)
+        .await
+        .map_err(domain)?
+    {
+        rtk_sdk::JoinDecision::Offer(_) => {
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        _ => Err(Error::refused(
+            Outcome::DeclinedByRecipientPolicy,
+            "contact consent",
+        )),
+    }
 }
 
 async fn join_approve(

@@ -14,7 +14,7 @@ use rtk_broker::wire::{
     AuthorityAccess, IdentityAuthorityAccess, KtCurrent, KtPublication, KtPublish, KtPublished,
     KtRead, kt_entry_digest,
 };
-use rtk_crypto::{KeyStore, SigningKey};
+use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
@@ -153,8 +153,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     published
 }
 
-/// Journal where this device stands (§12.9): the machine it runs on, that it serves agents, the
-/// controller keys of its principal's set it holds, and its installed custodian. The principal's
+/// Journal where this device stands (§12.6, §12.9): the machine it runs on, the classes it gives
+/// its agents, the controller keys of its principal's set it holds, and its installed custodian. The principal's
 /// identity authority declares the device's class from it, whoever that authority is.
 pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
     // A runtime assembled around an SDK endpoint knows nothing of the daemon's keys.
@@ -170,7 +170,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            true,
+            crate::platform::device_classes(runtime.device()),
             keys,
         )
         .await
@@ -492,7 +492,11 @@ async fn authority_access(
 /// Run [`maintain`] shortly after the daemon starts, so a recovered identity announces itself
 /// at once, and then every [`MAINTENANCE_INTERVAL`] until `stop` is cancelled. A round that
 /// cannot reach the sequencer is retried at the next one.
-pub async fn run_maintenance(runtime: Arc<EndpointRuntime>, stop: CancellationToken) {
+pub async fn run_maintenance(
+    runtime: Arc<EndpointRuntime>,
+    agents: crate::api::AgentDirectory,
+    stop: CancellationToken,
+) {
     let mut wait = FIRST_MAINTENANCE;
     loop {
         tokio::select! {
@@ -501,7 +505,13 @@ pub async fn run_maintenance(runtime: Arc<EndpointRuntime>, stop: CancellationTo
         }
         wait = MAINTENANCE_INTERVAL;
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
+        // The agents journal first: the owner, as their org's authority, publishes what they said.
+        for agent in agents.endpoints().await {
+            let _ = maintain(&agent).await;
+            let _ = crate::consent::renew(&agent).await;
+        }
         let _ = maintain(&runtime).await;
+        let _ = crate::consent::renew(&runtime).await;
     }
 }
 
@@ -573,16 +583,79 @@ async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
         })
 }
 
+/// Enroll another agent of `owner`'s installation in the org it founded: the ordinary ticket
+/// (§4.2), whose bearer token never leaves this process.
+pub(crate) async fn enroll_agent(
+    owner: &EndpointRuntime,
+    agent: &Endpoint,
+    keys: &FileKeyStore,
+) -> Result<()> {
+    let authority = org_authority(owner).await?;
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+    let grant = owner
+        .endpoint()
+        .issue_enrollment_ticket(
+            recipient.public_key(),
+            rtk_proto::PrincipalKind::Agent,
+            None,
+        )
+        .await
+        .map_err(domain)?;
+    let token = rtk_crypto::hpke_open(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &grant.ticket.id.0,
+        &grant.sealed_token,
+    )
+    .map_err(domain)?;
+    let TicketPresented::Presentation(presentation) = agent
+        .present_enrollment_ticket(grant.ticket, controller_set(keys)?, None, None, None)
+        .await
+        .map_err(domain)?
+    else {
+        return Err(Error::denied("agent enrollment ticket"));
+    };
+    let claim = rtk_identity::TicketClaim {
+        sealed_token: rtk_crypto::hpke_seal(
+            &grant.claim_key,
+            rtk_identity::TICKET_CLAIM_CONTEXT,
+            &presentation.digest().map_err(domain)?,
+            &token,
+        )
+        .map_err(domain)?,
+        presentation: *presentation,
+    };
+    let approval = owner
+        .endpoint()
+        .redeem_enrollment_ticket(claim, authority)
+        .await
+        .map_err(domain)?;
+    agent.install_link(approval).await.map_err(domain)?;
+    Ok(())
+}
+
+/// Publish what `owner`'s org certifies of its agent `principal` in KT, when the log does not
+/// say it already. An owner enrolled in another org leaves that to the org's own authority.
+pub(crate) async fn publish_agent(
+    owner: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let Ok(authority) = org_authority(owner).await else {
+        return Ok(());
+    };
+    let client = owner.sequencer().await?;
+    publish_principal(owner.endpoint(), &client, &authority, principal).await?;
+    Ok(())
+}
+
 /// The controller set this daemon brings to the principal it enrolls as with a ticket (§4.2,
 /// §12.9): its working and offline controller keys, either of which uses the controller and
 /// both of which change the set without an objection window.
-fn controller_set(runtime: &EndpointRuntime) -> Result<rtk_proto::ControllerSet> {
-    let store = runtime.identity_keys()?;
+fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::ControllerSet> {
     let keys = crate::second_device::CONTROLLER_KEYS
         .iter()
         .map(|name| {
-            store
-                .signing_key(name)
+            keys.signing_key(name)
                 .map_err(domain)?
                 .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
                 .ok_or_else(|| Error::denied("controller key"))
@@ -807,7 +880,7 @@ pub(crate) async fn enroll_link(
             match endpoint
                 .present_enrollment_ticket(
                     ticket,
-                    controller_set(runtime)?,
+                    controller_set(runtime.identity_keys()?.as_ref())?,
                     recipient.map(rtk_crypto::X25519Public::from_bytes),
                     confirmation,
                     authentication,

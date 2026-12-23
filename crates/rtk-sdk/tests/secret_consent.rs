@@ -97,27 +97,11 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
     let space = space_with(&pki, &creator, &creators, &[&agent, &other]).await;
     let elsewhere = space_with(&pki, &creator, &creators, &[&agent]).await;
 
-    // A device whose driver stated nothing answers the weakest class, to which nothing is sealed.
-    let first = ask(&creators, space, &agent, secret(1, 1, MraClass::Mra1), WAIT)
-        .await
-        .unwrap();
-    assert_eq!(
-        (first.refusal, first.enforcement),
-        (None, EnforcementClass::X0)
-    );
-    agent
-        .endpoint
-        .state_secret_enforcement(EnforcementClass::X2)
-        .await
-        .unwrap();
     let offered = secret(2, 1, MraClass::Mra1);
     let given = ask(&creators, space, &agent, offered.clone(), WAIT)
         .await
         .unwrap();
-    assert_eq!(
-        (given.refusal.clone(), given.enforcement),
-        (None, EnforcementClass::X2)
-    );
+    assert_eq!(given.refusal, None);
 
     // The recipient answers nothing from here on.
     agents.close().await;
@@ -282,6 +266,18 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
             CustodianClass::Sc2,
             true
         )
+    );
+    assert_eq!(
+        found.enforcement,
+        EnforcementClass::X0,
+        "nothing stronger declared"
+    );
+    let declared = pki.posture(&agent.endpoint, 2, EnforcementClass::X2).await;
+    creator.endpoint.record_posture(declared).await.unwrap();
+    assert_eq!(
+        recipient(agent.principal).await.unwrap().enforcement,
+        EnforcementClass::X2,
+        "what the device's declaration says"
     );
     clock.advance(defaults::KT_MAX_STALENESS.saturating_add(DurationMs::from_mins(1)));
     assert_eq!(

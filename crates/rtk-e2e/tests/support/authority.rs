@@ -26,8 +26,10 @@ use std::{
 
 pub const NAMESPACE: &str = "roles.invalid";
 
+/// The `rtkd` under test: the one built here, or the one `RTK_E2E_RTKD` names where nothing builds.
 pub fn binary() -> PathBuf {
-    rtk_testkit::bin_path("rtkd", "rtkd")
+    std::env::var_os("RTK_E2E_RTKD")
+        .map_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd"), PathBuf::from)
 }
 
 /// The org: its offline root, its operator and the authority's provisioned state directory.
@@ -891,4 +893,122 @@ impl Org {
             })
             .expect("the binding is published")
     }
+}
+
+impl Org {
+    /// Set up the broker that serves the org's devices and enrolls headless ones beside its
+    /// authority, and what such a device is given of it: the broker's trust and the KT log's.
+    pub fn enrollment_broker(
+        &self,
+    ) -> (rtkd_core::endpoint::RemoteBrokerProvision, rtk_sdk::KtTrust) {
+        let broker = self.directory().join("broker");
+        let pins = &self.configuration.organization.statement;
+        let anchor = rtk_sdk::local_broker::TrustAnchor {
+            org: self.org,
+            root: self.configuration.root,
+            authorities: vec![pins.authority.clone()],
+            namespace: None,
+            probationary: false,
+        };
+        let port = rtk_testkit::free_port();
+        rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();
+        std::fs::copy(
+            broker.join("broker.toml"),
+            self.directory().join("enrollment-broker.toml"),
+        )
+        .unwrap();
+        let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
+            ca: std::fs::read(broker.join("tls.der")).unwrap(),
+            broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+            anchor,
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        };
+        let kt = rtk_sdk::KtTrust {
+            origin: format!("rtk.{}/kt/1", pins.namespace),
+            log_key: pins.kt_log.clone(),
+            vrf: pins.kt_vrf,
+            ..rtkd_core::endpoint::local_kt_trust()
+        };
+        (provision, kt)
+    }
+}
+
+/// The org's host with its authority and the broker that enrolls headless devices, both ready.
+pub async fn start_enrollment_host(org: &Org) -> Daemon {
+    use rtk_api::dto::{DaemonRole, Empty, Reply};
+    let daemon = Daemon::start(org.state.path()).await;
+    let client = daemon.client();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Reply::Completed { result } = client
+                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .reply
+                && result.running.contains(&DaemonRole::Broker)
+                && result.running.contains(&DaemonRole::Authority)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("enrollment broker and authority ready");
+    daemon
+}
+
+/// Enroll the device in `state` as a human of `org`, who can then approve headless devices.
+pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Human {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    drop(endpoint);
+    let directory = state.join("endpoint");
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &machine,
+    )
+    .unwrap();
+    let plan = org.human_plan(2);
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+            .await
+            .unwrap(),
+    );
+    let (human, redemption) = org.redeem_device(
+        plan,
+        ticket,
+        bearer,
+        device,
+        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    );
+    drop(keys);
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .endpoint()
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: endpoint.endpoint().device_key(),
+            authority: org.configuration.organization.statement.authority.clone(),
+        })
+        .await
+        .unwrap();
+    human
 }

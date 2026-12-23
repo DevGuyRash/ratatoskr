@@ -10,7 +10,7 @@ use rtk_custodian::protocol::{
 use rtk_proto::{RelayRequest, RelayTarget};
 use rtk_sdk::SecretRecipient;
 use rtk_secrets::policy::RelayPolicy;
-use rtk_types::{EnforcementClass, PrincipalId, RequestId, Seq};
+use rtk_types::{PrincipalId, RequestId, Seq};
 
 const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -346,11 +346,7 @@ pub(super) async fn relay(
     };
     let child = child(&held, recipient, &input)?;
     child.validate(sdk.now()).map_err(domain)?;
-    let [enforcement]: [EnforcementClass; 1] =
-        recipients::admit(&client, held.space, &child, std::slice::from_ref(recipient))
-            .await?
-            .try_into()
-            .map_err(|_| Error::malformed("secret relay recipient"))?;
+    recipients::admit(&client, held.space, &child, std::slice::from_ref(recipient)).await?;
     let peer = peer(&context)?;
     // A creator's endpoint hands its own secret over here where no use did yet. For one the
     // custodian holds already this changes nothing.
@@ -411,7 +407,7 @@ pub(super) async fn relay(
         role_membership_verified: matches!(permitted, RelayTarget::Role { .. }),
         recipient_custody: recipient.class,
         recipient_attested: false,
-        recipient_enforcement: enforcement,
+        recipient_enforcement: recipient.enforcement,
         recipient_is_agent: recipient.agent,
     };
     if held.policy.budget.mode == BudgetMode::Sequenced {

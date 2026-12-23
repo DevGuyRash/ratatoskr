@@ -495,8 +495,10 @@ pub fn proposal(
     })
 }
 
-/// Keep a pending proposal so a conforming client can fetch and complete it.
+/// Keep a pending proposal so a conforming client can fetch and complete it. One that no client
+/// could show a person is refused here (`capability-absent`), not left for them to find.
 pub(crate) fn keep(tx: &Tx<'_>, proposal: &Proposal) -> Result<()> {
+    render(proposal)?;
     if let TypedDecision::HumanApproval(value) = decision(proposal)? {
         let mut key = crate::request::key(value.approval.space_id, value.approval.request_id);
         key.extend_from_slice(proposal.id.as_bytes());
@@ -691,6 +693,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
             &value.args,
         )?
         .render(value.approval.space_id)),
+        crate::bridge_approval::EGRESS_OP => {
+            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
+                .render(value.approval.space_id))
+        }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

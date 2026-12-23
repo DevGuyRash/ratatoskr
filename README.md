@@ -113,9 +113,9 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 ## Connect a webhook
 
-Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. Serve the challenge at the exact URL returned by the broker. Check the registration with `webhook get` after verification and use `webhook remove` to stop future deliveries.
+Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-The daemon currently returns `target-unavailable` for ping, egress and ingest registration, key rotation and manual redrive. A saved email notification preference does not confirm mail delivery. Bridge operations return `capability-absent` until the [platform milestones](crates/rtkd-core/bridge-milestones.json) record ingest and mirror support.
+A saved notification preference does not confirm delivery. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
 
 ## Verify the build
 

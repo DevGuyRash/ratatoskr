@@ -592,6 +592,7 @@ fn a_system_installation_requires_root_before_mutation() {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        kt_trust: Default::default(),
     };
     for result in [
         installer.apply(),

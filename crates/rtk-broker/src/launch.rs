@@ -27,9 +27,9 @@ use crate::push::{FCM_ENDPOINT, Fcm, ProviderPush};
 use crate::wire::{TrustAnchor, decode};
 
 /// The KT checkpoint signer's key name.
-const KT_KEY_NAME: &str = "rtk.broker.kt";
-/// The KT log's origin.
-const KT_ORIGIN: &str = "rtk.broker/kt/1";
+pub const KT_KEY_NAME: &str = "rtk.broker.kt";
+/// The KT log's origin, which endpoints pin.
+pub const KT_ORIGIN: &str = "rtk.broker/kt/1";
 
 type Stop = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -531,6 +531,7 @@ where
     .allowed_origins(config.server.allowed_origins.clone())
     .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
+    .member_operated_log(config.state.member_operated_log)
     .restored(restored)
     .postgres(postgres)
     .enrollment(enrollment);

@@ -855,6 +855,12 @@ impl Custodian {
                     && matches!(&prepared.plan,Some(Plan::Platform(p)) if p.duplicate_tolerant());
                 #[cfg(not(feature = "adapter-platform"))]
                 let repeatable = false;
+                let repeatable = repeatable
+                    || binding.attempt != bound.attempt
+                        && binding.release.is_none()
+                        && prepared.operation.is_some_and(|operation| {
+                            crate::adapter::repeats(operation, &prepared.params)
+                        });
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
                     // An interrupted charged call never recomputes an observation. Startup

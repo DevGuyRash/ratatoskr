@@ -46,7 +46,9 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
+        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
+        // its own class does not establish one.
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
@@ -533,7 +535,6 @@ pub(crate) fn check_join_declaration(
 
 /// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.
 /// This records declared standing paths; it never manufactures a link or a journal receipt.
-#[cfg(feature = "gateway")]
 pub(crate) fn record_link_declaration(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -627,5 +628,20 @@ pub(crate) fn record_link_declaration(
             Err(Outcome::PolicyDenied.into())
         };
     }
+    crate::links::note_declared(ctx, &declaration)?;
     ctx.tx.put("standing-plaintext-path", &storage, &path)
+}
+
+/// The link no longer serves: its join path and destination stop counting (§13.8).
+pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::LinkId) -> Result<()> {
+    let object = rtk_codec::to_vec(&rtk_labels::ledger::ExportedObjectId::Link(link))?;
+    let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+    if let Some(mut path) = ctx
+        .tx
+        .get::<StandingPath>("standing-plaintext-path", &storage)?
+    {
+        path.revoked = true;
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
+    }
+    Ok(())
 }
