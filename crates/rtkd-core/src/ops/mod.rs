@@ -77,7 +77,16 @@ impl DispatchContext {
             driver.joins.close().await;
         }
     }
-    pub async fn resume_joins(self: &Arc<Self>) {
+    /// This context as a background task of its own may hold it: a request's context is gone
+    /// with the request, and the map that owns the task must not be kept alive by it.
+    fn for_owned_task(&self) -> Self {
+        Self {
+            caller: None,
+            join_driver: Default::default(),
+            ..self.clone()
+        }
+    }
+    pub async fn resume_joins(&self) {
         let Ok(endpoint) = self.endpoint() else {
             return;
         };
@@ -91,7 +100,7 @@ impl DispatchContext {
             async move { endpoint.sequencer().await.ok() }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(Arc::downgrade(self)),
+            crate::link_duties::run(Arc::new(self.for_owned_task())),
         ));
         drivers.insert(
             device,

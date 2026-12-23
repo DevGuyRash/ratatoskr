@@ -15,12 +15,7 @@ use rtk_sdk::{CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, L
 use rtk_secrets::policy::Parameter;
 use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome, SecretHandleId};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 /// How often the daemon looks for deposits to import and short URLs to remove.
 const TICK: Duration = Duration::from_secs(2);
@@ -64,16 +59,13 @@ fn custodian(context: &DispatchContext) -> Result<&CustodianPeer> {
 }
 
 /// One owner of an endpoint's link duties. A fault in one deposit or one short URL is logged and
-/// never stops the pass. The daemon owns this task, so the task holds it only during a pass.
-pub(crate) async fn run(daemon: Weak<DispatchContext>) {
+/// never stops the pass. `context` is the task's own (`DispatchContext::resume_joins`).
+pub(crate) async fn run(context: Arc<DispatchContext>) {
     let uses = BoundUses::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let Some(context) = daemon.upgrade() else {
-            return;
-        };
         let Ok(endpoint) = context.endpoint() else {
             continue;
         };
