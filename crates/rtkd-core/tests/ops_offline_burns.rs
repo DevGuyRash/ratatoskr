@@ -383,3 +383,67 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     owner.close().await;
     away.f.close().await;
 }
+
+/// An endpoint of an earlier version stopped at the burned position, with the notice held behind
+/// it and nothing that ties the two together. It comes back by itself when it connects. Until
+/// then, and whenever the broker claims a burn without proving it, `daemon.status` names the space
+/// and the position (PRD §8.6, §21.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_already_stopped_there_recovers_when_it_connects() {
+    let away = Away::new().await;
+    let space = away.f.space;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let before = away.send(away.compose("before").await).await;
+    away.reads(1, before).await;
+    away.leave().await;
+    let gone = away.send(away.compose("brief").await).await;
+    let request = away.endpoint(0).request_burn(gone).await.unwrap();
+    let annotation = away.f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .burn(request)
+        .await
+        .unwrap();
+    away.burned(gone).await;
+    let after = away.send(away.compose("after").await).await;
+    let stopped = away.endpoint(1).space_info(space).await.unwrap().cursor;
+    let proof = away.endpoint(0).message_tombstones(gone).await.unwrap();
+    let notice = rtk_broker::wire::Notice::Burn(proof[0].statement.notice().unwrap());
+    away.endpoint(1)
+        .apply_initial_broker_notice(rtk_broker::wire::NoticeDeliver::new(
+            annotation, notice, None,
+        ))
+        .await
+        .unwrap();
+    let held = async || api::completed(member.call::<ops::DaemonStatus>(&Empty {}).await).held;
+    assert_eq!(
+        held().await,
+        Some(Held::Delivery {
+            space,
+            seq: gone.seq,
+            outcome: Outcome::SignatureInvalid,
+        })
+    );
+    // The earlier version recorded no more than the held notice.
+    let database = rusqlite::Connection::open(away.f.dirs[1].path().join("endpoint.db")).unwrap();
+    database.busy_timeout(WAIT).unwrap();
+    assert_eq!(
+        database
+            .execute("DELETE FROM sdk_records WHERE kind='burned-ahead'", [])
+            .unwrap(),
+        1
+    );
+    drop(database);
+    assert_eq!(
+        away.endpoint(1).space_info(space).await.unwrap().cursor,
+        stopped
+    );
+    let client = away.come_back().await;
+    away.reads(1, after).await;
+    assert_eq!(away.status(1, gone).await, Some(HistoryStatus::Burned));
+    assert_eq!(held().await, None);
+    client.close().await;
+    member.close().await;
+    away.f.close().await;
+}

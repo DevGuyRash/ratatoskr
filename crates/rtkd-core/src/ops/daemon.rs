@@ -246,7 +246,17 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                     outcome,
                 })
             }
-            _ => None,
+            // Or a position the broker says burned without proving it.
+            _ => endpoint
+                .endpoint()
+                .unproven_burn()
+                .await
+                .map_err(domain)?
+                .map(|(space, seq, outcome)| rtk_api::dto::Held::Delivery {
+                    space,
+                    seq,
+                    outcome,
+                }),
         };
     }
     crate::api::completed(

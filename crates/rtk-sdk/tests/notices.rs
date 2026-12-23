@@ -1461,3 +1461,161 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
         client.close().await;
     }
 }
+
+/// PRD §8.5, §8.6: a message that burned before this endpoint received it leaves a hole in the
+/// log. Only a proof that names exactly that position fills it, the notice that carries it is
+/// still judged on its own, and a genuine notice sent again replaces one that proved nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
+    for (seed, authorized) in [(194, true), (197, false)] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, rtk_proto::PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, rtk_proto::PrincipalKind::Human).await;
+        common::introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = common::direct_space(&pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let at = async || bob.endpoint.space_info(space).await.unwrap().cursor;
+        let head = alice.endpoint.space_info(space).await.unwrap().cursor;
+        eventually(&bob.endpoint, || async { at().await == head }).await;
+        b.close().await;
+        let mut sent = Vec::new();
+        for text in ["burned while Bob was away", "still there"] {
+            let id = alice
+                .endpoint
+                .send_text(space, thread, text.into())
+                .await
+                .unwrap();
+            a.wait_accepted(id, WAIT).await.unwrap();
+            sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+        }
+        let (target, later) = (sent[0], sent[1]);
+        let log = broker.log(space).await;
+        let find = |reference| {
+            log.iter()
+                .find(|item| item.annotation.statement.message_ref() == reference)
+                .unwrap()
+                .clone()
+        };
+        let request = if authorized {
+            alice.endpoint.request_burn(target).await.unwrap()
+        } else {
+            let stranger = Member::enroll(&pki, seed + 2, rtk_proto::PrincipalKind::Human).await;
+            bob.endpoint
+                .record_principal(stranger.facts.clone())
+                .await
+                .unwrap();
+            Signed::sign(
+                rtk_proto::BurnRequest {
+                    target,
+                    requester: stranger.device,
+                    requested_at: pki.now(),
+                },
+                &stranger
+                    .keystore
+                    .signing_key(rtk_sdk::DEVICE_KEY)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let tombstone = |seq, header| {
+            Signed::sign(
+                rtk_proto::Tombstone {
+                    seq,
+                    signed_header: header,
+                    burn_authorization: rtk_proto::BurnAuthorization::Explicit(request.clone()),
+                    time: pki.now(),
+                },
+                &pki.broker,
+            )
+            .unwrap()
+        };
+        let burned = find(target);
+        let genuine = tombstone(target.seq, burned.header.clone());
+        let noticed = Seq(later.seq.0 + 1);
+        let with = |proof| {
+            let mut delivered: NoticeDeliver = notice(
+                &pki,
+                space,
+                noticed.0,
+                Notice::Burn(genuine.statement.notice().unwrap()),
+            )
+            .open()
+            .unwrap();
+            delivered.burn_proof = proof;
+            delivered
+        };
+        // The broker has nothing to send for the burned position, only what follows it.
+        bob.endpoint.process_delivery(find(later)).await.unwrap();
+        let mut forged = burned.header.clone();
+        forged.signature = find(later).header.signature;
+        let other = find(later);
+        // Its digest covers the signature or it does not; either way the header is not the sender's.
+        let forged_reason = if forged.digest().unwrap() == target.header_digest {
+            Outcome::SignatureInvalid
+        } else {
+            Outcome::HeaderMismatch
+        };
+        assert_eq!(bob.endpoint.unproven_burn().await.unwrap(), None);
+        for (proof, reason) in [
+            (None, Outcome::SignatureInvalid),
+            (
+                Some((
+                    tombstone(later.seq, other.header.clone()),
+                    other.annotation.clone(),
+                )),
+                Outcome::HeaderMismatch,
+            ),
+            (
+                Some((genuine.clone(), other.annotation.clone())),
+                Outcome::HeaderMismatch,
+            ),
+            (
+                Some((tombstone(target.seq, forged), burned.annotation.clone())),
+                forged_reason,
+            ),
+        ] {
+            bob.endpoint
+                .apply_initial_broker_notice(with(proof.map(Box::new)))
+                .await
+                .unwrap();
+            assert_eq!(at().await, head, "a hole stays a hole");
+            assert_eq!(
+                bob.endpoint.unproven_burn().await.unwrap(),
+                Some((space, target.seq, reason))
+            );
+        }
+        bob.endpoint
+            .apply_initial_broker_notice(with(Some(Box::new((
+                genuine.clone(),
+                burned.annotation.clone(),
+            )))))
+            .await
+            .unwrap();
+        assert_eq!(at().await, noticed);
+        assert_eq!(bob.endpoint.unproven_burn().await.unwrap(), None);
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        let status = bob
+            .endpoint
+            .history_entry(target)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
+        if authorized {
+            assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+            assert_eq!(status, rtk_sdk::HistoryStatus::Burned);
+            bob.endpoint.body(later).await.unwrap();
+        } else {
+            // Nobody who may burn asked for it: the sequencer kept a message from Bob.
+            assert_eq!(info.state, rtk_sdk::SpaceState::Contradicted);
+            assert_eq!(status, rtk_sdk::HistoryStatus::Withheld);
+        }
+        a.close().await;
+    }
+}

@@ -1125,6 +1125,13 @@ fn buffer(
                 // drain still authenticates and validates the complete MLS delivery.
                 held.mls.clone_from(&incoming.mls);
                 ctx.tx.put(kind::AHEAD, &key, &existing)?;
+            } else if matches!(
+                (&existing, item),
+                (Sequenced::BrokerNotice(_), Sequenced::BrokerNotice(_))
+            ) {
+                // The same notice, sent again: the digest covers what it says, not the proof
+                // beside it, which may be missing or of no use in the one held.
+                ctx.tx.put(kind::AHEAD, &key, item)?;
             }
             Ok(())
         }
@@ -1140,10 +1147,15 @@ fn buffer(
 /// This decides nothing about the burn. The notice is judged at its own position, with everything
 /// before it applied, and one that nothing authorizes contradicts the space there. A notice whose
 /// proof does not name exactly this position, or whose header its sender did not sign, leaves the
-/// gap as it is.
-fn burned_ahead(ctx: &mut Ctx<'_>, space: SpaceId, position: Seq) -> Result<Option<Sequenced>> {
-    let key = seq_key(space, position);
-    let Some(noticed_at) = ctx.tx.get::<Seq>(BURNED_AHEAD, &key)? else {
+/// gap as it is, with the reason ([`Endpoint::unproven_burn`]).
+///
+/// None: no notice says that anything burned at `position`.
+fn burned_ahead(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    position: Seq,
+) -> Result<Option<std::result::Result<Sequenced, Outcome>>> {
+    let Some(noticed_at) = ctx.tx.get::<Seq>(BURNED_AHEAD, &seq_key(space, position))? else {
         return Ok(None);
     };
     let Some(Sequenced::BrokerNotice(notice)) =
@@ -1151,44 +1163,43 @@ fn burned_ahead(ctx: &mut Ctx<'_>, space: SpaceId, position: Seq) -> Result<Opti
     else {
         return Ok(None);
     };
-    let proof = notice.burn_proof.as_deref();
-    let Some((tombstone, annotation)) = proof else {
-        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burn notice without a proof leaves a gap in the space");
+    let Some((tombstone, annotation)) = notice.burn_proof.as_deref() else {
+        return Ok(Some(Err(Outcome::SignatureInvalid)));
+    };
+    let (Ok(burned), Ok(annotated)) = (
+        tombstone.verify(&ctx.inner.trust.broker),
+        annotation.verify(&ctx.inner.trust.broker),
+    ) else {
+        return Ok(Some(Err(Outcome::SignatureInvalid)));
+    };
+    let named = burned.message_ref()?;
+    let rtk_broker::wire::Notice::Burn(burn) = &notice.notice else {
         return Ok(None);
     };
-    let bound = (|| {
-        let burned = tombstone.verify(&ctx.inner.trust.broker).ok()?;
-        let annotated = annotation.verify(&ctx.inner.trust.broker).ok()?;
-        let named = burned.message_ref().ok()?;
-        (named.space == space
-            && named.seq == position
-            && annotated.message_ref() == named
-            && matches!(&notice.notice, rtk_broker::wire::Notice::Burn(burn)
-                if burned.notice().ok().as_ref() == Some(burn)))
-        .then(|| burned.signed_header.clone())
-    })();
-    let Some(header) = bound else {
-        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burn notice with another message's proof leaves a gap in the space");
-        return Ok(None);
-    };
-    let device = header.statement.sender_device;
-    let signed = device == ctx.inner.device
-        || match facts::principal_of(ctx.tx, device)? {
-            Some(sender) => sender_signed(ctx, &header, sender, device, None)?,
-            None => false,
-        };
-    if !signed {
-        tracing::warn!(target: "rtk_sdk", %space, position = position.0, "a burned message's sender is not known here; its position stays open");
-        return Ok(None);
+    if (named.space, named.seq) != (space, position)
+        || annotated.message_ref() != named
+        || burned.notice()? != *burn
+    {
+        return Ok(Some(Err(Outcome::HeaderMismatch)));
     }
-    Ok(Some(Sequenced::Delivery {
+    let header = burned.signed_header.clone();
+    let device = header.statement.sender_device;
+    if device != ctx.inner.device {
+        let Some(sender) = facts::principal_of(ctx.tx, device)? else {
+            return Ok(Some(Err(Outcome::PolicyInputStale)));
+        };
+        if !sender_signed(ctx, &header, sender, device, None)? {
+            return Ok(Some(Err(Outcome::SignatureInvalid)));
+        }
+    }
+    Ok(Some(Ok(Sequenced::Delivery {
         deliver: Box::new(Deliver {
             annotation: annotation.clone(),
             header,
             mls: Vec::new(),
         }),
         freshness: None,
-    }))
+    })))
 }
 
 /// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
@@ -1201,7 +1212,14 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
         let key = seq_key(space, position);
         let next = match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
             Some(next) => Some(next),
-            None => burned_ahead(ctx, space, position)?,
+            None => match burned_ahead(ctx, space, position)? {
+                Some(Ok(item)) => Some(item),
+                Some(Err(outcome)) => {
+                    tracing::warn!(target: "rtk_sdk", %space, position = position.0, %outcome, "a burn notice without a valid proof leaves a gap in the space");
+                    None
+                }
+                None => None,
+            },
         };
         let Some(next) = next else {
             return Ok(applied);
@@ -2305,6 +2323,26 @@ pub struct Refusal {
 }
 
 impl Endpoint {
+    /// A position the broker says burned without proving it, and why the proof fails (§8.6). The
+    /// message there may have been kept from this device, so nothing after it in the space is
+    /// applied until the broker proves the burn or delivers the message.
+    pub async fn unproven_burn(&self) -> Result<Option<(SpaceId, Seq, Outcome)>> {
+        self.run(|ctx| {
+            for record in space::all(ctx.tx)? {
+                let position = Seq(record.cursor.0.saturating_add(1));
+                if !ctx
+                    .tx
+                    .exists(kind::AHEAD, &seq_key(record.space, position))?
+                    && let Some(Err(outcome)) = burned_ahead(ctx, record.space, position)?
+                {
+                    return Ok(Some((record.space, position, outcome)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// Read one visible message after the same burn and local-content gates used by the inbox.
     pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
         self.run_changed(move |ctx| {
