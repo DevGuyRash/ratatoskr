@@ -172,6 +172,15 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
+/// The authority event in an entry of a scope that also holds certified enrollment statuses, which
+/// are no events of their own: `None` for one of those.
+pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
+    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok() {
+        return Ok(None);
+    }
+    authority_record(body).map(Some)
+}
+
 #[cfg(test)]
 #[path = "journal_vectors.rs"]
 mod vectors;
@@ -889,6 +898,17 @@ where
             .await?)
     }
 
+    /// The quiet hours a principal last chose, and when.
+    pub(crate) async fn quiet_hours(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
+        self.authority_state(Scope::Principal(principal), quiet_hours_key())
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
+
     /// Whether `device` (of `principal`) or `principal` is revoked, from the applied authority
     /// journal.
     pub(crate) async fn is_revoked(
@@ -1190,6 +1210,11 @@ pub(crate) fn consent_filter_key() -> rtk_proto::DedupKey {
     state_key("consent-filter", &[])
 }
 
+/// The state key of a principal's quiet hours.
+fn quiet_hours_key() -> rtk_proto::DedupKey {
+    state_key("quiet-hours", &[])
+}
+
 /// The state key of a principal's visibility (in the principal's scope).
 pub(crate) fn visibility_key() -> rtk_proto::DedupKey {
     state_key("visibility", &[])
@@ -1467,6 +1492,10 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 tx.put(consent_filter_key(), store_encode(&(*version, filter))?)
                     .await
             }
+            AuthorityEvent::QuietHoursChange { at, hours, .. } => {
+                tx.put(quiet_hours_key(), store_encode(&(*at, *hours))?)
+                    .await
+            }
             AuthorityEvent::VisibilityChange { visibility, .. } => {
                 tx.put(visibility_key(), store_encode(visibility)?).await
             }
@@ -1494,6 +1523,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             } => {
                 tx.put(registration_removed_key(*registration), store_encode(kind)?)
                     .await
+            }
+            AuthorityEvent::OrgRoot { org, statement } => {
+                crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())

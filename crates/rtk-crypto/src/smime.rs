@@ -41,6 +41,7 @@ const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
 const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
 const SHA_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const SHA_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const SHA_512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
@@ -60,6 +61,9 @@ pub struct SmimeSigner {
     pub spki: Vec<u8>,
     /// When its certificate stops being valid.
     pub not_after: Timestamp,
+    /// When the signer says it signed (RFC 5652 §11.3), covered by the signature. A signature
+    /// without it says nothing about its age.
+    pub signed_at: Option<Timestamp>,
 }
 
 /// Verify a detached CMS signature over `content` as mail carries it (`application/pkcs7-signature`).
@@ -109,6 +113,25 @@ pub fn verify_smime_detached(
         return Err(CryptoError::VerificationFailed);
     }
     let message = signed_message(signer, content)?;
+    let signed_at = match &signer.signed_attrs {
+        Some(attributes) => {
+            let mut times = attributes
+                .iter()
+                .filter(|attribute| attribute.oid == SIGNING_TIME);
+            match (times.next(), times.next()) {
+                (None, _) => None,
+                (Some(time), None) if time.values.len() == 1 => {
+                    let time = time.values.get(0).ok_or(CryptoError::Malformed)?;
+                    let time = time.to_der().map_err(malformed)?;
+                    let time = x509_cert::time::Time::from_der(&time).map_err(malformed)?;
+                    Some(at(&time)?)
+                }
+                // Two times would let two readers disagree about its age.
+                _ => return Err(CryptoError::Malformed),
+            }
+        }
+        None => None,
+    };
     let encoded = certificate.to_der().map_err(malformed)?;
     let encoded = rustls_pki_types::CertificateDer::from(encoded);
     let key = webpki::EndEntityCert::try_from(&encoded).map_err(|_| CryptoError::Malformed)?;
@@ -125,6 +148,7 @@ pub fn verify_smime_detached(
             .to_der()
             .map_err(malformed)?,
         not_after,
+        signed_at,
     })
 }
 

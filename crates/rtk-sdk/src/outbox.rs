@@ -136,8 +136,9 @@ pub struct Compose {
     pub reply_to: Option<MessageRef>,
     /// A quote of the replied-to message.
     pub quote: Option<Quote>,
-    /// The claimed reply-chain length.
-    pub reply_depth: u32,
+    /// Whether a reply leaves without a person behind it (§6.7 rule 6). `None` lets the endpoint
+    /// decide: an agent's reply to anyone but a human is automatic.
+    pub automatic: Option<bool>,
     /// Mentions with their text ranges.
     pub mentions: Vec<Mention>,
     /// Locators carried as references.
@@ -173,7 +174,7 @@ impl Compose {
             payload,
             reply_to: None,
             quote: None,
-            reply_depth: 0,
+            automatic: None,
             mentions: Vec::new(),
             refs: Vec::new(),
             derivative_policy: DerivativePolicy::default(),
@@ -537,6 +538,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }
+    let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
+    crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
@@ -637,7 +640,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     }
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
-    body.reply_depth = compose.reply_depth;
+    body.reply_depth = reply_depth;
     body.mentions = compose.mentions;
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
@@ -1060,9 +1063,12 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    if let Some(entry) = next_open(ctx, &record)? {
-        prepare_entry(ctx, &mut record, entry)?;
-    }
+    // Every outbound pass comes here for every space: one with nothing to send must not make the
+    // pass a durable commit.
+    let Some(entry) = next_open(ctx, &record)? else {
+        return Ok(());
+    };
+    prepare_entry(ctx, &mut record, entry)?;
     space::store(ctx.tx, &record)
 }
 
@@ -1476,7 +1482,19 @@ pub(crate) fn sendable(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let rotating = crate::device_rotation::under_way(ctx.tx)?;
     for space in space::all(ctx.tx)? {
+        // Most spaces have nothing to do in most passes. Each step below reads the space's whole
+        // record again, so tell those apart first.
+        if !rotating
+            && !space.erasure_pending
+            && !ctx
+                .tx
+                .any_with_prefix(kind::OUTBOX_OPEN, space.space.as_bytes())?
+            && !crate::space_management::anyone_leaving(ctx.tx, space.space)?
+        {
+            continue;
+        }
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
@@ -1531,12 +1549,6 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = &next
             && crate::space_management::native_commit(ctx.tx, entry.id)?
-        {
-            continue;
-        }
-        // A screened drop-box deposit waits for the broker's receipt (§13.5).
-        if let Some(entry) = &next
-            && crate::links::holds_deposit(ctx, entry.id)?
         {
             continue;
         }

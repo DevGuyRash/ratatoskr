@@ -2190,16 +2190,19 @@ fn rotated_root(
         &mut rtk_crypto::SeededRng::from_u64(seed),
         rtk_crypto::KeyClass::OrgRoot,
     );
-    let rotation = rtk_identity::SignedOrgRootRotation::sign(
-        pki.org,
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+        },
         &pki.root,
-        root.verifying_key(),
-        &[&pki.authority],
-        1,
-        1,
-        now,
     )
     .unwrap();
+    rotation.add_signer(&pki.authority).unwrap();
     let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
         pki.org,
         pki.authority.verifying_key(),
@@ -2210,7 +2213,6 @@ fn rotated_root(
     .unwrap();
     let statement = rtk_sdk::OrgRootStatement::Rotation {
         rotation,
-        signers: vec![pki.authority_cert.clone()],
         authorities: vec![authority.clone()],
     };
     (statement, authority, root)

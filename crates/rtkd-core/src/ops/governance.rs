@@ -87,6 +87,20 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    custody: endpoint
+                        .endpoint()
+                        .controller_custody(endpoint.principal(), endpoint.device())
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|key| {
+                            Ok(rtk_api::dto::ControllerCustodyView {
+                                key: key.key.id().map_err(domain)?.into(),
+                                separation: key.basis.separation(),
+                                basis: key.basis.label(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 },
             )
         }
@@ -185,6 +199,20 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .confirm_mention_pull(confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return stands(operation, &endpoint, space).await;
+            }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
             | rtk_sdk::TypedDecision::AirlockAsk(_) =
@@ -207,18 +235,16 @@ pub(super) async fn dispatch(
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
-                let info = endpoint
-                    .endpoint()
-                    .space_info(growth.space)
-                    .await
-                    .map_err(domain)?;
-                return crate::api::completed(
-                    operation,
-                    rtk_api::dto::Committed {
-                        generation: info.policy_generation,
-                        seq: info.cursor,
-                    },
-                );
+                return stands(operation, &endpoint, growth.space).await;
+            }
+            if let Some(answer) =
+                super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
+                    .await?
+            {
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return Ok(answer);
             }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
@@ -690,7 +716,7 @@ fn stated(
 /// Bring the rights the sequencer enforces in line with a change of authority once it is
 /// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
 /// do it, the next maintenance round of a member that may does.
-async fn align_sequencer(
+pub(super) async fn align_sequencer(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     queued: Option<rtk_sdk::OutboxId>,
@@ -931,6 +957,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             .collect(),
         untrusted_note: request.note,
         expires: request.expires,
+        approved: request.approved,
     }
 }
 
@@ -973,8 +1000,32 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        rtk_api::dto::RequestDetail {
+            status: join_view(progress),
+            request: None,
+            result: None,
+        },
     )?))
+}
+
+/// Where a space stands at this endpoint, once a decision that sequences nothing took effect.
+async fn stands(
+    operation: OperationId,
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<Value> {
+    let info = endpoint
+        .endpoint()
+        .space_info(space)
+        .await
+        .map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq: info.cursor,
+        },
+    )
 }
 
 /// The answer reaches the inviter through the exchange the invitation came by.
