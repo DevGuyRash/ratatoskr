@@ -8,11 +8,17 @@ Brokers of different orgs peer over mutually authenticated TLS, with each other'
 
 ## What people see
 
-- `rtk join` for a space that a peer sequences answers `capability-absent`: "this space is run by another organization's server, and this version cannot join it". A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9).
-- `rtk dm` to somebody the inviter's own broker does not serve answers `not-found` and names this limit, instead of looking like an invitation that waits for its recipient. The broker cannot tell a stranger from a person at another broker, so the answer covers both.
-- An endpoint refuses an invitation that names another sequencer than its own broker with `capability-absent`, before anything is consented to (`space::require_own_sequencer`). With the shipped programs no such invitation arrives, because of gap 2; a client built on the SDK can be handed one.
+| | Until this change | With this change |
+|---|---|---|
+| `rtk join` for a space that a peer sequences | `not-found`, as for a space that does not exist | `capability-absent`: "this space is run by another organization's server, and this version cannot join it" |
+| `rtk dm` to somebody the inviter's own broker does not serve | `ceremony-required`, as if the invitation waited for its recipient. It had already ended with `not-found`, which only `rtk airlock list` showed | `not-found`, with the reason: nobody with this identity takes introductions at this server, and this version cannot invite people whose server is another organization's |
+| An invitation that names another sequencer, handed to a client built on the SDK | The person is asked and consents, and the endpoint then cannot verify what the space's broker signs | `capability-absent` before anybody is asked or anything is signed (`space::require_own_sequencer`) |
 
-`rtk-e2e/tests/across_brokers.rs` shows the first two with shipped daemons and two peering brokers, and `rtk-e2e/tests/federated_space.rs` the third.
+The first column is read from the code at `e03d2123`, not from a run.
+
+A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9). The answer to `rtk dm` covers a stranger and a person at another broker alike, because the broker cannot tell them apart. It still names the proposal that carries the invitation another way. With the shipped programs the third case does not occur, because of gap 2.
+
+`rtk-e2e/tests/across_brokers.rs` tests the first two with shipped daemons and two peering brokers. `rtk-e2e/tests/federated_space.rs` tests the third, beside a control in which members of two orgs share a space at one broker.
 
 ## The four gaps
 
