@@ -673,6 +673,8 @@ async fn take_identity(
         .install_link(approval)
         .await
         .map_err(domain)?;
+    // `rtk` tells by this record that a workspace belongs to this device, before the next start.
+    runtime.save_bootstrap(identity.clone())?;
     // The running daemon was assembled around its first identity; it stops so that its
     // next start serves the linked one.
     shutdown.cancel();
