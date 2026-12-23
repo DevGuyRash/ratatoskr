@@ -26,6 +26,9 @@ impl PeerKt {
         consistency: &[u8],
         now: Timestamp,
     ) -> BrokerResult<rtk_kt::FreshHead> {
+        self.witnesses
+            .validate()
+            .map_err(|error| BrokerError::from_outcome(&error))?;
         match rtk_kt::evaluate_freshness(
             &self.checkpoint,
             previous,

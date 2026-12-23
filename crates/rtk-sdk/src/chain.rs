@@ -178,6 +178,13 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
     if let Some(old) = seq.0.checked_sub(REMEMBERED) {
         ctx.tx.delete(STEP, &seq_key(statement.space, Seq(old)))?;
     }
+    crate::space_archive::sequenced(
+        ctx.tx,
+        statement.space,
+        seq,
+        statement.sender_device,
+        position,
+    )?;
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 

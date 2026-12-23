@@ -94,6 +94,7 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
         key_package_ref: kp,
         inviter_principal: creator(),
         join_consent: Some(consent),
+        sequenced_at: NOW,
     };
     (request, fresh, inviter)
 }

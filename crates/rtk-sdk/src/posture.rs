@@ -1,6 +1,7 @@
 //! Authenticated deployment declarations and F1 template floors (§6.15, §12.1).
 //! The org's deployment/classifier service signs these facts. They are declarations, not a
 //! substitute for that service proving the platform construction it names.
+use crate::endpoint::Ctx;
 use crate::endpoint::Endpoint;
 use crate::store::Tx;
 use crate::{Result, SdkError};
@@ -224,16 +225,17 @@ pub(crate) fn keep(ctx: &crate::endpoint::Ctx<'_>, signed: Signed<MemberPosture>
     }
     ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)
 }
+/// [`keep`] a posture, and judge again what waited for one.
+pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+    keep(ctx, signed)?;
+    ctx.next_generation()?;
+    crate::receive::retry_waiting(ctx)
+}
 impl Endpoint {
     /// Record classifier/deployment facts authenticated by the principal's pinned org root.
     /// An absent or expired declaration never grants a stronger enforcement class.
     pub async fn record_posture(&self, signed: Signed<MemberPosture>) -> Result<()> {
-        self.run_changed(move |ctx| {
-            keep(ctx, signed)?;
-            ctx.next_generation()?;
-            crate::receive::retry_waiting(ctx)
-        })
-        .await
+        self.run_changed(move |ctx| record(ctx, signed)).await
     }
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {

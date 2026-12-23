@@ -406,3 +406,158 @@ async fn a_backup_lookup_uses_one_time_for_expiry_and_artifact_read() {
     });
     backups(&pki, &pki.sqlite_broker(), false, None, Some(clock)).await;
 }
+
+/// Whoever holds the public recovery key can write a backup of this principal: here one made of a
+/// genuine backup whose plaintext `edit` changed, sealed again under a key of the writer's own.
+fn rewritten(
+    genuine: &BackupEnvelope,
+    recovery: &X25519Secret,
+    edit: impl FnOnce(&mut Vec<u8>),
+) -> BackupEnvelope {
+    use rtk_crypto::AeadNonce;
+    const INFO: &[u8] = b"ratatoskr.endpoint-backup";
+    let bound = rtk_codec::to_vec(&genuine.plan).unwrap();
+    let key = rtk_crypto::hpke_open(recovery, INFO, &bound, &genuine.recovery_wrap).unwrap();
+    let key = AeadKey::from_bytes(Zeroizing::new(key.as_slice().try_into().unwrap()));
+    let nonce = AeadNonce(genuine.nonce);
+    let mut plaintext = key.open(&nonce, &bound, &genuine.ciphertext).unwrap();
+    edit(&mut plaintext);
+    let own = [31; 32];
+    let mut forged = genuine.clone();
+    forged.recovery_wrap =
+        rtk_crypto::hpke_seal(&genuine.plan.recovery, INFO, &bound, &own).unwrap();
+    forged.ciphertext = AeadKey::from_bytes(Zeroizing::new(own))
+        .seal(&nonce, &bound, &plaintext)
+        .unwrap();
+    forged
+}
+
+/// A backup proves neither who wrote it nor that it is current (§7.9, §12.9). On a replacement
+/// device it brings back what the controller refused, whatever manifest that one starts with, and
+/// allows nothing; it shows no text its author did not sign; and a message's own ceiling still ends
+/// the copy (§8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_ceiling() {
+    use rtk_env::Clock;
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let _serial = FAILPOINTS.lock().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 6321, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6322, PrincipalKind::Human).await;
+    let mallory = Member::enroll(&pki, 6323, PrincipalKind::Human).await;
+    for other in [&bob, &mallory] {
+        common::introduce(&alice, other).await;
+    }
+    let deny = |action| {
+        let whom = ConsentSubject::Principal(mallory.principal);
+        let global = ConsentScope::Global;
+        let decision = ConsentDecision::Deny;
+        ConsentRule::new(
+            whom, action, decision, None, global, None, false, None, None,
+        )
+        .unwrap()
+    };
+    let refused = [ConsentAction::Contact, ConsentAction::Admission].map(deny);
+    let keep = [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    alice.narrow_consent(&pki, refused.to_vec(), &keep).await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let day = DurationMs::from_days(1);
+    let mut history = Vec::new();
+    for (text, ceiling) in [
+        ("kept", None),
+        ("the original", None),
+        ("one day", Some(day)),
+    ] {
+        let (text, supersedes) = (text.into(), None);
+        let payload = Payload::Text(TextPayload { text, supersedes });
+        let mut compose = Compose::new(space, thread, payload);
+        if ceiling.is_some() {
+            compose.retention = rtk_types::RetentionClass::new(DurationMs::ZERO, ceiling);
+        }
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        history.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(6324));
+    let plan = BackupPlan {
+        space,
+        history,
+        recovery: recovery().public_key(),
+        expires: pki.now().saturating_add(DurationMs::from_days(20)),
+    };
+    let (genuine, _) = alice.endpoint.create_backup(plan, None).await.unwrap();
+    let backup = rewritten(&genuine, &recovery(), |plaintext| {
+        let (from, to) = (b"the original", b"the ORIGINAL");
+        let at = plaintext.windows(from.len()).rposition(|w| w == from);
+        plaintext[at.unwrap()..][..to.len()].copy_from_slice(to);
+    });
+
+    // One replacement device starts without a manifest, the other with one that allows everybody.
+    for (seed, starts_open) in [(6325, false), (6326, true)] {
+        let second = alice.link_device(&pki, seed).await;
+        if !starts_open {
+            let forget = "DELETE FROM sdk_records WHERE kind = 'singleton' AND key = ?1";
+            let manifest = b"consent-manifest".as_slice();
+            let database = rusqlite::Connection::open(&second.db).unwrap();
+            assert_eq!(database.execute(forget, [manifest]).unwrap(), 1);
+        }
+        let opened = second.endpoint.open_backup(backup.clone(), recovery());
+        let restored = second.endpoint.restore_backup(opened.await.unwrap()).await;
+        let restored = restored.unwrap();
+        assert_eq!((restored.consent, restored.messages), (true, 2));
+
+        // Alice's backed-up manifest allowed everybody but Mallory. Mallory is turned away again
+        // on both. Bob's invitation is decided as it was before the restore: by the manifest that
+        // allows him, or by the default, which asks the controller.
+        for (inviter, blocked) in [(&bob, false), (&mallory, true)] {
+            common::introduce(inviter, &second).await;
+            let endpoint = &inviter.endpoint;
+            let template = pki.template(SpaceTemplate::Team);
+            let team = endpoint.create_space(template, SpaceKind::Group).await;
+            let invitation = endpoint.invite(team.unwrap(), second.principal).await;
+            let decision = second
+                .endpoint
+                .consider_invitation(invitation.unwrap())
+                .await
+                .unwrap();
+            assert!(
+                match decision {
+                    rtk_sdk::JoinDecision::Declined => blocked,
+                    rtk_sdk::JoinDecision::Held { .. } => !blocked && !starts_open,
+                    rtk_sdk::JoinDecision::Offer(_) => !blocked && starts_open,
+                },
+                "blocked: {blocked}, starts open: {starts_open}"
+            );
+        }
+        let shown = async || -> Vec<String> {
+            let held = second.endpoint.restored_messages(None, 16).await.unwrap();
+            held.into_iter()
+                .map(|message| match message.body.payload {
+                    Payload::Text(text) => text.text,
+                    other => panic!("a text: {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(shown().await, ["kept", "one day"]);
+        if starts_open {
+            clock.advance(day);
+            assert_eq!(shown().await, ["kept"]);
+        }
+    }
+    a.close().await;
+}

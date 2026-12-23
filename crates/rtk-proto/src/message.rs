@@ -67,8 +67,11 @@ impl UnvalidatedMessage {
 
     /// Step 1: verify the annotation under the sequencer's key and the header under the sender
     /// device's key, check that the annotation names this header and space, that `aad` (what MLS
-    /// authenticated when it decrypted [`Self::mls`]) is exactly the signed header, and decode the
-    /// padded `plaintext` MLS returned. On success the endpoint issues `delivered-to-endpoint`.
+    /// authenticated when it decrypted [`Self::mls`]) is exactly the signed header, decode the
+    /// padded `plaintext` MLS returned, and check that it opens the commitment the sender signed
+    /// (§9.4). Without that a sender could deliver what nobody can report, and a copy that came
+    /// another way than MLS could carry any text. On success the endpoint issues
+    /// `delivered-to-endpoint`.
     pub fn open(
         self,
         sequencer_key: &VerifyingKey,
@@ -87,6 +90,13 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
+        rtk_crypto::verify_opening(
+            &header.content_commitment,
+            &body.franking_key,
+            &header.commitment_input()?,
+            rtk_codec::read_bytes(&mut &plaintext[..])?,
+        )
+        .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
         Ok(Opened {
             message: self,
             digest,

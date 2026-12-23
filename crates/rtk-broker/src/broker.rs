@@ -58,6 +58,7 @@ pub struct BrokerBuilder<P, J> {
     restored: bool,
     postgres: bool,
     behind_proxy: bool,
+    member_operated_log: bool,
     federation: Option<crate::federation::FederationSettings>,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
@@ -134,6 +135,7 @@ where
             restored: false,
             postgres: false,
             behind_proxy: false,
+            member_operated_log: false,
             federation: None,
             enrollment: None,
             links: None,
@@ -243,6 +245,14 @@ where
     /// Browser origins allowed to open WSS sessions.
     pub fn allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.allowed_origins = origins;
+        self
+    }
+
+    /// The space members operate this broker and its log has no independent witness: its own
+    /// co-signer dates each checkpoint (§5.1, §7.6), for endpoints that pinned
+    /// [`BrokerKeys::member_operated_witnesses`].
+    pub fn member_operated_log(mut self, member_operated: bool) -> Self {
+        self.member_operated_log = member_operated;
         self
     }
 
@@ -553,6 +563,7 @@ where
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
+            member_operated_log: self.member_operated_log,
             // A broker with the ordinary link service built in serves `/l/<id>` itself unless
             // the assembler supplied another service.
             #[cfg(feature = "gateway-links")]

@@ -492,6 +492,21 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let member = Self::enroll_undecided(pki, seed, kind, feeds, custody, org_managed).await;
+        configure_default_consent(pki, &member.endpoint, member.principal).await;
+        member
+    }
+
+    /// As [`Member::enroll_mode`], with no consent manifest and no operator's lists: what a
+    /// daemon finds after enrollment.
+    pub async fn enroll_undecided(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -575,7 +590,6 @@ impl Member {
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
         pki.install_posture(&endpoint).await;
-        configure_default_consent(pki, &endpoint, principal).await;
         endpoint.apply_feeds(feeds).await.unwrap();
         let device = endpoint.device();
         Member {
@@ -848,6 +862,12 @@ pub async fn introduce(a: &Member, b: &Member) {
         .record_posture(a.endpoint.posture(a.device).await.unwrap().unwrap())
         .await
         .unwrap();
+}
+
+/// The working controller key of the set [`controllers`] gives `principal`.
+pub fn controller_key(principal: PrincipalId) -> SigningKey {
+    let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
+    SigningKey::generate(&mut rng, KeyClass::Controller)
 }
 
 pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
