@@ -13,8 +13,8 @@ use common::*;
 use rtk_broker::config::{Limits, Rate, RateLimits};
 use rtk_broker::quorum::{QuorumState, QuorumTarget, QuorumWatch};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, ConsentFilterSubmit, PushPlatform, PushRegister, QuietHoursCurrent,
-    QuietHoursRead, QuietHoursSubmit, SpaceCreate, SpaceCreated, WelcomeDeliver,
+    Accepted, AuthorityAck, BurnSubmit, ConsentFilterSubmit, PushPlatform, PushRegister,
+    QuietHoursCurrent, QuietHoursRead, QuietHoursSubmit, SpaceCreate, SpaceCreated, WelcomeDeliver,
 };
 use rtk_broker::{RecordingPush, SpacePolicy};
 use rtk_identity::MembershipLock;
