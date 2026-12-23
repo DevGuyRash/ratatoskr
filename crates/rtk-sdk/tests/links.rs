@@ -5,8 +5,9 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
-use common::world::*;
 use common::{Member, WAIT, loopback_network};
 use rtk_links::{linkbox, machine::State, snapshot::Snapshot, urls::OpenUrl};
 use rtk_net::{Destination, Limits};
@@ -17,6 +18,7 @@ use rtk_sdk::{
     links::{DropSpec, LinkCreate, LinkCredential},
 };
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
+use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deposed_sequencer_cannot_authorize_a_grant() {
@@ -1981,12 +1983,15 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
         };
         let world = connect_world(pki, member).await;
         for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
-            let ack = world
+            let listing = world
                 .client
-                .publish_display_name(name.into())
+                .list_principal(rtk_sdk::CardEdit {
+                    name: Some(name.into()),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            assert_eq!(ack.version, version);
+            assert_eq!(listing.card.unwrap().version, version);
             let response = world
                 .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
                 .await;
@@ -2003,7 +2008,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
                         .contains(&format!("admitted by {} enrollment", world.pki.org))
                 );
             } else {
-                assert_eq!(card.description, "Ratatoskr native endpoint");
+                assert!(!card.description.contains("enrollment"));
             }
         }
         shutdown(world).await;

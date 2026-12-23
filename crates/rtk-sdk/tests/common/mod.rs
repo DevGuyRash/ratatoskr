@@ -10,7 +10,6 @@ pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod release;
-pub mod world;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -492,6 +491,21 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let member = Self::enroll_undecided(pki, seed, kind, feeds, custody, org_managed).await;
+        configure_default_consent(pki, &member.endpoint, member.principal).await;
+        member
+    }
+
+    /// As [`Member::enroll_mode`], with no consent manifest and no operator's lists: what a
+    /// daemon finds after enrollment.
+    pub async fn enroll_undecided(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -575,7 +589,6 @@ impl Member {
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
         pki.install_posture(&endpoint).await;
-        configure_default_consent(pki, &endpoint, principal).await;
         endpoint.apply_feeds(feeds).await.unwrap();
         let device = endpoint.device();
         Member {

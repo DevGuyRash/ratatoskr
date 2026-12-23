@@ -491,6 +491,31 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
+    /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
+    /// role or grant that confers it runs out and none that lasts longer does.
+    pub(crate) fn runs_out(
+        &self,
+        principal: PrincipalId,
+        right: &str,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let roles = self
+            .roles
+            .values()
+            .filter_map(|role| role.statement.expires);
+        let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
+        let mut ends: Vec<_> = roles
+            .chain(grants.map(|grant| grant.expiry))
+            .filter(|end| *end > now)
+            .collect();
+        ends.sort_unstable();
+        ends.into_iter().find(|end| {
+            // A grant still counts at the instant it ends.
+            let after = end.saturating_add(DurationMs::from_millis(1));
+            !self.holds_at(principal, right, after)
+        })
+    }
+
     fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
         Right::new(right).is_ok_and(|right| {
             !self
@@ -1345,6 +1370,9 @@ pub(crate) struct AdmissionData {
     pub join_intent: Option<Signed<crate::JoinIntent>>,
     /// Who the newcomer is, for the members that never met it.
     pub candidate: Option<IdentityCard>,
+    /// The committer's posture, where the space's template sets a floor for the right it admits
+    /// under (§25 F1).
+    pub admitter: Option<Signed<crate::MemberPosture>>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -1358,6 +1386,7 @@ struct AdmissionDataFieldsV2 {
     join_intent: Option<Signed<crate::JoinIntent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate: Option<IdentityCard>,
+    admitter: Option<Signed<crate::MemberPosture>>,
 }
 #[derive(Serialize)]
 struct AdmissionDataRef<'a>(#[serde(with = "AdmissionDataFieldsV2")] &'a AdmissionData);
@@ -3187,7 +3216,6 @@ pub(crate) fn check_admission(
     trust: &crate::endpoint::TrustAnchors,
     record: &SpaceRecord,
     policy: &EndpointAdmissionPolicy,
-    policy_generation: Generation,
     candidate: &DeviceCertificate,
     key_package_ref: KeyPackageRef,
     consent: &Signed<JoinConsent>,
@@ -3238,17 +3266,17 @@ pub(crate) fn check_admission(
         candidate.principal,
         committer.device,
         key_package_ref,
-        policy_generation.0,
+        record.policy.generation,
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let right = match authorization.statement.right {
-        AdmissionRight::Invite => Some(("invite", &policy.invite_holders)),
-        AdmissionRight::Admit => Some(("admit", &policy.admit_holders)),
+    let holders = match authorization.statement.right {
+        AdmissionRight::Invite => Some(&policy.invite_holders),
+        AdmissionRight::Admit => Some(&policy.admit_holders),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
         AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
     };
-    if right.is_some_and(|(_, holders)| !holders.contains(&committer.principal)) {
+    if holders.is_some_and(|holders| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
     }
     // A committer whose principal is inside a recovery window, or whose recovered device was
@@ -3266,19 +3294,6 @@ pub(crate) fn check_admission(
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
-    }
-    if record.policy.kind == SpaceKind::Group
-        && let Some((right, _)) = right
-    {
-        crate::posture::floor(
-            tx,
-            now,
-            trust,
-            &record.policy.policy,
-            committer.principal,
-            committer.device,
-            &rights(&[right]),
-        )?;
     }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
@@ -3301,8 +3316,8 @@ pub(crate) fn check_admission(
         } else {
             usize::try_from(record.policy.witness_k).map_err(|_| SdkError::Invalid("witness k"))?
         },
+        policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        policy_generation: policy_generation.0,
         committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
@@ -3371,6 +3386,15 @@ fn admission_policy(
         admit_holders: holders("admit"),
         approved_joins: BTreeSet::new(),
         auto_admit: BTreeSet::new(),
+    }
+}
+
+/// The right an admission is made under. Whoever stands in for a missing holder uses none.
+fn right_name(right: AdmissionRight) -> Option<&'static str> {
+    match right {
+        AdmissionRight::Admit => Some("admit"),
+        AdmissionRight::Invite | AdmissionRight::AutoAdmit => Some("invite"),
+        AdmissionRight::StandIn => None,
     }
 }
 
@@ -3474,6 +3498,25 @@ fn admit_device(
             return Err(Outcome::PolicyDenied.into());
         }
     }
+    // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
+    // members judge it by.
+    let mut admitter = None;
+    if record.policy.kind == SpaceKind::Group
+        && let Some(right) = right_name(admission_right)
+    {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &record.policy.policy,
+            me.principal,
+            me.device,
+            &rights(&[right]),
+        )?;
+        let conferred = BTreeMap::from([(me.principal, rights(&[right]))]);
+        let own = std::slice::from_ref(&me);
+        admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
+    }
     // The admission data reaches every current member before the commit that needs it.
     crate::egress::check_join_declaration(
         offer.egress.as_ref(),
@@ -3511,6 +3554,7 @@ fn admit_device(
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
         join_intent: offer.invitation.statement.join_intent.clone(),
+        admitter,
         committer: Signed::sign(
             rtk_identity::CommitterAdmission {
                 space,
@@ -3581,7 +3625,6 @@ fn admit_device(
                 &inner.trust,
                 &record_for_check,
                 &policy,
-                record_for_check.policy.generation,
                 candidate,
                 reference,
                 &consent_signed,
@@ -3609,6 +3652,7 @@ fn admit_device(
         },
     )?;
     crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
+    outbox::commit_rests_on(ctx, &record, commit, right_name(admission_right))?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
@@ -3641,12 +3685,16 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let permitted = target_principal == me
-        || record.policy.holds_at(me, "space:admin", ctx.now)
-        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?;
-    if !permitted {
+    // The right it rests on, if it takes one.
+    let right = if target_principal == me
+        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?
+    {
+        None
+    } else if record.policy.holds_at(me, "space:admin", ctx.now) {
+        Some("space:admin")
+    } else {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
+    };
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
@@ -3654,6 +3702,9 @@ pub(crate) fn remove_device(
         Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
     })?;
     let id = outbox::queue_commit(ctx, space, header, commit, CommitPurpose::Remove { device })?;
+    if right.is_some() {
+        outbox::commit_rests_on(ctx, &record, id, right)?;
+    }
     record.pending_commit = Some(id);
     store(ctx.tx, &record)?;
     Ok(id)
@@ -3696,11 +3747,20 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     let commit_seq = commit.seq;
     let previous = find(ctx.tx, statement.space)?;
-    if previous
-        .as_ref()
-        .is_some_and(|r| r.state != SpaceState::Rejoining)
-    {
-        return Err(SdkError::Outcome(Outcome::CasConflict));
+    let mut returns = false;
+    if let Some(record) = &previous {
+        // A device that left or was removed may be invited again (§4.3); a direct space ended for
+        // both when one of them left it (§6.11). The Add has to come after what this device
+        // applied: one from before its removal admits it to nothing.
+        returns = record.state == SpaceState::Removed
+            && !matches!(record.group.membership, MembershipLock::Pair(..))
+            && commit_seq > record.cursor;
+        if record.state != SpaceState::Rejoining && !returns {
+            return Err(SdkError::Outcome(Outcome::CasConflict));
+        }
+        if returns {
+            outbox::abandon(ctx, statement.space)?;
+        }
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).
@@ -3796,6 +3856,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let rejoined = previous.is_some();
+    // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
+    // device that comes back after its removal has nothing in flight: the space's word is all.
+    let own = previous.as_ref().filter(|_| !returns);
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -3807,9 +3870,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         // A rejoining device continues its own chain from wherever the space last saw it.
         chain_position: own_head
             .map(|head| head.position)
-            .max(previous.as_ref().map(|p| p.chain_position))
+            .max(own.map(|p| p.chain_position))
             .unwrap_or(0),
-        chain_link: match (own_head, previous.as_ref()) {
+        chain_link: match (own_head, own) {
             (Some(head), Some(p)) if head.position >= p.chain_position => head.link,
             (_, Some(p)) => p.chain_link,
             (Some(head), None) => head.link,
@@ -4109,7 +4172,6 @@ pub(crate) fn process_commit(
             trust,
             record,
             &policy,
-            record.policy.generation,
             &added.certificate,
             added.key_package_ref,
             &data.consent,
@@ -4365,6 +4427,21 @@ pub(crate) fn check_admission_data(
         held.policy
             .invitation_right(claim.committer_principal, false, at)?;
     }
+    // Every member judges the committer by the posture it presents, at the sequenced time. One signed
+    // by a root of its org this device was not told of is an input it waits for.
+    ctx.unjudged.set(false);
+    let floor = crate::authority::check_device_floor(
+        ctx,
+        &held,
+        (claim.committer_principal, sender),
+        &rights(right_name(claim.right).as_slice()),
+        data.admitter.as_ref(),
+        at,
+    );
+    if ctx.unjudged.take() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    floor?;
     data.consent.verify(&certificate.device_key)?;
     crate::egress::check_join_declaration(
         data.egress.as_ref(),

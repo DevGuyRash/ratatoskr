@@ -265,6 +265,7 @@ impl OperationSpec {
                 | RoleCreate
                 | RoleEdit
                 | RoleReplaceAuthority
+                | AuthoritySet
                 | GrantRevoke
                 | JoinApprove
                 | ConsentNarrow
@@ -743,7 +744,8 @@ catalogue! {
     GrantIssue: "grant.issue", 3, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
-    AuthorityGet: "authority.get", 1, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";
+    AuthorityGet: "authority.get", 2, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";
+    AuthoritySet: "authority.set", 1, AuthoritySetRequest => AuthorityView, Identity, false, "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.";
     CapabilityWithdraw: "capability.withdraw", 1, CapabilityWithdrawRequest => CapabilityWithdrawView, Identity, false, "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.";
     ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
     ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
@@ -840,5 +842,9 @@ catalogue! {
     Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
+    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal and its card as the public sees it.";
+    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.";
+    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.";
+    DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take this principal's card out of the directory for the future without claiming recall of what was seen.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }
