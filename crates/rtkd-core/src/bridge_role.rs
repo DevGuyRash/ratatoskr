@@ -51,6 +51,11 @@ pub struct BridgeConfig {
     /// configures under the platform's name in the daemon configuration's `credentials`.
     #[serde(default)]
     pub credential: Option<SecretHandleId>,
+    /// The operator's declaration that every controller key of this bridge's principal is held off
+    /// this host (CC-2, PRD §12.9 F1). Without it the bridge can have no space of its own, so it
+    /// can neither be given a platform credential nor journal a post.
+    #[serde(default)]
+    pub controllers_off_host: bool,
     /// GitHub only: the operator attests the repository is private.
     #[serde(default)]
     pub private_repository: bool,
@@ -212,32 +217,6 @@ fn store(context: &DispatchContext) -> Result<BridgeStore> {
     Ok(store)
 }
 
-/// The bridge's own ledger space, where its post requests and attempts are journaled. It is a
-/// general space only the bridge belongs to, made once.
-async fn carrier(
-    context: &DispatchContext,
-    runtime: &crate::endpoint::EndpointRuntime,
-) -> Result<SpaceId> {
-    let path = context.state_dir.join("bridge-role/carrier");
-    if let Ok(bytes) = std::fs::read_to_string(&path)
-        && let Ok(space) = bytes.trim().parse::<SpaceId>()
-        && runtime.endpoint().space_info(space).await.is_ok()
-    {
-        return Ok(space);
-    }
-    let space = runtime
-        .endpoint()
-        .create_space(
-            runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "bridge ledger space"))?;
-    runtime.publish_space(space).await?;
-    std::fs::write(&path, space.to_string())?;
-    Ok(space)
-}
-
 async fn round<G: Gate + 'static>(
     context: &Arc<DispatchContext>,
     uses: &Arc<SecretUse<G>>,
@@ -263,7 +242,7 @@ async fn round<G: Gate + 'static>(
             runtime.endpoint().clone(),
             client,
             store.clone(),
-            carrier(context, &runtime).await?,
+            runtime.own_space().await?.0,
             Provision {
                 platform,
                 local: Local {

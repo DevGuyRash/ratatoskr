@@ -62,6 +62,10 @@ pub struct EndpointRuntime {
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
+    /// Held while a bridge's own space is made or read ([`Self::own_space`]).
+    own_space: Arc<Mutex<()>>,
+    /// The operator's declaration ([`Self::with_controllers_off_host`]).
+    controllers_off_host: bool,
     /// The custodian a system install runs beside this endpoint, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
     #[cfg(target_os = "linux")]
@@ -455,11 +459,31 @@ impl EndpointRuntime {
             keystore: None,
             extensions: None,
             policy_keys: Default::default(),
+            own_space: Default::default(),
+            controllers_off_host: false,
             #[cfg(target_os = "linux")]
             custodian: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
+    }
+
+    /// Declare this device under the operator's statement that every controller key of its
+    /// principal is held off this host (CC-2, PRD §12.9 F1), and keep the declaration current.
+    pub fn with_controllers_off_host(mut self) -> Self {
+        self.controllers_off_host = true;
+        self
+    }
+    pub(crate) fn controllers_off_host(&self) -> bool {
+        self.controllers_off_host
+    }
+    /// The root key of the principal's org, when that is the org this daemon made for itself.
+    pub(crate) fn org_root(&self) -> Result<Option<SigningKey>> {
+        let key = self
+            .identity_keys()?
+            .signing_key(ROOT_KEY)
+            .map_err(domain)?;
+        Ok(key.filter(|key| key.verifying_key() == self.root))
     }
 
     /// Publish `custodian` as this device's from now on.
@@ -1054,10 +1078,7 @@ impl EndpointRuntime {
                 ));
             }
         }
-        // A solo space admits only a principal-held key custody (PRD §4.3), which a bridge, a
-        // service whose keys its operator holds, does not have.
-        let identity = self.endpoint.identity().await.map_err(domain)?;
-        if identity.credential.statement.kind != PrincipalKind::Service {
+        if !self.is_service().await? {
             self.ensure_solo().await?;
         }
         self.publish_broker_spaces(client).await?;
@@ -1123,6 +1144,96 @@ impl EndpointRuntime {
         }
         std::fs::write(self.state_dir.join("display-name"), display_name)?;
         Ok(())
+    }
+
+    /// Whether this principal is a service whose keys its operator holds. A solo space admits only
+    /// a principal-held key custody (PRD §4.3), so a bridge has none.
+    async fn is_service(&self) -> Result<bool> {
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        Ok(identity.credential.statement.kind == PrincipalKind::Service)
+    }
+
+    /// The space only this principal belongs to, which `rtk up` makes and returns: its solo space,
+    /// or a bridge's general space of its own. There a bridge journals its posts, and there its
+    /// operator, acting through its local API, creates its platform credential: as the space's
+    /// creator the bridge confers on itself, by an ordinary signed authority revision (§12.1), the
+    /// secret rights a solo space carries (§6.11). Needs the attached broker for a bridge.
+    pub async fn own_space(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        if !self.is_service().await? {
+            return self.ensure_solo().await;
+        }
+        let _guard = self.own_space.lock().await;
+        let client = self.sequencer().await?;
+        let directory = self.state_dir.join("bridge-role");
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let path = directory.join("carrier");
+        let known = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<rtk_types::SpaceId>().ok());
+        let space = match known {
+            Some(space) if self.endpoint.space_info(space).await.is_ok() => space,
+            _ => {
+                let space = self
+                    .endpoint
+                    .create_space(
+                        self.release_template(SpaceTemplate::Team)?,
+                        SpaceKind::Group,
+                    )
+                    .await
+                    .map_err(|error| assembly(error, "bridge space creation"))?;
+                self.publish_space(space).await?;
+                std::fs::write(&path, space.to_string())?;
+                space
+            }
+        };
+        let rights = async || {
+            self.endpoint
+                .authority_view(space, self.principal)
+                .await
+                .map(|view| view.rights)
+                .map_err(domain)
+        };
+        let secrets = ["secret:create", "secret:use"]
+            .into_iter()
+            .map(rtk_policy::Right::new)
+            .collect::<std::result::Result<BTreeSet<_>, _>>()
+            .map_err(domain)?;
+        let mut held = rights().await?;
+        if !secrets.is_subset(&held) {
+            held.extend(secrets.iter().cloned());
+            let change = self
+                .endpoint
+                .publish_authority(
+                    space,
+                    self.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some(held),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| assembly(error, "bridge space rights"))?;
+            let wait = std::time::Duration::from_secs(15);
+            client.wait_accepted(change, wait).await.map_err(domain)?;
+            self.endpoint
+                .publish_managed_policy(&client, space)
+                .await
+                .map_err(domain)?;
+            // The revision is in force once this endpoint reads it back in sequence.
+            let deadline = tokio::time::Instant::now() + wait;
+            while !secrets.is_subset(&rights().await?) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::refused(Outcome::TimedOut, "bridge space rights"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let info = self
+            .endpoint
+            .space_info(space)
+            .await
+            .map_err(|error| assembly(error, "bridge space read"))?;
+        Ok((space, info))
     }
 
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the

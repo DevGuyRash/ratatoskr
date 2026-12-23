@@ -36,6 +36,8 @@ fn the_operators_provisioning_names_handles_and_never_a_secret() {
     assert_eq!(config.spaces.len(), 1);
     assert!(!config.private_repository);
     assert_eq!(config.operator_party().unwrap().to_string(), "Acme Bridges");
+    // Where the controller keys are is the operator's own statement, never assumed.
+    assert!(!config.controllers_off_host);
     // A GitHub operator attests the repository is private.
     assert!(
         BridgeConfig::load(&write(

@@ -142,6 +142,8 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         sessions: TaskTracker::new(),
         failed,
     });
+    // As for its client: the check that reads the whole executable comes before the first call.
+    let _ = installation.verify();
     notify_ready()?;
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     tokio::pin!(stop, monitor);
@@ -245,6 +247,9 @@ impl ServicePeer {
                 "an installed service runs only as its own user",
             ));
         }
+        // Every later check reads only what changed; the first, which reads the whole
+        // executable, is made before anyone waits for an answer.
+        let _ = installation.verify();
         let (_, token) = token_from_entropy(credential("link")?)?;
         Ok(Self {
             service,

@@ -48,7 +48,7 @@ pub(super) async fn dispatch(
     {
         tracing::warn!(target: "rtk_service", %error, "custodian publication waits for the next maintenance round");
     }
-    let (_space, info) = endpoint.ensure_solo().await?;
+    let (_space, info) = endpoint.own_space().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,
         Err(error) => {

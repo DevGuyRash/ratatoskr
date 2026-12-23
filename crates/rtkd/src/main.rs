@@ -1124,6 +1124,11 @@ async fn run(
             rtkd_core::endpoint::EnrollAs::Agent
         };
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        #[cfg(feature = "notify")]
+        let endpoint = match &bridge {
+            Some(role) if role.config.controllers_off_host => endpoint.with_controllers_off_host(),
+            _ => endpoint,
+        };
         #[cfg(target_os = "linux")]
         let endpoint = match (&installed, &remote) {
             (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),

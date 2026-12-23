@@ -19,7 +19,7 @@ use rtk_proto::Signed;
 use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
 };
-use rtk_types::{Outcome, ProposalId};
+use rtk_types::{DurationMs, Outcome, ProposalId};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,6 +90,10 @@ fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
 /// KT. Returns the publication, if one was made.
 pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> {
     let client = runtime.sequencer().await?;
+    // Only once attached: a device's first attachment registers its untouched local state.
+    if let Err(error) = declare_posture(runtime, &client).await {
+        tracing::warn!(target: "rtk_service", %error, "this device has no controller declaration");
+    }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
     #[cfg(target_os = "linux")]
@@ -128,6 +132,75 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         custodian.publication(carried);
     }
     published
+}
+
+/// Sign and record, as this principal's own org, where its controller keys are (§12.1, §12.9
+/// F1), when the operator declared them off this host. A multi-party space refuses its
+/// high-authority rights to a member without this declaration. It is refused while this daemon
+/// itself holds a key of the set, and an org kept elsewhere signs its own declarations.
+async fn declare_posture(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    const VALIDITY: DurationMs = DurationMs::from_hours(24);
+    const REFRESH: DurationMs = DurationMs::from_hours(1);
+    if !runtime.controllers_off_host() {
+        return Ok(());
+    }
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    let current = endpoint.posture(runtime.device()).await.map_err(domain)?;
+    if current.is_some_and(|held| now < held.statement.at.saturating_add(REFRESH)) {
+        // The declaration moved this device's rollback counter (§4.6): should its registration
+        // have failed, the next round makes it.
+        return client.register_endpoint_state().await.map_err(domain);
+    }
+    let identity = endpoint.identity().await.map_err(domain)?;
+    let separation = |reason| Error::refused(Outcome::SeparationRequired, reason);
+    let set = identity
+        .credential
+        .statement
+        .controller_set
+        .ok_or_else(|| separation("this principal has no controller set"))?;
+    let keys = runtime.identity_keys()?;
+    for name in [WORKING_CONTROLLER_KEY, RECOVERY_CONTROLLER_KEY] {
+        if let Some(key) = keys.signing_key(name).map_err(domain)?
+            && set
+                .keys()
+                .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+        {
+            return Err(separation(
+                "a controller key of this principal is on this host",
+            ));
+        }
+    }
+    let root = runtime
+        .org_root()?
+        .ok_or_else(|| separation("this principal's org signs its declarations elsewhere"))?;
+    let class = rtk_types::ControllerSeparation::Cc2;
+    let posture = Signed::sign(
+        rtk_sdk::MemberPosture {
+            principal: runtime.principal(),
+            device: runtime.device(),
+            generation: rtk_types::Generation(now.as_millis()),
+            at: now,
+            expires: now.saturating_add(VALIDITY),
+            declaration: rtk_policy::MemberDeclaration {
+                controller_separation: class,
+                ..Default::default()
+            },
+            controllers: set
+                .keys()
+                .iter()
+                .map(|key| rtk_sdk::ControllerLocation {
+                    key: key.clone(),
+                    separation: class,
+                    on_agent_host: false,
+                })
+                .collect(),
+        },
+        &root,
+    )
+    .map_err(domain)?;
+    endpoint.record_posture(posture).await.map_err(domain)?;
+    client.register_endpoint_state().await.map_err(domain)
 }
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
