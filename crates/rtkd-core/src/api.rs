@@ -650,6 +650,14 @@ impl AgentDirectory {
             .find(|entry| entry.0 == Some(token))
             .map(|entry| (entry.1.clone(), entry.2.clone()))
     }
+    /// The agent of this installation that its user calls `name`, if there is one.
+    pub(crate) async fn principal_named(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_types::PrincipalId>> {
+        let held = self.0.lock().await.named(name)?;
+        Ok(held.map(|runtime| runtime.principal()))
+    }
     /// The endpoint this daemon runs for the agent `principal`, and its state directory.
     pub(crate) async fn runtime_of(
         &self,

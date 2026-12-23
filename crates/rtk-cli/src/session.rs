@@ -118,17 +118,17 @@ pub(crate) async fn unanswered(
     ) {
         return error;
     }
-    // Its connection closes a moment before the process is gone.
-    let moment = Duration::from_secs(1);
-    match lease {
-        Some(lease) if tokio::time::timeout(moment, lease.ended()).await.is_ok() => {
-            SurfaceError::DaemonDied
-        }
-        None if rtk_ipc::connect_stream(&client.socket).await.is_err() => {
-            SurfaceError::DaemonStopped
-        }
-        _ => error,
+    if let Some(lease) = lease {
+        // Its connection closes a moment before the process is gone.
+        let ended = tokio::time::timeout(Duration::from_secs(1), lease.ended()).await;
+        return ended.map_or(error, |()| SurfaceError::DaemonDied);
     }
+    if let Ok((socket, _)) = client.socket()
+        && rtk_ipc::connect_stream(socket).await.is_err()
+    {
+        return SurfaceError::DaemonStopped;
+    }
+    error
 }
 
 /// What a person decided in this shell, or asks to be shown.

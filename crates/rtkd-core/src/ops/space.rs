@@ -879,7 +879,7 @@ async fn remove(
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them"
+                "you left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them. To come back you need a new invitation"
             )),
         );
     }

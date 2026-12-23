@@ -1069,6 +1069,11 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     };
     machine.run_daemon();
 
+    // Arguments that do not fit are answered with those that do.
+    let unfit = machine.rtk(None, &["space", "list"]);
+    assert_eq!(unfit["outcome"], "malformed", "{unfit}");
+    assert!(text(&unfit, "reason").contains("`limit`"), "{unfit}");
+
     // Somebody presses Ctrl-C as soon as the agent has a directory, and asks again.
     let mut stopped = machine
         .command(Some("kim"), &["up"])
@@ -1261,10 +1266,15 @@ fn a_team_fills_with_agents_that_never_met() {
     let floor = "Members may hold administrative rights without controller separation.";
     assert!(text(&space, "label_text").contains(floor), "{space}");
     let id = text(&space, "space");
-    for agent in &agents[1..] {
-        let invited = machine.done(None, &["invite", id, text(agent, "principal")]);
+    // An agent of this installation is named as its user calls it.
+    for (name, agent) in ["bob", "carol"].into_iter().zip(&agents[1..]) {
+        let invited = machine.done(None, &["invite", id, name]);
         assert_eq!(invited["accepted"], true, "{invited}");
+        assert_eq!(invited["recipient"], agent["principal"], "{invited}");
     }
+    let unknown = machine.rtk(None, &["invite", id, "dave"]);
+    assert_eq!(unknown["outcome"], "not-found", "{unknown}");
+    assert!(text(&unknown, "reason").contains("rtk up --agent"));
     let sent = machine.done(None, &["airlock", "list"])["sent"].clone();
     let accepted = |sent: &Value| sent["accepted"] == true;
     assert_eq!(sent.as_array().unwrap().len(), 2);
@@ -1288,6 +1298,17 @@ fn a_team_fills_with_agents_that_never_met() {
             );
         }
     }
+    // A person finds the space again, and somebody who left it is told so.
+    let spaces = machine.done(None, &["space", "list"])["items"].clone();
+    let listed = |space: &Value| space["space"] == id;
+    assert!(spaces.as_array().unwrap().iter().any(listed), "{spaces}");
+    assert_eq!(
+        machine.refused(Some("carol"), &["space", "leave", id]),
+        "leave-pending"
+    );
+    let late = machine.rtk(Some("carol"), &["send", "--space", id, "--text", "wait"]);
+    assert_eq!(late["outcome"], "policy-denied", "{late}");
+    assert!(text(&late, "reason").contains("invite you again"), "{late}");
     // A `swarm` fills the same way.
     let swarm = ["space", "create", "--name", "crawl", "--template", "swarm"];
     let swarm = machine.done(None, &[&swarm[..], &["--without-separation"]].concat());

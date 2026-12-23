@@ -996,10 +996,16 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
-                Some(note) => format!("{note}\n{text}"),
-                None => text,
-            }
+            let above =
+                proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned));
+            // Under a long answer, where a terminal ends.
+            let below =
+                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            [above, Some(text), below]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
         },
     )
 }
@@ -1014,6 +1020,24 @@ fn proposal_text(result: &serde_json::Value) -> Option<String> {
     .decode()
     .ok()?;
     Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
+}
+
+/// What somebody needs of the answer to `rtk up`: the ID that others reach this identity by, and
+/// what is in force for it.
+fn identity_note(result: &serde_json::Value) -> Option<String> {
+    let principal = result.get("principal")?.as_str()?;
+    let consent = result.pointer("/consent/explanation")?.as_str()?;
+    Some(format!("{consent}\nYour ID: {principal}"))
+}
+
+/// An invitation that nobody has answered yet looks like one that failed.
+fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
+    let waits = result.get("recipient").is_some()
+        && result.get("accepted")? == &serde_json::json!(false)
+        && result.get("outcome")?.is_null();
+    waits.then_some(
+        "The invitation is on its way. Nothing tells whether they were asked or have not answered. `rtk airlock list` shows when they joined.",
+    )
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the

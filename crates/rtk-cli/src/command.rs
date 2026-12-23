@@ -831,6 +831,12 @@ pub struct DmArgs {
 pub enum SpaceCommand {
     #[command(about = OperationId::SpaceCreate.spec().description)]
     Create(SpaceCreateArgs),
+    #[command(about = OperationId::SpaceGet.spec().description)]
+    Get(SpaceArgs),
+    #[command(about = OperationId::SpaceLeave.spec().description)]
+    Leave(SpaceArgs),
+    #[command(about = OperationId::SpaceRecovery.spec().description)]
+    Recovery(SpaceArgs),
     #[command(flatten)]
     Other(SpaceOperation),
 }
@@ -854,8 +860,19 @@ pub struct SpaceCreateArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("which").required(true).args(["space", "args"]))]
+pub struct SpaceArgs {
+    /// The space's ID, as `rtk space list` shows it.
+    pub space: Option<String>,
+    /// The complete JSON request instead; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct InviteArgs {
     pub space: String,
+    /// A principal ID, a handle, or the name of an agent of this installation.
     pub target: String,
     /// A short note for the invitee's controller; it is shown as untrusted text.
     #[arg(long, conflicts_with = "withdraw")]
@@ -986,7 +1003,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1562,6 +1579,12 @@ pub enum SecretCommand {
 }
 
 fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
+    // A list that needs nothing but how much of it to show is shown.
+    if args.args.is_none()
+        && operation.spec().request_schema()["required"] == serde_json::json!(["limit"])
+    {
+        return Ok(Invocation::new(operation, br#"{"limit":50}"#.to_vec()));
+    }
     Ok(Invocation::new(
         operation,
         json_arguments(args.args.as_deref())?,
@@ -3037,6 +3060,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
             SpaceCommand::Create(args) => space_create_invocation(&args),
+            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
+                match args.space {
+                    Some(space) => Ok(Invocation::new(
+                        operation,
+                        serde_json::json!({ "space": parse_id::<rtk_types::SpaceId>(&space)? })
+                            .to_string()
+                            .into_bytes(),
+                    )),
+                    None => Ok(Invocation::new(
+                        operation,
+                        json_arguments(args.args.as_deref())?,
+                    )),
+                }
+            }
             SpaceCommand::Other(command) => generic(operation, command.request().1),
         }
         .map(Some),
@@ -3247,6 +3284,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::Get(_) => OperationId::SpaceGet,
+            SpaceCommand::Leave(_) => OperationId::SpaceLeave,
+            SpaceCommand::Recovery(_) => OperationId::SpaceRecovery,
             SpaceCommand::Other(command) => command.request().0,
         },
         Command::Template { command } => command.request().0,
@@ -3645,6 +3685,37 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+/// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
+fn expected_arguments(operation: OperationId) -> String {
+    let schema = operation.spec().request_schema();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let list = |names: Vec<&str>| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = "the arguments do not fit this command".to_owned();
+    if let Some(properties) = schema["properties"].as_object() {
+        let optional = properties
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !required.contains(name))
+            .collect::<Vec<_>>();
+        if !required.is_empty() {
+            text += &format!(": `--args` is a JSON object with {}", list(required));
+        }
+        if !optional.is_empty() {
+            text += &format!("; it may also have {}", list(optional));
+        }
+    }
+    text
 }
 
 async fn await_with_daemon_shutdown<T>(
@@ -4504,7 +4575,11 @@ where
         };
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
-            let value = reported(operation, error.outcome(), Some(&error.to_string()));
+            let reason = match error {
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
+            };
+            let value = reported(operation, error.outcome(), Some(&reason));
             emit_line(render(&value, cli.json));
             exit_code = response_exit_code(&value);
         }
@@ -4571,7 +4646,11 @@ where
         Ok(bodies) => bodies,
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
-            let value = reported(operation, error.outcome(), Some(&error.to_string()));
+            let reason = match error {
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
+            };
+            let value = reported(operation, error.outcome(), Some(&reason));
             emit_line(render(&value, cli.json));
             if let Some(lease) = lease {
                 lease.shutdown().await;
