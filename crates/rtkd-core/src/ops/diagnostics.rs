@@ -60,6 +60,26 @@ pub(super) async fn dispatch(
                 .send_modify(|value| *value = value.wrapping_add(1));
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
+        (OperationId::StateWriters, Request::StateWriters(input)) => {
+            let endpoint = context.endpoint()?;
+            let table: std::collections::BTreeMap<_, _> = endpoint
+                .endpoint()
+                .register_writers(input.space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(|(register, writers)| {
+                    (
+                        register,
+                        rtk_api::dto::RegisterWriters {
+                            roles: writers.roles.into_iter().collect(),
+                            principals: writers.principals.into_iter().collect(),
+                        },
+                    )
+                })
+                .collect();
+            crate::api::completed(operation, table)
+        }
         (OperationId::StateHistory, Request::StateHistory(input)) => {
             if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&input.limit) {
                 return Err(Error::malformed("state history limit"));

@@ -148,17 +148,24 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     assert!(card.admission_key.is_some());
     assert_eq!(card.label, ConfidentialityLabel::Sealed);
 
-    // The owner declares what only members see, before there is another member to see it.
+    // The owner declares what only members see, before there is another member to see it. The
+    // quiet hours shown are the ones that hold wakes back.
+    let _: QuietHoursView = done(
+        owner,
+        &["wake", "set-quiet-hours"],
+        json!({"hours": {"from": "22:30", "until": "07:00", "utc_offset_minutes": 0, "ceiling": "none"}}),
+    )
+    .await;
     let _: AvailabilityView = done(
         owner,
         &["availability", "declare"],
-        json!({"dormant_capable": true, "quiet_hours": {"from": 22, "until": 7}}),
+        json!({"dormant_capable": true, "show_quiet_hours": true}),
     )
     .await;
     let (outcome, _) = rtk(
         owner,
         &["availability", "declare"],
-        json!({"dormant_capable": false, "quiet_hours": null}),
+        json!({"dormant_capable": false}),
     )
     .await;
     assert_eq!(outcome, Some(Outcome::Overloaded), "once an hour");
@@ -202,7 +209,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(
         declared.quiet_hours,
-        Some(QuietHours { from: 22, until: 7 })
+        Some(QuietHoursShown { from: 22, until: 7 })
     );
     assert!(declared.dormant_capable);
 

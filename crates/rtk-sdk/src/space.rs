@@ -258,6 +258,18 @@ pub struct SpacePolicy {
     pub card: crate::directory::SpaceCard,
     /// Who admits by rule, and whom (§13.2), in the auto-admit mode only.
     pub auto_admit: Option<crate::AutoAdmitRule>,
+    /// Who may write a register, where not every member that may send does (§6.13), by name.
+    pub register_writers: BTreeMap<String, RegisterWriters>,
+}
+
+/// Who may write a restricted register (§6.13): the holders of the named roles and the named
+/// members, each still needing `send`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterWriters {
+    /// Named roles of the space (§12.2).
+    pub roles: BTreeSet<String>,
+    /// Members by name.
+    pub principals: BTreeSet<PrincipalId>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -327,6 +339,8 @@ struct SpacePolicyFieldsV2 {
     card: crate::directory::SpaceCard,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_admit: Option<crate::AutoAdmitRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_writers: BTreeMap<String, RegisterWriters>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -469,6 +483,23 @@ impl SpacePolicy {
                 .ok_or_else(|| crate::store::corrupt("space retention envelope"))?,
             generation: self.generation,
         })
+    }
+
+    /// Whether `principal` may write `register` at `now` (§6.13): it may send, and it is among
+    /// the writers where the policy names any.
+    pub(crate) fn may_write_register(
+        &self,
+        register: &str,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> bool {
+        self.holds_at(principal, "send", now)
+            && self.register_writers.get(register).is_none_or(|writers| {
+                writers.principals.contains(&principal)
+                    || self
+                        .roles_of(principal, Some(now))
+                        .any(|role| writers.roles.contains(&role.role))
+            })
     }
 
     /// The rights `principal` holds at `now` (§12.1, §12.2): its member rights (the template's,
@@ -2241,6 +2272,7 @@ pub(crate) fn plan_space(
         authority: BTreeMap::new(),
         recovery: None,
         roles: BTreeMap::new(),
+        register_writers: BTreeMap::new(),
         grants: Vec::new(),
         replacement: None,
         revoked: BTreeMap::new(),

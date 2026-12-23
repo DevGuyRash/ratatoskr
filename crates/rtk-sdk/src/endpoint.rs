@@ -127,6 +127,8 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// When the pending quorum wakes are read next (§6.6).
+    pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
     /// Timers due before this instant were missed during downtime (§6.10).
@@ -521,6 +523,7 @@ impl Endpoint {
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,
             }),

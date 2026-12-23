@@ -13,6 +13,8 @@ use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.availability";
+/// What this device was told to declare.
+const CHOICE: &[u8] = b"availability-choice";
 /// This principal's own declaration.
 const OWN: &[u8] = b"declared-availability";
 /// What members of a space declared there, by space and principal.
@@ -22,20 +24,43 @@ const CHANGE: DurationMs = DurationMs::from_hours(1);
 /// The most declarations one message carries.
 const CARRIED: usize = 256;
 
-/// Whole hours of the day, UTC, from the first up to but not including the second. They may
-/// pass midnight.
+/// The quiet hours (§11.2) of a principal as members see them: whole hours of the day in UTC, from
+/// the first up to but not including the second, rounded outwards. They may pass midnight; two
+/// equal hours are the whole day. Its own clock and what still gets through stay with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuietHours {
+pub struct QuietHoursShown {
     pub from: u8,
     pub until: u8,
 }
-impl QuietHours {
+impl QuietHoursShown {
     fn check(self) -> Result<()> {
-        if self.from > 23 || self.until > 23 || self.from == self.until {
+        if self.from > 23 || self.until > 23 {
             return Err(Outcome::Malformed.into());
         }
         Ok(())
     }
+}
+impl From<rtk_types::QuietHours> for QuietHoursShown {
+    fn from(hours: rtk_types::QuietHours) -> Self {
+        let day = i32::from(rtk_types::QuietHours::DAY);
+        let (from, until) = (i32::from(hours.from_minute), i32::from(hours.until_minute));
+        let start = (from - i32::from(hours.utc_offset_minutes)).rem_euclid(day);
+        let end = start + (until - from).rem_euclid(day);
+        let (first, after) = (start / 60, (end + 59) / 60);
+        let hour = |hour: i32| u8::try_from(hour % 24).unwrap_or_default();
+        Self {
+            from: hour(first),
+            until: hour(if after - first >= 24 { first } else { after }),
+        }
+    }
+}
+
+/// What this device declares, and the quiet hours it declared last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Choice {
+    dormant_capable: bool,
+    show_quiet_hours: bool,
+    shown: Option<QuietHoursShown>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +70,8 @@ pub struct MemberAvailability {
     pub version: u64,
     /// It can be started for a wake: a static capability, not a live state.
     pub dormant_capable: bool,
-    pub quiet_hours: Option<QuietHours>,
+    /// Its quiet hours, where it chose to show them.
+    pub quiet_hours: Option<QuietHoursShown>,
     pub declared_at: Timestamp,
 }
 impl Statement for MemberAvailability {
@@ -172,53 +198,97 @@ fn keep(ctx: &Ctx<'_>, space: SpaceId, signed: Signed<MemberAvailability>) -> Re
     ctx.tx.put(DECLARED, &key, &signed)
 }
 
+/// The quiet hours to show under `choice`, as they are set now.
+fn shown(ctx: &Ctx<'_>, choice: &Choice) -> Result<Option<QuietHoursShown>> {
+    if !choice.show_quiet_hours {
+        return Ok(None);
+    }
+    Ok(crate::quiet_hours::hours(ctx)?.map(Into::into))
+}
+
+fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<MemberAvailability> {
+    let quiet_hours = shown(ctx, &choice)?;
+    let choice = Choice {
+        shown: quiet_hours,
+        ..choice
+    };
+    ctx.tx.put(crate::store::kind::SINGLETON, CHOICE, &choice)?;
+    let own: Option<Signed<MemberAvailability>> = ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
+    let mut version = 0;
+    if let Some(own) = own.map(|own| own.statement) {
+        if own.dormant_capable == choice.dormant_capable && own.quiet_hours == quiet_hours {
+            return Ok(own);
+        }
+        if ctx.now.saturating_since(own.declared_at) < CHANGE {
+            return Err(Outcome::Overloaded.into());
+        }
+        version = own.version;
+    }
+    let signed = Signed::sign(
+        MemberAvailability {
+            principal: ctx.principal()?,
+            device: ctx.inner.device,
+            version: version
+                .checked_add(1)
+                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            dormant_capable: choice.dormant_capable,
+            quiet_hours,
+            declared_at: ctx.now,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    ctx.tx.put(crate::store::kind::SINGLETON, OWN, &signed)?;
+    for record in crate::space::all(ctx.tx)? {
+        if record.is_operational() {
+            announce(ctx, record.space)?;
+        }
+    }
+    Ok(signed.statement)
+}
+
+/// Follow a change of the quiet hours this device shows. Within an hour of the last declaration
+/// it waits for a later call: the hours themselves hold at once (§11.2).
+pub(crate) fn refresh(ctx: &mut Ctx<'_>) -> Result<()> {
+    let choice: Option<Choice> = ctx.tx.get(crate::store::kind::SINGLETON, CHOICE)?;
+    let own: Option<Signed<MemberAvailability>> = ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
+    let (Some(choice), Some(own)) = (choice, own) else {
+        return Ok(());
+    };
+    // Another device of this principal may show other hours: only a change here is news.
+    if shown(ctx, &choice)? == choice.shown
+        || ctx.now.saturating_since(own.statement.declared_at) < CHANGE
+    {
+        return Ok(());
+    }
+    declare(ctx, choice).map(drop)
+}
+
 impl Endpoint {
     /// Declare this principal's availability to the members of the spaces it shares, where its
-    /// observation consent lets them see it. Repeating it changes nothing; a change within the
-    /// hour is `overloaded`.
+    /// observation consent lets them see it. Showing its quiet hours is a choice of its own: they
+    /// are the ones set with [`set_quiet_hours`](Self::set_quiet_hours), and follow them.
+    /// Repeating a declaration changes nothing; a change within the hour is `overloaded`.
     pub async fn declare_availability(
         &self,
         dormant_capable: bool,
-        quiet_hours: Option<QuietHours>,
+        show_quiet_hours: bool,
     ) -> Result<MemberAvailability> {
         self.run_changed(move |ctx| {
-            if let Some(hours) = quiet_hours {
-                hours.check()?;
-            }
-            let own: Option<Signed<MemberAvailability>> =
-                ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
-            let mut version = 0;
-            if let Some(own) = own.map(|own| own.statement) {
-                if own.dormant_capable == dormant_capable && own.quiet_hours == quiet_hours {
-                    return Ok(own);
-                }
-                if ctx.now.saturating_since(own.declared_at) < CHANGE {
-                    return Err(Outcome::Overloaded.into());
-                }
-                version = own.version;
-            }
-            let signed = Signed::sign(
-                MemberAvailability {
-                    principal: ctx.principal()?,
-                    device: ctx.inner.device,
-                    version: version
-                        .checked_add(1)
-                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            declare(
+                ctx,
+                Choice {
                     dormant_capable,
-                    quiet_hours,
-                    declared_at: ctx.now,
+                    show_quiet_hours,
+                    shown: None,
                 },
-                ctx.inner.keys().signing(),
-            )?;
-            ctx.tx.put(crate::store::kind::SINGLETON, OWN, &signed)?;
-            for record in crate::space::all(ctx.tx)? {
-                if record.is_operational() {
-                    announce(ctx, record.space)?;
-                }
-            }
-            Ok(signed.statement)
+            )
         })
         .await
+    }
+
+    /// Declare the quiet hours again where they changed and the hourly limit held them back.
+    pub async fn refresh_availability(&self) -> Result<()> {
+        self.run_changed(refresh).await
     }
 
     /// What the present members of `space` declared there about their availability.
@@ -237,5 +307,32 @@ impl Endpoint {
                 .collect())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_are_shown_as_whole_utc_hours_that_cover_them() {
+        let shown = |from_minute, until_minute, utc_offset_minutes| {
+            let shown = QuietHoursShown::from(rtk_types::QuietHours {
+                from_minute,
+                until_minute,
+                utc_offset_minutes,
+                ceiling: rtk_types::WakeLevel::None,
+            });
+            (shown.from, shown.until)
+        };
+        assert_eq!(shown(22 * 60, 7 * 60, 0), (22, 7));
+        assert_eq!(shown(22 * 60 + 30, 6 * 60 + 15, 0), (22, 7));
+        // Half past ten to seven, seven hours behind UTC and five and a half ahead of it.
+        assert_eq!(shown(22 * 60 + 30, 7 * 60, -7 * 60), (5, 14));
+        assert_eq!(shown(22 * 60 + 30, 7 * 60, 5 * 60 + 30), (17, 2));
+        assert_eq!(shown(60, 61, 14 * 60), (11, 12));
+        // All but a few minutes of the day covers every hour.
+        assert_eq!(shown(10, 5, 0), (0, 0));
+        assert_eq!(shown(23 * 60, 22 * 60 + 1, 0), (23, 23));
     }
 }

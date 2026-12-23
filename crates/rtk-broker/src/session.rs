@@ -127,6 +127,7 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
             crate::AuthorityChange::Core(
                 rtk_proto::AuthorityEvent::PolicyGeneration { .. }
                 | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
+                | rtk_proto::AuthorityEvent::QuietHoursChange { .. }
                 | rtk_proto::AuthorityEvent::ControllerSetChange(_)
                 | rtk_proto::AuthorityEvent::ControllerVeto(_)
                 | rtk_proto::AuthorityEvent::IdentityRecord { .. },
@@ -1675,6 +1676,17 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &result)?])
         }
+        (caps::SIGNATURE_BINDING, "quorum.watch") => {
+            let watch: crate::quorum::QuorumWatch = frame.open()?;
+            let space = handle(shared, watch.space);
+            let result = ask_session(session, retry, space, |reply| Command::Quorum {
+                caller,
+                watch,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
             crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
         ]),
@@ -2546,6 +2558,11 @@ where
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::QUIET_HOURS) => {
+            let submit: wire::QuietHoursSubmit = frame.open()?;
+            let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
@@ -2690,6 +2707,9 @@ where
         }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             frame.open::<crate::floor::FloorChange>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, "quorum.watch") => {
+            frame.open::<crate::quorum::QuorumWatch>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame

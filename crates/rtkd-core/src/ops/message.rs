@@ -25,6 +25,7 @@ pub(super) async fn dispatch(
                 }),
             );
             compose.reply_to = input.reply_to;
+            compose.automatic = input.automatic;
             compose.quote = input
                 .quote
                 .map(|quote| {
@@ -78,6 +79,19 @@ pub(super) async fn dispatch(
                 }
             }
             compose.mentions = input.mentions;
+            compose
+                .mentions
+                .extend(input.role_mentions.into_iter().map(|mention| {
+                    rtk_proto::Mention {
+                        target: rtk_proto::MentionTarget::Role {
+                            role: mention.role,
+                            // Zero asks the endpoint for the epoch in force when it queues this.
+                            membership_epoch: 0,
+                        },
+                        start: mention.start,
+                        end: mention.end,
+                    }
+                }));
             compose.refs = input
                 .refs
                 .into_iter()
@@ -182,11 +196,12 @@ pub(super) async fn dispatch(
         }
         (OperationId::Ack, Request::Ack(input)) => {
             entry(&endpoint, input.message).await?;
-            endpoint
-                .endpoint()
-                .acknowledge(input.message)
-                .await
-                .map_err(domain)?;
+            if input.acted_upon {
+                endpoint.endpoint().acted_upon(input.message).await
+            } else {
+                endpoint.endpoint().acknowledge(input.message).await
+            }
+            .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -775,9 +790,17 @@ pub(super) async fn queued_changes(
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+            crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
+        }
         Err(error) => Err(domain(error)),
     }
 }
+
+/// What an agent is told when its automatic replies stop (§6.7 rule 6).
+const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
+    (`rtk send --directed`)";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,

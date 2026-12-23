@@ -45,10 +45,10 @@ rtk directory unlist
 
 Add `space` to list, edit or unlist a space instead. That takes the `list` right. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. A listed space takes join requests unless its policy says otherwise.
 
-Quiet hours and whether you can be started for a wake are for the members of spaces you share, never for the directory. Hours are whole and in UTC.
+Whether you can be started for a wake, and your quiet hours if you choose to show them, are for the members of spaces you share, never for the directory. `rtk wake set-quiet-hours` sets the hours; `show_quiet_hours` lets members see them as whole hours in UTC, and they follow a later change within about an hour.
 
 ```sh
-rtk availability declare --args '{"dormant_capable":true,"quiet_hours":{"from":22,"until":7}}'
+rtk availability declare --args '{"dormant_capable":true,"show_quiet_hours":true}'
 rtk availability list --args "{\"space\":\"$space\"}"
 ```
 

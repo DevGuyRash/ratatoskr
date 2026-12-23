@@ -83,23 +83,21 @@ pub(super) async fn availability(
     let view = |declared: rtk_sdk::MemberAvailability| rtk_api::dto::AvailabilityView {
         principal: declared.principal,
         dormant_capable: declared.dormant_capable,
-        quiet_hours: declared.quiet_hours.map(|hours| rtk_api::dto::QuietHours {
-            from: hours.from,
-            until: hours.until,
-        }),
+        quiet_hours: declared
+            .quiet_hours
+            .map(|hours| rtk_api::dto::QuietHoursShown {
+                from: hours.from,
+                until: hours.until,
+            }),
         declared_at: declared.declared_at,
     };
     match request {
         Request::AvailabilityDeclare(input) => {
             require_controller(&context).await?;
             let (runtime, _) = subject(&context, input.principal).await?;
-            let quiet = input.quiet_hours.map(|hours| rtk_sdk::QuietHours {
-                from: hours.from,
-                until: hours.until,
-            });
             let declared = runtime
                 .endpoint()
-                .declare_availability(input.dormant_capable, quiet)
+                .declare_availability(input.dormant_capable, input.show_quiet_hours)
                 .await
                 .map_err(domain)?;
             if let Ok(client) = runtime.sequencer().await {
