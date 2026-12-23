@@ -25,6 +25,7 @@ on_both! {
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
+    a_log_restored_with_its_own_journal_is_not_served_as_the_current_one => kt_restored_locally;
     a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
     a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
     a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
@@ -678,6 +679,35 @@ fn kt_scope(broker: &TestBroker) -> Scope {
     let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &broker.kt_log).unwrap();
     let id: [u8; 16] = digest[..16].try_into().unwrap();
     Scope::Org(rtk_types::OrgId::from_bytes(id))
+}
+
+/// A journal on the broker's own disk comes back from the same backup as the log, so the two agree
+/// and still say nothing of what was published since (§7.6, §19). Who is listed gets in, but no
+/// older head is served as the current one.
+async fn kt_restored_locally(env: Env) {
+    let alice = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &alice, &[&alice.certificate]).await;
+    assert_eq!(kt_head(&env, &broker).await.size, 1);
+    broker.stop().await;
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..Start::default()
+        })
+        .await;
+    assert!(!broker.report.kt_complete);
+    let https = Https::new(broker.addr, &env.ca);
+    let lookup = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(alice.principal)).unwrap();
+    for (method, path, body) in [
+        ("GET", "/v1/kt/checkpoint", Vec::new()),
+        ("POST", "/v1/kt/lookup", lookup),
+    ] {
+        assert_eq!(https.request(method, path, body, &[]).await.status, 404);
+    }
+    let client = Client::connect(broker.addr, &env.ca, &alice).await;
+    client.close().await;
+    broker.stop().await;
 }
 
 /// Whoever can write to the journal's store can continue its hash chain, which takes no secret,

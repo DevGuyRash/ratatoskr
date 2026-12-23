@@ -26,7 +26,7 @@ use rtk_kt::{
     SqliteStore, TransparencyLog, TransparencySigningKey, VrfKey,
 };
 use rtk_proto::{JournalEntry, Scope};
-use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, Qualification};
 use rtk_types::{OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -111,9 +111,11 @@ impl KtRecord {
 enum Standing {
     /// It may lack what its journal holds: nothing is served from it and nobody is admitted by it.
     Incomplete,
-    /// The broker is fail-closed (§19 step 3). The entries held decide who may still read their
-    /// messages; nothing is served or published.
-    RecoveryReads,
+    /// Nothing can show whether it is the log that was served: the broker is fail-closed (§19
+    /// step 3), or it was restored with an authority journal of its own disk, which is then as old
+    /// as the log. The entries held decide who gets in, because there is nothing better; no head,
+    /// entry or proof is served, and nothing is published.
+    Unproven,
     Complete,
 }
 
@@ -154,6 +156,11 @@ impl KtLog {
     }
     fn stand(&self, standing: Standing) {
         *self.standing.write().unwrap_or_else(|e| e.into_inner()) = standing;
+    }
+
+    /// Whether another try at [`recover`] can still find the log whole.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.standing() == Standing::Incomplete
     }
 
     /// Refuse to answer from a log that is not known to be whole.
@@ -441,16 +448,8 @@ where
         let scope = scope(&shared.keys)?;
         let lock = shared.scope_lock(scope);
         let _serial = lock.lock().await;
-        let head = shared.journals.authority.head(scope).await?;
-        let journaled = head.position;
+        let journaled = shared.journals.authority.head(scope).await?.position;
         let held = shared.kt.head().size;
-        // Every broker leaves its log's scope in the journal at its first start.
-        let unknown = head.generation.0 == 0 && held == 0;
-        if unknown && shared.kt.restored {
-            return Err(BrokerError::Failed(
-                "neither the backup nor the journal knows this broker's KT log",
-            ));
-        }
         // A record names the log's root before it, so comparing the last position that both hold
         // compares them all.
         let common = journaled.min(held);
@@ -487,44 +486,27 @@ where
         }
         shared.kt.behind.store(true, Ordering::Release);
         catch_up(shared, scope).await?;
-        if unknown && shared.journals.mode() == ServingMode::Serving {
-            mark_new(shared, scope).await;
-        }
-        Ok(())
+        Ok(!shared.kt.restored
+            || shared.journals.authority.qualification() != Qualification::LocalOnly)
     }
     .await;
     match recovered {
-        Ok(()) => {
+        Ok(true) => {
             shared.kt.stand(Standing::Complete);
             true
         }
+        Ok(false) => {
+            shared.kt.stand(Standing::Unproven);
+            tracing::warn!("the KT log was restored with its journal and is not served");
+            false
+        }
         Err(error) => {
             if shared.journals.mode() == ServingMode::FailClosed {
-                shared.kt.stand(Standing::RecoveryReads);
+                shared.kt.stand(Standing::Unproven);
             }
             tracing::error!(%error, "the KT log is not known to be complete and is not served");
             false
         }
-    }
-}
-
-/// Leave the scope of a new, empty log in the journal, so that a restore can tell a log that was
-/// always empty from one that is lost. A cluster may have no quorum yet when a node starts: then
-/// the first publication does it.
-async fn mark_new<P, J>(shared: &Arc<Shared<P, J>>, scope: Scope)
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let owner = shared.clone();
-    let marked = shared
-        .tracker
-        .spawn(async move { crate::authority::scope_lease(&owner, scope).await });
-    let marked = tokio::time::timeout(std::time::Duration::from_secs(2), marked).await;
-    if !matches!(marked, Ok(Ok(Ok(_)))) {
-        tracing::warn!(
-            "the journal does not know the new KT log yet; its first entry will tell it"
-        );
     }
 }
 
