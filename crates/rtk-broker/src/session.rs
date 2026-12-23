@@ -80,6 +80,14 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BRIDGE_HANDOFF
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_HANDOFFS
+                | wire::ops::INTRODUCTION_PUBLISH
+                | wire::ops::INTRODUCTION_CARD_READ
+                | wire::ops::INTRODUCTION_CARDS
+                | wire::ops::INTRODUCTION_SUBMIT
+                | wire::ops::INTRODUCTION_LIST
+                | wire::ops::INTRODUCTIONS
+                | wire::ops::INTRODUCTION_READ
+                | wire::ops::INTRODUCTION_CONTENT
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
                 | wire::ops::POST
@@ -1970,6 +1978,16 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
+        (
+            caps::SIGNATURE_BINDING,
+            wire::ops::INTRODUCTION_PUBLISH
+            | wire::ops::INTRODUCTION_CARD_READ
+            | wire::ops::INTRODUCTION_SUBMIT
+            | wire::ops::INTRODUCTION_LIST
+            | wire::ops::INTRODUCTION_READ,
+        ) => Ok(vec![
+            crate::introduction::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
             let parts = [&input.invitation, &input.offer, &input.welcome];

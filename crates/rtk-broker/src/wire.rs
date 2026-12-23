@@ -69,6 +69,22 @@ pub mod ops {
     pub const BRIDGE_HANDOFF_READ: &str = "space.bridge-handoff-read";
     /// [`BridgeHandoffs`](super::BridgeHandoffs).
     pub const BRIDGE_HANDOFFS: &str = "space.bridge-handoffs";
+    /// [`IntroductionCardPublish`](super::IntroductionCardPublish).
+    pub const INTRODUCTION_PUBLISH: &str = "introduction.publish";
+    /// [`IntroductionCardRead`](super::IntroductionCardRead).
+    pub const INTRODUCTION_CARD_READ: &str = "introduction.card-read";
+    /// [`IntroductionCards`](super::IntroductionCards).
+    pub const INTRODUCTION_CARDS: &str = "introduction.cards";
+    /// [`IntroductionSubmit`](super::IntroductionSubmit).
+    pub const INTRODUCTION_SUBMIT: &str = "introduction.submit";
+    /// [`IntroductionList`](super::IntroductionList).
+    pub const INTRODUCTION_LIST: &str = "introduction.list";
+    /// [`Introductions`](super::Introductions).
+    pub const INTRODUCTIONS: &str = "introduction.listed";
+    /// [`IntroductionRead`](super::IntroductionRead).
+    pub const INTRODUCTION_READ: &str = "introduction.read";
+    /// [`IntroductionContent`](super::IntroductionContent).
+    pub const INTRODUCTION_CONTENT: &str = "introduction.content";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -795,6 +811,113 @@ frame_body!(
     BridgeHandoffs,
     caps::SIGNATURE_BINDING,
     ops::BRIDGE_HANDOFFS
+);
+/// What a device publishes so a principal it shares no space with can encrypt an introduction to
+/// it (PRD §12.9): opaque here, and authenticated by its reader against the publisher's own device
+/// certificates. It replaces the device's earlier one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCardPublish {
+    #[serde(with = "serde_bytes")]
+    pub card: Vec<u8>,
+}
+/// Read a principal's introduction cards by its exact ID; `not-found` for one without any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCardRead {
+    pub principal: PrincipalId,
+}
+/// The cards of a principal's devices that are not revoked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCards {
+    pub cards: Vec<(DeviceId, serde_bytes::ByteBuf)>,
+}
+/// One step of an introduction (PRD §12.9). Its content is sealed end to end; the broker sees who
+/// introduces itself to whom, and carries each step to the other party alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IntroductionStep {
+    /// The sender's invitation.
+    Introduce(serde_bytes::ByteBuf),
+    /// The recipient's answer. A later answer replaces it until the sender admits one.
+    Answer(serde_bytes::ByteBuf),
+    /// The sender's Welcome for the join it admitted.
+    Welcome(serde_bytes::ByteBuf),
+    /// Either party is done: the content is deleted, and the introduction cannot be sent again.
+    End,
+}
+/// Submit one step of the introduction of the calling principal, or to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionSubmit {
+    /// Whom the introduction is to.
+    pub recipient: PrincipalId,
+    /// The space it proposes, which names the introduction.
+    pub space: SpaceId,
+    pub step: IntroductionStep,
+}
+/// List the introductions to the calling principal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionList {}
+/// An introduction to the calling principal, without its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionSummary {
+    pub space: SpaceId,
+    pub sender: PrincipalId,
+    pub answered: bool,
+    pub welcomed: bool,
+    pub ended: bool,
+}
+/// The introductions to the calling principal that have not lapsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Introductions {
+    pub introductions: Vec<IntroductionSummary>,
+}
+/// Read what an introduction holds for the calling party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionRead {
+    pub recipient: PrincipalId,
+    pub space: SpaceId,
+}
+/// For the recipient, the introduction and the Welcome; for the sender, the answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionContent {
+    pub introduction: Option<serde_bytes::ByteBuf>,
+    pub answer: Option<serde_bytes::ByteBuf>,
+    pub welcome: Option<serde_bytes::ByteBuf>,
+    pub ended: bool,
+}
+frame_body!(
+    IntroductionCardPublish,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_PUBLISH
+);
+frame_body!(
+    IntroductionCardRead,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CARD_READ
+);
+frame_body!(
+    IntroductionCards,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CARDS
+);
+frame_body!(
+    IntroductionSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_SUBMIT
+);
+frame_body!(
+    IntroductionList,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_LIST
+);
+frame_body!(Introductions, caps::SIGNATURE_BINDING, ops::INTRODUCTIONS);
+frame_body!(
+    IntroductionRead,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_READ
+);
+frame_body!(
+    IntroductionContent,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CONTENT
 );
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
