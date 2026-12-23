@@ -214,15 +214,17 @@ impl Sent {
                     | Phase::Unheard(_)
             );
         let replaced = matches!(self.phase, Phase::Remove(..));
-        Ok(Some(if !is_member(ctx, space)? && came {
-            IntroductionStatus::Accepted
-        } else if !replaced && !members_of(ctx, space, recipient)?.is_empty() {
-            IntroductionStatus::Accepted
-        } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
-            IntroductionStatus::Pending
-        } else {
-            IntroductionStatus::Ended(Outcome::NotAdmitted)
-        }))
+        Ok(Some(
+            if (!is_member(ctx, space)? && came)
+                || (!replaced && !members_of(ctx, space, recipient)?.is_empty())
+            {
+                IntroductionStatus::Accepted
+            } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
+                IntroductionStatus::Pending
+            } else {
+                IntroductionStatus::Ended(Outcome::NotAdmitted)
+            },
+        ))
     }
     fn open(&self) -> bool {
         !matches!(self.phase, Phase::Done(_) | Phase::Unheard(_))
