@@ -904,6 +904,7 @@ impl Custodian {
             handle,
             envelopes,
             policy: bundle.encode()?,
+            authority: None,
         })
     }
 }

@@ -320,7 +320,6 @@ impl Custodian {
                 },
                 keys.device(),
             )?),
-            authority: parent.authority.clone(),
             activation: parent.activation.clone(),
             grants: parent.grants.clone(),
         };
@@ -348,6 +347,7 @@ impl Custodian {
             ),
             envelopes: vec![envelope],
             policy: bundle.encode()?,
+            authority: record.authority.clone(),
         };
         Ok((payload, decided.transferred, ledger))
     }

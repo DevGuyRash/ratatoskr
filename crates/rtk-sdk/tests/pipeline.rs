@@ -923,6 +923,7 @@ async fn a_secret_reaches_a_model_context_only_as_its_handle() {
                     envelope,
                 }],
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await

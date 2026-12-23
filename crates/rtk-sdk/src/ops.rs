@@ -410,7 +410,6 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
-        // Also one read as history: it can be the newer generation that ends an older one here.
         Payload::Secret(_) if !own => {
             crate::secret_consent::hold(ctx, message)?;
         }

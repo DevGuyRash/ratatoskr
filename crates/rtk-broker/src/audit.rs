@@ -413,7 +413,10 @@ where
                             | rtk_proto::RevocationTarget::ExternalBinding { principal, .. } => {
                                 S::Principal(principal)
                             }
-                            rtk_proto::RevocationTarget::Secret { space, .. } => S::Space(space),
+                            rtk_proto::RevocationTarget::Secret { space, .. }
+                            | rtk_proto::RevocationTarget::SecretThrough { space, .. } => {
+                                S::Space(space)
+                            }
                         };
                         (K::Revocation, subject)
                     }

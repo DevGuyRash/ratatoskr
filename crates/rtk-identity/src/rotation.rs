@@ -327,16 +327,18 @@ pub fn revocation_effects(record: &RevocationRecord) -> Result<RevocationEffects
             remove_registrations: false,
             fence_secret_policies: false,
         }),
-        RevocationTarget::Secret { .. } => Ok(RevocationEffects {
-            end_sessions: false,
-            invalidate_tokens: false,
-            fence_claims: false,
-            remove_from_spaces: false,
-            revoke_custodian: false,
-            end_links: false,
-            remove_registrations: false,
-            fence_secret_policies: false,
-        }),
+        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. } => {
+            Ok(RevocationEffects {
+                end_sessions: false,
+                invalidate_tokens: false,
+                fence_claims: false,
+                remove_from_spaces: false,
+                revoke_custodian: false,
+                end_links: false,
+                remove_registrations: false,
+                fence_secret_policies: false,
+            })
+        }
     }
 }
 

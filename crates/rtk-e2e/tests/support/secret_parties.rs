@@ -181,7 +181,8 @@ impl Party {
         self.daemon.context.lifecycle.shutdown.cancel();
         self.reception.await.unwrap();
         self.daemon.close().await;
-        self.client.stop().await.unwrap();
+        // A test that cut the device off stopped it already.
+        let _ = self.client.stop().await;
         (self.member, self.state)
     }
     /// The uses the handle shows in this party's own custody, or nothing where it holds none.
@@ -350,7 +351,7 @@ pub fn credential(
     relay_to: &[PrincipalId],
 ) -> Value {
     let golden: Value =
-        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+        serde_json::from_slice(include_bytes!("../../../rtk-api/tests/golden/requests.json")).unwrap();
     let mut metadata = golden["secret.put"]["metadata"].clone();
     metadata["space"] = json!(space);
     metadata["display_name"] = "deploy token".into();
@@ -455,7 +456,18 @@ pub async fn give(
     plan: SecretIngestPlan,
     value: &[u8],
 ) -> SecretHandleId {
-    let answer = stream(&plan, value).await;
+    staged(&plan, value).await;
+    let (handle, confirmed) = confirm(person, phone, plan.proposal.unwrap()).await;
+    assert!(
+        matches!(confirmed, Reply::Completed { .. }),
+        "{confirmed:?}"
+    );
+    handle
+}
+
+/// Stream the value to the person's custodian, where it waits for its activation.
+pub async fn staged(plan: &SecretIngestPlan, value: &[u8]) {
+    let answer = stream(plan, value).await;
     assert!(
         matches!(
             answer,
@@ -463,11 +475,17 @@ pub async fn give(
         ),
         "{answer:?}"
     );
+}
+
+/// Confirm the activation `proposal` on the person's other device.
+pub async fn confirm(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: rtk_types::ProposalId,
+) -> (SecretHandleId, Reply<Committed>) {
     let Reply::Completed { result } = person
         .daemon
-        .call::<ops::ProposalGet>(&ProposalRequest {
-            proposal: plan.proposal.unwrap(),
-        })
+        .call::<ops::ProposalGet>(&ProposalRequest { proposal })
         .await
         .reply
     else {
@@ -541,11 +559,7 @@ pub async fn give(
         })
         .await
         .reply;
-    assert!(
-        matches!(confirmed, Reply::Completed { .. }),
-        "{confirmed:?}"
-    );
-    policy.handle
+    (policy.handle, confirmed)
 }
 
 /// The one `secret` message `party` sees in `space`.
@@ -579,4 +593,23 @@ pub async fn message_of(party: &Party, space: SpaceId, handle: SecretHandleId) -
 pub async fn burn(party: &Party, message: MessageRef) {
     let request = party.endpoint().request_burn(message).await.unwrap();
     party.client.burn(request).await.unwrap();
+}
+
+/// `rtk burn` by `party`'s daemon.
+pub async fn burn_by_daemon(party: &Party, message: MessageRef) {
+    let reply = party
+        .daemon
+        .call::<ops::Burn>(&BurnRequest { message })
+        .await
+        .reply;
+    assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+}
+
+/// `rtk secret revoke` by `party`'s daemon.
+pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<Committed> {
+    party
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await
+        .reply
 }

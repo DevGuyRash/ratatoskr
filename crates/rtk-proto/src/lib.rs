@@ -168,7 +168,7 @@ pub use consent::{
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
     RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
-    UseEffect, UseRequest, UseResult,
+    UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,

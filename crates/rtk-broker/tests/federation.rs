@@ -133,8 +133,9 @@ async fn secret_entitlement(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
+    // Told apart from every other refusal: the asker's own departure ended it there already.
     let reply = outside.call(&request()).await;
-    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    assert_eq!(refused(&reply), Outcome::NotAdmitted);
     assert!(
         !broker
             .running

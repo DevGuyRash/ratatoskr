@@ -58,6 +58,8 @@ pub mod sandbox;
 pub mod second_device;
 #[cfg(any(unix, windows))]
 pub mod secret_confirmation;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_ends;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
 #[cfg(any(unix, windows))]

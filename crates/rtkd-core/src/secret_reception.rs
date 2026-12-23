@@ -7,9 +7,10 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! In this version a secret goes to its creator's own devices alone
-//! ([`crate::secret_sharing::with_others`]); the rows about other recipients and relayed shares
-//! describe what is built behind that gate, which nobody has shown to hold yet.
+//! Only the creator's own message brings a secret in, while nothing is handed onward, and in this
+//! version only one to the creator's own devices ([`crate::secret_sharing`]). Whether it still
+//! stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! custodian is in [`crate::secret_ends`].
 use crate::custody::CustodianPeer;
 use crate::endpoint::EndpointRuntime;
 use crate::ops::{DispatchContext, domain};
@@ -17,7 +18,8 @@ use crate::secret_state::{self, Received};
 use crate::{Error, Result};
 use rtk_custodian::PolicyBundle;
 use rtk_custodian::protocol::{AcceptFacts, DeviceActivation, GateAnswer, GateCall, GrantFacts};
-use rtk_types::{CustodianClass, HasOutcome, MessageRef, Outcome, SecretHandleId};
+use rtk_sdk::SecretGift;
+use rtk_types::{CustodianClass, HasOutcome, MessageRef, Outcome, PrincipalId, SecretHandleId};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +38,7 @@ impl DispatchContext {
         let mut changes = endpoint.endpoint().changes();
         let mut certified = false;
         let mut refreshed: Option<tokio::time::Instant> = None;
+        let mut told = crate::secret_ends::Told::new();
         while !stop.is_cancelled() {
             if !certified {
                 certified = state_custodian(&endpoint, &custodian).await;
@@ -50,6 +53,12 @@ impl DispatchContext {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
+                told.clear();
+            }
+            if let Err(error) =
+                crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
+            {
+                tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
             }
             tokio::select! {
                 () = stop.cancelled() => break,
@@ -114,7 +123,19 @@ async fn receive(
     custodian: &CustodianPeer,
 ) -> Result<()> {
     let sdk = endpoint.endpoint();
-    let waiting = sdk.received_secrets().await.map_err(domain)?;
+    let mut waiting = Vec::new();
+    for given in sdk.received_secrets().await.map_err(domain)? {
+        if given.gift.creator == endpoint.principal()
+            || crate::secret_sharing::with_others().is_ok()
+        {
+            waiting.push(given);
+            continue;
+        }
+        secret_state::decline(&context.state_dir, given.gift.handle)?;
+        sdk.secret_handed_over(given.message)
+            .await
+            .map_err(domain)?;
+    }
     // A custodian apart from this user withholds its class after a start until KT was seen to
     // carry its statement. Until then it refuses every S2 secret, which says nothing of the
     // secret: they wait.
@@ -124,8 +145,9 @@ async fn receive(
     {
         return Ok(());
     }
-    for message in waiting {
-        match accept(context, endpoint, custodian, message).await {
+    for given in waiting {
+        let message = given.message;
+        match accept(context, endpoint, custodian, given.gift, message).await {
             Ok(held) => {
                 tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
             }
@@ -136,6 +158,15 @@ async fn receive(
             }
             Err(error) => {
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+                // An acceptance that was cut off may have left it in custody.
+                let (handle, generation) = (given.gift.handle, given.gift.generation);
+                if let Err(error) =
+                    crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
+                        .await
+                {
+                    tracing::info!(target: "rtk_service", %error, "a refused secret waits");
+                    continue;
+                }
             }
         }
         sdk.secret_handed_over(message).await.map_err(domain)?;
@@ -146,11 +177,13 @@ async fn receive(
     Ok(())
 }
 
-/// Verify one received secret as far as an endpoint can and hand it to the custodian.
+/// Verify one received secret as far as an endpoint can and hand it to the custodian. `given` is
+/// what its message said when it was read.
 async fn accept(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
+    given: SecretGift,
     message: MessageRef,
 ) -> Result<SecretHandleId> {
     let sdk = endpoint.endpoint();
@@ -171,12 +204,24 @@ async fn accept(
     let policy = bundle.policy.clone();
     let source = endpoint.kt_lookups().await;
     let source = source.as_ref();
-    let authority = bundle
+    let authority = payload
         .authority
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "no creator's statement"))?;
     let stated = &authority.statement;
-    if stated.creator != policy.creator || stated.handle != policy.handle {
+    // The policy's own expiry counts, whatever the handle shows.
+    let gift = SecretGift::new(stated, policy.expires).map_err(domain)?;
+    if gift.handle != policy.handle
+        || gift.creator != policy.creator
+        || gift.generation != policy.generation
+        || bundle.root.is_some()
+        || !bundle.relays.is_empty()
+        || gift
+            != (SecretGift {
+                expires: policy.expires,
+                ..given
+            })
+    {
         return Err(Error::refused(
             Outcome::SignatureInvalid,
             "the creator's statement is of another secret",
@@ -198,68 +243,40 @@ async fn accept(
     sdk.check_secret_authority(authority, source)
         .await
         .map_err(|error| refused(error, "the secret's creator"))?;
-    // Its revocation is published in the space it was created in. Somebody who is not there would
-    // use it on after it was revoked.
-    sdk.require_secret_standing(stated.space, policy.handle, policy.creator)
-        .await
-        .map_err(|error| refused(error, "the secret's standing"))?;
     let uses = policy
         .uses
         .iter()
         .map(|clause| (clause.name.clone(), clause.class))
         .collect();
-    let sender = sdk
-        .secret_accepted_from(message, stated.space, policy.creator, uses)
+    sdk.secret_consented(message, uses)
         .await
         .map_err(|error| refused(error, "consent to the secret"))?;
-    let relayers = secret_state::relayers(&payload)?;
-    // The statement keys of every other custodian its policies name: relayers signed the chain,
-    // and fellow recipients sign the reservations of a sequenced budget.
+    // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
-    for named in bundle
-        .root
-        .iter()
-        .chain(bundle.relays.iter().map(|relay| &relay.statement.child))
-        .chain([&policy])
-        .flat_map(|policy| &policy.recipients)
-    {
-        let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
-        let signs = policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
-            || bundle
-                .relays
-                .iter()
-                .any(|relay| relay.statement.source == named.custodian);
-        if named_key == key || !signs || relay_signers.iter().any(|(held, _)| *held == named_key) {
-            continue;
+    if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        for named in &policy.recipients {
+            let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
+            if named_key == key {
+                continue;
+            }
+            let signer = sdk
+                .custodian_statement_key(named.principal, named_key, source)
+                .await
+                .map_err(|error| refused(error, "a custodian the policy names"))?;
+            relay_signers.push((named_key, signer));
         }
-        let signer = sdk
-            .custodian_statement_key(named.principal, named_key, source)
-            .await
-            .map_err(|error| refused(error, "a custodian the policy names"))?;
-        relay_signers.push((named_key, signer));
     }
     let (activation, grants) = confirmed(endpoint, &bundle, source).await?;
-    let (handle, creator) = (policy.handle, policy.creator);
+    let handle = gift.handle;
     let _write = secret_state::lock(handle).await;
-    // What this device created it holds as its creator, whoever posts a copy.
-    match secret_state::load(&context.state_dir, handle) {
-        Err(error) if error.outcome() == Outcome::NotFound => {}
-        Err(error) => return Err(error),
-        Ok(_) => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "this device created the secret",
-            ));
-        }
-    }
+    secret_state::require_not_ended(&context.state_dir, handle)?;
+    crate::secret_ends::require_standing(endpoint, gift).await?;
     let keys = endpoint.policy_keys(true).await?;
     let held = secret_state::load_received(&context.state_dir, handle)?;
-    // Another copy of a share that is in custody changes nothing, unless it is the message whose
-    // burn counts and the first one was not.
-    // What is over stays over, whoever posts it again.
+    // The same message again, or an older generation, changes nothing.
     if let Some(held) = &held
         && held.accepted
-        && policy.generation <= held.policy.generation
+        && gift.generation <= held.gift.generation
     {
         return Ok(handle);
     }
@@ -283,10 +300,9 @@ async fn accept(
         recipient_root: root,
     };
     let mut received = Received {
-        space: stated.space,
+        gift,
         message,
         accepted: false,
-        device: stated.device,
         policy,
         payload: Some(payload.clone()),
         facts: facts.clone(),
@@ -297,11 +313,7 @@ async fn accept(
     if !held.is_some_and(|held| held.accepted) {
         secret_state::save_received(&context.state_dir, &received)?;
     }
-    // A custodian that runs as this user takes a secret in for a use from a confined cell alone
-    // (`rtk run`), and is handed it then, as for one created on this device (§17.5).
-    let at_first_use =
-        creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_));
-    if !at_first_use {
+    if !at_first_use(endpoint, custodian, gift.creator) {
         match custodian.gate(GateCall::Accept { payload, facts }).await? {
             GateAnswer::Accepted(_) => {}
             GateAnswer::Refused(outcome) => {
@@ -377,9 +389,23 @@ async fn confirmed(
     Ok((Some(activation), granted))
 }
 
+/// Whether a secret of `creator`'s reaches this custodian only with its first use: one that runs as
+/// this user takes it in for a use from a confined cell alone (`rtk run`), as for one created on
+/// this device (§17.5).
+pub(crate) fn at_first_use(
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    creator: PrincipalId,
+) -> bool {
+    creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
+}
+
 /// Read the revocation feed, where a received secret still counts on it.
 async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
-    if secret_state::all_received(&context.state_dir)?.is_empty() {
+    if secret_state::all_received(&context.state_dir)?
+        .iter()
+        .all(|received| received.payload.is_none())
+    {
         return Ok(());
     }
     endpoint

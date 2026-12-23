@@ -72,6 +72,16 @@ pub enum RevocationTarget {
         /// The secret.
         handle: SecretHandleId,
     },
+    /// The generations of a secret up to one: its creator is about to give the next (§7.11
+    /// "rotate").
+    SecretThrough {
+        /// The space it was created in.
+        space: SpaceId,
+        /// The secret.
+        handle: SecretHandleId,
+        /// The last generation that ends.
+        through: Generation,
+    },
     /// An external-key role binding.
     ExternalBinding {
         /// The principal.
@@ -303,7 +313,8 @@ impl AuthorityEvent {
                     Scope::Principal(*principal)
                 }
                 RevocationTarget::Principal(principal) => Scope::Principal(*principal),
-                RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+                RevocationTarget::Secret { space, .. }
+                | RevocationTarget::SecretThrough { space, .. } => Scope::Space(*space),
             },
             AuthorityEvent::ControllerSetChange(statement)
             | AuthorityEvent::ControllerVeto(statement) => {

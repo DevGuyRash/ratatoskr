@@ -198,11 +198,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     // ---- What is taken back while the laptop is off is over once it is on ----
     let (member, state) = laptop.stop().await;
     let late = given(&desk).await;
-    let reply = desk
-        .daemon
-        .call::<ops::SecretRevoke>(&SecretRequest { handle: revoked })
-        .await
-        .reply;
+    let reply = revoke(&desk, revoked).await;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     burn(&desk, message_of(&desk, space, burned).await).await;
     // The next generation stays on the desk alone: once of a secret the laptop holds, once of one
@@ -231,6 +227,18 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     .await;
     assert!(!has(&laptop, late).await, "replaced before it was taken in");
     assert!(has(&laptop, kept).await, "the one nobody took back stands");
+
+    // ---- Any device of the person's takes back what another one made ----
+    let elsewhere = given(&desk).await;
+    eventually("one more on the laptop", || has(&laptop, elsewhere)).await;
+    let reply = revoke(&laptop, elsewhere).await;
+    assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    assert!(!has(&laptop, elsewhere).await);
+    eventually("its end on the desk, which made it", || async {
+        let next = credential(space, value.len(), &[(me, 5)], &[]);
+        replace(&desk, next, Some(elsewhere)).await.is_err()
+    })
+    .await;
 
     // ---- A device that is removed keeps nothing ----
     let removal = desk

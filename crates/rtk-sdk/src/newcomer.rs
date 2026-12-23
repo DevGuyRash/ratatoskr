@@ -359,6 +359,7 @@ pub(crate) fn epoch_started(
     }
     settle(&group.members, &mut open);
     put_admissions(ctx, space, &open)?;
+    crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
     let mut record = space::load(ctx.tx, space)?;
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;

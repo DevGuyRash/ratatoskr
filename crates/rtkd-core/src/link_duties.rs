@@ -121,21 +121,24 @@ async fn import(
         Err(error) => return Err(error.into()),
     };
     let certificate = client.secret_depositor(task).await.map_err(domain)?;
-    let digest = rtk_proto::tagged_digest(
+    let nonce = rtk_proto::tagged_digest(
         "ratatoskr.daemon.deposit-handle/1",
         &(link, task.deposit.digest().map_err(domain)?),
     )
     .map_err(domain)?;
-    let handle = SecretHandleId::from_bytes(
-        digest[..16]
-            .try_into()
-            .map_err(|_| Error::malformed("deposit handle"))?,
-    );
+    let handle = rtk_proto::secret_handle_id(endpoint.principal(), &nonce).map_err(domain)?;
+    // Its owner ended this secret already: the deposit does not bring it back.
+    if crate::secret_state::load_end(&context.state_dir, handle)?.is_some() {
+        return client
+            .reject_deposit(task, Outcome::PolicyDenied)
+            .await
+            .map_err(domain);
+    }
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;
     custodian.ingests_locally()?;
     let (record, request) =
-        secret::plan_deposit(&intake.metadata, handle, endpoint, context).await?;
+        secret::plan_deposit(&intake.metadata, nonce, endpoint, context).await?;
     let answer = custodian
         .import_deposit(
             record.creator.clone(),

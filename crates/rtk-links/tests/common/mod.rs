@@ -290,6 +290,7 @@ pub fn imported_payload(expiry: Timestamp) -> rtk_proto::SecretPayload {
         ),
         envelopes: vec![],
         policy: vec![],
+        authority: None,
     }
 }
 pub fn prepared_deposit(

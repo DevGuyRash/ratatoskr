@@ -297,6 +297,25 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
+            // Burning the message that gave a secret ends the secret (§7.11), also for a holder
+            // that never read the message: its end is published first.
+            if let Some(gift) = endpoint
+                .endpoint()
+                .secret_ended_by_burning(input.message)
+                .await
+                .map_err(domain)?
+            {
+                let _write = crate::secret_state::lock(gift.handle).await;
+                crate::secret_ends::end(&context, gift.space, gift.handle, true)
+                    .await?
+                    .published
+                    .map_err(|error| {
+                        Error::refused(
+                            error.outcome(),
+                            "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
+                        )
+                    })?;
+            }
             let signed = endpoint
                 .endpoint()
                 .request_burn(input.message)

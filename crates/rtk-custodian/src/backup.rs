@@ -158,6 +158,7 @@ impl Custodian {
                     handle: self.render(&record).await?,
                     envelopes: vec![envelope],
                     policy: record.bundle.encode()?,
+                    authority: record.authority.clone(),
                 },
                 facts: AcceptFacts {
                     creator_root: record.creator_root,

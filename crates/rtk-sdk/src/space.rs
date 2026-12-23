@@ -2269,6 +2269,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
+    crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
@@ -3779,6 +3780,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     );
     ctx.now = local_now;
     accepted?;
+    crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;

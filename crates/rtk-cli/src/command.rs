@@ -3470,6 +3470,7 @@ mod tests {
                     handle,
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 },
                 exposure: vec!["the rtk process".to_owned()],
                 public: None,

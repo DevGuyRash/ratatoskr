@@ -23,6 +23,7 @@ use crate::ProtoError;
 use crate::approval::{Approval, ApprovalScope};
 use crate::burn::Checkpoint;
 use crate::consent::DerivativePolicy;
+use crate::custodian::SecretAuthority;
 use crate::effect::AttemptRecord;
 use crate::header::SizeBucket;
 use crate::receipt::Receipt;
@@ -580,6 +581,9 @@ pub struct SecretPayload {
     /// The creator-signed use policy (a capability token).
     #[serde(with = "serde_bytes")]
     pub policy: Vec<u8>,
+    /// The creator's device stating whose secret and which generation this is, which every member
+    /// reads. A custodian seals without it; no endpoint takes in a secret that lacks it.
+    pub authority: Option<Signed<SecretAuthority>>,
 }
 
 /// `state`: a register write `{register, value, if_seq?}` (§6.13). The register's name is

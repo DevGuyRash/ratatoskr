@@ -202,6 +202,7 @@ pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
+mod secret_standing;
 mod space;
 pub mod space_management;
 mod store;
@@ -301,8 +302,9 @@ pub use reputation::{
     SignalKind,
 };
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
-pub use secret_gate::SecretStanding;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_gate::SecretGateState;
+pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,

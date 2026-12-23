@@ -545,6 +545,7 @@ pub(super) fn run(
             envelope: envelope.clone(),
         }],
         policy: credential.token().to_bytes(),
+        authority: None,
     };
     super::secrecy::projections(
         results,

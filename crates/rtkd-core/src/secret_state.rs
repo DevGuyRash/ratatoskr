@@ -71,9 +71,25 @@ pub(crate) struct Record {
     /// This device's statement of the secret's policy issuer, for its recipients.
     #[serde(default)]
     pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
-    /// The `secret` message it went out in: burning that ends the secret everywhere (§7.11).
+    /// The generation before this one, where another device may hold it: the space's journal ends
+    /// it before this one goes out.
+    #[serde(default)]
+    pub replaces: Option<rtk_types::Generation>,
+    /// The `secret` message it goes out in; none until the space's journal ended `replaces`.
     #[serde(default)]
     pub outbox: Option<rtk_sdk::OutboxId>,
+}
+
+impl Record {
+    /// What its standing is asked with.
+    pub(crate) fn gift(&self) -> Result<rtk_sdk::SecretGift> {
+        let authority = self
+            .authority
+            .as_ref()
+            .ok_or_else(|| Error::malformed("secret policy authority"))?;
+        rtk_sdk::SecretGift::new(&authority.statement, self.policy.expires)
+            .map_err(super::custody::domain)
+    }
 }
 
 /// A custodian and the key it signs its statements with, from KT.
@@ -82,9 +98,8 @@ pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 /// A secret another principal, or another device of this one, sealed to this device's custodian.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Received {
-    /// The space it was created in, whose rights and revocations hold for it wherever a copy of
-    /// its message was posted.
-    pub space: rtk_types::SpaceId,
+    /// The gift, by its creator's statement and the policy: what its standing is asked with.
+    pub gift: rtk_sdk::SecretGift,
     pub message: rtk_types::MessageRef,
     /// The custodian has it. Before that only the issuer is kept, which the custodian may have
     /// pinned already.
@@ -96,14 +111,14 @@ pub(crate) struct Received {
     pub facts: AcceptFacts,
     /// The creator controllers' pass-through grants to this principal, with their evidence.
     pub grants: Vec<GrantFacts>,
-    /// The device that created it.
-    pub device: rtk_types::DeviceId,
     /// The seed of this recipient's own token issuer for it.
     pub issuer: HpkeEnvelope,
 }
 
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
+/// The ends of this principal's own secrets, by handle ([`End`]).
+const ENDS: &str = "secret-ends";
 /// Secrets of other principals this version did not take in.
 const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
@@ -137,6 +152,43 @@ pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
         all.extend(load_from(state, RECORDS, handle)?);
     }
     Ok(all)
+}
+/// This principal ended a secret it created: by revoking it, by burning its message, or by leaving
+/// its space. Written first, under the handle's lock, and kept apart from the secret's record: a
+/// record can be replaced by a rotation and may be on another device of theirs.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct End {
+    pub space: rtk_types::SpaceId,
+    pub burned: bool,
+    /// What the space's broker answered; none until it did.
+    pub published: Option<Published>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Published {
+    /// The end is in the authority journal at this position.
+    At(u64),
+    /// Nobody of this principal is in the space: every holder ended the secret by itself.
+    NobodyThere,
+}
+pub(crate) fn load_end(state: &Path, handle: SecretHandleId) -> Result<Option<End>> {
+    load_from(state, ENDS, handle)
+}
+pub(crate) fn save_end(state: &Path, handle: SecretHandleId, end: &End) -> Result<()> {
+    save_in(state, ENDS, handle, end)
+}
+pub(crate) fn all_ends(state: &Path) -> Result<Vec<(SecretHandleId, End)>> {
+    let mut all = Vec::new();
+    for handle in handles(state, ENDS)? {
+        all.extend(load_end(state, handle)?.map(|end| (handle, end)));
+    }
+    Ok(all)
+}
+/// Refuse a secret that this principal ended, whatever else this device still holds of it.
+pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<()> {
+    match load_end(state, handle)? {
+        Some(_) => Err(over()),
+        None => Ok(()),
+    }
 }
 pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
     save_in(state, DECLINED, handle, &true)
@@ -419,6 +471,7 @@ pub(crate) fn credential(
 /// received. Every use, by a tool's session or a worker, starts from this.
 pub(crate) struct Usable {
     pub space: rtk_types::SpaceId,
+    pub gift: rtk_sdk::SecretGift,
     pub policy: UsePolicy,
     /// The `secret` message sealed to this device's custodian; none before its activation.
     pub payload: Option<SecretPayload>,
@@ -441,22 +494,18 @@ impl Usable {
         me: rtk_types::PrincipalId,
         sequencer: rtk_crypto::VerifyingKey,
     ) -> Result<Self> {
+        require_not_ended(state, handle)?;
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
-            let payload = received
-                .payload
-                .ok_or_else(over)?;
-            let mut sources = vec![(received.policy.creator, Some(received.device))];
-            for relayer in relayers(&payload)? {
-                sources.push((relayer, None));
-            }
+            let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
-                space: received.space,
+                space: received.gift.space,
+                gift: received.gift,
+                sources: vec![(received.gift.creator, Some(received.gift.device))],
                 policy: received.policy,
                 payload: Some(payload),
                 grants: received.grants,
                 facts: received.facts,
                 proposal: None,
-                sources,
                 issuer: received.issuer,
             });
         }
@@ -470,6 +519,7 @@ impl Usable {
         }
         Ok(Self {
             space: record.space,
+            gift: record.gift()?,
             facts: AcceptFacts {
                 creator_root: record.creator.root,
                 space: record.space,
@@ -525,40 +575,18 @@ impl Usable {
             .find(|grant| grant.grant.statement.use_name == name)
     }
 }
-/// A secret its creator took back, whatever a restored custodian still holds of it.
+/// A secret that is over, whatever a restored custodian still holds of it.
 pub(crate) fn over() -> Error {
     Error::refused(
         Outcome::SecretUseDenied { reason: None },
-        "the secret is revoked or burned",
+        "the secret has ended; ask whoever created it to give it again",
     )
-}
-/// The principals whose custodians relayed `payload`'s secret here.
-pub(crate) fn relayers(payload: &SecretPayload) -> Result<Vec<rtk_types::PrincipalId>> {
-    let bundle =
-        rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(super::custody::domain)?;
-    let parents: Vec<_> = bundle
-        .root
-        .iter()
-        .chain(bundle.relays.iter().map(|relay| &relay.statement.child))
-        .flat_map(|policy| &policy.recipients)
-        .collect();
-    Ok(bundle
-        .relays
-        .iter()
-        .filter_map(|relay| {
-            parents
-                .iter()
-                .find(|r| r.custodian == relay.statement.source)
-                .map(|r| r.principal)
-        })
-        .collect())
 }
 /// The creator-signed policy bundle a secret is sealed under: the policy and a token that
 /// authenticates it to the custodian (§7.11 "use policy"). No one holds that token's key.
 pub(crate) fn policy_bundle(
     policy: &UsePolicy,
     issuer: &rtk_policy::CapabilityIssuer,
-    authority: Signed<rtk_proto::SecretAuthority>,
     now: Timestamp,
 ) -> Result<Vec<u8>> {
     let mut holder = [0u8; 32];
@@ -569,7 +597,6 @@ pub(crate) fn policy_bundle(
         relays: Vec::new(),
         token: token(policy, issuer, holder, now)?,
         grant: None,
-        authority: Some(authority),
         activation: None,
         grants: Vec::new(),
     }

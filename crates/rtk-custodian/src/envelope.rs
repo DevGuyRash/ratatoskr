@@ -33,10 +33,6 @@ pub struct PolicyBundle {
     pub token: Vec<u8>,
     /// For a relayed child: the relaying custodian's grant of leakage bits from its slice.
     pub grant: Option<Signed<LeakGrant>>,
-    /// The creator's device saying the token's root is this secret's policy issuer: what a
-    /// recipient's endpoint checks against KT before its custodian takes that root.
-    #[serde(default)]
-    pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
     /// The creator's activation of an imported value or of pass-through uses, confirmed on its
     /// confirming device over the root policy and exactly `grants` (CI-3′, §25 D4).
     #[serde(default)]

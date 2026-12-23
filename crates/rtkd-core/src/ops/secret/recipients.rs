@@ -62,12 +62,12 @@ fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
 }
 
 /// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
-/// own endpoint's answer, whether it takes one from this principal, created or by the relay `relay`.
+/// own endpoint's answer, whether it takes one from its creator, who made it from `nonce`.
 pub(super) async fn admit(
     client: &rtk_sdk::BrokerClient,
     space: SpaceId,
     policy: &UsePolicy,
-    relay: Option<rtk_types::RequestId>,
+    nonce: [u8; 32],
     recipients: &[SecretRecipient],
 ) -> Result<()> {
     // Another device of the creator's own principal takes what its creator puts there, as this
@@ -90,9 +90,9 @@ pub(super) async fn admit(
         .collect();
     let offered = rtk_sdk::OfferedSecret {
         handle: policy.handle,
+        nonce,
         generation: policy.generation,
         creator: policy.creator,
-        relay,
         uses: policy
             .uses
             .iter()

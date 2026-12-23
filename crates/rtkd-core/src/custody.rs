@@ -884,6 +884,7 @@ impl CustodianPeer {
                     | GateCall::ReserveStatus { .. }
                     | GateCall::Revoke { .. }
                     | GateCall::Burn { .. }
+                    | GateCall::Retire { .. }
                     | GateCall::DestroyCell { .. }
             );
             if needs_class && let Some(reason) = self.withheld() {
