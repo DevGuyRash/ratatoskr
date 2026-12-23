@@ -776,7 +776,7 @@ pub enum PushPlatform {
 pub struct PushRegister {
     /// The platform.
     pub platform: PushPlatform,
-    /// The platform's device token.
+    /// The platform's device token. An empty one withdraws the device's registration.
     #[serde(with = "serde_bytes")]
     pub token: Vec<u8>,
 }
