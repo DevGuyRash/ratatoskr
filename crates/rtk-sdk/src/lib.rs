@@ -124,7 +124,7 @@ pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
 mod transparent;
-pub use consent_review::ConsentReview;
+pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;

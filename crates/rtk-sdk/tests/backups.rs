@@ -432,9 +432,10 @@ fn rewritten(
     forged
 }
 
-/// A replacement device holds no consent manifest, and a backup proves neither who wrote it nor
-/// that it is current (§7.9, §12.9). It brings back what the controller refused and allows nothing;
-/// it shows no text its author did not sign; and a message's own ceiling still ends the copy (§8).
+/// A backup proves neither who wrote it nor that it is current (§7.9, §12.9). On a replacement
+/// device it brings back what the controller refused, whatever manifest that one starts with, and
+/// allows nothing; it shows no text its author did not sign; and a message's own ceiling still ends
+/// the copy (§8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_ceiling() {
     use rtk_env::Clock;
@@ -502,69 +503,61 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
     let (genuine, _) = alice.endpoint.create_backup(plan, None).await.unwrap();
     let backup = rewritten(&genuine, &recovery(), |plaintext| {
         let (from, to) = (b"the original", b"the ORIGINAL");
-        let at = plaintext.windows(from.len()).position(|w| w == from);
+        let at = plaintext.windows(from.len()).rposition(|w| w == from);
         plaintext[at.unwrap()..][..to.len()].copy_from_slice(to);
     });
 
-    let second = alice.link_device(&pki, 6325).await;
-    let forget = "DELETE FROM sdk_records WHERE kind = 'singleton' AND key = ?1";
-    let manifest = b"consent-manifest".as_slice();
-    let forgotten = rusqlite::Connection::open(&second.db)
-        .unwrap()
-        .execute(forget, [manifest])
-        .unwrap();
-    assert_eq!(forgotten, 1);
-    let opened = second
-        .endpoint
-        .open_backup(backup, recovery())
-        .await
-        .unwrap();
-    let restored = second.endpoint.restore_backup(opened).await.unwrap();
-    assert_eq!((restored.consent, restored.messages), (true, 2));
+    // One replacement device starts without a manifest, the other with one that allows everybody.
+    for (seed, starts_open) in [(6325, false), (6326, true)] {
+        let second = alice.link_device(&pki, seed).await;
+        if !starts_open {
+            let forget = "DELETE FROM sdk_records WHERE kind = 'singleton' AND key = ?1";
+            let manifest = b"consent-manifest".as_slice();
+            let database = rusqlite::Connection::open(&second.db).unwrap();
+            assert_eq!(database.execute(forget, [manifest]).unwrap(), 1);
+        }
+        let opened = second.endpoint.open_backup(backup.clone(), recovery());
+        let restored = second.endpoint.restore_backup(opened.await.unwrap()).await;
+        let restored = restored.unwrap();
+        assert_eq!((restored.consent, restored.messages), (true, 2));
 
-    // Alice's backed-up manifest allowed everybody but Mallory. Here Bob waits for the
-    // controller, as he would without any manifest, and Mallory is still turned away.
-    for (inviter, declined) in [(&bob, false), (&mallory, true)] {
-        inviter
-            .endpoint
-            .record_principal(second.facts.clone())
-            .await
-            .unwrap();
-        let team = inviter
-            .endpoint
-            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-            .await
-            .unwrap();
-        let invitation = inviter
-            .endpoint
-            .invite(team, second.principal)
-            .await
-            .unwrap();
-        let decision = second
-            .endpoint
-            .consider_invitation(invitation)
-            .await
-            .unwrap();
-        assert!(
-            match decision {
-                rtk_sdk::JoinDecision::Held { .. } => !declined,
-                rtk_sdk::JoinDecision::Declined => declined,
-                rtk_sdk::JoinDecision::Offer(_) => false,
-            },
-            "declined: {declined}"
-        );
+        // Alice's backed-up manifest allowed everybody but Mallory. Mallory is turned away again
+        // on both. Bob's invitation is decided as it was before the restore: by the manifest that
+        // allows him, or by the default, which asks the controller.
+        for (inviter, blocked) in [(&bob, false), (&mallory, true)] {
+            common::introduce(inviter, &second).await;
+            let endpoint = &inviter.endpoint;
+            let template = pki.template(SpaceTemplate::Team);
+            let team = endpoint.create_space(template, SpaceKind::Group).await;
+            let invitation = endpoint.invite(team.unwrap(), second.principal).await;
+            let decision = second
+                .endpoint
+                .consider_invitation(invitation.unwrap())
+                .await
+                .unwrap();
+            assert!(
+                match decision {
+                    rtk_sdk::JoinDecision::Declined => blocked,
+                    rtk_sdk::JoinDecision::Held { .. } => !blocked && !starts_open,
+                    rtk_sdk::JoinDecision::Offer(_) => !blocked && starts_open,
+                },
+                "blocked: {blocked}, starts open: {starts_open}"
+            );
+        }
+        let shown = async || -> Vec<String> {
+            let held = second.endpoint.restored_messages(None, 16).await.unwrap();
+            held.into_iter()
+                .map(|message| match message.body.payload {
+                    Payload::Text(text) => text.text,
+                    other => panic!("a text: {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(shown().await, ["kept", "one day"]);
+        if starts_open {
+            clock.advance(day);
+            assert_eq!(shown().await, ["kept"]);
+        }
     }
-    let shown = async || -> Vec<String> {
-        let held = second.endpoint.restored_messages(None, 16).await.unwrap();
-        held.into_iter()
-            .map(|message| match message.body.payload {
-                Payload::Text(text) => text.text,
-                other => panic!("a text: {other:?}"),
-            })
-            .collect()
-    };
-    assert_eq!(shown().await, ["kept", "one day"]);
-    clock.advance(day);
-    assert_eq!(shown().await, ["kept"]);
     a.close().await;
 }
