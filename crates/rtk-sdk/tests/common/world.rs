@@ -1,6 +1,6 @@
 //! A deployment with the real broker over WSS and HTTPS, for tests of links (PRD §13.4–13.8).
 #![allow(dead_code)]
-
+#![allow(dead_code)]
 use std::sync::Arc;
 
 use crate::common::{Member, WAIT, loopback_network};
@@ -140,6 +140,7 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
             },
             pki.now(),
         )
+        .await
         .unwrap();
     let port = broker.local_addr().port();
     let client = BrokerClient::start_bootstrap(
@@ -202,6 +203,7 @@ pub async fn session(world: &World, member: &Member) -> BrokerClient {
             },
             world.pki.now(),
         )
+        .await
         .unwrap();
     let client = connect(world, member);
     client.connected(WAIT).await.unwrap();

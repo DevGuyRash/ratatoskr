@@ -233,6 +233,10 @@ async fn queue_reclamation<P: PrimaryStore>(store: P) {
     tx.set_cursor(recipients[0], Seq(3)).await.unwrap();
     assert_eq!(tx.prune_acknowledged(recipients[0]).await.unwrap(), 1);
     tx.commit().await.unwrap();
+    let cursor = async |space, of| store.read_cursor(space, of).await.unwrap();
+    assert_eq!(cursor(spaces[0], recipients[0]).await, Some(Seq(3)));
+    assert_eq!(cursor(spaces[0], recipients[1]).await, None);
+    assert_eq!(cursor(spaces[1], recipients[0]).await, None);
 }
 
 async fn batch_delivery<P: PrimaryStore>(store: P) {

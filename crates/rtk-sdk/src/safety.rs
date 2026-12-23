@@ -570,6 +570,11 @@ pub(crate) fn notify(
     let me = ctx.principal()?;
     let original = crate::receive::message(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let entitled = record.policy.holds_at(
+        sender,
+        "interrupt",
+        original.annotation.statement.delivered_at,
+    );
     let mut targets = std::collections::BTreeSet::new();
     for certificate in crate::space::roster(ctx, message.space)? {
         if crate::ops::addressed(
@@ -589,7 +594,7 @@ pub(crate) fn notify(
                 payload.request,
                 payload.deadline,
                 original.annotation.statement.delivered_at,
-                record.policy.holds_at(sender, "interrupt", ctx.now),
+                entitled,
                 Ok(()),
                 rtk_types::WakeTier::A,
             )?;
@@ -610,7 +615,7 @@ pub(crate) fn notify(
         payload.request,
         payload.deadline,
         ctx.now,
-        record.policy.holds_at(sender, "interrupt", ctx.now),
+        entitled,
         consent,
         tier,
     )?;
@@ -643,11 +648,23 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&command)?,
                 }),
             );
-            if let Command::Stopped {
-                request,
-                generation,
-            } = command
-            {
+            // The header states the change, so that the sequencer burns what the request's
+            // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+            let cancelled = match command {
+                Command::Stopped {
+                    request,
+                    generation,
+                } => Some((request, generation)),
+                Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
+                    .filter(|held| {
+                        held.claim.is_none()
+                            && held.result.is_none()
+                            && held.header.statement.sender_device == ctx.inner.device
+                    })
+                    .map(|_| (request, rtk_types::Generation(0))),
+                _ => None,
+            };
+            if let Some((request, generation)) = cancelled {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,

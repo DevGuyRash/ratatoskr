@@ -12,7 +12,7 @@
 //! (§17.5, SC-3 and X1).
 use crate::{Error, Result, api};
 use rtk_api::Operation;
-use rtk_types::Outcome;
+use rtk_types::{HasOutcome as _, Outcome};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -103,13 +103,25 @@ impl UserService {
         let token = self.token_file();
         let directory = self.state.join("service");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
-        if !token.try_exists()? {
+        // One that a full disk cut short is no credential either.
+        let held = match read_token(&token) {
+            Ok(_) => true,
+            Err(Error::Refused { .. }) => false,
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !held {
             let mut seed = Zeroizing::new([0; 32]);
             rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
                 .map_err(|_| Error::refused(Outcome::Failed, "service credential entropy"))?;
-            let mut file = rtk_crypto::private_fs::create(&token)?;
+            // Whole under its name, or not there.
+            let written = token.with_extension("new");
+            remove_file(&written)?;
+            let mut file = rtk_crypto::private_fs::create(&written)?;
             file.write_all(&*seed)?;
             file.sync_all()?;
+            drop(file);
+            std::fs::rename(&written, &token)?;
             rtk_crypto::private_fs::sync_directory(&directory)?;
         }
         manager::register(self)
@@ -175,9 +187,15 @@ impl UserService {
     /// Stop the service and remove its registration, its credential and the installed
     /// executables. The state directory keeps the identity, its keys and its messages.
     pub async fn remove(&self) -> Result<()> {
-        // Without a service manager nothing can be registered with it.
-        let managed = manager::available().is_ok();
-        if managed {
+        // A shell without the user's session bus reaches no service manager. What is registered
+        // there runs on, so nothing it needs may go.
+        if manager::registered(self)? {
+            manager::available().map_err(|error| {
+                Error::refused(
+                    error.outcome(),
+                    "the service is registered and this session cannot reach the service manager to stop it: run this in a login session of its user",
+                )
+            })?;
             self.stop().await?;
             manager::unregister(self)?;
         }
@@ -417,6 +435,9 @@ mod manager {
         Ok(configuration.join("systemd/user").join(unit(service)))
     }
 
+    pub fn registered(service: &UserService) -> Result<bool> {
+        Ok(definition(service)?.try_exists()?)
+    }
     pub fn available() -> Result<()> {
         match command(
             "systemctl",
@@ -444,16 +465,13 @@ mod manager {
         systemctl(&["start", &unit(service)], "starting the service")
     }
     pub fn stop(service: &UserService) -> Result<()> {
-        if !definition(service)?.try_exists()? {
+        if !registered(service)? {
             return Ok(());
         }
         systemctl(&["stop", &unit(service)], "stopping the service")
     }
     pub fn unregister(service: &UserService) -> Result<()> {
         let definition = definition(service)?;
-        if !definition.try_exists()? {
-            return Ok(());
-        }
         systemctl(&["disable", &unit(service)], "disabling the service")?;
         remove_file(&definition)?;
         systemctl(&["daemon-reload"], "reloading systemd user units")
@@ -503,6 +521,9 @@ mod manager {
             .success())
     }
 
+    pub fn registered(service: &UserService) -> Result<bool> {
+        Ok(definition(service)?.try_exists()?)
+    }
     pub fn available() -> Result<()> {
         match command("/bin/launchctl", &["print", &domain()]) {
             Ok(true) => Ok(()),
@@ -562,7 +583,7 @@ mod manager {
             arguments,
         )?)
     }
-    fn registered(service: &UserService) -> Result<bool> {
+    pub fn registered(service: &UserService) -> Result<bool> {
         reg(&["query", RUN, "/v", &service.name])
     }
 
@@ -616,6 +637,10 @@ mod manager {
     use super::{Error, Result, UserService};
 
     pub const SILENT: &str = "user services on this platform";
+
+    pub fn registered(_: &UserService) -> Result<bool> {
+        Ok(false)
+    }
 
     pub fn available() -> Result<()> {
         Err(Error::absent(SILENT))

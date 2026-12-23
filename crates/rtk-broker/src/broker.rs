@@ -56,6 +56,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    embedded: bool,
     postgres: bool,
     behind_proxy: bool,
     member_operated_log: bool,
@@ -135,6 +136,7 @@ where
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            embedded: false,
             postgres: false,
             behind_proxy: false,
             member_operated_log: false,
@@ -281,6 +283,13 @@ where
         self
     }
 
+    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
+    /// messages flowing for its owner and refuses effects and authority changes.
+    pub fn embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
+        self
+    }
+
     /// Serve behind a TLS-terminating reverse proxy (§4.9): `tls` must require the proxy's
     /// client certificate, and session proofs then carry no TLS exporter.
     pub fn behind_proxy(mut self, behind_proxy: bool) -> Self {
@@ -337,14 +346,26 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals
-            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
+        let mut report = journals
+            .restore(
+                self.restored,
+                self.embedded,
+                self.witnessed.as_ref(),
+                self.clock.now(),
+            )
             .await;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (kind, scope) in &report.unwitnessed {
+            tracing::warn!(
+                ?kind,
+                ?scope,
+                "restored a scope newer than the witnessed heads"
+            );
         }
         tracing::info!(mode = ?report.mode, "journals checked");
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
@@ -354,6 +375,7 @@ where
             &self.state_dir.join("kt.db"),
             &self.kt_origin,
             self.keys.kt_vrf(),
+            self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
@@ -452,6 +474,7 @@ where
         };
         let shared = Arc::new(Shared {
             enrollment: self.enrollment,
+            enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
             metadata: self.metadata,
             moderators: self.moderators,
@@ -474,11 +497,11 @@ where
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
+            renewed: Default::default(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
-            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),
@@ -503,7 +526,6 @@ where
             gateway.attach(&shared)?;
             link_service.attach(&shared)?;
         }
-        crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -520,6 +542,8 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        report.kt_complete = crate::kt::recover(&shared).await;
+        crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
@@ -868,13 +892,20 @@ where
     }
 
     /// Append a principal's state to the hosted KT log (the identity authority's path).
-    pub fn kt_append(
+    pub async fn kt_append(
         &self,
         identifier: LookupIdentifier,
         entry: rtk_kt::KtEntry,
         at: Timestamp,
     ) -> BrokerResult<LogAppend> {
-        self.shared.kt.append(identifier, entry, at)
+        crate::kt::publish(
+            &self.shared,
+            crate::kt::Replaces::Any,
+            identifier,
+            entry,
+            at,
+        )
+        .await
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.

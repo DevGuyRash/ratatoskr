@@ -7,12 +7,8 @@ mod churn;
 mod common;
 #[path = "support/daemon.rs"]
 mod daemon;
-#[path = "support/gateway.rs"]
-mod gateway;
 #[path = "support/journals.rs"]
 mod journals;
-#[path = "support/release.rs"]
-mod release;
 #[path = "support/scale.rs"]
 mod scale;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]

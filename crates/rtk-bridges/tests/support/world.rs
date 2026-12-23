@@ -158,6 +158,54 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+impl Base {
+    /// A human who joins `space` only now and can read nothing said there before. Alice confirms
+    /// that the audience grew.
+    #[allow(dead_code)]
+    pub async fn late_member(&self, space: SpaceId) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = self
+            .world
+            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+            sdk::introduce(member, &late).await;
+        }
+        let client = self.world.client(&late).await;
+        self.world.join(&self.alice, &self.a, &late, space).await;
+        client.flush();
+        acknowledge_pending(&self.alice, space).await;
+        (late, client)
+    }
+}
+/// Wait until `reader` is told `expected` of who vouches for the external message that says `text`.
+#[allow(dead_code)]
+pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expected: &str) {
+    let mut told = None;
+    // A daemon's worker says it again in one of its rounds.
+    for _ in 0..600 {
+        for row in reader.endpoint.history(space).await.unwrap() {
+            let Ok(view) = reader.endpoint.bridge_message(row.message).await else {
+                continue;
+            };
+            let rtk_proto::Payload::External(payload) = view.payload else {
+                continue;
+            };
+            let read = reader
+                .endpoint
+                .external(space, view.facts.author, view.facts.at, payload)
+                .await
+                .unwrap();
+            if String::from_utf8_lossy(&read.body).contains(text) {
+                told = Some(read.statement());
+            }
+        }
+        if told.as_deref() == Some(expected) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("{text:?} is told as {told:?}, not {expected:?}");
+}
 /// What the space approves for an attachment: how many of its humans must approve, how many
 /// messages the attachment may carry and for how many hours.
 #[derive(Clone)]

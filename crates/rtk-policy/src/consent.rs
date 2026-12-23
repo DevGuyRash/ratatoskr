@@ -142,6 +142,13 @@ pub struct AgentConsentPolicy {
     pub approved_destinations: BTreeSet<String>,
 }
 
+const KINDS: [PrincipalKind; 4] = [
+    PrincipalKind::Human,
+    PrincipalKind::Agent,
+    PrincipalKind::Service,
+    PrincipalKind::ExtensionHost,
+];
+
 /// The role a principal holds in its org by the kind its credential certifies (F3).
 pub fn org_role(kind: PrincipalKind) -> &'static str {
     match kind {
@@ -153,7 +160,8 @@ pub fn org_role(kind: PrincipalKind) -> &'static str {
 }
 
 impl AgentConsentPolicy {
-    /// Whether the operator lists a role the sender holds in its org.
+    /// Whether the operator lists a role the sender holds in its org. A role in a space that
+    /// somebody named like a kind of principal says nothing about the kind its org certified.
     fn lists(&self, world: &ConsentWorld) -> bool {
         let Some(org) = world.sender_org else {
             return false;
@@ -162,7 +170,13 @@ impl AgentConsentPolicy {
             .sender_kind
             .map(org_role)
             .into_iter()
-            .chain(world.sender_roles.iter().map(|(_, role)| role.as_str()))
+            .chain(
+                world
+                    .sender_roles
+                    .iter()
+                    .map(|(_, role)| role.as_str())
+                    .filter(|role| !KINDS.map(org_role).contains(role)),
+            )
             .any(|role| self.allowed_org_roles.contains(&(org, role.to_owned())))
     }
 }
@@ -1836,6 +1850,13 @@ fn stricter_derivative(left: DerivativeValue, right: DerivativeValue) -> Derivat
     }
 }
 
+/// F3: an agent's bridge opt-in names one attachment, never a whole platform, and ends within 30
+/// days.
+pub fn agent_opt_in_bounded(target: &BridgeTarget, expiry: Timestamp, now: Timestamp) -> bool {
+    !matches!(target, BridgeTarget::Platform { .. })
+        && expiry.saturating_since(now) <= rtk_types::DurationMs::from_days(30)
+}
+
 /// Validate a controller-signed bridge opt-in against the F3 product floor.
 pub fn validate_agent_bridge_opt_in(
     target: &BridgeTarget,
@@ -1844,9 +1865,7 @@ pub fn validate_agent_bridge_opt_in(
     separation: ControllerSeparation,
     ceremony_completed: bool,
 ) -> Result<(), PolicyError> {
-    if matches!(target, BridgeTarget::Platform { .. })
-        || expiry.saturating_since(now) > rtk_types::DurationMs::from_days(30)
-    {
+    if !agent_opt_in_bounded(target, expiry, now) {
         return Err(PolicyError::PolicyDenied);
     }
     if separation > ControllerSeparation::Cc2 {

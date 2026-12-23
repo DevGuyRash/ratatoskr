@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::collections::BTreeSet;
 
 use rtk_crypto::{ContentCommitment, FrankingKey, FrankingTag, KeyClass, SeededRng, SigningKey};
@@ -26,6 +27,17 @@ pub fn dispatch_for(
     seq: u64,
     targets: BTreeSet<PrincipalId>,
 ) -> DispatchableMessage {
+    dispatch_trusted(payload, level, seq, targets, TrustFloor::MemberVerified)
+}
+
+/// A message whose sender's device says its origin is only as good as `trust`.
+pub fn dispatch_trusted(
+    payload: Payload,
+    level: WakeLevel,
+    seq: u64,
+    targets: BTreeSet<PrincipalId>,
+    trust: TrustFloor,
+) -> DispatchableMessage {
     let mut rng = SeededRng::from_u64(42);
     let device = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker = SigningKey::generate(&mut rng, KeyClass::Broker);
@@ -34,7 +46,8 @@ pub fn dispatch_for(
         _ => None,
     };
     let kind = payload.kind();
-    let body = SealedBody::new(payload, FrankingKey::from_bytes([14; 32]));
+    let mut body = SealedBody::new(payload, FrankingKey::from_bytes([14; 32]));
+    body.lineage.trust_floor = trust;
     let (size_bucket, plaintext) = body.to_plaintext(&[]).unwrap();
     let space = SpaceId::from_bytes([1; 16]);
     let request_id = RequestId::from_bytes([3; 16]);

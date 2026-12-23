@@ -208,7 +208,7 @@ impl Running {
         // Alice's daemon reaches its broker over a road that can be cut.
         let port = rtk_testkit::free_port();
         let broker = Road::to(base.world.port, port).await;
-        let client = Arc::new(rtk_sdk::BrokerClient::start(
+        let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             base.alice.endpoint.clone(),
             base.world.connector_at(port),
         ));
@@ -218,6 +218,7 @@ impl Running {
             .close()
             .await;
         base.a.connected(sdk::WAIT).await.unwrap();
+        base.a.flush();
         let sink = WebhookSink::start(&base.world.ca).await;
         let road = Road::to(sdk::port_of(&sink.url()), base.world.hook_port).await;
         let state = rtk_testkit::private_tempdir().unwrap();
@@ -1006,7 +1007,18 @@ async fn local_use() {
     let mut context = (*r.alice.context).clone();
     context.custodian = Some(custody.remote(&context.state_dir).await);
     let context = Arc::new(context);
-    let call = async |id: u8, use_name: &str, parameters: serde_json::Value, body: &[u8]| {
+    let fresh = || {
+        r.base
+            .alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(5))
+    };
+    let within = async |deadline: rtk_types::Timestamp,
+                        id: u8,
+                        use_name: &str,
+                        parameters: serde_json::Value,
+                        body: &[u8]| {
         let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
             space: r.base.space,
             request: rtk_types::RequestId::from_bytes([id; 16]),
@@ -1016,12 +1028,7 @@ async fn local_use() {
                 "parameters": parameters,
                 "content_base64": data_encoding::BASE64.encode(body),
             }),
-            deadline: r
-                .base
-                .alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_mins(5)),
+            deadline,
         });
         let answer =
             rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
@@ -1030,6 +1037,9 @@ async fn local_use() {
         serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
             .unwrap()
             .reply
+    };
+    let call = async |id: u8, use_name: &str, parameters: serde_json::Value, body: &[u8]| {
+        within(fresh(), id, use_name, parameters, body).await
     };
 
     // No external effect: the verdict on a signature made here, with the same secret.
@@ -1081,6 +1091,19 @@ async fn local_use() {
         panic!("the same call again")
     };
     assert_eq!(again.output, first.output);
+    // Its deadline cannot make it a use that did not happen.
+    let late = within(
+        rtk_types::Timestamp::from_millis(1),
+        2,
+        "bound:webhook-v1:deliver_event",
+        serde_json::json!({"path": "/hook", "msg_id": "event-3", "repeat": false}),
+        body,
+    )
+    .await;
+    let Reply::Completed { result: late } = late else {
+        panic!("the same call after its deadline: {late:?}")
+    };
+    assert_eq!((late.output, late.attempt), (first.output, first.attempt));
     assert_eq!(
         outcome(deliver(2, br#"{"built":false}"#).await),
         Outcome::CasConflict,
@@ -1112,8 +1135,36 @@ async fn local_use() {
         ),
         Outcome::SecretUseDenied { .. }
     ));
+    assert_eq!(r.sink.deliveries().len(), 1, "one delivery so far");
+
+    // The sink takes the event, and this endpoint fails before it records that: nobody may read
+    // that nothing happened, now or by asking again.
+    let failing = async || {
+        call(
+            5,
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "event-4", "repeat": false}),
+            body,
+        )
+        .await
+    };
+    rtk_env::failpoints::set("executor.pb3", rtk_env::failpoints::Action::Error);
+    let lost = failing().await;
+    rtk_env::failpoints::remove("executor.pb3");
+    assert!(
+        matches!(outcome(lost), Outcome::OutcomeUnknown { .. }),
+        "a use that happened"
+    );
+    assert!(matches!(
+        outcome(failing().await),
+        Outcome::OutcomeUnknown { .. }
+    ));
     tokio::time::sleep(ROUND).await;
-    assert_eq!(r.sink.deliveries().len(), 1, "one delivery in all");
+    assert_eq!(
+        r.sink.deliveries().len(),
+        2,
+        "one delivery for each request"
+    );
     assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));
     drop(context);
     r.close().await;
@@ -1770,14 +1821,10 @@ async fn severed() {
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 2, "each was posted once");
     // Both wait for a reconciler, whose word is final, however late it comes.
-    let unknown = r.base.alice.endpoint.unknown_effects().await.unwrap();
+    let unknown = r.base.alice.endpoint.unknown_effects(None).await.unwrap();
     for message in &messages {
         let row = r.undelivered(id, *message).await.unwrap();
-        assert!(
-            unknown
-                .iter()
-                .any(|(_, request, _)| Some(*request) == row.request)
-        );
+        assert!((unknown.effects.iter()).any(|effect| Some(effect.request) == row.request));
     }
     let done = r.undelivered(id, messages[0]).await.unwrap();
     r.reconciles(&done, rtk_proto::Resolution::ConfirmedDone)
@@ -1801,6 +1848,73 @@ async fn severed() {
     })
     .await;
     assert_eq!(r.sink.deliveries().len(), 3);
+    r.close().await;
+}
+
+#[test]
+fn a_repeatable_delivery_that_may_have_arrived_is_unknown_once_it_may_not_be_repeated() {
+    world::on_large_stack(stopped);
+}
+async fn stopped() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let view = approved(&r, &r.request(WebhookKind::Egress)).await;
+    let id = view.registration;
+    r.prove(&view).await;
+    r.road.is(SWALLOWS_ANSWERS);
+    let message = r.says("the fourth secret plan", |_| {}).await;
+    r.sink.wait_for(1, PATIENCE).await;
+    awaited("the lost answer", || async {
+        r.undelivered(id, message)
+            .await
+            .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    // The sink has it, and the next attempts never leave, even once it is sent again by hand: what
+    // is known of the last one alone would say that it did not arrive.
+    r.road.is(CLOSED);
+    r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
+    r.becomes(id, message, WebhookUndeliveredState::DeadLettered)
+        .await;
+    r.bob_allows().await;
+    awaited("the redrive", || async {
+        matches!(
+            r.alice
+                .call::<ops::WebhookRedrive>(&WebhookRedriveRequest {
+                    registration: id,
+                    message,
+                })
+                .await
+                .reply,
+            Reply::Completed { .. }
+        )
+    })
+    .await;
+    tokio::time::sleep(ROUND).await;
+    r.base
+        .grant(&r.base.alice, |held| {
+            held.retain(|right| !right.as_str().starts_with("webhook:register"));
+        })
+        .await;
+    r.base.pass_time(&r.clock, DurationMs::from_hours(1)).await;
+    r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    assert!(!r.keeps("fourth secret"));
+
+    // What a crash left half written goes when the daemon is back.
+    r.stop_worker().await;
+    std::fs::write(
+        r.alice.context.state_dir.join("webhooks/.partial-crash"),
+        "the fifth secret plan",
+    )
+    .unwrap();
+    assert!(r.keeps("fifth secret"));
+    r.start_worker();
+    awaited("the unfinished file to be gone", || async {
+        !r.keeps("fifth secret")
+    })
+    .await;
     r.close().await;
 }
 
@@ -2126,6 +2240,21 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
+    // Whoever knows of the registration, as each member does, does not know where its events go.
+    let (known_part, address) = github_url.rsplit_once('/').unwrap();
+    let guess = format!("{known_part}/{}", "0".repeat(address.len()));
+    for elsewhere in [known_part, &guess] {
+        assert_eq!(comment.deliver(&ca, elsewhere).await, 404);
+    }
+    let listed = completed(
+        r.bob
+            .call::<ops::WebhookList>(&page(r.base.space))
+            .await
+            .reply,
+    );
+    let listed = serde_json::to_string(&listed).unwrap();
+    assert!(listed.contains(&view.registration.to_string()));
+    assert!(!listed.contains(address), "{listed}");
     assert_eq!(comment.deliver(&ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
@@ -2222,7 +2351,7 @@ async fn ingest() {
     }
     let told = messages().await.0 - before.0;
     assert!(
-        told <= 4,
+        told <= 3,
         "60 forged events left {told} messages in the space"
     );
 
@@ -2271,6 +2400,13 @@ async fn ingest() {
             .await
             .iter()
             .any(|body| body.contains("waiting when the right went"))
+    );
+    let dropped = r.view(view.registration).await.undelivered;
+    assert!(
+        dropped
+            .iter()
+            .any(|row| row.reason == Some(Outcome::PolicyDenied)),
+        "its registrant is told: {dropped:?}"
     );
 
     completed(
@@ -2465,6 +2601,17 @@ async fn host_ingest() {
     awaited("the next event", || async { external().await.len() >= 2 }).await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    // Someone who joins now never saw the declaration, and is told of it again.
+    let (late, _late_client) = r.base.late_member(open).await;
+    let third_event = standard_event(&first, "evt-late", now(), "stopped once more");
+    assert_eq!(third_event.deliver(ca, &url).await, 200);
+    world::vouched_as(
+        &late,
+        open,
+        "stopped once more",
+        "verified by the host, not by a member; forgeable by the host",
+    )
+    .await;
     assert!(held[0].text.as_ref().unwrap().contains("the pump stopped"));
     assert!(held[1].text.as_ref().unwrap().contains("running again"));
     for message in &held {
@@ -2491,7 +2638,7 @@ async fn host_ingest() {
         let event = standard_event(secret, id, now(), id);
         assert_eq!(event.deliver(ca, &url).await, 200);
     }
-    awaited("both", || async { external().await.len() == 4 }).await;
+    awaited("both", || async { external().await.len() == 5 }).await;
     assert!(!holds(
         r.base.world.dir.path(),
         data_encoding::BASE64.encode(&second).as_bytes()

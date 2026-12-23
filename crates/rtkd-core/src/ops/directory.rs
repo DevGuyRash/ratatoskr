@@ -12,28 +12,33 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    let (space, principal, card) = match request {
+    let (space, principal, card, goes_public) = match request {
         Request::DirectoryCard(ListingRequest { space, principal })
         | Request::DirectoryUnlist(ListingRequest { space, principal }) => {
-            (space, principal, Default::default())
+            (space, principal, Default::default(), false)
         }
         Request::DirectoryList(ListingEditRequest {
             space,
             principal,
             card,
+            goes_public,
         })
         | Request::DirectoryEdit(ListingEditRequest {
             space,
             principal,
             card,
-        }) => (space, principal, card),
+            goes_public,
+        }) => (space, principal, card, goes_public),
         _ => return Err(Error::malformed("directory operation mismatch")),
     };
     if space.is_some() && principal.is_some() {
         return Err(Error::malformed("one listing at a time"));
     }
     let listing = match space {
-        Some(space) => of_space(operation, space, card, context.endpoint()?.as_ref()).await?,
+        Some(space) => {
+            let runtime = context.endpoint()?;
+            of_space(operation, space, card, goes_public, runtime.as_ref()).await?
+        }
         None => {
             if operation != OperationId::DirectoryCard {
                 require_controller(&context).await?;
@@ -80,8 +85,8 @@ pub(super) async fn availability(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    let view = |declared: rtk_sdk::MemberAvailability| rtk_api::dto::AvailabilityView {
-        principal: declared.principal,
+    let view = |principal, declared: rtk_sdk::Availability| rtk_api::dto::AvailabilityView {
+        principal,
         dormant_capable: declared.dormant_capable,
         quiet_hours: declared
             .quiet_hours
@@ -95,19 +100,15 @@ pub(super) async fn availability(
         Request::AvailabilityDeclare(input) => {
             require_controller(&context).await?;
             let (runtime, _) = subject(&context, input.principal).await?;
-            let quiet = input.quiet_hours.map(|hours| rtk_sdk::QuietHours {
-                from: hours.from,
-                until: hours.until,
-            });
             let declared = runtime
                 .endpoint()
-                .declare_availability(input.dormant_capable, quiet)
+                .declare_availability(input.dormant_capable, input.show_quiet_hours)
                 .await
                 .map_err(domain)?;
             if let Ok(client) = runtime.sequencer().await {
                 client.flush();
             }
-            crate::api::completed(operation, view(declared))
+            crate::api::completed(operation, view(runtime.principal(), declared))
         }
         Request::AvailabilityList(input) => {
             let members = context
@@ -116,7 +117,11 @@ pub(super) async fn availability(
                 .member_availability(input.space)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(operation, members.into_iter().map(view).collect::<Vec<_>>())
+            let views: Vec<_> = members
+                .into_iter()
+                .map(|member| view(member.principal, member.declared))
+                .collect();
+            crate::api::completed(operation, views)
         }
         _ => Err(Error::malformed("availability operation mismatch")),
     }
@@ -156,6 +161,7 @@ async fn of_space(
     operation: OperationId,
     space: SpaceId,
     card: rtk_api::dto::CardEdit,
+    goes_public: bool,
     runtime: &EndpointRuntime,
 ) -> Result<rtk_sdk::Listing> {
     let edit = card_edit(card)?;
@@ -169,6 +175,7 @@ async fn of_space(
         OperationId::DirectoryList => PolicyChange {
             discoverability: Some(Discoverability::Listed),
             card: Some(edit),
+            goes_public,
             ..Default::default()
         },
         OperationId::DirectoryEdit => PolicyChange {

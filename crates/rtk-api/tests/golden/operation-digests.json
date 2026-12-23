@@ -119,6 +119,24 @@
     "response": "ddfd4452f0540c4749c6477e6aebdef29f4b9d63dfe0a211c5be486aeb9b8b89",
     "schema": "cli.json.backup.restore/1"
   },
+  "backup.create": {
+    "outcomes": "e2619f2f304d7b1c34d32781206f439102a2e70b2dd008fc2202a3becf3ca9bd",
+    "request": "d6d020228aab21f08aa217124a865720dc288d3592a78c9e3b91f22942e3e7b2",
+    "response": "99d007f0c490024a76f9e8fcb00b348268ecd35d5eeb7a948c17609015d62c59",
+    "schema": "cli.json.backup.create/1"
+  },
+  "backup.read": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "f6d3d0e97686a134abea0f1b1007ee2c4dd80a555ccf2acb89bd930632539d6a",
+    "response": "101b53fea8f5d904d636d18077f347066020ca743c08263656498e67055b4f35",
+    "schema": "cli.json.backup.read/1"
+  },
+  "backup.restore": {
+    "outcomes": "cdfc26df96f1be4dc5263058270f19ad3a3c371b8b72171896b47d293cd7da91",
+    "request": "e9db068be46f5820461c4dc580aeb2a9c3fbfb470e510beba1c9ca8864caec4f",
+    "response": "ddfd4452f0540c4749c6477e6aebdef29f4b9d63dfe0a211c5be486aeb9b8b89",
+    "schema": "cli.json.backup.restore/1"
+  },
   "blob.read": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "f5ce15b6ce49b90bcaf16a740d80d20025945f9cb91193024224c570c48b16cb",

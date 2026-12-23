@@ -606,6 +606,7 @@ where
     .kt_origin(KT_ORIGIN)
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
+    .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)
     .moderators(config.operator.moderators.iter().copied());
@@ -696,7 +697,7 @@ where
         None => broker,
     };
     let broker = broker.start().await?;
-    let bootstrap = (|| -> BrokerResult<()> {
+    let bootstrap = async {
         for entry in entries {
             let principal = entry.principal;
             match broker.kt_entry(principal) {
@@ -707,16 +708,24 @@ where
                 }
                 Some(_) => {}
                 None => {
-                    broker.kt_append(
-                        rtk_kt::LookupIdentifier::Principal(principal),
-                        entry,
-                        clock.now(),
-                    )?;
+                    if entry.devices.iter().any(|device| {
+                        matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                    }) {
+                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                    }
+                    broker
+                        .kt_append(
+                            rtk_kt::LookupIdentifier::Principal(principal),
+                            entry,
+                            clock.now(),
+                        )
+                        .await?;
                 }
             }
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = bootstrap {
         broker.shutdown().await;
         return Err(error);

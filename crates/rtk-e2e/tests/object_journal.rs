@@ -8,7 +8,7 @@ mod common;
 #[path = "support/witness.rs"]
 mod support;
 use common::*;
-use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
+use rtk_broker::wire::{AuthorityAck, KtPublication, KtPublish, KtPublished, RevokeSubmit};
 use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
 use rtk_types::{EffectClass, Generation, Outcome};
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ fn revoke(identity: &Identity) -> RevokeSubmit {
 }
 
 /// Wait until the periodic driver has published heads over whatever `path` held before.
-async fn published(path: &Path, before: Option<&[u8]>) -> Vec<u8> {
+async fn published_heads(path: &Path, before: Option<&[u8]>) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             if let Ok(bytes) = std::fs::read(path)
@@ -204,7 +204,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let (space, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let earlier = request_and_claim(&mut bob, space, EffectClass::E3).await;
-    open_or_refusal::<AuthorityAck>(&laptop.call(&revoke(&tablet_id)).await).unwrap();
+    let tablet: AuthorityAck = open_or_refusal(&laptop.call(&revoke(&tablet_id)).await).unwrap();
     open_or_refusal::<AttemptAck>(
         &bob.call(&attempt(
             &bob_id,
@@ -216,6 +216,26 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .await,
     )
     .unwrap();
+    // The log as the backup will hold it.
+    let enrolled = kt_entry_of(
+        laptop_id.principal,
+        &laptop_id.credential,
+        &[&laptop_id.certificate, &phone_id.certificate],
+    );
+    open_or_refusal::<KtPublished>(
+        &laptop
+            .call(&KtPublish {
+                publication: env.org.sign_kt(KtPublication {
+                    org: env.org.id,
+                    entry: enrolled.clone(),
+                    previous: None,
+                    journal: tablet.position,
+                    issued_at: now(),
+                }),
+            })
+            .await,
+    )
+    .unwrap();
     laptop.close().await;
     bob.close().await;
     process.stop().await;
@@ -225,7 +245,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     // Everything below happens after the backup.
     let before = std::fs::read(&heads).ok();
     let process = Process::spawn(&config, None, false).await;
-    published(&heads, before.as_deref()).await;
+    published_heads(&heads, before.as_deref()).await;
     let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
@@ -234,6 +254,42 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let first: AuthorityAck = open_or_refusal(&laptop.call(&revocation).await).unwrap();
     let attempted = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
     let recorded: AttemptAck = open_or_refusal(&bob.call(&attempted).await).unwrap();
+    // The laptop's owner enrolls a watch: the org's identity authority publishes it.
+    let watch_id = env.org.device_of(laptop_id.principal);
+    let journal = first.position;
+    let published = |entry: &rtk_kt::KtEntry, previous, journal| KtPublish {
+        publication: env.org.sign_kt(KtPublication {
+            org: env.org.id,
+            entry: entry.clone(),
+            previous,
+            journal,
+            issued_at: now(),
+        }),
+    };
+    let grown = kt_entry_of(
+        laptop_id.principal,
+        &laptop_id.credential,
+        &[
+            &laptop_id.certificate,
+            &phone_id.certificate,
+            &watch_id.certificate,
+        ],
+    );
+    let digest = Some(rtk_broker::wire::kt_entry_digest(&enrolled).unwrap());
+    let grown_log: KtPublished =
+        open_or_refusal(&laptop.call(&published(&grown, digest, journal)).await).unwrap();
+    laptop.close().await;
+    bob.close().await;
+    process.stop().await;
+    // The witnesses see that log at the next start.
+    let before = std::fs::read(&heads).ok();
+    let process = Process::spawn(&config, None, false).await;
+    published_heads(&heads, before.as_deref()).await;
+    let seen = cosigned(&env, process.addr, grown_log.size).await;
+    let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    // A space nobody witnessed yet: the last heads were published before it existed.
+    let (late, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let mut process = process;
     process.kill();
     process.exit().await;
@@ -245,7 +301,23 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     // Without heads kept apart from the broker, nothing shows the journals complete (§19).
     let unproven = Process::spawn(&config, None, true).await;
     assert_eq!(unproven.mode, "FailClosed");
+    assert_eq!(
+        Https::new(unproven.addr, &env.ca)
+            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+            .await
+            .status,
+        404,
+        "an older head is not served as the current one"
+    );
+    let said = unproven.lines.clone();
     unproven.stop().await;
+    assert!(
+        said.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("key-transparency incomplete")),
+        "{said:?}"
+    );
 
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
@@ -259,6 +331,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     .unwrap();
     let restored = Process::spawn(&config, None, true).await;
     assert_eq!(restored.mode, "Serving", "both journals are complete");
+    // The log is the one the witnesses and members saw, not the backup's.
+    let current = checkpoint(&env, restored.addr).await;
+    assert_eq!(current.head(), seen.head());
     assert_eq!(
         Client::establish(restored.addr, &env.ca, &phone_id, Binding::Exporter)
             .await
@@ -292,6 +367,30 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         Some(recorded.position + 1),
         "the effect is never attempted twice"
     );
+    // Both devices go on, the one enrolled after the backup included, and so does the space the
+    // witnesses had never seen.
+    let watch = Client::connect(restored.addr, &env.ca, &watch_id).await;
+    watch.close().await;
+    send_text(&mut laptop, late, 1, b"still here").await;
+    assert!(
+        restored
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("unwitnessed") && line.contains(&late.to_string())),
+        "the restore names the scope only the journal vouches for"
+    );
+    // The next publication extends the witnessed log, and the witnesses co-sign it.
+    let last = kt_entry_of(
+        laptop_id.principal,
+        &laptop_id.credential,
+        &[&laptop_id.certificate, &watch_id.certificate],
+    );
+    let digest = Some(rtk_broker::wire::kt_entry_digest(&grown).unwrap());
+    let next: KtPublished =
+        open_or_refusal(&laptop.call(&published(&last, digest, journal)).await).unwrap();
+    assert_eq!(next.size, grown_log.size + 1);
     // New effects and authority changes are open again.
     let fresh = request_and_claim(&mut bob, space, EffectClass::E3).await;
     open_or_refusal::<AttemptAck>(
@@ -308,4 +407,54 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     laptop.close().await;
     bob.close().await;
     restored.stop().await;
+
+    // The witnesses are asked again at the next start, not a minute later.
+    let before = std::fs::read(&heads).unwrap();
+    let process = Process::spawn(&config, None, false).await;
+    published_heads(&heads, Some(&before)).await;
+
+    // The whole state directory is lost, and no backup of it is left but the broker's seed.
+    let last_seen = cosigned(&env, process.addr, next.size).await;
+    process.stop().await;
+    std::fs::remove_dir_all(&state).unwrap();
+    broker_directory(&state);
+    private_file(&state.join("broker.seed"), &seed);
+    private_file(&credentials, format!("{access}\n{secret}\n").as_bytes());
+    let process = Process::spawn(&config, None, true).await;
+    assert_eq!(process.mode, "Serving");
+    assert_eq!(
+        checkpoint(&env, process.addr).await.head(),
+        last_seen.head()
+    );
+    let laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    laptop.close().await;
+    let watch = Client::connect(process.addr, &env.ca, &watch_id).await;
+    watch.close().await;
+    process.stop().await;
+}
+
+/// The broker's checkpoint of `size` entries, once both witnesses co-signed it.
+async fn cosigned(env: &Env, broker: std::net::SocketAddr, size: u64) -> rtk_kt::CheckpointNote {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let note = checkpoint(env, broker).await;
+            assert_eq!(note.head().size, size);
+            // The broker's own signature and both witnesses'.
+            if note.signatures().len() >= 3 {
+                return note;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the witnesses co-sign a head that extends the one they saw")
+}
+
+/// The broker's current KT checkpoint.
+async fn checkpoint(env: &Env, broker: std::net::SocketAddr) -> rtk_kt::CheckpointNote {
+    let reply = Https::new(broker, &env.ca)
+        .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+        .await;
+    assert_eq!(reply.status, 200);
+    rtk_kt::CheckpointNote::from_note(reply.body).unwrap()
 }

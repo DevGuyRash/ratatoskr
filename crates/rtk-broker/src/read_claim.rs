@@ -16,7 +16,8 @@ pub const READ_CLAIM: &str = "read.claim";
 
 /// A recipient device's signed `dispatch-attempted` receipt, to be recorded before it shows the
 /// message. Sending the same receipt again asks for the same grant again; it never takes a second
-/// view.
+/// view. Once another attempt was recorded after it, the answer is `cas-conflict`: views may be
+/// left, and the device asks with a new receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadClaimRequest {
     /// The principal whose devices share the counter.
@@ -124,6 +125,11 @@ pub(crate) async fn record<T: SequencedTxn>(
     // An earlier attempt stays consumed whether or not its device ever acknowledged it.
     claims.recover_unconfirmed();
     claims.claim(caller.device).map_err(refused)?;
+    // Another attempt was recorded since the device signed this one. The refusal is its own, so
+    // that the device signs again instead of giving up the views that are left.
+    if claims.overtook(&request.receipt).map_err(refused)? {
+        return Err(BrokerError::refused(Outcome::CasConflict));
+    }
     let granted = ReadClaimGrant {
         prior: claims.clone(),
         receipt: request.receipt,

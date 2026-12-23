@@ -186,7 +186,11 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
             .collect::<Vec<_>>(),
         [true, false, true]
     );
-    assert!(allowances.iter().all(|a| !a.older_than_30_days));
+    assert!(
+        allowances
+            .iter()
+            .all(|a| a.older_than_30_days == Some(false))
+    );
     assert!(
         list(
             &manifest,
@@ -195,7 +199,7 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
         )
         .unwrap()
         .iter()
-        .all(|a| a.older_than_30_days)
+        .all(|a| a.older_than_30_days == Some(true))
     );
     assert_eq!(list(&manifest, &[], expires).unwrap().len(), 3);
     assert!(
@@ -340,7 +344,14 @@ fn owner_listing_preserves_allowance_age_across_unchanged_manifest_versions() {
     current.issued_at = day(99);
     let allowances = list(&current, &[original.clone(), narrowed.clone()], day(100)).unwrap();
     assert_eq!(allowances.len(), 1);
-    assert!(allowances[0].older_than_30_days);
+    assert_eq!(allowances[0].older_than_30_days, Some(true));
+    assert_eq!(allowances[0].since, day(1));
+
+    // Without the versions that carried it, a rule re-signed yesterday is of unknown age.
+    let unread = list(&current, &[], day(100)).unwrap();
+    assert_eq!(unread[0].older_than_30_days, None);
+    let unread = list(&current, std::slice::from_ref(&original), day(100)).unwrap();
+    assert_eq!(unread[0].older_than_30_days, None);
 
     let mut foreign = original.clone();
     foreign.principal = principal(3);
@@ -361,13 +372,17 @@ fn owner_listing_preserves_allowance_age_across_unchanged_manifest_versions() {
 
     // A changed expiry is a renewed allowance; its age starts at that change.
     current.rules[0] = allow(day(150));
-    assert!(
-        !list(&current, &[original.clone(), narrowed.clone()], day(100)).unwrap()[0]
-            .older_than_30_days
+    assert_eq!(
+        list(&current, &[original.clone(), narrowed.clone()], day(100)).unwrap()[0]
+            .older_than_30_days,
+        Some(false)
     );
 
     // Removing and then reintroducing an identical rule also starts a new allowance.
     current.rules[0] = original.rules[0].clone();
     narrowed.rules.remove(0);
-    assert!(!list(&current, &[original, narrowed], day(100)).unwrap()[0].older_than_30_days);
+    assert_eq!(
+        list(&current, &[original, narrowed], day(100)).unwrap()[0].older_than_30_days,
+        Some(false)
+    );
 }

@@ -1,6 +1,7 @@
-//! Introductions between principals that share no space (PRD §12.9, §13.3): the sender leaves a
-//! sealed invitation for one principal, and the two answer each other through it until the direct
-//! space is live. The broker sees who writes to whom and when, and nothing else.
+//! Introductions between principals that need share no space (PRD §12.9, §13.3), and invitations
+//! to a group space, which go to somebody outside it (§4.3): the sender leaves a
+//! sealed invitation for one principal, and the two answer each other through it until the join is
+//! made or refused. The broker sees who writes to whom and when, and nothing else.
 //!
 //! An introduction is kept in its recipient's authority scope, whose lock serializes every step.
 //! It lapses with the airlock window (14 days), and an ended one keeps only its tombstone until
@@ -13,7 +14,7 @@ use crate::wire::{
 use crate::{BrokerError, BrokerResult};
 use rtk_proto::{DedupKey, Frame, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, IntroductionId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
@@ -34,16 +35,20 @@ const MAX_CARDS: usize = 64;
 #[derive(Clone, Serialize, Deserialize)]
 struct Introduction {
     sender: PrincipalId,
+    /// Tells the two sides apart where a principal brings in another device of its own.
+    sender_device: DeviceId,
     expires: Timestamp,
     introduction: Option<ByteBuf>,
     answer: Option<ByteBuf>,
     welcome: Option<ByteBuf>,
     ended: bool,
+    /// The recipient said that it took the Welcome.
+    joined: bool,
     /// The digest of the Welcome that was handed over: repeating it stays accepted after the end.
     welcomed: Option<[u8; 32]>,
 }
 
-type Index = BTreeMap<SpaceId, IntroductionEntry>;
+type Index = BTreeMap<IntroductionId, IntroductionEntry>;
 /// What the index says of an introduction, so a list reads no content.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct IntroductionEntry {
@@ -52,14 +57,24 @@ struct IntroductionEntry {
     org: rtk_types::OrgId,
 }
 
+/// A step introduces the members of a space to whoever joins it, so it may take a frame but for the
+/// eighth that its envelope and the rest of an answer have.
+fn step_limit(max_frame: usize) -> usize {
+    max_frame - max_frame / 8
+}
+
 fn index_key() -> DedupKey {
     state_key("introduction-index", &[])
 }
-fn introduction_key(space: SpaceId) -> DedupKey {
-    state_key("introduction", space.as_bytes())
+fn introduction_key(id: IntroductionId) -> DedupKey {
+    state_key("introduction", id.as_bytes())
 }
 fn cards_key() -> DedupKey {
     state_key("introduction-cards", &[])
+}
+/// The org of the principal whose cards these are.
+fn org_key() -> DedupKey {
+    state_key("introduction-org", &[])
 }
 fn card_key(device: DeviceId) -> DedupKey {
     state_key("introduction-card", device.as_bytes())
@@ -148,6 +163,7 @@ where
         txn.put(cards_key(), rtk_codec::to_vec(&devices)?).await?;
     }
     txn.put(card_key(caller.device), request.card).await?;
+    txn.put(org_key(), rtk_codec::to_vec(&caller.org)?).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -210,15 +226,16 @@ where
     let bytes = match &request.step {
         IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
+        | IntroductionStep::Refuse(bytes)
         | IntroductionStep::Welcome(bytes) => Some(bytes),
-        IntroductionStep::End => None,
+        IntroductionStep::Joined | IntroductionStep::End => None,
     };
-    if bytes.is_some_and(|b| b.is_empty() || b.len() > shared.limits.max_frame_bytes / 2) {
+    if bytes.is_some_and(|b| b.is_empty() || b.len() > step_limit(shared.limits.max_frame_bytes)) {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     if matches!(request.step, IntroductionStep::Introduce(_)) {
         // A probationary identity introduces itself to nobody (§13.3).
-        if caller.probationary || request.recipient == caller.principal {
+        if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if shared
@@ -239,17 +256,17 @@ where
         .begin_apply(JournalKind::Authority, scope, None)
         .await?;
     let mut index: Index = read(&mut txn, index_key()).await?.unwrap_or_default();
-    let lapsed: Vec<SpaceId> = index
+    let lapsed: Vec<IntroductionId> = index
         .iter()
         .filter(|(_, entry)| entry.expires <= now)
-        .map(|(space, _)| *space)
+        .map(|(id, _)| *id)
         .collect();
-    for space in lapsed {
-        index.remove(&space);
-        txn.delete(introduction_key(space)).await?;
+    for id in lapsed {
+        index.remove(&id);
+        txn.delete(introduction_key(id)).await?;
     }
-    let key = introduction_key(request.space);
-    let held = if index.contains_key(&request.space) {
+    let key = introduction_key(request.id);
+    let held = if index.contains_key(&request.id) {
         read::<Introduction, _>(&mut txn, key).await?
     } else {
         None
@@ -272,15 +289,18 @@ where
             {
                 return Err(BrokerError::not_found());
             }
-            if !shared.limiter.allow_identity(
-                "introduction",
-                caller,
-                shared.rates.introductions,
-                &shared.rates,
-                now,
-            ) {
+            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
+            let (category, rate) = if org == Some(caller.org) {
+                ("introduction-in-org", shared.rates.introductions_in_org)
+            } else {
+                ("introduction", shared.rates.introductions)
+            };
+            if !shared
+                .limiter
+                .allow_identity(category, caller, rate, &shared.rates, now)
+            {
                 return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(shared.rates.introductions.per_ms),
+                    retry_after: DurationMs::from_millis(rate.per_ms),
                 });
             }
             let full = |share: (usize, usize), of: &dyn Fn(&IntroductionEntry) -> bool| {
@@ -297,26 +317,34 @@ where
             }
             Introduction {
                 sender: caller.principal,
+                sender_device: caller.device,
                 expires: now.saturating_add(WINDOW),
                 introduction: Some(bytes),
                 answer: None,
                 welcome: None,
                 ended: false,
+                joined: false,
                 welcomed: None,
             }
         }
         (None, _) => return Err(BrokerError::not_found()),
         (Some(mut held), step) => {
-            let recipient = caller.principal == request.recipient;
+            let recipient = is_recipient(caller, request.recipient, &held);
             if !recipient && caller.principal != held.sender {
                 return Err(BrokerError::not_found());
             }
             match step {
                 IntroductionStep::Answer(bytes) if recipient && !held.ended => {
-                    if held.welcome.is_some() && held.answer.as_ref() != Some(&bytes) {
+                    if held.welcomed.is_some() && held.answer.as_ref() != Some(&bytes) {
                         return Err(BrokerError::refused(Outcome::CasConflict));
                     }
                     held.answer = Some(bytes);
+                }
+                IntroductionStep::Refuse(bytes)
+                    if recipient && !held.ended && held.welcomed.is_some() =>
+                {
+                    held.answer = Some(bytes);
+                    held.welcome = None;
                 }
                 IntroductionStep::Welcome(bytes)
                     if !recipient && held.welcomed == Some(rtk_crypto::sha256(&bytes)) =>
@@ -332,6 +360,20 @@ where
                     held.welcomed = Some(rtk_crypto::sha256(&bytes));
                     held.welcome = Some(bytes);
                 }
+                IntroductionStep::Joined if recipient && held.joined => return Ok(()),
+                IntroductionStep::Joined if recipient && !held.ended && held.welcome.is_some() => {
+                    held.introduction = None;
+                    held.answer = None;
+                    held.welcome = None;
+                    held.ended = true;
+                    held.joined = true;
+                }
+                IntroductionStep::End if held.ended => return Ok(()),
+                // It was added before it could say no: its sender has to hear that it refuses the
+                // Welcome, or the device stays in the group (§4.3).
+                IntroductionStep::End if recipient && held.welcomed.is_some() => {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
                 IntroductionStep::End => {
                     held.introduction = None;
                     held.answer = None;
@@ -343,14 +385,12 @@ where
             held
         }
     };
-    let org = index
-        .get(&request.space)
-        .map_or(caller.org, |entry| entry.org);
+    let org = index.get(&request.id).map_or(caller.org, |entry| entry.org);
     index.insert(
-        request.space,
+        request.id,
         IntroductionEntry {
             summary: IntroductionSummary {
-                space: request.space,
+                id: request.id,
                 sender: introduction.sender,
                 answered: introduction.answer.is_some(),
                 welcomed: introduction.welcome.is_some(),
@@ -364,6 +404,11 @@ where
     txn.put(index_key(), rtk_codec::to_vec(&index)?).await?;
     txn.commit().await?;
     Ok(())
+}
+
+/// Whether the caller is on the receiving side of `held`.
+fn is_recipient(caller: &Caller, recipient: PrincipalId, held: &Introduction) -> bool {
+    caller.principal == recipient && caller.device != held.sender_device
 }
 
 async fn list<P, J>(shared: &Shared<P, J>, caller: &Caller) -> BrokerResult<Introductions>
@@ -401,13 +446,13 @@ where
         .journals
         .authority_state(
             Scope::Principal(request.recipient),
-            introduction_key(request.space),
+            introduction_key(request.id),
         )
         .await?
         .map(|bytes| decode(&bytes))
         .transpose()?
         .ok_or_else(BrokerError::not_found)?;
-    let recipient = caller.principal == request.recipient;
+    let recipient = is_recipient(caller, request.recipient, &held);
     if held.expires <= shared.now() || (!recipient && caller.principal != held.sender) {
         return Err(BrokerError::not_found());
     }
@@ -416,5 +461,6 @@ where
         answer: held.answer.filter(|_| !recipient),
         welcome: held.welcome.filter(|_| recipient),
         ended: held.ended,
+        joined: held.joined,
     })
 }

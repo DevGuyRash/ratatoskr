@@ -4,12 +4,16 @@
 //! sends the message that wakes (§11.4).
 use std::collections::{BTreeMap, BTreeSet};
 
-use rtk_types::{MessageRef, PrincipalId, RequestId, SpaceId, Timestamp};
-use rtk_wake::{QuorumDecision, QuorumWake};
+use rtk_types::{DurationMs, MessageRef, PrincipalId, RequestId, Seq, SpaceId, Timestamp};
+pub use rtk_wake::QuorumDecision;
+use rtk_wake::QuorumWake;
 use serde::{Deserialize, Serialize};
 
-/// The most conditions on one message or request.
-pub(crate) const MAX_WATCHES: usize = 16;
+/// The most conditions on one message or request, of all members and of one.
+const MAX_WATCHES: usize = 256;
+const MAX_WATCHES_OF_ONE: usize = 8;
+/// How long after its deadline a decided condition can still be read.
+const KEPT: DurationMs = DurationMs::from_days(1);
 /// The most members one condition names.
 pub(crate) const MAX_PARTICIPANTS: usize = 1024;
 
@@ -62,11 +66,18 @@ impl rtk_proto::FrameBody for QuorumState {
     const OP: &'static str = "quorum.state";
 }
 
-pub(crate) fn key(target: &QuorumTarget) -> crate::error::BrokerResult<rtk_proto::DedupKey> {
-    Ok(crate::wire::state_key(
-        "quorum",
-        &crate::wire::encode(target)?,
-    ))
+/// Where the presence at a target is kept. A message is named by its position alone, so what a
+/// member's receipt says about its header makes no second row.
+pub(crate) fn key(target: &QuorumTarget) -> rtk_proto::DedupKey {
+    match target {
+        QuorumTarget::Message(message) => message_key(message.seq),
+        QuorumTarget::Request(request) => {
+            crate::wire::state_key("quorum-request", request.as_bytes())
+        }
+    }
+}
+pub(crate) fn message_key(seq: Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("quorum-message", &seq.0.to_be_bytes())
 }
 
 /// One condition as the space's sequencer keeps it.
@@ -93,6 +104,17 @@ impl Presence {
             watch.condition.record_receipt(now, principal);
         }
         new
+    }
+
+    /// Whether `owner` may set another condition here: a member has places of its own, so none
+    /// can use them up for the others. Conditions decided long ago give theirs back.
+    pub fn has_room(&mut self, owner: PrincipalId, now: Timestamp) -> bool {
+        self.watches.retain(|_, watch| {
+            watch.condition.evaluate(now) == QuorumDecision::Pending
+                || now < watch.asked.deadline.saturating_add(KEPT)
+        });
+        let own = self.watches.values().filter(|watch| watch.owner == owner);
+        own.count() < MAX_WATCHES_OF_ONE && self.watches.len() < MAX_WATCHES
     }
 
     /// Start a condition with everybody that arrived before it was set.
