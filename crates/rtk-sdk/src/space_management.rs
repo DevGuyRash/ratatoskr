@@ -561,6 +561,7 @@ impl Endpoint {
                 ),
             )?;
             let outbox = if group != record.group {
+                crate::outbox::require_lasting(ctx, &record, "space:admin")?;
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;

@@ -1886,7 +1886,13 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                space::contradict_with(ctx, space_id, "invalid-commit")?;
+                // One that missed a control may be judging without what the commit rests on.
+                let reason = if crate::newcomer::misses_any(ctx.tx, space_id)? {
+                    "missing-control"
+                } else {
+                    "invalid-commit"
+                };
+                space::contradict_with(ctx, space_id, reason)?;
             }
             if !commit {
                 unread(ctx, &header)?;

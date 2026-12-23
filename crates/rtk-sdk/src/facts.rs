@@ -537,6 +537,34 @@ pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    record_credential_at(tx, trust, now, now, facts)
+}
+
+/// Record the facts of somebody whose signature on a document of a space's state has to be checked
+/// and who left it since. They show whose key it was. Whether the person is still who the org said
+/// is no question then, so a credential that has run out counts as it did before that (§4.2).
+pub(crate) fn record_signer(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let ends = facts
+        .credential
+        .statement
+        .expiry
+        .min(facts.authority.expiry);
+    let last = Timestamp::from_millis(ends.as_millis().saturating_sub(1));
+    record_credential_at(tx, trust, now, now.min(last), facts)
+}
+
+fn record_credential_at(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    credential_at: Timestamp,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -547,8 +575,13 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    let credential = crate::trust::verify_credential(
+        tx,
+        trust,
+        &facts.credential,
+        &facts.authority,
+        credential_at,
+    )?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
