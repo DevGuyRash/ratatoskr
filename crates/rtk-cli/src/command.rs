@@ -592,6 +592,9 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes.
+    /// Messages in a space you share still arrive.
+    Block { principal: rtk_types::PrincipalId },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -599,6 +602,7 @@ impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -910,6 +914,12 @@ fn generated_request_id() -> RequestId {
 
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
+fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
+    let mut invocation = Invocation::new(operation, Vec::new());
+    invocation.decision = Some(crate::session::Decision::Consent(step));
+    invocation
+}
+
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bytes = json_arguments(args.args.as_deref())?;
     let bare =
@@ -1826,11 +1836,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
-            ConsentCommand::Review { code } => {
-                let mut invocation = Invocation::new(operation, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Consent { code });
-                Ok(Some(invocation))
-            }
+            ConsentCommand::Review { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Review { code },
+            ))),
+            ConsentCommand::Block { principal } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Block { principal },
+            ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),

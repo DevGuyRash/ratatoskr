@@ -23,7 +23,33 @@ pub struct UpResult {
     pub embedded_broker: bool,
     #[schemars(with = "Via<ProposalId>")]
     pub recovery_proposal: ProposalId,
+    pub consent: ConsentStanding,
     pub classes: ClassReport,
+}
+
+/// Who reviewed what this principal accepts from others, and until when that holds (§25 F3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentStanding {
+    pub state: ConsentReviewState,
+    /// The last day on which allowances are issued again without a new review.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub due: Option<Timestamp>,
+    pub explanation: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsentReviewState {
+    /// A person: every introduction and invitation asks.
+    AskedEachTime,
+    /// The reference manifest, which nobody approved.
+    Unreviewed,
+    /// A version signed with a controller key this installation holds.
+    SelfReviewed,
+    /// A version signed with a controller key that is kept elsewhere.
+    Reviewed,
+    /// The review ended, and allowances run out.
+    Lapsed,
 }
 
 /// Earned classes and their basis, computed only by the daemon platform classifier.

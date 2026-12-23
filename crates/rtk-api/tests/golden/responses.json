@@ -8754,6 +8754,11 @@
           "enforcement": "X1",
           "unavailable": []
         },
+        "consent": {
+          "state": "self-reviewed",
+          "due": 7776000000,
+          "explanation": "reviewed here"
+        },
         "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "embedded_broker": true,
         "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8773,7 +8778,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/3"
+    "schema": "cli.json.up/4"
   },
   "webhook.get": {
     "operation": "webhook.get",

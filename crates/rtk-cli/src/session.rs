@@ -71,8 +71,8 @@ pub(crate) enum Decision {
         proposal: rtk_types::ProposalId,
         answer: rtkd_core::ceremony::ShellDecision,
     },
-    /// About the consent in force at the agent (`rtk consent review`).
-    Consent { code: Option<String> },
+    /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
+    Consent(rtkd_core::consent::Step),
 }
 
 /// Show the pending decision, or carry out the answer (§20.1).
@@ -87,8 +87,8 @@ pub(crate) async fn decide(
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
         }
-        Decision::Consent { code } => {
-            rtkd_core::api::review_consent_locally(socket, uid, &token, code).await
+        Decision::Consent(step) => {
+            rtkd_core::api::consent_locally(socket, uid, &token, &step).await
         }
     }
     .map_err(|error| match error.outcome() {
@@ -111,6 +111,7 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
     .await
     .map_err(|error| match error.outcome() {
         Outcome::NotFound => SurfaceError::NoAgent,
+        Outcome::NotAdmitted => SurfaceError::NotFounder,
         Outcome::Malformed => SurfaceError::Malformed,
         Outcome::PolicyDenied => SurfaceError::Authentication,
         _ => SurfaceError::TargetUnavailable,
