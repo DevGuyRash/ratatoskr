@@ -296,7 +296,7 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
-    let mut daemon = Daemon::start().await;
+    let daemon = Daemon::start().await;
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
@@ -305,41 +305,11 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
             })
             .await,
     );
-    // Listing is explicit. Embedded up currently persists a display name without
-    // publishing a card; use the SDK's public, authenticated publication in this fixture.
-    daemon.stop();
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
-        .await
-        .unwrap();
-    let directory = daemon.state.path().join("broker");
-    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
-        vec![std::fs::read(directory.join("tls.der")).unwrap().into()],
-        zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
-    )
-    .unwrap();
-    let clock = std::sync::Arc::new(rtk_env::SystemClock);
-    let broker = rtk_sdk::local_broker::listen(
-        &directory,
-        &tls,
-        None,
-        clock.clone(),
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-    )
-    .await
-    .unwrap();
-    let connector =
-        rtk_sdk::local_broker::connector(&directory, broker.local_addr().port(), clock).unwrap();
-    let publisher = rtk_sdk::BrokerClient::start_bootstrap(runtime.endpoint().clone(), connector);
-    publisher.connected(Duration::from_secs(15)).await.unwrap();
-    publisher
-        .publish_display_name("public directory canary".into())
-        .await
-        .unwrap();
-    publisher.close().await;
-    broker.shutdown().await;
-    drop(runtime);
-    daemon.restart().await;
-    daemon.up().await;
+    completed(
+        daemon
+            .call::<ops::DirectoryList>(&ListingEditRequest::default())
+            .await,
+    );
     let result = completed(
         daemon
             .call::<ops::DirectorySearch>(&DirectorySearchRequest {
