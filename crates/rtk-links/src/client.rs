@@ -59,6 +59,27 @@ where
     Ok(response.body)
 }
 
+/// Redeem a ticket at its link's public URL, for a device that holds no session with the broker
+/// (§4.2). The same body again gets the same answer.
+pub async fn redeem_ticket(
+    network: &Network,
+    url: &str,
+    submission: Zeroizing<Vec<u8>>,
+) -> Result<crate::tickets::TicketAnswer> {
+    let destination = rtk_net::Destination::parse(url).map_err(|_| Error::malformed())?;
+    let request = HttpRequest::new(http::Method::POST, destination, submission);
+    let response = network
+        .send(request, Limits::default(), SendProgress::default())
+        .await?;
+    if response.status == http::StatusCode::NOT_FOUND {
+        return Err(Error::hidden());
+    }
+    if !response.status.is_success() {
+        return Err(Error::new(Outcome::Failed, "ticket redemption refused"));
+    }
+    Ok(rtk_codec::from_slice(&response.body)?)
+}
+
 /// rtk-net's effect-bearing send deliberately rejects redirects without returning headers.
 /// This read-only exception uses its validated, pinned HTTPS connection and bounded hyper
 /// parser to inspect one Location. It never follows it, sends credentials, or reads a body.

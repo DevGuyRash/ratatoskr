@@ -75,6 +75,7 @@ async fn unauthorized_carrier(erin_known: bool) {
                 expiry: pki
                     .now()
                     .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                redemption: None,
             },
             &ekey,
         )

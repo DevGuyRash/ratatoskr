@@ -175,9 +175,8 @@ pub(super) async fn dispatch(
                 .proposal(input.proposal)
                 .await
                 .map_err(domain)?;
-            if let rtk_sdk::TypedDecision::Identity(_) =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
-            {
+            let decision = rtk_sdk::proposal_decision(&held.proposal).map_err(domain)?;
+            if let rtk_sdk::TypedDecision::Identity(_) = decision {
                 let answer =
                     crate::identity::confirm(&endpoint, input.proposal, confirmation).await;
                 context
@@ -187,12 +186,24 @@ pub(super) async fn dispatch(
             }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
-            | rtk_sdk::TypedDecision::AirlockAsk(_) =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            | rtk_sdk::TypedDecision::AirlockAsk(_) = decision
             {
                 return accept_invitation(operation, &endpoint, input.proposal, confirmation).await;
             }
-            let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
+            // Codes were compared with a device that redeemed a join link: its admission runs
+            // in the exchange the redemption opened (§13.8).
+            if let rtk_sdk::TypedDecision::Admission(_) = decision {
+                endpoint
+                    .endpoint()
+                    .confirm_redemption(input.proposal, confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
+            let space = match decision {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
                 _ => None,
@@ -276,6 +287,12 @@ pub(super) async fn dispatch(
                     policy_generation: view.generation,
                     authority_generation: view.authority_generation,
                     rights: view.rights.into_iter().collect(),
+                    guest: view.guest.map(|guest| rtk_api::dto::GuestView {
+                        link: guest.link,
+                        creator: guest.creator,
+                        approved: guest.approved,
+                        threads: guest.threads.into_iter().collect(),
+                    }),
                     roles: view
                         .roles
                         .into_iter()
@@ -381,7 +398,7 @@ pub(super) async fn dispatch(
             }
             crate::api::completed(operation, super::thread::page(views, &input)?)
         }
-        (OperationId::Join, Request::Join(input)) => join(&endpoint, input).await,
+        (OperationId::Join, Request::Join(input)) => join(&endpoint, &context, input).await,
         (OperationId::JoinApprove, Request::JoinApprove(input)) => {
             join_approve(&endpoint, input).await
         }
@@ -745,18 +762,37 @@ async fn narrow_manifest(
     })
 }
 
-async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest) -> Result<Value> {
+async fn join(
+    endpoint: &Arc<EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+    input: rtk_api::dto::JoinRequest,
+) -> Result<Value> {
+    let space = match (input.space, input.link) {
+        (Some(space), None) => space,
+        (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
+            let (progress, redemption) = super::link::join(link, endpoint, context).await?;
+            return crate::api::completed(
+                OperationId::Join,
+                join_view(progress, Some(redemption.code)),
+            );
+        }
+        _ => {
+            return Err(Error::malformed(
+                "a join names a space to ask or a link to redeem",
+            ));
+        }
+    };
     let mut bytes = [0; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     let request = rtk_types::RequestId::from_bytes(bytes);
     let client = endpoint.sequencer().await?;
     let key = client
-        .space_join_key(endpoint.endpoint(), input.space)
+        .space_join_key(endpoint.endpoint(), space)
         .await
         .map_err(domain)?;
     let sealed = endpoint
         .endpoint()
-        .prepare_join_request_with_key(input.space, request, key, input.note)
+        .prepare_join_request_with_key(space, request, key, input.note)
         .await
         .map_err(domain)?;
     let progress = endpoint
@@ -764,10 +800,23 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
         .queue_join_submission(sealed)
         .await
         .map_err(domain)?;
-    crate::api::completed(OperationId::Join, join_view(progress))
+    crate::api::completed(OperationId::Join, join_view(progress, None))
 }
 
-fn join_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
+fn join_view(progress: rtk_sdk::JoinProgress, code: Option<String>) -> rtk_api::dto::JoinView {
+    let request = join_request_view(progress);
+    rtk_api::dto::JoinView {
+        space: request.space,
+        request: request.request,
+        state: request.state,
+        deadline: request.deadline,
+        outcome: request.outcome,
+        accepted: request.accepted,
+        code,
+    }
+}
+
+fn join_request_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
     use rtk_sdk::JoinStatus;
     rtk_api::dto::RequestView {
         space: progress.space,
@@ -806,7 +855,7 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        join_request_view(progress),
     )?))
 }
 
@@ -849,11 +898,19 @@ async fn join_approve(
     endpoint: &Arc<EndpointRuntime>,
     input: rtk_api::dto::JoinDecisionRequest,
 ) -> Result<Value> {
-    endpoint
+    // The request may be a redeemed join link's, which this endpoint created.
+    let redemption = endpoint
         .endpoint()
-        .queue_join_decision(input.request, input.approve)
+        .decide_redemption(input.request, input.approve)
         .await
         .map_err(domain)?;
+    if !redemption {
+        endpoint
+            .endpoint()
+            .queue_join_decision(input.request, input.approve)
+            .await
+            .map_err(domain)?;
+    }
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
 }
 

@@ -1931,6 +1931,15 @@ pub enum JournalAdmission {
     Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
 }
 
+/// How the principal of a roster entry came by a join link (§13.5): the link, who created it, and
+/// the threads it may send in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub link: rtk_types::LinkId,
+    pub creator: PrincipalId,
+    pub threads: BTreeSet<rtk_types::ThreadId>,
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1956,6 +1965,10 @@ pub struct RosterEntry {
     /// have a status, so omitting wire metadata never grants journal authority by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub journal_admission: Option<JournalAdmission>,
+    /// The join link the principal came by, whose threads bound what it sends (§13.5). The
+    /// sequencer takes it from its own ticket; a member that came otherwise has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -1972,9 +1985,12 @@ impl<'de> Deserialize<'de> for RosterEntry {
             consent: compat::Newer<Option<Signed<JoinConsent>>>,
             #[serde(default)]
             journal_admission: compat::Newer<Option<JournalAdmission>>,
+            #[serde(default)]
+            guest: compat::Newer<Option<Guest>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
+            guest: fields.guest.0,
             principal: fields.principal,
             certificate: fields.certificate,
             joined_at: fields.joined_at,

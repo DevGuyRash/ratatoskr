@@ -335,6 +335,7 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                     expiry: pki
                         .now()
                         .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 &key,
             )

@@ -260,7 +260,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
 }
 
 /// Whether nothing is left that the admission of `device` could be checked against: every other
-/// device in the roster belongs to its source or is itself an open admission no older than it.
+/// device in `roster`, the holders whose word counts ([`crate::join_link::holders`]), belongs to its source or is itself an open admission no older than it.
 fn sole(
     roster: &[DeviceCertificate],
     open: &BTreeMap<DeviceId, Admission>,
@@ -357,9 +357,12 @@ pub(crate) fn epoch_started(
             },
         );
     }
-    settle(&group.members, &mut open);
-    put_admissions(ctx, space, &open)?;
     let mut record = space::load(ctx.tx, space)?;
+    settle(
+        &crate::join_link::holders(&record.policy, &group.members),
+        &mut open,
+    );
+    put_admissions(ctx, space, &open)?;
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
@@ -440,6 +443,7 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
         .map(|role| role.statement.editor)
         .chain(policy.grants.iter().map(|grant| grant.statement.issuer))
         .chain([policy.creator])
+        .chain(crate::join_link::signers(policy))
         .collect();
     // Whoever waits to be readmitted is not in the group either.
     signers.extend(crate::facts::principal_of(
@@ -548,7 +552,8 @@ fn check_admissions(
                 && other.epoch < epoch
                 && roster.iter().any(|member| member.device == *device))
     });
-    let expected = (!sole(roster, &state.admissions, me, &own)).then_some(own);
+    let holders = crate::join_link::holders(&state.policy, roster);
+    let expected = (!sole(&holders, &state.admissions, me, &own)).then_some(own);
     if !others_older || state.admissions.get(&me).copied() != expected {
         return Err(Outcome::HeaderMismatch.into());
     }
@@ -754,7 +759,8 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     // One device answers for a principal: the lowest of those whose own state is confirmed.
     let mut holders: BTreeMap<PrincipalId, DeviceId> = BTreeMap::new();
-    for member in space::roster(ctx, space)? {
+    let policy = space::load(ctx.tx, space)?.policy;
+    for member in crate::join_link::holders(&policy, &space::roster(ctx, space)?) {
         if !open.contains_key(&member.device) {
             holders
                 .entry(member.principal)

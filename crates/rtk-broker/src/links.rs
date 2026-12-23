@@ -19,6 +19,7 @@
 //! broker as the creator endpoint's signed `link.invalidate`, which is journaled before it is
 //! acknowledged.
 mod deposits;
+mod tickets;
 
 use crate::context::{Caller, Shared};
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
@@ -37,7 +38,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 10] = [
+const OPS: [&str; 14] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -48,6 +49,10 @@ const OPS: [&str; 10] = [
     rtk_links::deposits::STATUS,
     rtk_links::deposits::LANDED,
     rtk_links::deposits::REJECT,
+    rtk_links::tickets::REDEEM,
+    rtk_links::tickets::POLL,
+    rtk_links::tickets::CONSUME,
+    rtk_links::tickets::REFUSE,
 ];
 /// The most links one list reply carries.
 const MAX_PAGE: u16 = 256;
@@ -397,7 +402,14 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let declaration = row.declaration();
-                if declaration.level != level || row.state(shared.now()) != State::Live {
+                // A used-up join link still answers its redeemers until it lapses, and its
+                // revocation is on record like any other's.
+                let revocable = match row.state(shared.now()) {
+                    State::Live => true,
+                    State::Consumed => declaration.verb == rtk_links::LinkVerb::JoinGuest,
+                    _ => false,
+                };
+                if declaration.level != level || !revocable {
                     return Err(BrokerError::not_found());
                 }
                 // The creator, a holder of the level's right, or a space admin (§13.8).
@@ -455,6 +467,13 @@ where
                     return Err(BrokerError::refused(Outcome::CapabilityAbsent));
                 }
                 self.deposit_op(&shared, request, &restore).await?
+            }
+            rtk_links::tickets::REDEEM => {
+                self.redeem_in_session(&shared, request, &restore, &signer)
+                    .await?
+            }
+            rtk_links::tickets::POLL | rtk_links::tickets::CONSUME | rtk_links::tickets::REFUSE => {
+                self.ticket_op(&shared, request, &restore, &signer).await?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
@@ -533,16 +552,33 @@ where
             key: shared.keys.signing(),
             compute: shared.journals.compute().clone(),
         };
+        let ip = match request.client {
+            crate::router::AddressClass::Public => IpClass::Public,
+            crate::router::AddressClass::Private => IpClass::Private,
+            crate::router::AddressClass::Oblivious => IpClass::Oblivious,
+        };
         // A `POST` with a body to a drop box is a deposit (§13.5): the receiving endpoint
-        // screens it while this request waits. Redemption is the empty `POST`.
+        // screens it while this request waits. To a ticket it is a redemption. The empty `POST`
+        // redeems a box, and fetches a ticket's without consuming it.
         if request.post && !request.body.is_empty() {
-            if row.declaration().verb != rtk_links::LinkVerb::Post {
-                return Ok(None);
+            return match row.declaration().verb {
+                rtk_links::LinkVerb::Post => {
+                    self.public_deposit(&shared, &store, &signer, row, request)
+                        .await
+                }
+                rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll => {
+                    let submission = rtk_links::tickets::TicketSubmission::decode(&request.body)
+                        .map_err(|e| BrokerError::from_outcome(&e))?;
+                    self.redeem_ticket(&shared, &store, &signer, &row, submission, ip)
+                        .await
+                        .map(|body| crate::router::LinkResponse {
+                            content_type: rtk_links::tickets::ANSWER_CONTENT.to_owned(),
+                            body: body.into(),
+                        })
+                }
+                rtk_links::LinkVerb::View => return Ok(None),
             }
-            return self
-                .public_deposit(&shared, &store, &signer, row, request)
-                .await
-                .map(Some);
+            .map(Some);
         }
         let facts = facts(&shared, row.declaration()).await?;
         let response = store
@@ -556,11 +592,7 @@ where
                     },
                     authorization: request.authorization.as_deref(),
                     gateway: None,
-                    ip: match request.client {
-                        crate::router::AddressClass::Public => IpClass::Public,
-                        crate::router::AddressClass::Private => IpClass::Private,
-                        crate::router::AddressClass::Oblivious => IpClass::Oblivious,
-                    },
+                    ip,
                 },
                 async { Ok(facts) },
                 &signer,
@@ -651,6 +683,20 @@ where
         .get(&d.device)
         .is_some_and(|member| member.principal == d.creator);
     let revoked = shared.is_revoked(d.creator, d.device).await?;
+    // A ticket lets somebody in, which its creator must still be able to do (§4.7, §13.8). The
+    // rights only the endpoints know, they check at the Add.
+    let inviting = !matches!(
+        d.verb,
+        rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
+    ) || shared
+        .journals
+        .authority_state(Scope::Space(d.space), crate::journal::policy_key())
+        .await?
+        .map(|bytes| crate::wire::decode::<crate::policy::SpacePolicy>(&bytes))
+        .transpose()?
+        .is_some_and(|policy| {
+            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
+        });
     let mut burned = false;
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, _) in sources {
@@ -667,7 +713,7 @@ where
         None
     };
     Ok(ActionFacts {
-        creator_authorized: creator && !revoked && !ended,
+        creator_authorized: creator && inviting && !revoked && !ended,
         revoked_capabilities: BTreeSet::new(),
         visible: d.level != LinkLevel::L0 || admission_key.is_some(),
         admission_key,

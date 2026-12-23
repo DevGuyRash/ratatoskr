@@ -285,6 +285,8 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
@@ -389,6 +391,8 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         approval: None,
         gateway_endpoint: None,
         secret_intake: Some(Box::new(metadata)),
+        join: None,
+        enroll: None,
     };
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = fixture

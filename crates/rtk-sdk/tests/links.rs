@@ -13,7 +13,7 @@ use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{
-    SpaceKind,
+    BrokerClient, SpaceKind,
     links::{DropSpec, LinkCreate, LinkCredential},
 };
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
@@ -188,6 +188,8 @@ fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &Wor
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -697,6 +699,8 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
             secret_receiver: None,
         }),
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -1865,6 +1869,8 @@ fn handle_input(space: SpaceId, world: &World) -> LinkCreate {
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -2851,6 +2857,8 @@ mod shortener {
         // A link made without a shortener cannot be shortened later, and nothing reached one.
         let plain = LinkCreate {
             shortener: None,
+            join: None,
+            enroll: None,
             ..shop.input(LinkLevel::L1)
         };
         let created = shop.created(plain).await;

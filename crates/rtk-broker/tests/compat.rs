@@ -206,6 +206,7 @@ fn consent(s: &Sample) -> Signed<rtk_proto::JoinConsent> {
             key_package_ref: rtk_proto::KeyPackageRef([6; 32]),
             inviter_principal: PrincipalId::from_bytes([7; 16]),
             expiry: s.at,
+            redemption: None,
         },
         &s.device_key,
     )

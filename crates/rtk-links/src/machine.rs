@@ -128,6 +128,16 @@ pub struct Declaration {
     pub serving_only: bool,
     pub admission_key: Option<rtk_crypto::X25519Public>,
 }
+/// A join link's declaration is part of the space's state, where it has to authenticate itself to
+/// members admitted later (docs/notes/join-links.md).
+impl rtk_proto::Statement for Declaration {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.link.declaration/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
 impl Declaration {
     /// Digest of the complete resolved decision, independent of preparation time. A caller
     /// confirming a draft must retain its absolute expiry when retrying creation.
@@ -351,7 +361,10 @@ pub fn prepare_with_defaults(
             RetrievalMode::Repeatable
         },
     );
-    if (ticket && mode != RetrievalMode::Once)
+    // A ticket admits once unless its creator says how many it admits (§13.6: `once` is the
+    // default). Each redemption is one `POST` either way.
+    if (ticket && mode != RetrievalMode::Once && spec.uses.is_none())
+        || (spec.verb == LinkVerb::Enroll && mode != RetrievalMode::Once)
         || (spec.level == LinkLevel::L0
             && (mode != RetrievalMode::Repeatable || spec.uses.is_some()))
         || (mode == RetrievalMode::Once && spec.uses.is_some_and(|n| n != 1))
@@ -618,7 +631,6 @@ pub struct LinkRecord {
     pub(crate) redemptions: u32,
     pub(crate) fetches: u64,
     pub(crate) ips: BTreeMap<IpClass, u64>,
-    pub(crate) pending: Option<crate::ticket::Redemption>,
 }
 /// An activated creation record. It cannot be decoded from wire/storage bytes: only a
 /// verified, journaled LedgeredLink can construct it. Restored LinkRecords cannot bypass
@@ -704,7 +716,6 @@ impl NewLink {
             redemptions: 0,
             fetches: 0,
             ips: BTreeMap::new(),
-            pending: None,
         }))
     }
 }

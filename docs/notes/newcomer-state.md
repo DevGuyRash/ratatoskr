@@ -16,6 +16,8 @@ One mechanism carries both kinds of state, and one module owns it.
 
 **Documents are checked, not trusted.** Authority documents carry their own signatures, and the handoff's signature does not replace them. The newcomer verifies the policy against its author's statement and each authority snapshot against the creator, in both cases with any key the signer's authenticated history certifies, so that a later key rotation or loss of the right keeps nobody out, each role version and grant against a key its editor's or issuer's authenticated history certifies, each grant record against the capability inside it (issuer, holder, rights, scope, restrictions, lifetime, generation, revocation identifiers), each issuer key against its device, and every bound. A document that fails refuses the whole Welcome before anything is kept. The facts of signers who left since come with the handoff, each authenticating itself. What signatures cannot show is that a version is current, complete, and was written by someone who held the right at that moment; only the log shows that, and confirmation stands in for it.
 
+**Members are introduced first.** Joining checks the certificate of every member, so a newcomer that never met one could not even open the handoff. The Welcome carries the members' identity cards beside it (`crates/rtk-sdk/src/identity_card.rs`), and the invitation carries some ahead when they do not all fit. A newcomer that still lacks one waits with `policy-input-stale` and joins when it learns who that is.
+
 **Unchecked, then confirmed.** The admission is *open* until a holder other than its source confirms the state. The set of open admissions is part of the state itself, changed only by sequenced commits and anchors, so every member agrees on who is open.
 
 **Anchors.** The broker sequences a sealed message only in the epoch it was framed in. Once the commit that starts epoch *k* is sequenced, nothing can change the state at the start of *k*. Every member keeps the digest of that cut for the last 64 epochs, and an anchor (`rtk-sdk.state-anchor/1`) is a holder's sequenced statement `{epoch, digest}` of one. Every receiver applies one rule:
@@ -105,6 +107,7 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 
 ## Limits
 
+- **Guests do not count.** Who came by a join link (§13.5) is no holder: a link without approval lets anybody in who found its URL. Its anchors are void, it confirms nobody, and its comparison changes nothing unless the evidence proves itself ([join-links.md](join-links.md)).
 - **Principals, not people.** "Another holder" is another principal. A person who controls two principals in a space can be both sources. Nothing in a credential says so.
 - **Fork.** A committer can always put a newcomer in a group of its own (RFC 9420 §16.12). The epoch comparisons of §7.7 detect that, not this mechanism.
 - **Late truth.** Until an honest holder speaks, colluders can have a false state confirmed. The newcomer has acted on it by then. The evidence says who signed it.

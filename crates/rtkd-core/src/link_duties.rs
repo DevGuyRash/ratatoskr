@@ -86,6 +86,9 @@ async fn pass(
             tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
         }
     }
+    if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
+        tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
+    }
     for link in endpoint
         .endpoint()
         .links_to_unshorten()

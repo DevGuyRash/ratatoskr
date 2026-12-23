@@ -523,10 +523,16 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     space::require_sendable(&record)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
-    if let Some(right) = space::post_right(&compose.payload.kind())
-        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
-    {
+    if !record.policy.posts(
+        ctx.principal()?,
+        &compose.payload.kind(),
+        compose.thread,
+        ctx.now,
+    ) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if record.policy.is_guest(ctx.principal()?) {
+        crate::join_link::guest_says(&compose.payload)?;
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
@@ -805,9 +811,12 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
         return Ok(SendGate::Refused);
     }
-    if let Some(right) = space::post_right(&entry.meta.kind)
-        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
-    {
+    if !record.policy.posts(
+        ctx.principal()?,
+        &entry.meta.kind,
+        entry.meta.thread,
+        ctx.now,
+    ) {
         return Ok(SendGate::Refused);
     }
     if let Some(bytes) = body(ctx.tx, entry)? {

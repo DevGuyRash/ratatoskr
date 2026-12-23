@@ -960,6 +960,7 @@ pub fn join_consent() -> JoinConsent {
         key_package_ref: KeyPackageRef([48; 32]),
         inviter_principal: other_principal(),
         expiry: at(600_000),
+        redemption: None,
     }
 }
 

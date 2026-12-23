@@ -1,0 +1,104 @@
+# Join links, enrollment links and the guest
+
+Owners: `crates/rtk-links` (ticket box, reservation, the admission rule), `crates/rtk-sdk/src/join_link.rs` (state) and `link_join.rs` (flow), `crates/rtk-broker/src/links/tickets.rs` (redemption). Requirements: PRD §13.5, §13.6, §13.8, §3.4 path 2, §3.5, §4.2, §4.3, §6.11. Evidence status: `unreviewed` (§22.3).
+
+## What a guest may do
+
+A guest reads every thread from the join epoch on, because it is a member of the MLS group, and sends `text` in the threads its link names. It has nothing else: no other content kind, no reaction, no thread of its own, no request, no wake, no call, and no right of §13.5's ceiling. What its endpoint says for itself stays open to it, by a list that names each control: its identity and consents, its declarations, comparisons, receipts, and that it leaves. It burns its own messages by authorship.
+
+The guest role is a ceiling, not a starting point. A named role, a grant, an authority snapshot, a capability token or a second device of a guest adds nothing while it is one. To make a guest a member, somebody who holds `invite` removes it and invites it, and it consents again.
+
+## How the members agree on it
+
+The space's sequenced state (`SpacePolicy::join_links`, in the anchor digest and in every newcomer's handoff) holds three things:
+
+- **Open links.** The creator's `Signed<Declaration>`, sent as a state control. Every member applies it if the creator may use `invite` and `link:create:L1` or `L2` at the sequenced time, the space is not locked, the names and bounds fit, and, where the policy demands host-confidential, the link requires approval. A link into a projection comes with the signed manifest, so every member checks the digest the declaration names against the document.
+- **Guests.** Who came by a link: the link, its creator, whether they compared codes, and the threads. The Add commit writes it and nothing else does.
+- **Closed links.** The ID of every link that was used up, revoked or lost its creator, until it would have expired. None opens again.
+
+So who is a guest, and in which threads, follows from the declaration, the redemption in the admission data and the order of the log. An open link carries its creator's signature into every handoff. That a member is a guest is derived, like the table of members, and a second holder confirms it to a newcomer.
+
+`SpacePolicy::rights_at` answers for a guest from this alone: `read`. It does not answer `send`, because its callers ask about the whole space, so every check nobody thought about refuses a guest. The one question that knows a thread and a kind, `posts`, answers yes for `text` in a named thread.
+
+| Right | Enforced by |
+|---|---|
+| `send` in named threads only | the guest's endpoint (compose, and again before sealing), every member (step 4), the broker (header thread and kind) |
+| Only its own controls | every member. The broker sees a control's kind and not which one it is |
+| No wake | every member's wake gate and the broker's, both from the rights |
+| The ceiling | every member, at each boundary that reads rights, roles, grants or tokens |
+| Its word settles nothing | every member (below) |
+
+**A guest's word.** A link without approval lets a stranger in. A second holder's word settles what a newcomer holds, and one differing word halts the space, so neither may come from whoever found a URL. A guest is no "other holder", its anchor is void, and its comparison neither verifies nor contradicts. What it brings still counts where it proves itself: two statements the sequencer signed for one position, or two irreconcilable heads the transparency log signed (§7.7). One rule decides this for controls and for views handed over in person (`verification::proves_itself`).
+
+The broker learns the guest from its own ticket: the Add names the KeyPackage that redeemed the link, and the roster entry takes the link's threads. It does not depend on the committer saying so. For a right enforced at both places the stricter result governs.
+
+## How many a link admits
+
+One, unless the creator says more. §13.6 makes `once` the default for join tickets, which leaves the other mode to choose, §13.8's declaration carries `uses`, and its revocation removes "guests who joined through it". So a link admits up to 1000, one redemption each. Many people come through one link, so the bound of 64 open links in a space (16 of one creator) does not bound its guests.
+
+A guest takes about 100 bytes of the space's state (its entry and its rights), or 350 when its link names all 16 threads. The cap of 256 KiB then holds a community of roughly 1000. An Add asks for room first, before the ticket is used up. The bound that bites earlier is the Welcome: it has to introduce the members to a guest that knows none of them (see Limits).
+
+## The flow
+
+1. The creator's daemon journals the intent, stores the ticket box at the broker, and sends the declaration to the space. The URL's fragment opens the box. The box holds the bearer credential, the space and the creator.
+2. The redeemer fetches the box, opens it locally and `POST`s the credential with its signed redemption. The broker reserves the ticket for exactly that redemption. The same bytes again get the same answer, any others the uniform not-found.
+3. The creator's daemon collects the reservation. With approve-on-redeem it proposes a ceremony. Both sides show one code: 80 bits of a digest over link, space, device key and KeyPackage. The creator confirms on a separated channel. Without approve-on-redeem the daemon goes on alone.
+4. The ordinary join exchange runs: invitation, consent, then, with every check of the Add already made, the creator consumes the ticket at the broker, sends the admission data and commits the Add. The redeemer's join-consent names the digest of the declaration and its redemption, and the admission data carries the redemption and the confirmed ceremony.
+5. Every member checks the Add with one function, `rtk_links::ticket::approve_join`: the link is open in the state at the commit's sequenced time, the redemption is signed by the added device's key and names this KeyPackage, the consent names both, the committer is the link's creator, still holds `invite` and `link:create`, and its capability is not revoked, and the confirmation is there if the link or the label demands it. The broker asks the same of what it can see at the reservation and at the consumption. A failure is an invalid commit, as for every check of §4.3.
+
+Each step is a stored phase of one flow on each side, so a restart resumes it. A decline releases the reservation and bars that principal from the link; the creator revokes the link if the URL leaked.
+
+An **enrollment link** (`crates/rtk-sdk/src/link_enroll.rs`) puts the enrollment ticket of §4.2 in the box. Its creator keeps the org's identity authority, because only that can enroll whoever redeems it. The new device has no principal and so no session: it `POST`s to the public URL what it would otherwise carry back by hand, the presentation of the ticket with the token sealed to the creator. A human's first device passes its own ceremony before that (§4.2, §20.1), and a human's link always asks its creator to compare codes. The creator's daemon redeems the ticket, publishes the principal in the transparency log, and answers through the ticket. Only the bytes of the same redemption get that answer. The new principal joins no space by it and is probationary (§13.3).
+
+## Who is who
+
+Whoever joins by link may know nobody in the space, and nobody in it may know them. The box carries the creator's identity card, the redemption the redeemer's, the admission data the newcomer's to all members, and the invitation and the Welcome together the members' to the newcomer (`crates/rtk-sdk/src/identity_card.rs`). A card counts for what it proves against the pinned org root and the transparency log, whoever hands it over.
+
+## What the dishonest can try
+
+| Who | Tries | What stops it |
+|---|---|---|
+| Whoever finds the URL | joins | With approval: the code. Without: nothing, and the label says open-sealed from the declaration on. The guest is marked `host-satisfiable-admission` for as long as it stays. |
+| Broker | swaps in its own redemption after seeing the credential | With approval, the code differs. Without, it can: this is what open-sealed means. |
+| Broker | redeems one ticket for more than it admits, or after the end | The state counts who came by a link and remembers closed ones, and expiry and revocation count at the sequenced time. |
+| Broker | hides a redemption, or reserves for a stranger | Denial of service only. The creator declines or makes another link. |
+| Second redeemer, or a replay | takes the reservation | It is bound to the first redemption. The replayer cannot sign as that device. |
+| Redeemer | sends another device's KeyPackage | The redemption, the certificate and the Add must name one key and one KeyPackage. |
+| Guest | sends elsewhere, wakes, reacts, edits, claims, approves, uses a token it was handed | The table above. A role that names it gives nothing. |
+| Guest | says it is no guest | It is not asked. |
+| Guest | halts the space with a false anchor or comparison | Its word does not count. Evidence that proves itself does. |
+| Another member | admits through somebody's link, or widens the threads | The committer must be the creator. The threads are in the creator's signed document. |
+| Creator | leaves the redemption out and presents the consent as one to an ordinary invitation | The consent names the redemption, so the Add is invalid without it. With `invite` it can ask the person for another consent. |
+| Creator | declares a closed link again, or keeps admitting after it lost `link:create` | Closed links stay on record until they would have expired. The rights count at the Add. |
+| Creator | skips the approval it declared, or keeps the link after revoking | Every member asks for the confirmation. A revoked link is not in the state. |
+| Creator | declares a link in a locked space, or without approval where the policy demands host-confidential | The control is void at everybody, so no Add through it is valid. |
+| Committer | hands a newcomer a false link or guest | An open link carries its creator's signature. A false guest, or one left out, is found by the anchors, as for every other derived part of the state. |
+
+## When the link ends
+
+Expiry, revocation and the loss of its creator's authority do the same thing: nobody else joins. The guest inside stays a guest, keeps its named threads and its mark, and is shown with the link it came by. Its admission was valid when it happened, exactly as for a member whose inviter has left.
+
+`link revoke --remove-guests` also removes it. The creator may remove the guests of its own links without `space:admin`, unless it is a guest itself by then, and every member accepts that Remove; an administrator may remove anybody. The removals are stored first and committed one after another, each asking again who is still a guest of that link, so neither a restart nor a lost race drops one, and nobody who returned as a member is removed. When the guest is gone, so is its entry, and the same person can be invited as a member.
+
+The label follows from the same state. A live link without approval is an open path. A guest that came by one keeps the space open-sealed until it is removed or re-attested. An ordinary invitation made while such a link is live is not marked: the consent proves that it did not come by the link. An admission whose way in is not known here stays marked.
+
+## Join a thread
+
+A link always names what it opens, and the creator chooses: `--guest` (every thread can be read, named ones can be written) or `--projection` (the link is made in a projection space, §7.9, and its declaration carries the signed manifest's digest). The second is the first in a separate group, so no thread is ever claimed to be a read boundary. The creator of such a link is the device that made the projection.
+
+## Why this way
+
+- **Guest as a role document or an authority snapshot.** Only a role editor or the space's creator may write those, while a link's creator needs only `invite`. A role is also what later edits widen, and the ceiling must survive them.
+- **Threads as scoped grants.** A grant lives at most 24 hours and its issuer must keep `grant:issue`. A guest's `send` lasts as long as the guest.
+- **The committer states the threads in the Add.** Then the members trust one device for what the signed declaration already fixes.
+- **The broker decides who is a guest.** The host is the party the label is about.
+- **A separate exchange for links.** The join-request exchange already carries invitation, offer and Welcome across restarts. A redemption is another way to start it.
+- **Ticket consumed by the commit itself.** It would save a step, but an enrollment has no commit, and a lost race would leave a spent link either way.
+
+## Limits
+
+- A redeemer needs a principal this deployment's trust anchors accept. A stranger from an unknown org enrolls first.
+- The creator's daemon must be reachable to admit. A link is no standing auto-admission.
+- A guest has to be introduced to every member before it can join. The invitation and the Welcome carry the cards in at most 896 KiB each, beside the state and the group's tree. A space that needs more admits nobody by link (`overloaded`, before the ticket is used up).
+- The label a space has actually earned is each endpoint's own reckoning. So members refuse an unapproved link by the policy's label, and its creator by the earned one too. A creator that ignores this makes the space open-sealed, which every member then shows.
+- Nothing expires a guest. It stays until it leaves or is removed.

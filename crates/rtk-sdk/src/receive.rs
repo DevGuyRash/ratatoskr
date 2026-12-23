@@ -361,10 +361,14 @@ fn validate_steps(
     // Step 4: the sender's right to post this kind in the space; for a request, the capability
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
     // fence.
-    if let Some(right) = space::post_right(&header.kind)
-        && !record.policy.holds_at(sender.principal, right, ctx.now)
+    if !record
+        .policy
+        .posts(sender.principal, &header.kind, header.thread, ctx.now)
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
+    }
+    if record.policy.is_guest(sender.principal) {
+        crate::join_link::guest_says(&opened.body().payload).map_err(at_step(4))?;
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload

@@ -173,6 +173,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             key_package_ref,
             inviter_principal: inviter,
             expiry: Timestamp::from_millis(7_200_000),
+            redemption: None,
         },
         &candidate_key,
     )
@@ -502,6 +503,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             key_package_ref,
             inviter_principal: inviter,
             expiry: Timestamp::from_millis(7_200_000),
+            redemption: None,
         },
         &outsider_consent_key,
     )

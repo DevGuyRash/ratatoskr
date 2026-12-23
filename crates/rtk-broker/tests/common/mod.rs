@@ -2151,6 +2151,7 @@ pub fn join_consent(
             key_package_ref: rtk_proto::KeyPackageRef([7; 32]),
             inviter_principal: inviter,
             expiry: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            redemption: None,
         },
         &invitee.key,
     )

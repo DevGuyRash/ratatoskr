@@ -24,6 +24,7 @@ pub mod serving;
 pub mod shortener;
 pub mod snapshot;
 pub mod ticket;
+pub mod tickets;
 pub mod urls;
 pub mod wire;
 
