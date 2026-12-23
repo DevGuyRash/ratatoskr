@@ -494,6 +494,7 @@ fn governance_mutations_can_report_their_durable_queue_status() {
         RoleCreate,
         RoleEdit,
         RoleReplaceAuthority,
+        AuthoritySet,
         GrantRevoke,
         JoinApprove,
         ConsentNarrow,
