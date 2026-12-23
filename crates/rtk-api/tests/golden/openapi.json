@@ -5392,6 +5392,17 @@
               }
             ]
           },
+          "gateway_endpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LinkGatewayInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an L3 link: where the named gateway serves, and who operates it (§13.8)."
+          },
           "level": {
             "$ref": "#/components/schemas/LinkLevel"
           },
@@ -5420,6 +5431,17 @@
               "$ref": "#/components/schemas/Right"
             },
             "type": "array"
+          },
+          "secret_intake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretMetadataInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a secret drop box (`verb = post`): the handle and use policy each deposit is imported\nunder (§13.5, §7.11). Its origin is `import` and it names no value."
           },
           "shortener": {
             "anyOf": [
@@ -5456,6 +5478,37 @@
           "messages",
           "expiry",
           "rights"
+        ],
+        "type": "object"
+      },
+      "LinkGatewayInput": {
+        "additionalProperties": false,
+        "description": "The gateway an L3 link is served through, as the creator declares it. An operator and\ninfrastructure independent of the host are what keep it from being host-operated (§13.6).",
+        "properties": {
+          "host_independent": {
+            "description": "Whether the operator and infrastructure are independent of the space's host.",
+            "type": "boolean"
+          },
+          "infrastructure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operator": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "description": "The gateway's HTTPS origin.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "origin",
+          "host_independent"
         ],
         "type": "object"
       },
@@ -5636,6 +5689,24 @@
           },
           "revoked": {
             "type": "boolean"
+          },
+          "short_url": {
+            "description": "The short URL a shortener released for the link (§13.7). The key is appended to it as\nits fragment, which the shortener never sees.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shortener_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a requested short URL is missing: the link itself is live without it."
           },
           "verb": {
             "$ref": "#/components/schemas/LinkVerb"
@@ -34026,7 +34097,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/3"
+                          "const": "cli.json.link.create/4"
                         }
                       }
                     }
@@ -34051,7 +34122,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/3",
+        "x-rtk-json-capability": "cli.json.link.create/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -34177,7 +34248,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/3"
+                          "const": "cli.json.link.get/4"
                         }
                       }
                     }
@@ -34202,7 +34273,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/3",
+        "x-rtk-json-capability": "cli.json.link.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34321,7 +34392,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/3"
+                          "const": "cli.json.link.list/4"
                         }
                       }
                     }
@@ -34346,7 +34417,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/3",
+        "x-rtk-json-capability": "cli.json.link.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -37521,7 +37592,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/4"
+                          "const": "cli.json.paste/5"
                         }
                       }
                     }
@@ -37546,7 +37617,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/4",
+        "x-rtk-json-capability": "cli.json.paste/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",

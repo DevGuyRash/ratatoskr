@@ -139,10 +139,7 @@ pub fn short_share_url(
     short: &ShortUrl,
     credential: &super::LinkCredential,
 ) -> Result<Zeroizing<String>> {
-    credential
-        .fragment
-        .share(short.as_str())
-        .map_err(super::mapped)
+    credential.share_url_at(short.as_str())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -245,6 +242,12 @@ impl Endpoint {
                 .and_then(|state| state.short))
         })
         .await
+    }
+
+    /// The shortener a link of this endpoint was created with.
+    pub async fn link_shortener(&self, link: LinkId) -> Result<Option<ShortenSpec>> {
+        self.run(move |ctx| Ok(saved(ctx, link)?.input.shortener))
+            .await
     }
 
     /// Links whose serving ended (revoked, invalidated or expired) and whose short URL has not

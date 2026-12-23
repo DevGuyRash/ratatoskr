@@ -7287,7 +7287,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/3"
+    "schema": "cli.json.link.create/4"
   },
   "link.get": {
     "operation": "link.get",
@@ -7304,7 +7304,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/3"
+    "schema": "cli.json.link.get/4"
   },
   "link.list": {
     "operation": "link.list",
@@ -7326,7 +7326,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/3"
+    "schema": "cli.json.link.list/4"
   },
   "link.open": {
     "operation": "link.open",
@@ -7766,7 +7766,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/4"
+    "schema": "cli.json.paste/5"
   },
   "preflight": {
     "operation": "preflight",

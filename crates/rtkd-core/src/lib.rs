@@ -8,6 +8,8 @@
 
 #[cfg(any(unix, windows))]
 pub mod api;
+#[cfg(any(unix, windows))]
+pub(crate) mod bound_use;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_role;
 #[cfg(all(any(unix, windows), feature = "notify"))]
@@ -31,6 +33,8 @@ pub mod identity;
 mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
+#[cfg(any(unix, windows))]
+pub mod link_duties;
 #[cfg(any(unix, windows))]
 pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]

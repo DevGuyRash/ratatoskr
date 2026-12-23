@@ -134,6 +134,8 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         rights: vec![],
         gateway: None,
         approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
     };
     // The author's published consent is applied when the broker's delivery reaches the endpoint.
     let mut created = None;
@@ -367,6 +369,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
             rights: vec![],
             gateway: None,
             approval: None,
+            gateway_endpoint: None,
+            secret_intake: None,
         })
         .await,
     );
@@ -433,13 +437,20 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         .unwrap();
     assert_eq!(answer.status, 200);
     let history = runtime.endpoint().history(space).await.unwrap();
-    assert_eq!(
-        history
-            .iter()
-            .filter(|entry| entry.kind == rtk_types::Kind::External)
-            .count(),
-        1
+    let deposits: Vec<_> = history
+        .iter()
+        .filter(|entry| entry.kind == rtk_types::Kind::External)
+        .collect();
+    assert_eq!(deposits.len(), 1);
+    // The receiver reads the deposit's content, marked as external data.
+    let read = completed(
+        api.call::<ops::MessageRead>(&MessageRequest {
+            message: deposits[0].message,
+        })
+        .await,
     );
+    assert_eq!(read.kind, rtk_types::Kind::External);
+    assert_eq!(read.text.as_deref(), Some("from a stranger"));
 
     // A native poster reaches the same box through `link.post`, by URL handoff alone.
     let handoff = TransferId([91; 16]);
@@ -511,6 +522,8 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
         rights: vec![],
         gateway: None,
         approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
     };
     // A handle exists only while its space is Unlisted or Listed (§13.9). The refusal is typed,
     // no admission key is published for the attempt, and nothing is created.
@@ -565,6 +578,8 @@ async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_creat
         rights: vec![],
         gateway: None,
         approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
     };
     let shortener = |origin: &str| ShortenerInput {
         origin: origin.into(),
@@ -627,4 +642,305 @@ async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_creat
     assert!(page.items.is_empty(), "a refused shortener creates nothing");
     api.close().await;
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
+    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let client = runtime.sequencer().await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "served by a gateway".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let id = runtime.endpoint().send(compose).await.unwrap();
+    client
+        .wait_accepted(id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let sent = runtime.endpoint().sent_ref(id).await.unwrap();
+    runtime
+        .endpoint()
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener: None,
+        space,
+        level: LinkLevel::L3,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![sent],
+        expiry: runtime
+            .endpoint()
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: Some(runtime.principal()),
+        approval: None,
+        gateway_endpoint: Some(LinkGatewayInput {
+            origin: "https://gateway.example".into(),
+            operator: Some("gateway operator".into()),
+            infrastructure: Some("gateway account".into()),
+            host_independent: true,
+        }),
+        secret_intake: None,
+    };
+    // Without the level's own right nothing is created.
+    let refused = api.call::<ops::LinkCreate>(&request).await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{:?}",
+        refused.reply
+    );
+    let right = [rtk_policy::Right::new("link:create:L3").unwrap()].into();
+    let update = runtime
+        .endpoint()
+        .extend_authority(&client, space, runtime.principal(), right)
+        .await
+        .unwrap();
+    client
+        .wait_accepted(update, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let created = completed(api.call::<ops::LinkCreate>(&request).await);
+    assert_eq!(created.level, LinkLevel::L3);
+    let bytes = take(
+        &api,
+        created.credential_transfer.unwrap(),
+        created.credential_size.unwrap(),
+    )
+    .await;
+    let handoff: LinkGatewayHandoff = serde_json::from_slice(&bytes).unwrap();
+    assert!(handoff.public_url.starts_with("https://gateway.example/l/"));
+    assert!(handoff.authorization.starts_with("Bearer "));
+    // The creation is the signed request the gateway's configuration takes.
+    let creation: rtk_proto::Signed<rtk_links::wire::CreateRequest> =
+        serde_json::from_value(handoff.creation).unwrap();
+    drop(creation);
+    server.shutdown().await;
+}
+
+/// The custodian's side of a shortener use in this test: the reviewed `shlink` adapter's plan and
+/// projection, sent to the fake shortener under one author's key. The daemon's own custodian
+/// does the same behind its gate, on a system install.
+#[cfg(feature = "egress-proxy")]
+mod shortening {
+    use super::*;
+    use rtk_custodian::adapter::{
+        BoundAdapter, Finish, Plan, PlanInput, StepResult, shlink::Adapter,
+    };
+    use rtk_net::{HttpRequest, Limits, SendProgress};
+    use rtk_sdk::{
+        EffectPermit,
+        links::{DropSpec, LinkCreate, ShortenSpec},
+    };
+    use rtk_secrets::{
+        ledger::Charge,
+        policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
+    };
+    use rtk_testkit::{TestCa, shortener::ShortenerFake};
+    use rtk_types::{EffectClass, MraClass, SecretHandleId, UseClass};
+    use rtkd_core::link_duties::{ShlinkAnswer, ShlinkUse, Shortener};
+    use std::collections::BTreeMap;
+
+    struct FakeCustody {
+        network: Network,
+        origin: String,
+        caller: rtk_types::PrincipalId,
+        now: rtk_types::Timestamp,
+    }
+
+    impl ShlinkUse for FakeCustody {
+        async fn perform(
+            &self,
+            operation: &'static str,
+            parameters: BTreeMap<String, Parameter>,
+            permit: &EffectPermit,
+        ) -> rtkd_core::Result<ShlinkAnswer> {
+            let clause = UseClause {
+                name: format!("bound:shlink:{operation}"),
+                form: UseForm::Bound {
+                    adapter: "shlink".into(),
+                    operation: operation.into(),
+                    domain: "shlink".into(),
+                },
+                destination: PolicyDestination::Origin {
+                    origin: self.origin.clone(),
+                    identity_pin: [2; 32],
+                },
+                class: UseClass::Mediated(MraClass::Mra3),
+                parameters: BTreeMap::new(),
+                effect: EffectClass::E3,
+                charged: false,
+                response_alphabet: Charge::bits(1).unwrap(),
+                rate: None,
+                twin: None,
+            };
+            let input = PlanInput {
+                model_reservation: None,
+                operation: Adapter.manifest().operation(operation).unwrap(),
+                params: &parameters,
+                content: None,
+                clause: &clause,
+                domain: "shlink",
+                caller: self.caller,
+                now: self.now,
+                expires: self.now.saturating_add(rtk_types::DurationMs::from_days(1)),
+                ext_key: Some(permit.ext_key),
+            };
+            let Plan::Http(plan) = Adapter
+                .plan(&input)
+                .expect("the adapter takes the parameters")
+            else {
+                panic!("a closed HTTP plan");
+            };
+            let mut request = HttpRequest::new(
+                plan.method,
+                Destination::parse(&format!("{}{}", self.origin, plan.path)).unwrap(),
+                zeroize::Zeroizing::new(plan.body),
+            );
+            for (name, value) in plan.headers {
+                request.headers.insert(name, value);
+            }
+            request
+                .headers
+                .insert("x-api-key", http::HeaderValue::from_static("author-one"));
+            let response = self
+                .network
+                .send(request, Limits::default(), SendProgress::default())
+                .await
+                .unwrap();
+            let Finish::Output(projection) = Adapter
+                .finish(
+                    &input,
+                    StepResult::Http {
+                        status: response.status.as_u16(),
+                        body: &response.body,
+                    },
+                )
+                .expect("the fake answers as shlink does")
+            else {
+                panic!("a projected output");
+            };
+            Ok(ShlinkAnswer {
+                result: rtk_proto::UseResult::Done {
+                    output: projection.release(|_| true),
+                    echo_detected: false,
+                    ledger_ordinal: 1,
+                },
+                before_call: false,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_daemons_shortener_creates_and_removes_a_links_short_url() {
+        // A daemon's own principal is an agent; its note-to-self space serves here.
+        let (_state, runtime, server, space, _info) = support::broker_runtime().await;
+        let ca = TestCa::new();
+        let now = runtime.endpoint().now();
+        let fake = ShortenerFake::start(&ca, now).await;
+        let origin = fake.url();
+        let network = {
+            let destination = Destination::parse(&origin).unwrap();
+            let mut policy = NetworkPolicy::default();
+            policy.allowed_origins.insert(destination.origin().clone());
+            policy
+                .allowed_ports
+                .insert((Protocol::Https, destination.port()));
+            policy.internal_destinations.push(InternalDestination {
+                origin: destination.origin().clone(),
+                addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+            });
+            let tls = rtk_net::tls::ClientTls::new(
+                rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+                None,
+                None,
+                Arc::new(rtk_env::SystemClock),
+            )
+            .unwrap();
+            Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
+        };
+        let custody = || FakeCustody {
+            network: network.clone(),
+            origin: origin.clone(),
+            caller: runtime.principal(),
+            now,
+        };
+        let client = runtime.sequencer().await.unwrap();
+        let broker = format!("https://127.0.0.1:{}", server.local_addr().port());
+        let prepared = runtime
+            .endpoint()
+            .prepare_link(
+                LinkCreate {
+                    space,
+                    level: LinkLevel::L1,
+                    verb: rtk_policy::LinkVerb::Post,
+                    mode: rtk_policy::RetrievalMode::Repeatable,
+                    messages: vec![],
+                    expiry: now.saturating_add(rtk_types::DurationMs::from_hours(2)),
+                    rights: Default::default(),
+                    paste: false,
+                    drop: Some(DropSpec {
+                        uses: 1,
+                        secret_receiver: None,
+                    }),
+                    shortener: Some(ShortenSpec {
+                        origin: origin.clone(),
+                        credential: SecretHandleId::from_bytes([5; 16]),
+                        max_visits: 5,
+                        tags: vec!["ratatoskr".into()],
+                    }),
+                },
+                broker,
+                None,
+            )
+            .await
+            .unwrap();
+        client.create_link(prepared.link).await.unwrap();
+
+        let system = Shortener::new(custody(), origin.clone());
+        let short = client.shorten_link(prepared.link, &system).await.unwrap();
+        assert!(short.as_str().starts_with(&format!("{origin}/")));
+        // The shortener now redirects under that name; the network follows no redirect.
+        let visit = || async {
+            network
+                .send(
+                    HttpRequest::new(
+                        http::Method::GET,
+                        Destination::parse(short.as_str()).unwrap(),
+                        zeroize::Zeroizing::new(Vec::new()),
+                    ),
+                    Limits::default(),
+                    SendProgress::default(),
+                )
+                .await
+        };
+        assert_eq!(
+            visit().await.err().and_then(|error| error.response_status),
+            Some(302)
+        );
+        client.revoke_link(space, prepared.link).await.unwrap();
+        assert_eq!(
+            runtime.endpoint().links_to_unshorten().await.unwrap(),
+            vec![prepared.link]
+        );
+        client.unshorten_link(prepared.link, &system).await.unwrap();
+        assert_eq!(visit().await.unwrap().status, http::StatusCode::NOT_FOUND);
+        server.shutdown().await;
+    }
 }

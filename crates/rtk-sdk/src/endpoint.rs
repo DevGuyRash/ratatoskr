@@ -283,16 +283,14 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "link.l0",
         "link.l1",
         "link.l2",
+        // Every member can inspect and end an L3 link; only a gateway serves one.
+        "link.l3",
     ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
         {
             ids.insert(def.capability_id());
         }
-    }
-    #[cfg(feature = "gateway")]
-    if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
-        ids.insert(def.capability_id());
     }
     ids
 }

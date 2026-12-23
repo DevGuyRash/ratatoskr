@@ -900,6 +900,10 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 .map_err(|_| Error::malformed("derived content"))?;
             (content.text().map_err(domain)?, None)
         }
+        // External data (a drop box's deposit, an ingested event) is read as what it is: the
+        // view's kind says it is no member's prose (§13.5, §17.3). Bytes that are not text have
+        // none.
+        Payload::External(value) => (String::from_utf8(value.content).ok(), None),
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>
         {
