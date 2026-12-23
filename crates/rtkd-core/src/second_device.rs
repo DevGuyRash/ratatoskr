@@ -462,27 +462,44 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         .await?;
     let body: ControllerStatementBody =
         serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?;
+    // These name what they are about by an ID alone, and this device has nothing to show for it.
+    let elsewhere = match &body {
+        ControllerStatementBody::AskAnswer { .. } => {
+            Some("answer a request on its own proposal, with `rtkd device confirm`")
+        }
+        ControllerStatementBody::Veto { .. } => {
+            Some("any device of the principal vetoes a change: use `rtk controller object`")
+        }
+        ControllerStatementBody::Reveal { .. } => {
+            Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
+        }
+        _ => None,
+    };
+    if let Some(elsewhere) = elsewhere {
+        return Err(Error::refused(Outcome::CapabilityAbsent, elsewhere));
+    }
     let endpoint = runtime.endpoint();
     let statement = ControllerStatement {
         principal: runtime.principal(),
         body,
         signed_at: endpoint.now(),
     };
-    let shown = serde_json::to_string_pretty(&statement)
-        .map_err(|_| Error::malformed("controller statement"))?;
+    let shown = rtk_policy::render_statement(&statement).map_err(domain)?;
     let digest = data_encoding::HEXLOWER.encode(
         &rtk_proto::tagged_digest("ratatoskr.daemon.controller-statement", &statement)
             .map_err(domain)?,
     );
-    print(&serde_json::json!({
-        "rendered": format!("Sign as the controllers of principal {}:\n{shown}", runtime.principal()),
-        "digest": digest,
-        "device": runtime.device(),
-    }))?;
     input
         .confirmed_by_human(
-            &digest,
             tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+            |code| {
+                print(&serde_json::json!({
+                    "rendered": shown,
+                    "digest": digest,
+                    "code": code,
+                    "device": runtime.device(),
+                }))
+            },
         )
         .await?;
     let keys = held(&runtime)?;
