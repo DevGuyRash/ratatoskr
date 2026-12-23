@@ -128,6 +128,13 @@ pub async fn operation_proposals(
 ) -> Result<Vec<(Proposal, Operation)>> {
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
+    let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
+    // The bridge says whom the policy names; this member's own view of the policy decides.
+    let named = endpoint
+        .approvers(space, vec![bridge])
+        .await
+        .map_err(mapped)?
+        .contains(&me);
     let mut out = Vec::new();
     for (record, dialogue) in &records {
         let Some(proposal) = dialogue
@@ -144,6 +151,8 @@ pub async fn operation_proposals(
                 .any(|(held, _): &(Proposal, _)| held.id == proposal.id)
             || taken(&records, bridge, proposal.id)
                 .is_some_and(|(by, _)| by != (me, endpoint.device()))
+            || in_doubt(&records, &unread, bridge, proposal.id)
+            || crate::identity::routed(&proposal).map_or(true, |routed| routed && !named)
             || store
                 .get::<bool>(key_of(proposal.id)?)
                 .await?
@@ -156,6 +165,27 @@ pub async fn operation_proposals(
         }
     }
     Ok(out)
+}
+
+/// Whether somebody may have taken `proposal` before the device that [`taken`] names, in a message
+/// this endpoint cannot read: a burn of what they said must not make the operation run again.
+fn in_doubt(
+    records: &[(ControlRecord, Option<Dialogue>)],
+    unread: &[Seq],
+    bridge: PrincipalId,
+    proposal: ProposalId,
+) -> bool {
+    let asked = records.iter().find(|(record, dialogue)| {
+        only_bridge(record.sender, bridge).is_ok()
+            && matches!(dialogue, Some(Dialogue::OperationProposal { proposal: p, .. }) if p.id == proposal)
+    });
+    let Some((asked, _)) = asked else {
+        return false;
+    };
+    let taken = taken(records, bridge, proposal).map(|(_, said)| said.seq);
+    unread
+        .iter()
+        .any(|seq| *seq > asked.message.seq && taken.is_none_or(|taken| *seq < taken))
 }
 
 /// The device that confirmed `proposal` first in the space's own order, which every member reads
@@ -209,7 +239,7 @@ pub async fn confirm_operation(
         .ok_or(Error(Outcome::NotFound))?;
     let confirmation = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
     let (key, valid_until) = endpoint
-        .principal_device(found.principal, confirmation.statement.device)
+        .confirming_device(found.principal, confirmation.statement.device)
         .await
         .map_err(mapped)?;
     confirm(
@@ -256,8 +286,10 @@ pub async fn confirm_operation(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let records = read_all(endpoint, space, Seq(0)).await?;
+    let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
     if taken(&records, bridge, proposal).map(|(by, _)| by)
         != Some((found.principal, endpoint.device()))
+        || in_doubt(&records, &unread, bridge, proposal)
     {
         return Err(Outcome::PolicyDenied.into());
     }

@@ -733,10 +733,27 @@ async fn signed_mail() {
         )
         .await
         .unwrap();
-        (!requests.is_empty()).then_some(requests)
+        (requests.len() >= 4).then_some(requests)
     })
     .await;
-    assert_eq!(asked.len(), 1);
+    let shown: Vec<_> = asked
+        .iter()
+        .map(|(proposal, _)| rtk_bridges::identity::render(proposal).unwrap())
+        .collect();
+    let own = shown.iter().filter(|text| text.contains("your signature"));
+    assert_eq!(own.count(), 1, "{shown:#?}");
+    // A command nobody signed is asked of him too, as an approver, and is told apart: anybody can
+    // write that address. No more than three of it wait at once.
+    let claimed: Vec<_> = shown
+        .iter()
+        .filter(|text| text.contains("claims to be from \"anyone@example.test\""))
+        .collect();
+    assert_eq!(claimed.len(), 3, "{shown:#?}");
+    assert!(
+        claimed
+            .iter()
+            .all(|text| text.contains("Nothing proves who sent it"))
+    );
 
     // Bob revokes the bindings: the next mail under the same key is a stranger's.
     let next = facts.kt.last().unwrap().lookup.head.size + 1;

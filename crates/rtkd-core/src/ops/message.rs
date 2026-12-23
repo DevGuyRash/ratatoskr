@@ -241,6 +241,9 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
+                return Ok(refusal);
+            }
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint

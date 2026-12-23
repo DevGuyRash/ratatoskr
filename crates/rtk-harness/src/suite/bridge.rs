@@ -342,7 +342,13 @@ pub(super) async fn run(
         && retry == (withheld, true)));
     let operation = incoming.operation.ok_or(Error::Malformed)?;
     let proposal = ids
-        .propose_operation(Some(linked.principal), operation.clone(), None, now, rng)
+        .propose_operation(
+            Some(linked.principal),
+            operation.clone(),
+            identity::TypedBy::Linked(linked.account.clone()),
+            now,
+            rng,
+        )
         .await?;
     let check_op = async |proof: Option<&Signed<CeremonyConfirmation>>| {
         ids.confirm_operation(proposal.id, proof, &enrolled, now)

@@ -326,6 +326,10 @@ impl<T: PlatformTransport> Bridge<T> {
                     registration: pair,
                     space,
                 }) => self.pair_declined(&record, pair, space).await,
+                Some(Dialogue::OperationTaken {
+                    registration: id,
+                    proposal,
+                }) if id == config.id => self.operation_settled(id, proposal).await,
                 _ => Ok(()),
             };
             match verdict {
@@ -524,7 +528,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<EnrolledDevice> {
         let (key, valid_until) = self
             .endpoint
-            .principal_device(principal, device)
+            .confirming_device(principal, device)
             .await
             .map_err(mapped)?;
         Ok(EnrolledDevice {
@@ -802,7 +806,7 @@ impl<T: PlatformTransport> Bridge<T> {
     )> {
         let link = self.identities().linked(account).await?;
         let has_device = match &link {
-            Some(link) => self.can_decide(link).await,
+            Some(link) => self.can_decide(link).await?,
             None => false,
         };
         let offer = crate::identity::start_offer(link.as_ref(), has_device);

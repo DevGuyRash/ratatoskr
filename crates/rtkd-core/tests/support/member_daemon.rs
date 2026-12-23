@@ -33,6 +33,9 @@ impl ApiExecutor for Executor {
 pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub context: Arc<DispatchContext>,
+    /// Where `rtk` reaches it, and the credential it shows there.
+    pub socket: std::path::PathBuf,
+    pub authorization: rtk_ipc::BearerToken,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
     _directory: Option<tempfile::TempDir>,
@@ -173,11 +176,13 @@ impl Daemon {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move { api.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, rtk_ipc::current_user_id());
+        let mut client = rtk_api::LocalClient::new(path.clone(), rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             client,
             context,
+            socket: path,
+            authorization: token.authorization_header(),
             cancel,
             task,
             _directory: None,
