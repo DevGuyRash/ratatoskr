@@ -30,7 +30,7 @@ Tier-1 crates depend only on tier 0, with two exceptions: `rtk-secrets` uses `rt
 | 2 Infrastructure | `rtk-net`, `rtk-ipc`, `rtk-api`, `rtk-mls`, `rtk-store`, `rtk-store-pg`, `rtk-kt` | I/O adapters and adopted protocols. |
 | 3 Services | `rtk-webhooks`, `rtk-links`, `rtk-broker`, `rtk-authority`, `rtk-custodian`, `rtk-calls`, `rtk-sdk`, `rtk-wasm`, `rtk-bridges`, `rtk-adapters` | Pure decision modules + thin async drivers. |
 | 4 Surfaces | `rtkd-core`, `rtkd`, `rtk-cli`, `rtk-mcp`, `rtk-gateway`, `rtk-ffi` | Assembly, processes, user surfaces. |
-| Dev | `rtk-harness`, `rtk-testkit`, `rtk-e2e`, `xtask` | `rtk-harness` may depend on tiers 0–3 (it drives their pure machines); `rtk-testkit`/`rtk-e2e` on anything; none of them is a dependency of a shipped crate except `rtk-harness` via `rtk-cli`'s `rehearse` feature. |
+| Dev | `rtk-harness`, `rtk-testkit`, `xtask`, `rtk-e2e` | `rtk-harness` may depend on tiers 0–3 (it drives their pure machines); `rtk-testkit`/`rtk-e2e` on anything; none of them is a dependency of a shipped crate except `rtk-harness` via `rtk-cli`'s `rehearse` feature. |
 
 ### Crate responsibilities
 

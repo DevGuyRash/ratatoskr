@@ -164,7 +164,11 @@ The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end 
 
 ## User service
 
-`rtk install` puts the signed `rtkd` in `<state>/bin`, registers it to start when its user logs in, and starts it (`user_service`, PRD §17.5). Nothing needs an administrator. `rtk install --no-service` installs the executable only.
+`rtk install` puts the released `rtkd` in `<state>/bin`, registers it to start when its user logs in, and starts it (`user_service`, PRD §17.5). Nothing needs an administrator. `rtk install --no-service` installs the executable only.
+
+The program comes from the release channel that the package names, `share/ratatoskr/channels/rtkd.rce` beside the `bin` directory `rtk` runs from. It is the newest release, checked exactly as an update is (PRD §7.8), and `rtk install` says which signers and witnesses it counted. No caller can name another channel: whoever names the release signers chooses the program that runs. The first installation pins the signers, the log and the witnesses in `<state>/release.db`. `rtk-cell-init`, for veiled uses on Linux, comes the same way from a line of its own, recorded in `<state>/cell-init`. The custodian starts no other cell init than the one accepted there. A build that came with no channel file is refused with `signature-invalid`, because nobody signed it.
+
+Running `rtk install` again changes nothing that is in place and still is the accepted release.
 
 | Platform | Registration | After a failure |
 |---|---|---|
@@ -176,7 +180,7 @@ The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end 
 
 The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
 
-`rtkd release-update --state-dir <state> --channel FILE --install <state>/bin/rtkd` upgrades through the release channel and restarts the service on the accepted release. If the new release does not answer, the command says so and leaves it in place: it may already have migrated the state. `rtk install --remove` stops the service and deletes its registration, its credential and the installed executables. The state directory keeps the identity, its keys and its messages.
+`rtkd release-update --state-dir <state> --channel FILE --install <state>/bin/rtkd` with the package's `rtkd.rce` upgrades through the release channel and restarts the service on the accepted release. If the new release does not answer, the command says so and leaves it in place: it may already have migrated the state. `rtk install --remove` stops the service and deletes its registration, its credential, the installed executables and the release trust they pinned. The state directory keeps the identity, its keys and its messages.
 
 The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/tests/support/user_service.rs) under a systemd user manager of its own. The macOS and Windows registrations have been compiled and their definitions tested as text; neither has run on its platform.
 

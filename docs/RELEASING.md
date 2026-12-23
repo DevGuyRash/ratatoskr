@@ -17,7 +17,7 @@ Each `--state-dir` is private to its party. The keys in it are encrypted for tha
 
 ## Packages and their channels
 
-`cargo xtask package` makes one package per component and platform: a `.deb` on Linux and a `.tar.gz` on macOS and Windows. It also puts `rtkd` and `rtk-gateway` beside them as single programs, because `rtk install --system`, `rtkd release-update` for a user install and `rtk gateway install` each take one program.
+`cargo xtask package` makes one package per component and platform: a `.deb` on Linux and a `.tar.gz` on macOS and Windows. It also puts `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init` beside them as single programs, because `rtk install`, its updates and `rtk gateway install` each fetch one program.
 
 | Component | Programs |
 |---|---|
@@ -26,9 +26,9 @@ Each `--state-dir` is private to its party. The keys in it are encrypted for tha
 | `ratatoskr-gateway` | `rtk-gateway` |
 | `ratatoskr-calls` | `rtk-calls-media`, `rtk-forwarder` |
 
-Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library, `PROVENANCE.txt` with the commit and compiler and the file of the channel it is updated from. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
+Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library, `PROVENANCE.txt` with the commit and compiler, and its trust files in `share/ratatoskr/channels`. The `ratatoskr` package carries the channels of the programs that `rtk install` and `rtk gateway install` fetch as well, and on Linux `release-trust.rce`, which a system install pins. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
 
-**Every file in `packages.json` is a line of its own, with its own log.** A release signature names the log, the generation of the signers, the version and the digest. The log's name keeps the lines apart: nobody, the log's operator included, can offer the gateway as an update of the daemon. The generation keeps a change of signers from being hidden. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with `rtkd` and `rtk-gateway` for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
+**Every file in `packages.json` is a line of its own, with its own log.** A release signature names the log, the generation of the signers, the version and the digest. The log's name keeps the lines apart: nobody, the log's operator included, can offer the gateway as an update of the daemon. The generation keeps a change of signers from being hidden. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with the program's own name for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
 
 Build the Linux packages on the oldest distribution they should run on. A package requires the C library version its programs were linked with, and refuses to install on an older one.
 
@@ -62,17 +62,17 @@ So the log key has exactly one copy. The command that makes the key writes the c
 
 ### Take on a new trust
 
-An installation remembers its trust and the newest version in three files: `release.db`, `release.db-wal` and `release.db-shm`. Only these are moved aside. **Never empty or delete the directory they are in.** On a user install it is the daemon's own state, with the identity, its keys and every message, and nothing brings those back. Nobody has rehearsed these steps yet.
+An installation remembers its trust and the newest version in three files: `release.db`, `release.db-wal` and `release.db-shm`. Only these may go. **Never empty or delete the directory they are in.** On a user install it is the daemon's own state, with the identity, its keys and every message, and nothing brings those back. Nobody has rehearsed these steps yet.
 
 | Installation | Where the three files are | What else is there |
 |---|---|---|
 | Packages, updated as in [Install and update](#install-and-update) | the directory given as `--state-dir`, `~/.local/state/ratatoskr-updates` above | nothing, if it was used for this alone |
-| User install (`rtk install`) | the daemon's state directory | identity, keys, messages, secrets and settings |
+| User install (`rtk install`) | the daemon's state directory, and `cell-init` in it | identity, keys, messages, secrets and settings |
 | Gateway under a daemon | `gateway` in the daemon's state directory | the installed gateway and its channel file |
 | System install (`rtk install --system`) | `/var/lib/rtk-installer` | the installer's record, and during an upgrade the saved stores of the services |
 
 - **Packages.** Move the three files to another directory while no update runs. The next update uses the channel file of the new package.
-- **User install.** Run `rtk install --remove`. It stops the service and removes the installed programs and the local credential, and keeps the state. Move the three files out of the state directory. Put the new `distribution.rce` there, name the new signers in `daemon.toml`, and run `rtk --start-daemon install` with the new package's `rtk`. Use the new `rtkd.rce` from then on.
+- **User install.** Move nothing by hand. Run `rtk install --remove`, which stops the service and deletes the installed programs, the local credential and the three files, and keeps everything else. Install the new package, and run `rtk install`. It pins the new trust.
 - **Gateway.** Stop it with `rtk gateway stop`. Move the three files and the program `rtk-gateway` out of `gateway`, put the new `rtk-gateway.rce` there as `channel.rce`, and run `rtk gateway install`. Leave everything else in that directory.
 - **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([follow-up](FOLLOWUPS.md#integration-and-evidence)).
 
@@ -116,8 +116,8 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 ## Release a version
 
 1. Set the version in the root `Cargo.toml`.
-2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `rtkd` and `rtk-gateway`. The packages carry all but `rtkd.rce`. That one is only for signing here, and gets its final form in step 8.
-3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
+2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init`. For Linux, the command for `rtkd` also writes `release-trust.rce` with `--trust-output`: the same trust without the download address, for system installs. The packages carry all of them. No trust file is made after the build.
+3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. They read `release-trust.rce` with `rtkd release show --trust FILE`; it must be the first part of the text for `rtkd`. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
 4. Commit everything, tag that commit, and tell the signers its full hash. Each checks that `git rev-parse HEAD` prints that hash and that it contains the files they read. A tag alone can be moved.
 5. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days.
 6. **Each signer builds the packages themselves**, at that commit, on their own machine, with the toolchain the repository pins:
@@ -129,20 +129,29 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
    They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, including the commit, each signs their own copy. The version comes from that list: `rtkd release sign --state-dir DIR --channel release/channels/PLATFORM/NAME.rce --packages packages/packages.json --name NAME > NAME.sig`.
 7. For SC-2 on Linux, **each signer runs the `system_install` proof** on the exact `rtkd` they built ([how](../crates/rtk-e2e/tests/system_install.rs)). The record names the first signer's proof. That signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF` and shares the proof and the output. The others add `--own-proof` with their own result and the first one's `--issued-at`. A result copied from somebody else proves nothing to you. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
-8. The log operator makes the two trust files that no package can carry, because they are made after the build. They are the last ones a new installation believes, so **no signer lets them out unread**.
-   - `rtkd.rce` for user installs has to name the program that is there: `rtkd release channel` as in step 2, with `--installed-program` and the `rtkd` of this release.
-   - `release-trust.rce` is what `rtk install --system` pins. The same command writes it with `--trust-output`.
-
-   Each signer reads both with `rtkd release show --channel rtkd.rce` and `rtkd release show --trust release-trust.rce`. The first may differ from the `rtkd.rce` in the repository in its last line alone, which must name this version and the digest of `rtkd` in their own `packages.json`. The second must be the first part of the same text. Each signer then tells the others and the log operator the SHA-256 of both files, and publishes it where users can find it without the download server.
-9. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
-10. The log operator publishes `packages.json`, `inventory.json`, the evidence manifest of each program the source archive and the two files of step 8 beside the packages. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
-11. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
+8. The log operator publishes each package and single program: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
+9. The log operator publishes `packages.json`, `inventory.json`, the evidence manifest of each program and the source archive beside the packages. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
+10. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
 
 **Run `rtkd release publish` again without a package at least every twelve hours for each line.** Installations refuse a witnessed head older than the channel allows, at most 24 hours. The same command also finishes a release that was interrupted or found too few witnesses.
 
 ## Install and update
 
-A first installation has nothing to check a package with, so it depends on where the package came from. This is why §20.1 also asks for a signature the platform checks. After that, the installed daemon verifies every update before the platform installs it:
+A first package has nothing to be checked with, so it depends on where it came from. This is why §20.1 also asks for a signature the platform checks. From then on everything is checked against the trust files in that package.
+
+**Use it.** As the user who will run it:
+
+```sh
+sudo apt install ./ratatoskr_1.2.3_amd64.deb
+rtk install
+rtk up
+```
+
+`rtk install` fetches the newest `rtkd` from its release channel and prints which signers signed it, which witnesses confirmed the log and how long ago that was at most. If a check fails, it starts nothing, and the next run tries again. Otherwise it starts the daemon as a service of that user. `rtk install --remove` takes away what it brought and keeps the identity and the messages. On macOS and Windows, unpack the archive and run `usr/bin/rtk` from it; `bin` and `share` have to stay side by side.
+
+For a service that agents under the user's own account cannot reach, an administrator uses the [system install](../crates/rtkd-core/README.md#linux-system-install) instead, with `/usr/share/ratatoskr/channels/release-trust.rce` as `--release-trust`.
+
+**Update the package.** The installed daemon checks the new package before the platform installs it:
 
 ```sh
 rtkd release-update --state-dir ~/.local/state/ratatoskr-updates \
@@ -150,7 +159,14 @@ rtkd release-update --state-dir ~/.local/state/ratatoskr-updates \
 sudo apt install ./ratatoskr-update.deb
 ```
 
-Use that `--state-dir` for package updates alone. A user install is updated with the daemon's own state directory instead ([user service](../crates/rtkd-core/README.md#user-service)).
+Use that `--state-dir` for package updates alone.
+
+**Update a user install.** The daemon has a line of its own. `STATE` is the daemon's state directory, `~/.local/state/ratatoskr` unless it was chosen otherwise:
+
+```sh
+rtkd release-update --state-dir STATE \
+  --channel /usr/share/ratatoskr/channels/rtkd.rce --install STATE/bin/rtkd
+```
 
 The command says which signers signed, which witnesses confirmed the log and how long ago that was at most. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. Do not give it the name of the package you installed first: it refuses to replace a file it did not write.
 
