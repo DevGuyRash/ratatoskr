@@ -23,6 +23,7 @@ on_both! {
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
+    a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
     an_authority_expels_a_member_and_nobody_else_can => expelled;
     the_device_a_person_decides_on_is_removed_only_on_a_decision => decided_removal;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
@@ -865,6 +866,54 @@ async fn local_restore(env: Env) {
     assert!(
         Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
         "cursor reads are served"
+    );
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// The exception of §5.1: a broker inside its owner's own daemon lets their messages flow. Effects
+/// and authority changes stay closed there too.
+async fn embedded_restore(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start(Start {
+            restored: true,
+            embedded: true,
+            ..Start::default()
+        })
+        .await;
+    assert_eq!(broker.mode, ServingMode::EvidenceGap);
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let gap = Outcome::OutcomeUnknown {
+        reason: Some(UnknownReason::EvidenceGap),
+    };
+    let again = attempt(&bob_id, space, open, Generation(1), EffectClass::E3);
+    assert_eq!(refused(&bob.call(&again).await), gap, "never re-executed");
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Principal(alice_id.principal),
+        compromised_since: None,
+        requested_at: now(),
+    };
+    assert_eq!(refused(&alice.call(&revoke).await), gap);
+    resume(&mut bob, space, 0).await;
+    let sent = send_text(&mut alice, space, 1, b"messages flow").await;
+    let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"messages flow".to_vec())
     );
     alice.close().await;
     bob.close().await;

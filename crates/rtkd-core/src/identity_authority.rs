@@ -534,8 +534,8 @@ pub(crate) async fn revoke(
     let rtk_proto::AuthorityEvent::Revocation {
         id,
         target,
-        at,
         compromised_since,
+        ..
     } = event
     else {
         return Err(Error::malformed("device authority event"));
@@ -544,7 +544,9 @@ pub(crate) async fn revoke(
     let mut record = rtk_identity::RevocationRecord {
         id,
         target,
-        sequenced_at: at,
+        // When it is asked for, not when the removal was signed: the first attempt may have found
+        // no broker, and one that arrives much later is refused as a replay.
+        sequenced_at: runtime.endpoint().now(),
         compromised_since,
         journal_position: None,
     };

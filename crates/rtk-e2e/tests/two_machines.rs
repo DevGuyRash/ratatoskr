@@ -48,15 +48,38 @@ impl Drop for Service {
 struct Machine {
     disk: tempfile::TempDir,
     state: PathBuf,
+    /// A file with this machine's ID, where the test needs one that differs.
+    id: Option<PathBuf>,
 }
 impl Machine {
     fn new() -> Self {
         let disk = tempfile::tempdir().unwrap();
         let state = disk.path().join("state");
-        Self { disk, state }
+        Self {
+            disk,
+            state,
+            id: None,
+        }
+    }
+    /// A machine that another ID tells apart from every other one.
+    fn with_id(id: &str) -> Self {
+        let mut machine = Self::new();
+        let file = machine.disk.path().join("machine-id");
+        std::fs::write(&file, format!("{}\n", id.repeat(32))).unwrap();
+        machine.id = Some(file);
+        machine
     }
     fn command(&self, program: PathBuf) -> Command {
-        let mut command = Command::new(program);
+        let mut command = match &self.id {
+            None => Command::new(program),
+            Some(id) => {
+                let mut command = Command::new("/usr/bin/unshare");
+                let mount = "/usr/bin/mount --bind \"$1\" /etc/machine-id && shift && exec \"$@\"";
+                command.args(["--user", "--map-root-user", "--mount", "/usr/bin/sh", "-c"]);
+                command.args([mount, "machine"]).arg(id).arg(program);
+                command
+            }
+        };
         command
             .current_dir(self.disk.path())
             .env_clear()
@@ -163,7 +186,9 @@ struct Server {
 }
 impl Server {
     fn set_up(port: u16) -> Self {
-        let mut machine = Machine::new();
+        Self::set_up_on(Machine::new(), port)
+    }
+    fn set_up_on(mut machine: Machine, port: u16) -> Self {
         let directory = machine.disk.path().join("server");
         let output = machine
             .command(rtkd())
@@ -596,6 +621,61 @@ fn an_introduction_that_waited_opens_once_its_controller_approved() {
     running.stop();
 }
 
+/// A final backup moves the server to another computer, also when nothing of the old one is left: the
+/// operator's keys, which are bound to the machine they were made on, go with it (§19).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_moves_to_another_machine() {
+    let old = Server::set_up_on(Machine::with_id("a"), rtk_testkit::free_port());
+    let running = old.run();
+    let (ada, ada_daemon, ada_id) = old.enroll_agent();
+    let (bob, bob_daemon, bob_id) = old.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the move");
+    hears(&bob, "before the move");
+    running.stop();
+
+    let mut machine = Machine::with_id("b");
+    let carried = machine.disk.path().join("carried");
+    let directory = machine.disk.path().join("server");
+    let keep = |machine: &Machine, step: &str, paths: [(&str, &Path); 2], last: &[&str]| {
+        let mut command = machine.command(rtkd());
+        command.args(["server", step]).args(last);
+        for (name, path) in paths {
+            command.arg(name).arg(path);
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{step}: {said}");
+    };
+    let paths = [("--dir", &*old.directory), ("--to", &*carried)];
+    keep(&old.machine, "backup", paths, &["--final"]);
+    let fingerprint = old.fingerprint.clone();
+    drop(old);
+    let paths = [("--from", &*carried), ("--dir", &*directory)];
+    keep(&machine, "restore", paths, &[]);
+    machine.state = directory.join("operator");
+    let new = Server {
+        machine,
+        directory,
+        fingerprint,
+    };
+    let running = new.run();
+    say(&ada, &space, "after the move");
+    hears(&bob, "after the move");
+    let (carol, carol_daemon, _) = new.enroll_agent();
+    let direct = open_direct(&carol, &ada_id);
+    say(&carol, &direct, "I joined at the new place");
+    hears(&ada, "I joined at the new place");
+    running.stop();
+    let running = new.run();
+    say(&bob, &space, "after its restart");
+    hears(&ada, "after its restart");
+    for service in [carol_daemon, bob_daemon, ada_daemon, running] {
+        service.stop();
+    }
+}
+
 #[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());
@@ -677,6 +757,7 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
         machine: Machine {
             disk: tempfile::tempdir().unwrap(),
             state: PathBuf::from(path("new")).join("operator"),
+            id: None,
         },
         directory: path("new").into(),
         fingerprint: server.fingerprint.clone(),

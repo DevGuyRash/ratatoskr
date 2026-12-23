@@ -1095,17 +1095,14 @@ fn entry() -> Result<()> {
                         ));
                     }
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
-                    // A server directory put back from a copy says so until its broker served.
-                    let restored =
-                        restored || rtk_broker::is_restored(&config.state.dir).map_err(service_error)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {
                             eprintln!("the broker does not start: {error}");
                             service_error(error)
                         })?;
-                    if restored {
-                        eprintln!("{}", server::restored(&broker.report));
+                    if let Some(why) = &broker.copied {
+                        eprintln!("{}", server::restored(&broker.report, why));
                     }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
@@ -1537,6 +1534,8 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
+    // Before anything of it reaches the network.
+    let _operator = rtkd_core::server::hold_operator(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
     }
