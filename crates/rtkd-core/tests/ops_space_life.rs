@@ -274,9 +274,12 @@ async fn closing_a_space_burns_what_was_to_burn_with_it_and_leaves_the_rest_read
     }
     assert_outcome(
         &life.api[0]
-            .call::<ops::SpaceInvite>(&MemberRequest {
+            .call::<ops::SpaceInvite>(&InviteRequest {
                 space,
-                principal: life.f.members[2].principal(),
+                target: PrincipalTarget::Id {
+                    principal: life.f.members[2].principal(),
+                },
+                note: None,
             })
             .await,
         Outcome::PolicyDenied,
