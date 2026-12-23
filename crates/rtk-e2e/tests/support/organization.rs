@@ -126,18 +126,18 @@ impl Organization {
         assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
     }
 
-    /// A space whose policy admits nothing the host could read. Its template lets members in by
-    /// invitation; here they ask.
+    /// A space whose policy admits nothing the host could read. It is listed, so that one can ask
+    /// to join it.
     pub fn host_confidential_space(&self, name: &str) -> SpaceId {
-        self.create(name, "template.incident")
+        self.create(name, "template.team", "listed")
     }
 
-    fn create(&self, name: &str, template: &str) -> SpaceId {
+    fn create(&self, name: &str, template: &str, discoverability: &str) -> SpaceId {
         let created = self.operation(
             "space.create",
             &json!({
                 "name": name, "template": template, "confidentiality": "sealed",
-                "discoverability": "unlisted", "required_capabilities": [],
+                "discoverability": discoverability, "required_capabilities": [],
                 "retention": null, "policy": null, "witnesses": null, "kt_max_staleness": null,
             }),
         );
@@ -146,7 +146,7 @@ impl Organization {
 
     /// A group space that takes requests to join.
     pub fn space(&self, name: &str) -> SpaceId {
-        self.create(name, "template.community")
+        self.create(name, "template.community", "unlisted")
     }
 
     pub fn thread(&self, space: SpaceId, title: &str) -> ThreadId {

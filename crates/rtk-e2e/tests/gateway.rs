@@ -172,10 +172,8 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     // Ending the delegate ends it at once; ending the gateway ends every delegate it has.
     let second = PrincipalId::from_bytes(rand_id());
     let other = gateway.delegate(second, space, &[work], &["read"], DurationMs::from_mins(30));
-    let _ = gateway.ask(
-        "call",
-        &["delegate.revoke", &json!({"principal": agent}).to_string()],
-    );
+    let ended = gateway.call("delegate.revoke", &json!({"principal": agent}));
+    assert_eq!(ended["state"], "revoked", "{ended}");
     let refused = curl.operation("message.read", &authorization, &json!({"message": task}));
     assert_eq!(refused["outcome"], "policy-denied", "{refused}");
     assert_eq!(
