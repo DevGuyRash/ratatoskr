@@ -1157,13 +1157,15 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    // Every outbound pass comes here for every space: one with nothing to send must not make the
-    // pass a durable commit.
+    // Every outbound pass comes here for a space with an open entry: one that can send nothing
+    // now must not make the pass a durable commit.
     let Some(entry) = next_open(ctx, &record)? else {
         return Ok(());
     };
-    prepare_entry(ctx, &mut record, entry)?;
-    space::store(ctx.tx, &record)
+    if prepare_entry(ctx, &mut record, entry)? {
+        space::store(ctx.tx, &record)?;
+    }
+    Ok(())
 }
 
 /// The next entry of a space that may leave it. In a contradicted space that is only this
@@ -1280,7 +1282,11 @@ pub(crate) fn prepare_entry(
     // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
     // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
     if held_by_pre_send(ctx, &entry)? {
-        space::store(ctx.tx, record)?;
+        // The gate reads the stored record; only entries sealed before this one in the same
+        // transaction can have moved past it.
+        if space::load(ctx.tx, space)?.chain_position != record.chain_position {
+            space::store(ctx.tx, record)?;
+        }
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
             SendGate::Paused(_) => return Ok(false),

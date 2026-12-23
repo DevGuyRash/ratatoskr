@@ -902,12 +902,12 @@ async fn drive<C: Connector>(
                     transport,
                     exporter,
                     &mut commands,
-                    &flush,
                     &status,
                     &mut sending,
                     SessionMode {
                         explicit_cursor_reads,
                         native,
+                        flush_asked: &flush,
                         attempts: &mut attempts,
                         sends: &mut sends,
                         steps: &mut steps,
@@ -1173,6 +1173,8 @@ impl Inflight {
 struct SessionMode<'a> {
     explicit_cursor_reads: bool,
     native: bool,
+    /// Set when a caller asks the session to send what the outbox holds.
+    flush_asked: &'a tokio::sync::Notify,
     attempts: &'a mut ApplyAttempts,
     sends: &'a mut SendAttempts,
     steps: &'a mut StepAttempts,
@@ -1186,7 +1188,6 @@ async fn run_session<T: FrameTransport>(
     transport: T,
     exporter: Option<[u8; 32]>,
     commands: &mut mpsc::Receiver<Command>,
-    flush_asked: &tokio::sync::Notify,
     status: &watch::Sender<ClientStatus>,
     sending: &mut bool,
     mode: SessionMode<'_>,
@@ -1194,6 +1195,7 @@ async fn run_session<T: FrameTransport>(
     let SessionMode {
         explicit_cursor_reads,
         native,
+        flush_asked,
         attempts,
         sends,
         steps,
@@ -1267,7 +1269,7 @@ async fn run_session<T: FrameTransport>(
                 fail_evidence(&mut inflight);
                 return Ok(end);
             }
-            steps
+            due = steps
                 .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
                 .await?;
             steps
@@ -1380,11 +1382,9 @@ async fn run_session<T: FrameTransport>(
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
                 let retry = std::mem::take(&mut inflight.retry);
-                // A send waiting for its answer or its retry is looked at every tick, and what
-                // else only time makes due every second.
-                due |= !retry.is_empty()
-                    || !inflight.ids.is_empty()
-                    || last_pass.elapsed() >= IDLE_PASS;
+                // What only time makes due, a retry after its delay included, is looked for
+                // once a second.
+                due |= !retry.is_empty() || last_pass.elapsed() >= IDLE_PASS;
                 for id in retry {
                     inflight.ids.remove(&id);
                 }
@@ -1605,17 +1605,19 @@ async fn read_quorums<T: FrameTransport>(
 }
 
 /// Report queued receipts and typed denials, deleting them once the session has sent them; a
-/// session lost before that reports them again on the next one.
+/// session lost before that reports them again on the next one. Returns whether more may wait.
 async fn flush_receipts<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
-) -> Result<()> {
+) -> Result<bool> {
+    const PAGE: usize = 64;
     let (receipts, denials) = endpoint
-        .run(|ctx| crate::dispatch::pending_reports(ctx.tx, 64))
+        .run(|ctx| crate::dispatch::pending_reports(ctx.tx, PAGE))
         .await?;
     if receipts.is_empty() && denials.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let more = receipts.len() == PAGE || denials.len() == PAGE;
     let mut frames = Vec::new();
     if !receipts.is_empty() {
         let corr = session.corr();
@@ -1641,7 +1643,8 @@ async fn flush_receipts<T: FrameTransport>(
             }
             Ok(())
         })
-        .await
+        .await?;
+    Ok(more)
 }
 
 async fn handle_frame(

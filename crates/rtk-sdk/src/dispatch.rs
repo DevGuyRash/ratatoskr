@@ -1467,8 +1467,10 @@ impl Endpoint {
     /// Report that a dispatched message was injected into the context of the agent this SDK runs
     /// in: the `injected-into-context` claim (§9.2), through tier A (§17.1).
     pub async fn injected(&self, message: MessageRef) -> Result<()> {
-        self.run(move |ctx| crate::activation::injected(ctx, message, rtk_types::WakeTier::A))
-            .await
+        self.run_changed(move |ctx| {
+            crate::activation::injected(ctx, message, rtk_types::WakeTier::A)
+        })
+        .await
     }
 
     /// The agent acknowledged a dispatched message. For a per-principal trigger this closes the
