@@ -452,7 +452,7 @@ async fn register_egress(
         match (config.signing_mode, input.signing_handle) {
             (SigningMode::Ed25519, None) => {}
             (SigningMode::CompatHmac, Some(handle)) => {
-                webhooks::shared_secret(context, &config, handle)?;
+                webhooks::shared_secret(context, &config, handle).await?;
             }
             _ => {
                 return Err(Error::malformed(
@@ -719,7 +719,7 @@ async fn register_ingest(
             Some("no reviewed record of this sender (PRD §25 E4)"),
         );
     };
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     let broker = rtk_net::Destination::parse(&broker).map_err(domain)?;
     if profile.placement == IngestPlacement::I2 {
         return register_host_ingest(
@@ -749,7 +749,7 @@ async fn register_ingest(
             "I-1 needs a name that is not the broker's",
         ));
     }
-    let key = provider_key(context, provider, profile.key, profile.verification_handle)?;
+    let key = provider_key(context, provider, profile.key, profile.verification_handle).await?;
     let now = endpoint.now();
     let id = fresh();
     let ingest = Ingest {
@@ -938,7 +938,7 @@ async fn announce_ingest(
 }
 /// What the provider's signature is judged with: its public key, or a handle whose secret only
 /// the custodian sees.
-fn provider_key(
+async fn provider_key(
     context: &DispatchContext,
     provider: Sender,
     key: Option<WebhookPublicKey>,
@@ -952,13 +952,13 @@ fn provider_key(
         (true, None, Some(handle)) => {
             // The credential must be one this endpoint may use to verify, before anyone is told
             // where to send events.
-            let record = crate::secret_state::load(&context.state_dir, handle)?;
+            let record = crate::bound_use::usable(context, handle)?;
             if provider == Sender::StandardSymmetric {
                 crate::notify_worker::permitted(&record, "webhook-verify", "verify")?;
             } else {
                 crate::notify_worker::profile(&record, "verify")?;
             }
-            webhooks::usable_custody(context)?;
+            webhooks::usable_custody(context).await?;
             Ok(ProviderKeyKind::Secret(handle))
         }
         (false, ..) => Err(Error::malformed("this provider signs with a public key")),
@@ -1100,7 +1100,8 @@ pub(super) async fn rotate(
                 view.secret = status.secret;
                 return Ok(view);
             }
-            let key = provider_key(context, ingest.provider, input.key, input.signing_handle)?;
+            let key =
+                provider_key(context, ingest.provider, input.key, input.signing_handle).await?;
             if ingest.keys.iter().any(|held| held.key == key) {
                 return Err(Error::refused(Outcome::CasConflict, "provider key"));
             }

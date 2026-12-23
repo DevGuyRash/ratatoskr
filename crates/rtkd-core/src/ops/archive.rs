@@ -56,6 +56,7 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
                     thread: held.thread,
                     kind: held.kind,
                     at: held.at,
+                    host_readable: Some(held.host_readable),
                     body: held.body,
                 })
                 .map_err(domain)

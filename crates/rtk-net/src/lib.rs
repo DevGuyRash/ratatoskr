@@ -25,6 +25,8 @@
 //! - Optional `acme` and `oblivious` modules provide ACME account/order/renewal APIs
 //!   and RFC 9458 client/relay/gateway APIs. The assembler returns `capability-absent`
 //!   and omits the capability from negotiation when a feature is disabled.
+//! - Optional [`sigv4`](self) signs S3-compatible requests for the custodian's AWS adapter and
+//!   the broker's object-store journal.
 //!
 //! [`Error`] implements [`rtk_types::HasOutcome`] and never includes URLs, headers,
 //! bodies or credentials in diagnostics. Read its send progress and received HTTP
@@ -44,6 +46,8 @@ mod http_client;
 pub mod oblivious;
 #[cfg(feature = "acme")]
 pub mod renewal;
+#[cfg(feature = "sigv4")]
+pub mod sigv4;
 mod starttls;
 pub mod tls;
 mod transport;

@@ -8,6 +8,8 @@ pub fn exchange(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + '_>> {
     match request {
         Request::InterruptReports(args) => Box::pin(unary::<ops::InterruptReports>(client, args)),
+        Request::SpaceSearch(args) => Box::pin(unary::<ops::SpaceSearch>(client, args)),
+        Request::MessageModerate(args) => Box::pin(unary::<ops::MessageModerate>(client, args)),
         Request::MessageLineage(args) => Box::pin(unary::<ops::MessageLineage>(client, args)),
         Request::BudgetApply(args) => Box::pin(unary::<ops::BudgetApply>(client, args)),
         Request::BudgetGet(args) => Box::pin(unary::<ops::BudgetGet>(client, args)),
@@ -179,6 +181,10 @@ pub fn exchange(
         Request::ControllerChange(args) => Box::pin(unary::<ops::ControllerChange>(client, args)),
         Request::ControllerVeto(args) => Box::pin(unary::<ops::ControllerVeto>(client, args)),
         Request::ControllerRevert(args) => Box::pin(unary::<ops::ControllerRevert>(client, args)),
+        Request::CustodianGet(args) => Box::pin(unary::<ops::CustodianGet>(client, args)),
+        Request::CustodianRotate(args) => Box::pin(unary::<ops::CustodianRotate>(client, args)),
+        Request::OrgRootGet(args) => Box::pin(unary::<ops::OrgRootGet>(client, args)),
+        Request::OrgRootApply(args) => Box::pin(unary::<ops::OrgRootApply>(client, args)),
         Request::IdentityVeto(args) => Box::pin(unary::<ops::IdentityVeto>(client, args)),
         Request::LinkCreate(args) => Box::pin(unary::<ops::LinkCreate>(client, args)),
         Request::LinkGet(args) => Box::pin(unary::<ops::LinkGet>(client, args)),
@@ -224,6 +230,8 @@ pub fn exchange(
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),
+        Request::GatewayInstall(args) => Box::pin(unary::<ops::GatewayInstall>(client, args)),
+        Request::GatewayExamine(args) => Box::pin(unary::<ops::GatewayExamine>(client, args)),
         Request::GatewayStart(args) => Box::pin(unary::<ops::GatewayStart>(client, args)),
         Request::GatewayStatus(args) => Box::pin(unary::<ops::GatewayStatus>(client, args)),
         Request::GatewayStop(args) => Box::pin(unary::<ops::GatewayStop>(client, args)),

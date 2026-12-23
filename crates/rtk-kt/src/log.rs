@@ -91,6 +91,20 @@ pub enum KtAttribute {
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
+    /// The digest of the conformance statement a custodian key of this entry earns its class
+    /// with (§25 F2: "its digest is bound into the custodian key's KT entry").
+    CustodianConformance {
+        /// The published custodian key the statement names.
+        custodian_key: rtk_crypto::X25519Public,
+        /// The key that custodian signs its statements with: relay transfers, spend
+        /// reservations and use-ledger entries (§7.11).
+        statement_key: rtk_crypto::VerifyingKey,
+        /// Keys this custodian rotated away from, newest first. Policies and relay certificates
+        /// may still name them; nothing is sealed to one.
+        earlier: Vec<rtk_crypto::X25519Public>,
+        /// The statement's digest.
+        digest: [u8; 32],
+    },
 }
 
 /// RFC 6962 tree head used by the log and witness APIs.

@@ -90,6 +90,9 @@ async fn unshorten(
     uses: &BoundUses,
 ) -> Result<()> {
     let client = endpoint.sequencer().await?;
+    if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
+        tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
+    }
     for link in endpoint
         .endpoint()
         .links_to_unshorten()

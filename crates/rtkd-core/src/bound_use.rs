@@ -8,7 +8,7 @@ use rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_custodian::{
     CellKind,
-    protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
 };
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
@@ -30,6 +30,20 @@ impl UseGate for CustodianPeer {
     }
 }
 
+/// The platform credential `handle`, created here or received from whoever holds the account.
+pub(crate) fn usable(
+    context: &DispatchContext,
+    handle: SecretHandleId,
+) -> Result<secret_state::Usable> {
+    let runtime = context.endpoint()?;
+    secret_state::Usable::load(
+        &context.state_dir,
+        handle,
+        runtime.principal(),
+        runtime.endpoint().secret_sequencer_key(),
+    )
+}
+
 struct Cell {
     key: SigningKey,
     attestation: Vec<u8>,
@@ -43,9 +57,26 @@ pub(crate) struct BoundUses {
     cell: tokio::sync::Mutex<Option<Cell>>,
     /// Handles the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
+    /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
+    #[cfg(feature = "notify")]
+    granted: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
 }
 
 impl BoundUses {
+    #[cfg(feature = "notify")]
+    pub(crate) fn recorded(&self, use_: &(SecretHandleId, String)) -> bool {
+        self.granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(use_)
+    }
+    #[cfg(feature = "notify")]
+    pub(crate) fn record(&self, use_: (SecretHandleId, String)) {
+        self.granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(use_);
+    }
     /// The custodian holds the credential an activation made. Activation leaves the secret
     /// message with this endpoint, and a custodian answers a use only for a handle it was handed
     /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
@@ -53,10 +84,9 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
-        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
-        record: &secret_state::Record,
+        record: &secret_state::Usable,
     ) -> Result<()> {
         let mut held = self.held.lock().await;
         if held.contains(&handle) {
@@ -66,19 +96,10 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        let runtime = context.endpoint()?;
         match gate
             .ask(GateCall::Accept {
                 payload,
-                facts: AcceptFacts {
-                    creator_root: record.creator.root,
-                    space: record.space,
-                    sequencer: Some(runtime.endpoint().secret_sequencer_key()),
-                    twin_of: None,
-                    origin: rtk_proto::IngestOrigin::Import,
-                    relay_signers: Vec::new(),
-                    activation: None,
-                },
+                facts: record.facts.clone(),
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential acceptance"))?
@@ -148,11 +169,11 @@ impl BoundUses {
         content: Option<Vec<u8>>,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = secret_state::load(&context.state_dir, handle)?;
-        self.hold(context, gate, handle, &record).await?;
+        let record = usable(context, handle)?;
+        self.hold(gate, handle, &record).await?;
         let clause: &UseClause = record
             .policy
             .uses
@@ -198,9 +219,10 @@ impl BoundUses {
             &key,
         )
         .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
-        let token = secret_state::credential(
+        let revoked = runtime.revoked_among(record.sources.clone()).await?;
+        let token = record.credential(
             runtime.policy_keys(false).await?.as_ref(),
-            &record,
+            runtime.principal(),
             key.verifying_key().to_bytes(),
             now,
         )?;
@@ -214,13 +236,9 @@ impl BoundUses {
                 authority_allowed: state.authority_allowed,
                 approvals_satisfied: state.approvals_satisfied,
                 andon_clear: state.andon_clear,
-                revoked: state.revoked,
+                revoked: [state.revoked, revoked].concat(),
                 revocation_as_of: state.revocation_as_of,
-                grant: record
-                    .grants
-                    .iter()
-                    .find(|grant| grant.grant.statement.use_name == clause.name)
-                    .cloned(),
+                grant: record.grant(&clause.name).cloned(),
             },
             content: content.map(Into::into),
             register: None,

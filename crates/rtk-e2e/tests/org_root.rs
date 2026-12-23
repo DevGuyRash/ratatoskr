@@ -1,0 +1,574 @@
+//! An org's root changes hands with the shipped programs alone (PRD §18.6, §4.1): the offline
+//! `rtkd org-root` steps on each key holder's machine, `rtk org-root` on a member's, the org's own
+//! authority and broker, and a member that shares no space with whoever published the change.
+#![cfg(unix)]
+#[path = "support/authority.rs"]
+#[allow(dead_code)]
+mod support;
+
+use rtk_env::{Clock, SystemClock};
+use rtkd_core::endpoint::RemoteBrokerProvision;
+use rtkd_core::org_root::OrgTrust;
+use rtkd_core::roles::AuthorityRequest;
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use support::{Daemon, Org, enrolled, issued};
+
+/// One offline step: `input` on its standard input, then the code it shows, typed back. Returns
+/// what it printed after that, or what it said when it refused.
+fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
+    let mut child = Command::new(support::binary())
+        .arg("org-root")
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = writeln!(stdin, "{}", input.trim());
+    let mut printed = Vec::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        match value["code"].as_str() {
+            Some(code) => {
+                assert!(value["rendered"].as_str().unwrap().contains("oot: "));
+                writeln!(stdin, "CONFIRM {code}").unwrap();
+            }
+            None => printed.push(value),
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        Ok(printed)
+    } else {
+        assert!(printed.is_empty(), "a refused step printed {printed:?}");
+        Err(String::from_utf8(output.stderr).unwrap())
+    }
+}
+
+fn trust_of(printed: &Value) -> OrgTrust {
+    let bytes = data_encoding::BASE64
+        .decode(printed["trust"].as_str().unwrap().as_bytes())
+        .unwrap();
+    rtk_codec::from_slice(&bytes).unwrap()
+}
+
+/// A member's device: its own state directory and the shipped CLI.
+struct Member {
+    state: tempfile::TempDir,
+    workspace: tempfile::TempDir,
+}
+impl Member {
+    fn new(provision: &RemoteBrokerProvision, kt: &rtk_sdk::KtTrust) -> Self {
+        let member = Self {
+            state: tempfile::tempdir().unwrap(),
+            workspace: tempfile::tempdir().unwrap(),
+        };
+        std::fs::write(
+            member.state.path().join("remote-broker.rce"),
+            rtk_codec::to_vec(provision).unwrap(),
+        )
+        .unwrap();
+        let bundle = member.workspace.path().join("public-kt.rce");
+        std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
+        member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
+        member
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        command
+            .current_dir(self.workspace.path())
+            .env_clear()
+            .env("RTKD_BIN", support::binary())
+            .args(["--json", "--start-daemon", "--state-dir"])
+            .arg(self.state.path())
+            .args(args);
+        command
+    }
+    fn run(&self, args: &[&str]) -> Value {
+        let output = self.command(args).output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)));
+        value["reply"].clone()
+    }
+    fn done(&self, args: &[&str]) -> Value {
+        let reply = self.run(args);
+        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        reply["result"].clone()
+    }
+    fn root(&self) -> Value {
+        self.done(&["org-root", "get"])
+    }
+    fn apply(&self, statement: &Value) -> Value {
+        self.run(&["org-root", "apply", "--args", &statement.to_string()])
+    }
+    fn up(&self, provision: &RemoteBrokerProvision) -> Value {
+        self.run(&["up", "--broker", &provision.endpoint])
+    }
+    /// Enroll here as human `n`, through the org's authority.
+    async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
+        use rtk_crypto::KeyStore;
+        let open = || rtkd_core::endpoint::EndpointRuntime::open(self.state.path());
+        let device = open().await.unwrap().device();
+        let directory = self.state.path().join("endpoint");
+        let machine = rtk_crypto::MachineId::detect().unwrap();
+        let unlock =
+            rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+        let keys = rtk_crypto::FileKeyStore::open(
+            &directory.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            &machine,
+        )
+        .unwrap();
+        let key = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+        drop(keys);
+        let plan = org.human_plan(n);
+        let (ticket, bearer) = issued(
+            host.call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+                .await
+                .unwrap(),
+        );
+        let (human, redemption) = org.redeem_device(plan, ticket, bearer, device, key);
+        let result = enrolled(
+            host.call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+                .await
+                .unwrap(),
+        );
+        let endpoint = open().await.unwrap();
+        endpoint
+            .endpoint()
+            .install_identity(rtk_sdk::Identity {
+                certificate: result.certificate,
+                credential: result.credential,
+                certificate_signer: endpoint.endpoint().device_key(),
+                authority: org.configuration.organization.statement.authority.clone(),
+            })
+            .await
+            .unwrap();
+        human
+    }
+}
+
+/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of.
+fn recovered_with(code: &[u8; 16], request: &Value) -> String {
+    let mut child = Command::new(support::binary())
+        .args(["recovery", "use"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    writeln!(input, "{}", request["handover"].as_str().unwrap()).unwrap();
+    next();
+    writeln!(input, "{}", rtkd_core::recovery::written(code).as_str()).unwrap();
+    assert!(next()["code"].is_string(), "the next code comes first");
+    writeln!(input, "CONFIRM {}", next()["code"].as_str().unwrap()).unwrap();
+    let proof = next();
+    assert!(child.wait().unwrap().success());
+    proof["handover"].as_str().unwrap().to_owned()
+}
+
+async fn host(org: &Org) -> Daemon {
+    use rtk_api::dto::{DaemonRole, Empty, Reply};
+    let daemon = Daemon::start(org.state.path()).await;
+    let client = daemon.client();
+    let wait = std::time::Duration::from_secs(5);
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        loop {
+            if let Ok(response) = client
+                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, wait)
+                .await
+                && let Reply::Completed { result } = response.reply
+                && result.running.contains(&DaemonRole::Broker)
+                && result.running.contains(&DaemonRole::Authority)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the org's broker and authority are ready");
+    daemon
+}
+
+/// The org's keys, each in its holder's own directory, and its present trust as printed.
+struct Offline {
+    directory: tempfile::TempDir,
+    trust: Value,
+}
+impl Offline {
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+    fn step(&self, args: &[&str], input: &Value) -> Result<Vec<Value>, String> {
+        step(args, &input.to_string())
+    }
+    /// Rotate to a root in `next`, with each of `signers` signing after the root.
+    fn rotate(&self, root: &str, next: &str, signers: &[&str]) -> Vec<Value> {
+        let (root, next) = (self.path(root), self.path(next));
+        let mut printed = self
+            .step(
+                &[
+                    "rotate",
+                    "--key-dir",
+                    root.to_str().unwrap(),
+                    "--new-key-dir",
+                    next.to_str().unwrap(),
+                ],
+                &self.trust,
+            )
+            .unwrap();
+        for signer in signers {
+            printed = self.sign(signer, &printed[0]).unwrap();
+        }
+        printed
+    }
+    fn sign(&self, signer: &str, rotation: &Value) -> Result<Vec<Value>, String> {
+        self.step(
+            &["sign", "--key-dir", self.path(signer).to_str().unwrap()],
+            rotation,
+        )
+    }
+    /// Give the authority and its broker the trust in `printed`, as their operator does.
+    fn install(&self, org: &mut Org, broker: &Path, printed: &Value) {
+        self.step(
+            &[
+                "install",
+                "--state-dir",
+                org.state.path().to_str().unwrap(),
+                "--anchor",
+                broker.join("trust.rce").to_str().unwrap(),
+            ],
+            printed,
+        )
+        .unwrap();
+        org.configuration = trust_of(printed).configuration;
+    }
+}
+
+/// Certify the fixture's org with the shipped steps, its broker beside it.
+fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let make = |name: &str, signer: bool| {
+        let directory = path(name);
+        let mut args = vec!["create", "--key-dir", directory.to_str().unwrap()];
+        if signer {
+            args.push("--signer");
+        }
+        step(&args, "").unwrap()[0]["key"].clone()
+    };
+    make("root", false);
+    let signers = [
+        make("first", true),
+        make("second", true),
+        make("third", true),
+    ];
+    let pins = org.configuration.organization.statement.clone();
+    let new = serde_json::json!({
+        "authority": rtkd_core::roles::AuthorityPublicKeys {
+            identity: pins.authority.key,
+            kt_vrf: pins.kt_vrf,
+            kt_log: pins.kt_log.clone(),
+        },
+        "namespace": pins.namespace,
+        "operators": pins.operators,
+        "feed_readers": pins.feed_readers,
+        "security_owners": pins.security_owners,
+        "org_recovery_controller": pins.org_recovery_controller,
+        "reidentification_threshold": 1,
+        "signers": signers,
+        "signer_threshold": 2,
+    });
+    let trust = step(
+        &["certify", "--key-dir", path("root").to_str().unwrap()],
+        &new.to_string(),
+    )
+    .unwrap()
+    .remove(0);
+    let anchor = trust_of(&trust).anchor;
+    org.org = anchor.org;
+    let broker = org.directory().join("broker");
+    let port = rtk_testkit::free_port();
+    rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();
+    std::fs::copy(
+        broker.join("broker.toml"),
+        org.directory().join("enrollment-broker.toml"),
+    )
+    .unwrap();
+    let provision = RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
+        ca: std::fs::read(broker.join("tls.der")).unwrap(),
+        broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+        anchor,
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    let kt = rtk_sdk::KtTrust {
+        origin: format!("rtk.{}/kt/1", pins.namespace),
+        log_key: pins.kt_log,
+        vrf: pins.kt_vrf,
+        ..support::static_kt::trust()
+    };
+    let offline = Offline { directory, trust };
+    // The fixture signed a configuration for another root; the tool's replaces it whole.
+    std::fs::remove_file(org.directory().join("configuration.rce")).unwrap();
+    let trust = offline.trust.clone();
+    offline.install(org, &broker, &trust);
+    (offline, provision, kt, broker)
+}
+
+fn hex(key: rtk_crypto::VerifyingKey) -> Value {
+    data_encoding::HEXLOWER.encode(&key.to_bytes()).into()
+}
+
+/// Wait until what `member` says of the org's root satisfies `holds`.
+async fn learns(member: &Member, what: &str, holds: impl Fn(&Value) -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !holds(&member.root()) {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the member learns of {what}: {}", member.root()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned_again() {
+    let mut org = Org::new();
+    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    let first = hex(provision.anchor.root);
+    let running = host(&org).await;
+    let publisher = Member::new(&provision, &kt);
+    let stranger = Member::new(&provision, &kt);
+    publisher.enroll(&mut org, &running, 2).await;
+    stranger.enroll(&mut org, &running, 3).await;
+    for member in [&publisher, &stranger] {
+        let up = member.up(&provision);
+        assert_eq!(up["status"], "completed", "{up}");
+        let root = member.root();
+        assert_eq!(root["root"], first);
+        assert_eq!(root["generation"], 0);
+        assert_eq!(root["signer_threshold"], 2);
+    }
+
+    // The old root and one signer are not enough.
+    let short = offline.rotate("root", "next", &["first"]);
+    assert_eq!(short.len(), 1);
+    assert_eq!(short[0]["signatures_missing"], 1);
+    // A signer that is none of the org's cannot add itself.
+    let other = offline.path("other");
+    step(
+        &["create", "--signer", "--key-dir", other.to_str().unwrap()],
+        "",
+    )
+    .unwrap();
+    let refused = offline.sign("other", &short[0]).unwrap_err();
+    assert!(refused.contains("signers"), "{refused}");
+    let agreed = offline.sign("third", &short[0]).unwrap();
+    let [_, statement, trust] = agreed.as_slice() else {
+        panic!("a complete rotation: {agreed:?}")
+    };
+    let second = hex(trust_of(trust).anchor.root);
+    assert_ne!(first, second);
+    let certified = |trust: &OrgTrust| trust.configuration.organization.statement.authority.clone();
+    let (before, after) = (
+        certified(&trust_of(&offline.trust)),
+        certified(&trust_of(trust)),
+    );
+    assert_eq!((before.key, before.issued_at), (after.key, after.issued_at));
+    assert!(before.expiry < after.expiry);
+
+    // The org's host dies while the statement is on its way: applying it again finishes it.
+    let mut interrupted = publisher
+        .command(&["org-root", "apply", "--args", &statement.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    drop(running);
+    interrupted.wait().unwrap();
+    let running = host(&org).await;
+    let up = publisher.up(&provision);
+    assert_eq!(up["status"], "completed", "{up}");
+    let applied = publisher.apply(statement);
+    assert_eq!(applied["status"], "completed", "{applied}");
+    assert_eq!(applied["result"]["root"], second);
+    assert_eq!(applied["result"]["generation"], 1);
+    // The member that shares no space with the publisher learns it from the broker.
+    assert_eq!(stranger.up(&provision)["status"], "completed");
+    learns(&stranger, "the new root", |root| root["root"] == second).await;
+
+    // The authority goes on under the new root, and a newcomer pins that root alone.
+    running.stop().await;
+    offline.install(&mut org, &broker, trust);
+    offline.trust = trust.clone();
+    provision.anchor = trust_of(trust).anchor;
+    let running = host(&org).await;
+    let newcomer = Member::new(&provision, &kt);
+    newcomer.enroll(&mut org, &running, 4).await;
+    for member in [&newcomer, &publisher, &stranger] {
+        let up = member.up(&provision);
+        assert_eq!(up["status"], "completed", "{up}");
+        assert_eq!(member.root()["root"], second);
+    }
+
+    // The new root is stolen. Its declaration reaches everyone.
+    let since = SystemClock.now().as_millis().to_string();
+    let next = offline.path("next");
+    let declared = offline
+        .step(
+            &[
+                "compromise",
+                "--key-dir",
+                next.to_str().unwrap(),
+                "--since",
+                &since,
+            ],
+            &offline.trust,
+        )
+        .unwrap();
+    let reply = newcomer.apply(&declared[0]);
+    assert_eq!(reply["status"], "completed", "{reply}");
+    let compromised = |root: &Value| !root["compromised_since"].is_null();
+    assert!(compromised(&reply["result"]));
+    assert_eq!(publisher.up(&provision)["status"], "completed");
+    learns(&publisher, "the compromise", compromised).await;
+    // Even with its signers' agreement, no root follows a stolen one by itself.
+    let stolen = offline.rotate("next", "thief", &["first", "second"]);
+    assert_eq!(publisher.apply(&stolen[1])["outcome"], "policy-denied");
+    // Nobody new is admitted in the org's name.
+    let late = Member::new(&provision, &kt);
+    late.enroll(&mut org, &running, 5).await;
+    let up = late.up(&provision);
+    assert_ne!(up["status"], "completed", "{up}");
+
+    // A root made without the stolen one, pinned by hand at the org and at each member.
+    let fresh = offline.path("fresh");
+    let replaced = offline
+        .step(
+            &["replace", "--new-key-dir", fresh.to_str().unwrap()],
+            &offline.trust,
+        )
+        .unwrap()
+        .remove(0);
+    running.stop().await;
+    offline.install(&mut org, &broker, &replaced);
+    let running = host(&org).await;
+    let told = replaced["fingerprint"].as_str().unwrap();
+    let wrong = if told.starts_with('0') {
+        told.replacen('0', "1", 1)
+    } else {
+        format!("0{}", &told[1..])
+    };
+    for member in [&publisher, &late] {
+        let state = member.state.path().to_str().unwrap();
+        // A daemon that runs keeps its trust to itself.
+        let repin = |told: &str| {
+            offline.step(
+                &["repin", "--state-dir", state, "--fingerprint", told],
+                &replaced,
+            )
+        };
+        member.done(&["daemon", "stop"]);
+        repin(&wrong).unwrap_err();
+        repin(told).unwrap();
+        let up = member.up(&provision);
+        assert_eq!(up["status"], "completed", "{up}");
+        let root = member.root();
+        assert_eq!(root["root"], hex(trust_of(&replaced).anchor.root));
+        assert_eq!(root["generation"], 2);
+        assert!(!compromised(&root));
+    }
+    // One that was not pinned again still holds the org's admissions stale.
+    assert!(compromised(&newcomer.root()));
+    // An installed service is pinned through the file its administrator gives the installer.
+    let copy = offline.path("broker-endpoint.rce");
+    std::fs::copy(newcomer.state.path().join("remote-broker.rce"), &copy).unwrap();
+    let copy = copy.to_str().unwrap();
+    offline
+        .step(
+            &["repin", "--provision", copy, "--fingerprint", told],
+            &replaced,
+        )
+        .unwrap();
+    let pinned: RemoteBrokerProvision =
+        rtk_codec::from_slice(&std::fs::read(copy).unwrap()).unwrap();
+    assert_eq!(pinned.anchor, trust_of(&replaced).anchor);
+    running.stop().await;
+}
+
+/// §4.6: where the org runs its own authority, a member who lost every device comes back with one
+/// command on the new one. The authority is away when it is first asked; asked again it admits the
+/// device once, and the code is spent. The fixture enrolls the member and names its recovery
+/// signer, because no shipped client enrolls a human there yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
+    let mut org = Org::new();
+    let (offline, provision, kt, broker) = certified(&mut org);
+    let running = host(&org).await;
+    let lost = Member::new(&provision, &kt);
+    let human = lost.enroll(&mut org, &running, 2).await;
+    let code = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code).unwrap();
+    let binding = rtk_proto::Signed::sign(
+        rtk_identity::RecoveryBinding {
+            principal: human.principal,
+            key: code.verifying_key(),
+            bound_at: SystemClock.now(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    running
+        .call(AuthorityRequest::BindRecoverySigner(binding))
+        .await
+        .unwrap();
+    drop(lost);
+
+    let principal = human.principal.to_string();
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", &principal]);
+    let forged = recovered_with(&[7; 16], &request);
+    let refused = new.run(&["enroll", "--recovery-proof", &forged]);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+
+    let genuine = recovered_with(&human.recovery_code, &request);
+    let present = ["enroll", "--recovery-proof", genuine.as_str()];
+    running.stop().await;
+    assert_ne!(new.run(&present)["status"], "completed");
+    let running = host(&org).await;
+    let admitted = new.done(&present);
+    assert!(admitted["credential"].is_string(), "{admitted}");
+    let up = new.up(&provision);
+    assert_eq!(up["status"], "completed", "{up}");
+    assert_eq!(up["result"]["principal"], principal.as_str());
+
+    let thief = Member::new(&provision, &kt);
+    let request = thief.done(&["enroll", "--recover", &principal]);
+    let spent = recovered_with(&human.recovery_code, &request);
+    let refused = thief.run(&["enroll", "--recovery-proof", &spent]);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+
+    // The operator installs the next root before any member heard of it. The broker still takes
+    // the rotation that ended in it, and the member follows (§18.6).
+    let rotated = offline.rotate("root", "next", &["first", "second"]);
+    running.stop().await;
+    offline.install(&mut org, &broker, &rotated[2]);
+    let running = host(&org).await;
+    assert_eq!(new.up(&provision)["status"], "completed");
+    let applied = new.apply(&rotated[1]);
+    assert_eq!(applied["status"], "completed", "{applied}");
+    assert_eq!(
+        applied["result"]["root"],
+        hex(trust_of(&rotated[2]).anchor.root)
+    );
+    running.stop().await;
+}

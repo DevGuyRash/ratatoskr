@@ -34,8 +34,14 @@ pub(crate) async fn shown(
 /// The code a person copies to name what they read: eight characters of its digest.
 #[cfg(any(unix, windows))]
 pub(crate) fn short_code(digest: &[u8; 32]) -> String {
+    code(&digest[..5])
+}
+
+/// Bytes as a person copies them.
+#[cfg(any(unix, windows))]
+pub(crate) fn code(bytes: &[u8]) -> String {
     data_encoding::BASE32_NOPAD
-        .encode(&digest[..5])
+        .encode(bytes)
         .to_ascii_lowercase()
 }
 
@@ -51,6 +57,15 @@ pub(crate) async fn confirm_in_shell(
     decline: bool,
 ) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
     use rtk_crypto::KeyStore;
+    // Whoever calls an installed service has its operator's credential, which their agents hold
+    // too (§17.5): this shell is nobody's own channel there.
+    #[cfg(target_os = "linux")]
+    if runtime.installed_custodian().is_some() {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install the person decides on their own device: use `rtkd device confirm` there",
+        ));
+    }
     let identity = runtime
         .endpoint()
         .identity()
@@ -63,6 +78,14 @@ pub(crate) async fn confirm_in_shell(
         ));
     }
     let (rendered, expected) = shown(runtime, proposal).await?;
+    if let rtk_sdk::TypedDecision::RecoverySetup(_) =
+        rtk_codec::from_slice(&rendered.proposal.decision).map_err(crate::ops::domain)?
+    {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "whoever holds the recovery code is this principal: save it from a device of your own that runs no agent",
+        ));
+    }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(crate::Error::denied(
             "the code does not belong to this decision",

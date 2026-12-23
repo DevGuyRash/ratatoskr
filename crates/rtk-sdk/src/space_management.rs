@@ -110,9 +110,7 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     document.policy = policy.policy.clone();
     document.validate()?;
     crate::auto_admit::check_shape(policy)?;
-    if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
-        return Err(Outcome::UnsupportedRequirementUnqualified.into());
-    }
+    crate::transparent::check_agreement(policy, group)?;
     if policy.name.trim().is_empty()
         || policy.name.len() > 256
         || policy.name.chars().any(char::is_control)
@@ -219,8 +217,11 @@ fn plan_named(
     if let Some(policy) = options.policy {
         planned.policy.policy = policy;
     }
-    planned.policy.policy.confidentiality = options.confidentiality;
-    planned.policy.policy.discoverability = options.discoverability;
+    planned
+        .policy
+        .policy
+        .set_axes(options.confidentiality, options.discoverability);
+    crate::transparent::require(&planned.policy, &mut planned.group)?;
     if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
         planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
     }
@@ -475,12 +476,14 @@ impl Endpoint {
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }
-            if let Some(value) = options.confidentiality {
-                next.policy.confidentiality = value;
-            }
-            if let Some(value) = options.discoverability {
-                next.policy.discoverability = value;
-            }
+            next.policy.set_axes(
+                options
+                    .confidentiality
+                    .unwrap_or(next.policy.confidentiality),
+                options
+                    .discoverability
+                    .unwrap_or(next.policy.discoverability),
+            );
             if let Some(value) = options.retention {
                 next.retention_floor = value.floor();
                 next.retention_ceiling = value.ceiling();
@@ -639,6 +642,7 @@ impl Endpoint {
                 ),
             )?;
             let outbox = if group != record.group {
+                crate::outbox::require_lasting(ctx, &record, "space:admin")?;
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
@@ -654,7 +658,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
-                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"))?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"), None)?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,
@@ -975,6 +979,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
+        || change.group.is_transparent() != record.group.is_transparent()
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1390,6 +1395,11 @@ fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), principal.as_bytes()].concat()
 }
 
+/// Whether a member of `space` asked to leave it and is not removed yet.
+pub(crate) fn anyone_leaving(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.any_with_prefix(LEAVING, space.as_bytes())
+}
+
 /// The requests to leave `space` that a commit has yet to carry out, by principal.
 pub(crate) fn leaving(
     tx: &crate::store::Tx<'_>,
@@ -1548,8 +1558,13 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
+    // The roster loads the space's MLS group, so read it only where somebody is leaving.
+    let leaving = leaving(ctx.tx, space)?;
+    if leaving.is_empty() {
+        return Ok(());
+    }
     let members = space::roster(ctx, space)?;
-    for request in leaving(ctx.tx, space)?.into_values() {
+    for request in leaving.into_values() {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))

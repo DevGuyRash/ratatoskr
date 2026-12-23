@@ -84,8 +84,38 @@ pub enum TypedDecision {
     RecoverySetup(RecoverySetupDecision),
     /// A human's first-device enrollment (§4.2, §20.1).
     FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+    /// CER-3: admitting one device after comparing codes with it over a channel the host does not
+    /// control: a redeemed link's (§13.5, §13.8), or a join request's (§13.9). `rtk-links` owns
+    /// what is compared and its rendering, and every member checks the confirmation there.
+    Admission(rtk_links::admission::AdmissionContext),
     /// CER-7a: taking a restored broker's loss as it is (§4.6, §19).
     AcknowledgeRegression(crate::Regression),
+}
+
+/// A completed admission ceremony as the members who check the Add receive it: what was shown,
+/// and the committer's confirmation of exactly that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionApproval {
+    pub proposal: Proposal,
+    pub confirmation: Signed<CeremonyConfirmation>,
+}
+impl AdmissionApproval {
+    /// The ceremony this proves, for `context` and a human whose devices are `devices`.
+    pub(crate) fn verify(
+        &self,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        now: Timestamp,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        rtk_links::admission::verify_ceremony(
+            &self.proposal,
+            Some(&self.confirmation),
+            devices,
+            context,
+            now,
+        )
+        .map_err(|_| Outcome::NotAdmitted.into())
+    }
 }
 
 /// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
@@ -142,8 +172,41 @@ impl TypedDecision {
                 CeremonyClass::AcknowledgeContradiction
             }
             TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::Admission(context) => match context {
+                rtk_links::admission::AdmissionContext::Ticket { .. } => {
+                    CeremonyClass::ApproveOnRedeem
+                }
+                rtk_links::admission::AdmissionContext::Request { .. } => {
+                    CeremonyClass::HostConfidentialJoin
+                }
+            },
             TypedDecision::AcknowledgeRegression(_) => CeremonyClass::AcknowledgeRecovery,
         }
+    }
+
+    /// The bytes a proposal carries. An admission's are its context alone, which is what
+    /// `rtk-links` checks a confirmation against.
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            TypedDecision::Admission(context) => rtk_codec::to_vec(context)?,
+            _ => rtk_codec::to_vec(self)?,
+        })
+    }
+
+    fn decode(proposal: &Proposal) -> Result<Self> {
+        let limits = rtk_codec::Limits {
+            max_size: 1 << 20,
+            max_depth: 16,
+            max_seq_len: 4096,
+        };
+        let bytes = &proposal.decision;
+        match proposal.class {
+            CeremonyClass::ApproveOnRedeem | CeremonyClass::HostConfidentialJoin => {
+                rtk_codec::from_slice_with_limits(bytes, limits).map(TypedDecision::Admission)
+            }
+            _ => rtk_codec::from_slice_with_limits(bytes, limits),
+        }
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))
     }
 }
 
@@ -271,6 +334,11 @@ fn render_key(key: &rtk_proto::KeyMaterial) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        // Whole, without this module's ending: the members compare exactly this text.
+        TypedDecision::Admission(context) => {
+            return rtk_links::admission::render_ceremony(context)
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error).into());
+        }
         #[cfg(feature = "calls")]
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
@@ -293,6 +361,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::OutgoingInvitation { invitation } => {
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
+            text.push_str(&transparent_notice(&i.policy));
         }
         TypedDecision::SpaceFork {
             sources,
@@ -303,6 +372,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
+            text.push_str(&transparent_notice(policy));
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
@@ -401,6 +471,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     airlock.inviter, airlock.space
                 ));
             }
+            text.push_str(&transparent_notice(&airlock.policy));
             text.push_str("Accept?\n");
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
@@ -462,16 +533,8 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
 }
 
 /// Decode a proposal's typed decision; the class must agree.
-pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
-    let decision: TypedDecision = rtk_codec::from_slice_with_limits(
-        &proposal.decision,
-        rtk_codec::Limits {
-            max_size: 1 << 20,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )
-    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+pub fn decision(proposal: &Proposal) -> Result<TypedDecision> {
+    let decision = TypedDecision::decode(proposal)?;
     if let TypedDecision::HumanApproval(value) = &decision
         && (value.args.len() > crate::receive::rtk_policy_args_limit()
             || rtk_proto::args_digest(&value.args)? != value.approval.args_digest
@@ -507,7 +570,7 @@ pub fn proposal(
     created_at: Timestamp,
     expiry: Timestamp,
 ) -> Result<Proposal> {
-    let bytes = rtk_codec::to_vec(decision)?;
+    let bytes = decision.encode()?;
     let id = rtk_policy::proposal_id(&rtk_codec::to_vec(&(decision.class(), &bytes))?);
     Ok(Proposal {
         id,
@@ -519,8 +582,10 @@ pub fn proposal(
     })
 }
 
-/// Keep a pending proposal so a conforming client can fetch and complete it.
+/// Keep a pending proposal so a conforming client can fetch and complete it. One that no client
+/// could show a person is refused here (`capability-absent`), not left for them to find.
 pub(crate) fn keep(tx: &Tx<'_>, proposal: &Proposal) -> Result<()> {
+    render(proposal)?;
     if let TypedDecision::HumanApproval(value) = decision(proposal)? {
         let mut key = crate::request::key(value.approval.space_id, value.approval.request_id);
         key.extend_from_slice(proposal.id.as_bytes());
@@ -640,7 +705,7 @@ pub(crate) fn complete_own(
     }
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let label = complete(proposal, confirmation, &devices, separation, ctx.now)?;
     if label == CeremonyLabel::Separated {
         separated_device(ctx, principal, confirmation.statement.device)?;
@@ -715,6 +780,16 @@ impl Endpoint {
             )?)
         })
         .await
+    }
+}
+
+/// What a person deciding about a transparent space is told first (§3.5, §6.2).
+fn transparent_notice(policy: &crate::SpacePolicy) -> String {
+    match policy.policy.confidentiality {
+        rtk_types::Confidentiality::Transparent => {
+            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+        }
+        rtk_types::Confidentiality::Sealed => String::new(),
     }
 }
 
@@ -841,6 +916,10 @@ pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Propo
     Ok(result)
 }
 
+/// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root
+/// says so of the device itself. What an identity authority declares follows from where the
+/// controllers are, and once they were moved they are elsewhere for the agents' own machine too:
+/// there a device that serves agents, or ever did, may have its key in their hands.
 pub(crate) fn separated_device(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
@@ -849,7 +928,15 @@ pub(crate) fn separated_device(
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
-    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    let served_agents = posture.issued.is_some()
+        && records
+            .standings
+            .get(&device)
+            .is_some_and(|standings| standings.iter().any(|standing| standing.serves_agents));
+    if served_agents
+        || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
+    {
         return Err(Outcome::SeparationRequired.into());
     }
     Ok(())

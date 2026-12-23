@@ -38,3 +38,17 @@ fn timestamps_measure_elapsed_time_without_wrapping() {
     );
     assert_eq!(serde_json::to_string(&t).unwrap(), "1000");
 }
+
+#[test]
+fn a_timestamp_reads_as_a_date_across_leap_days_and_centuries() {
+    for (ms, text) in [
+        (0, "1970-01-01T00:00:00.000Z"),
+        (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+        (4_107_542_399_999, "2100-02-28T23:59:59.999Z"),
+        (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+        (1_791_454_001_123, "2026-10-08T10:06:41.123Z"),
+    ] {
+        assert_eq!(Timestamp::from_millis(ms).rfc3339(), text);
+    }
+    assert!(!Timestamp::from_millis(u64::MAX).rfc3339().is_empty());
+}

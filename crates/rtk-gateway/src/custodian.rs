@@ -109,7 +109,7 @@ impl CustodianProcess {
                     return Err(Error::from(Outcome::TargetUnavailable));
                 }
                 if let Ok(statement) = process.client.conformance().await {
-                    if statement.statement.earned != CustodianClass::Sc3 {
+                    if statement.statement.earned_once_published != CustodianClass::Sc3 {
                         return Err(Error::from(Outcome::PolicyDenied));
                     }
                     return Ok(());

@@ -146,6 +146,15 @@ pub struct Tombstone {
 }
 
 impl Tombstone {
+    /// The burned message.
+    pub fn message_ref(&self) -> Result<MessageRef, ProtoError> {
+        Ok(MessageRef {
+            space: self.signed_header.statement.space,
+            seq: self.seq,
+            header_digest: self.signed_header.digest()?,
+        })
+    }
+
     /// The burn-feed entry for this tombstone.
     pub fn notice(&self) -> Result<BurnNotice, ProtoError> {
         Ok(BurnNotice {

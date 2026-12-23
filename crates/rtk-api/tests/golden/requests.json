@@ -352,6 +352,10 @@
   "controller.veto": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkEdmV0bwEGY2hhbmdlIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QKpUHMBwJai9vumsWz4tLs/7KmsnEZpbVc59rA13+g62nKxGWzpb8j4e6+NRGJ1WcCCBhNdoKDEcf4iJIMbblQ0="
   },
+  "custodian.get": {},
+  "custodian.rotate": {
+    "replace": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
   "daemon.start": {
     "role": "endpoint"
   },
@@ -648,6 +652,14 @@
     },
     "text": ""
   },
+  "message.moderate": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 7,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "hidden": true
+  },
   "message.read": {
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -722,6 +734,7 @@
   "notify.remove": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "org-root.get": {},
   "pair": {},
   "paste": {
     "content": {
@@ -1182,6 +1195,13 @@
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "space.search": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "query": "",
+    "order": "newest",
+    "limit": 1,
+    "cursor": null
+  },
   "space.update": {
     "archive_custodians": null,
     "confidentiality": null,
@@ -1343,5 +1363,10 @@
   },
   "webhook.verify": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "gateway.install": {},
+  "gateway.examine": {
+    "assistant": "muse",
+    "record": null
   }
 }

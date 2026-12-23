@@ -8,7 +8,7 @@
 //! registration is logged and never stops the pass, the daemon or another registration.
 use crate::{
     Error, Result,
-    bound_use::{BoundUses, UseGate},
+    bound_use::{BoundUses, UseGate, usable},
     custody::CustodianPeer,
     ops::DispatchContext,
     secret_state,
@@ -27,12 +27,7 @@ use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
 use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// How often registrations are visited. A due digest or an interrupted notice waits at most
@@ -162,7 +157,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?, "notify")?;
+    let (profile, origin) = profile(&usable(context, handle)?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -200,7 +195,7 @@ async fn deliver<G: Gate + 'static>(
 /// The creator-fixed routing facts of a platform credential: the exact values its policy
 /// allows for the `notify` use, and the origin it may reach.
 pub(crate) fn profile(
-    record: &secret_state::Record,
+    record: &secret_state::Usable,
     use_name: &str,
 ) -> Result<(Profile, rtk_net::Origin)> {
     let name = format!("{CLAUSE}{use_name}");
@@ -246,8 +241,7 @@ pub(crate) fn profile(
 pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
-    uses: BoundUses,
-    recorded: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
+    uses: Arc<BoundUses>,
     rejected: std::sync::Mutex<BTreeMap<SecretHandleId, Rejections>>,
 }
 /// Verification uses that found no valid signature, waiting to be told of together. Anyone who
@@ -276,10 +270,9 @@ impl<G: Gate> UseGate for BridgeGate<'_, G> {
 impl<G: Gate> SecretUse<G> {
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
         Self {
-            uses: BoundUses::default(),
+            uses: context.lifecycle.bound_uses.clone(),
             context,
             gate,
-            recorded: Default::default(),
             rejected: Default::default(),
         }
     }
@@ -312,7 +305,7 @@ impl<G: Gate> SecretUse<G> {
         for (handle, ledgers) in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = secret_state::load(&self.context.state_dir, handle)?;
+                let record = usable(&self.context, handle)?;
                 crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
             };
             if let Err(error) = told.await {
@@ -349,7 +342,7 @@ impl<G: Gate> SecretUse<G> {
         wanted: &BoundUse,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         self.uses
             .call(
                 &self.context,
@@ -358,7 +351,7 @@ impl<G: Gate> SecretUse<G> {
                 &wanted.name,
                 rtk_codec::to_vec(&wanted.parameters)
                     .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?,
-                Some(wanted.content.clone()),
+                wanted.content.clone(),
                 effect,
                 space,
             )
@@ -383,14 +376,7 @@ impl<G: Gate> SecretUse<G> {
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
         let key = (handle, name);
-        if !agent
-            || !reveal_equivalent
-            || self
-                .recorded
-                .lock()
-                .map_err(|_| Error::refused(Outcome::Failed, "grant registry"))?
-                .contains(&key)
-        {
+        if !agent || !reveal_equivalent || self.uses.recorded(&key) {
             return Ok(());
         }
         match self
@@ -405,10 +391,7 @@ impl<G: Gate> SecretUse<G> {
             }
             _ => return Err(Error::malformed("controller grant reply")),
         }
-        self.recorded
-            .lock()
-            .map_err(|_| Error::refused(Outcome::Failed, "grant registry"))?
-            .insert(key);
+        self.uses.record(key);
         Ok(())
     }
 
@@ -421,7 +404,7 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = secret_state::load(&self.context.state_dir, ledger.statement.handle)?;
+        let record = usable(&self.context, ledger.statement.handle)?;
         if verdict {
             return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
                 .await
@@ -434,10 +417,11 @@ impl<G: Gate> SecretUse<G> {
     }
 }
 /// One bound use as its adapter's grammar names it (PRD §7.11).
+#[derive(Clone)]
 pub(crate) struct BoundUse {
     name: String,
     parameters: rtk_custodian::adapter::ParamMap,
-    content: Vec<u8>,
+    content: Option<Vec<u8>>,
 }
 impl BoundUse {
     pub(crate) fn new(
@@ -446,19 +430,39 @@ impl BoundUse {
         parameters: impl IntoIterator<Item = (&'static str, Parameter)>,
         content: Vec<u8>,
     ) -> Self {
-        let mut parameters: rtk_custodian::adapter::ParamMap = parameters
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect();
-        parameters.insert(
-            "content_sha256".into(),
-            Parameter::Text(data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&content))),
-        );
+        Self::typed(
+            format!("bound:{adapter}:{operation}"),
+            parameters
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+            Some(content),
+        )
+    }
+    /// The use `name` of a policy with `parameters`, and the document it consumes, if it does.
+    pub(crate) fn typed(
+        name: String,
+        mut parameters: rtk_custodian::adapter::ParamMap,
+        content: Option<Vec<u8>>,
+    ) -> Self {
+        if let Some(content) = &content {
+            parameters.insert(
+                "content_sha256".into(),
+                Parameter::Text(data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(content))),
+            );
+        }
         Self {
-            name: format!("bound:{adapter}:{operation}"),
+            name,
             parameters,
             content,
         }
+    }
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    /// What the use signs: its parameters, a document by its digest.
+    pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
+        &self.parameters
     }
 }
 /// Whether the use `name` only judges a signature someone presented.
@@ -467,7 +471,7 @@ fn verifies(name: &str) -> bool {
 }
 /// The clause of `record` that permits `operation` of `adapter`.
 pub(crate) fn permitted<'a>(
-    record: &'a secret_state::Record,
+    record: &'a secret_state::Usable,
     adapter: &str,
     operation: &str,
 ) -> Result<&'a UseClause> {
@@ -573,9 +577,11 @@ impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
             parameters: profile
                 .parameters(request)
                 .map_err(|error| rtk_bridges::Error(error.outcome()))?,
-            content: request
-                .encode()
-                .map_err(|error| rtk_bridges::Error(error.outcome()))?,
+            content: Some(
+                request
+                    .encode()
+                    .map_err(|error| rtk_bridges::Error(error.outcome()))?,
+            ),
         };
         self.authorize(handle, &wanted, permit)
             .await

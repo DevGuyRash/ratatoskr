@@ -147,9 +147,9 @@ fn cached_inputs(
         .scan::<crate::StandingPath>("standing-plaintext-path", record.space.as_bytes())?
     {
         boundary(path.expires);
-        if let Some(join) = path.join {
-            boundary(join.expires_at);
-        }
+    }
+    for link in record.policy.live_join_links(ctx.now) {
+        boundary(link.expiry);
     }
     let cached = CachedInputs {
         generation: record.policy.generation,
@@ -178,17 +178,8 @@ pub(crate) fn record_admission(
     certificate: &DeviceCertificate,
     epoch: u64,
     path: &str,
-    admitted_at: rtk_types::Timestamp,
 ) -> Result<()> {
-    let value = provenance(
-        ctx,
-        record.space,
-        &record.policy,
-        certificate,
-        epoch,
-        path,
-        admitted_at,
-    )?;
+    let value = provenance(ctx, record.space, &record.policy, certificate, epoch, path)?;
     // A re-admission after removal starts a new provenance at the new epoch. Existing leaves
     // keep their original provenance even if policy or a join link has since changed.
     ctx.tx.put(
@@ -197,6 +188,9 @@ pub(crate) fn record_admission(
         &value,
     )
 }
+/// How a device came in (§3.5, input 2). `policy` is the one its Add left, which names the join
+/// link a guest came by. A link that admitted it without comparing codes marks it. One that was
+/// merely live meanwhile does not: it was not this device's way in.
 fn provenance(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -204,30 +198,18 @@ fn provenance(
     certificate: &DeviceCertificate,
     epoch: u64,
     path: &str,
-    admitted_at: rtk_types::Timestamp,
 ) -> Result<AdmissionProvenance> {
     let enrollment_host = matches!(
         certificate.admitted_by,
         rtk_proto::Admitter::OrgEnrollment(_)
     );
+    let guest = policy.guest(certificate.principal);
     let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
-        == AdmissionPolicy::HostIndependent
-        && !ctx
-            .tx
-            .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
-            .iter()
-            .any(|(_, path)| {
-                !path.revoked
-                    && admitted_at < path.expires
-                    && path
-                        .join
-                        .as_ref()
-                        .is_some_and(|join| !join.approve_on_redeem)
-            });
+        == AdmissionPolicy::HostIndependent;
     Ok(AdmissionProvenance::new(
         rtk_labels::Epoch(epoch),
-        path.into(),
-        independent,
+        guest.map_or_else(|| path.into(), |guest| format!("join link {}", guest.link)),
+        independent && guest.is_none_or(|guest| guest.approved),
         enrollment_host,
     ))
 }
@@ -236,7 +218,7 @@ pub(crate) fn record_creator(
     record: &SpaceRecord,
     certificate: &DeviceCertificate,
 ) -> Result<()> {
-    record_admission(ctx, record, certificate, 0, "creator", ctx.now)
+    record_admission(ctx, record, certificate, 0, "creator")
 }
 // PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
 // sequenced publications. A rejoin snapshot can add observations, never retract local ones.
@@ -325,7 +307,7 @@ pub(crate) fn inputs(
             {
                 // A creation preview uses the exact rule materialization will record, without
                 // inventing historical facts for an already existing space or a remote member.
-                provenance(ctx, space, policy, certificate, 0, "creator", ctx.now)?
+                provenance(ctx, space, policy, certificate, 0, "creator")?
             }
             None => AdmissionProvenance::new(
                 rtk_labels::Epoch(epoch),

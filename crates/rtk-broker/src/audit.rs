@@ -358,7 +358,9 @@ where
                     .position()
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::Overloaded))?;
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                    continue;
+                };
                 let at = data
                     .burn_proof
                     .as_ref()

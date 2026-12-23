@@ -54,8 +54,9 @@ impl MembershipLock {
     }
 }
 
-/// RCE payload of the authenticated GroupContext extension. Profile and membership cannot
-/// change in-place. Requirements can grow but cannot silently disappear. History changes
+/// RCE payload of the authenticated GroupContext extension. Profile, membership and whether the
+/// space is transparent cannot change in-place. Other requirements can grow but cannot silently
+/// disappear. History changes
 /// are visible staged policy changes that the caller must authorize before merging.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPolicy {
@@ -102,6 +103,10 @@ impl GroupPolicy {
         self.history.validate()?;
         match &self.membership {
             MembershipLock::Pair(p, q) if p == q => return Err(Error::MembershipLock),
+            // A locked space is a sealed space (§6.11).
+            lock if self.is_transparent() && *lock != MembershipLock::Unlocked => {
+                return Err(Error::MembershipLock);
+            }
             MembershipLock::BridgedPair {
                 bridge,
                 platform,
@@ -151,9 +156,17 @@ impl GroupPolicy {
             .ok_or(Error::PolicyChanged)?;
         Self::decode(&ext.0)
     }
+    /// Whether members' messages travel in the clear (§6.2). Every member agrees on the answer,
+    /// because it is part of the GroupContext, and no commit changes it ([`Self::transition`]).
+    pub fn is_transparent(&self) -> bool {
+        self.required
+            .iter()
+            .any(|id| id.as_str() == rtk_types::capabilities::SPACE_TRANSPARENT)
+    }
     pub(crate) fn transition(&self, next: &Self) -> Result<(), Error> {
         if self.profile != next.profile
             || self.membership != next.membership
+            || self.is_transparent() != next.is_transparent()
             || !self.required.is_subset(&next.required)
         {
             Err(Error::PolicyChanged)

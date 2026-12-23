@@ -215,6 +215,8 @@ fn remote_broker(base: &Base, member: &sdk::Member, state: &std::path::Path) {
                 authorities: vec![base.world.pki.authority_cert.clone()],
                 namespace: None,
                 probationary: false,
+                generation: 0,
+                signers: None,
             },
             addresses: vec!["127.0.0.1".parse().unwrap()],
         })
