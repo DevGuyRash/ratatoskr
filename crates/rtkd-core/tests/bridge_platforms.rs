@@ -1,6 +1,6 @@
 #![cfg(all(unix, feature = "notify"))]
-//! GitHub, Discord, SMS (Telnyx and Twilio), Teams, Matrix and Telegram through a running bridge
-//! process, and their notices through the recipient's own daemon (PRD §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
+//! GitHub, Discord, SMS (Telnyx and Twilio) and Teams through a running bridge process, and a
+//! notice through the recipient's own daemon (PRD §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
 //! with a real custodian behind its own socket; Alice's and Bob's daemons run their shipped
 //! workers. Each provider is a fake of its documented API that accepts a call only with the
 //! credential the custodian holds, signs what it delivers, and misbehaves as the real one does.
@@ -119,20 +119,6 @@ const TEAMS: Terms = Terms {
     workspace: known::TENANT,
     target: known::CONVERSATION,
 };
-const TELEGRAM: Terms = Terms {
-    provider: Provider::Telegram,
-    platform: Platform::Telegram,
-    role: BridgePlatform::Telegram,
-    workspace: "telegram",
-    target: known::TELEGRAM_CHAT,
-};
-const MATRIX: Terms = Terms {
-    provider: Provider::Matrix,
-    platform: Platform::Matrix,
-    role: BridgePlatform::Matrix,
-    workspace: known::HOMESERVER,
-    target: known::MATRIX_ROOM,
-};
 impl Terms {
     /// The account of the platform the credential is for, as its creator fixes it.
     fn account(&self) -> String {
@@ -142,16 +128,7 @@ impl Terms {
             Provider::Telnyx => known::NUMBER.into(),
             Provider::Twilio => known::ACCOUNT.into(),
             Provider::Teams => format!("{}/teams", known::APP),
-            Provider::Telegram => known::TELEGRAM_BOT.into(),
-            Provider::Matrix => known::MATRIX_BOT.into(),
         }
-    }
-    /// Whether the platform calls the bridge, which then serves an endpoint of its own.
-    fn calls(&self) -> bool {
-        !matches!(
-            self.provider,
-            Provider::Discord | Provider::Telegram | Provider::Matrix
-        )
     }
 }
 
@@ -251,11 +228,6 @@ impl Running {
         let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
-        if terms.provider == Provider::Matrix {
-            // An operator joined the bridge's account to the room, which has a past.
-            fake.matrix_says(terms.target, "@ann:matrix.example", "before the bridge");
-            fake.matrix_joined(terms.target);
-        }
         let mut origins = vec![fake.url(), fake.media_url()];
         if terms.provider == Provider::Discord {
             origins.push(fake.gateway().0);
@@ -418,7 +390,7 @@ impl Running {
         if terms.provider == Provider::GitHub {
             file.push_str("private_repository = true\n");
         }
-        if terms.calls() {
+        if terms.provider != Provider::Discord {
             let certificate = ca.issue_localhost();
             let (chain, key) = (state.join("callback.pem"), state.join("callback.key"));
             std::fs::write(&chain, certificate.cert_pem()).unwrap();
@@ -594,16 +566,6 @@ impl Running {
     /// Bob asks to link `user` on the platform to himself. The bridge says the code to that
     /// account alone, and his enrolled device confirms it (PRD §17.6, §20.1).
     async fn links_bob(&self, workspace: &str, user: &str, private: &str) {
-        self.links_bob_in(workspace, user, |_| private.to_owned())
-            .await;
-    }
-    /// The same, where the bridge first opens the private conversation `private` then names.
-    async fn links_bob_in(
-        &self,
-        workspace: &str,
-        user: &str,
-        private: impl Fn(&ProviderFake) -> String,
-    ) {
         let account = format!("{workspace}/{user}");
         let before = self.fake.posts().len();
         let request = BridgeLinkRequest {
@@ -625,11 +587,7 @@ impl Running {
             .skip(before)
             .find(|post| post.text.contains("link code is "))
             .expect("the code went to the platform");
-        assert_eq!(
-            said.to,
-            private(&self.fake),
-            "the code is said to that account alone"
-        );
+        assert_eq!(said.to, private, "the code is said to that account alone");
         let code = said
             .text
             .split("link code is ")
@@ -1453,303 +1411,15 @@ async fn start_talking() {
     r.close().await;
 }
 
+/// Bob's own daemon tells him on Discord that something happened: the closed schema and nothing
+/// else, and his own name for who wrote only once he opted in to it (PRD §17.6 "Notify", §25 E3
+/// notify-egress).
 #[test]
-fn a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does() {
-    world::on_large_stack(telegram);
+fn a_notice_names_its_sender_as_the_recipient_does() {
+    world::on_large_stack(notices);
 }
-async fn telegram() {
-    let _serial = SERIAL.lock().await;
-    let r = Running::start(&TELEGRAM).await;
-    let group: i64 = known::TELEGRAM_CHAT.parse().unwrap();
-    awaited("the bridge to read the bot's updates", || async {
-        r.fake.telegram_reads() > 0
-    })
-    .await;
-
-    // Out: a limited call posts nothing, and the message is posted later. Telegram would tell
-    // whoever is called @here; a mirrored text calls nobody.
-    r.fake.fail_next(Fault::RateLimited);
-    let message = r.bob_says("standup in five @here").await;
-    r.shows("standup in five @\u{200b}here").await;
-    assert_eq!(r.fake.posts().len(), 1);
-    assert_eq!(r.fake.posts()[0].to, known::TELEGRAM_CHAT);
-
-    // In: someone answers, while another program holds the bot for a moment.
-    r.fake.telegram_conflicts();
-    r.fake.telegram_says(group, 41, "on my way");
-    let heard = r.hears("on my way").await;
-    assert_eq!(heard["account"]["user"], "41");
-    assert_eq!(heard["account"]["workspace"], "telegram");
-    assert_eq!(heard["trust"], "BridgeAsserted");
-    // The same update again, though it was confirmed; and a chat this bridge does not serve.
-    r.fake.telegram_repeats_last();
-    r.fake.telegram_says(-77, 41, "elsewhere");
-    // A photo comes in its largest size, with what was written under it.
-    r.fake
-        .telegram_sends(group, 42, true, "the site today", b"large photo");
-    let heard = r.hears("the site today").await;
-    assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
-    assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
-    // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
-    // Telegram never tells a bot its own words.
-    r.fake.fail_next(Fault::LostAnswer);
-    r.bob_says("rolling back").await;
-    awaited("the post to be settled", || async {
-        r.posted()
-            .iter()
-            .filter(|text| *text == "rolling back")
-            .count()
-            == 2
-    })
-    .await;
-    // A file follows the words about it, under its own name.
-    r.bob_sends("the plan", &[("pl\"an.pdf", "application/pdf", b"%PDF")])
-        .await;
-    r.shows("pl_an.pdf").await;
-    let texts = r.posted();
-    let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
-    assert!(at("the plan") < at("pl_an.pdf"));
-
-    // The group becomes a supergroup and has another number from then on. Telegram refuses a post
-    // to the old one and says where the group is; what is said there is still this conversation.
-    let moved: i64 = -1009000000999;
-    r.fake.telegram_moves(group, moved);
-    r.bob_says("still with us").await;
-    r.shows("still with us").await;
-    assert_eq!(r.fake.posts().last().unwrap().to, moved.to_string());
-    r.fake.telegram_says(moved, 41, "still here");
-    r.hears("still here").await;
-    assert_eq!(
-        r.heard_texts().await,
-        ["on my way", "the site today", "still here"]
-    );
-
-    // A bot cannot write first to someone who never opened it, so Bob opens it; it tells him what
-    // he can say. Then the link code goes to him alone, and his words carry his principal.
-    r.fake.telegram_says(9001, 9001, "/start");
-    awaited("the bot to answer", || async {
-        r.fake
-            .posts()
-            .iter()
-            .any(|post| post.to == "9001" && post.text.contains("Say `talk name"))
-    })
-    .await;
-    r.links_bob("telegram", "9001", "9001").await;
-    r.fake.telegram_says(moved, 9001, "this is Bob");
-    let heard = r.hears("this is Bob").await;
-    assert_eq!(
-        heard["trust"]["Linked"]["principal"],
-        serde_json::to_value(r.base.bob.principal).unwrap()
-    );
-    // A command names its bot in a group with several. It is a proposal; one for another bot is
-    // only words.
-    r.fake
-        .telegram_says(moved, 41, &format!("/deploy@{} web", known::TELEGRAM_BOT));
-    r.fake.telegram_says(moved, 41, "/deploy@other_bot web");
-    r.hears("/deploy@other_bot web").await;
-    let operations: Vec<_> = r
-        .heard()
-        .await
-        .iter()
-        .filter(|message| !message["operation"].is_null())
-        .map(|message| message["operation"]["args"]["text"].clone())
-        .collect();
-    assert_eq!(operations, ["web"]);
-    let asked = r.proposed(&r.alice, "telegram:telegram/41").await;
-    let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &asked).await);
-    assert_eq!(
-        r.requests().await,
-        [(r.base.alice.principal, "deploy".to_owned())]
-    );
-    // Whoever presses a button is told at once that nothing has run.
-    let press = r.fake.telegram_presses(&r.fake.posts()[0], 41, "deploy");
-    awaited("the button to be answered", || async {
-        r.fake
-            .telegram_told(&press)
-            .is_some_and(|told| told.contains("Nothing has run"))
-    })
-    .await;
-
-    r.burn(message).await;
-    awaited("the message to be deleted", || async {
-        r.fake.posts()[0].deleted
-    })
-    .await;
-    r.bob_says("onwards").await;
-    r.shows("onwards").await;
-    r.detach().await;
-    r.close().await;
-}
-
-#[test]
-fn a_matrix_room_is_bridged_both_ways_and_survives_what_a_homeserver_does() {
-    world::on_large_stack(matrix);
-}
-async fn matrix() {
-    let _serial = SERIAL.lock().await;
-    let r = Running::start(&MATRIX).await;
-    let room = known::MATRIX_ROOM;
-    let (ann, ben) = ("@ann:matrix.example", "@ben:other.example");
-    r.fake.fail_next(Fault::RateLimited);
-    let message = r.bob_says("the build is green").await;
-    r.shows("the build is green").await;
-    assert_eq!(r.fake.posts().len(), 1);
-    assert_eq!(r.fake.posts()[0].to, room);
-    // The homeserver shows the bridge its own words too, and the room's past is not repeated.
-    let first = r.fake.matrix_says(room, ann, "ship it");
-    let heard = r.hears("ship it").await;
-    assert_eq!(heard["account"]["user"], ann);
-    assert_eq!(heard["account"]["workspace"], known::HOMESERVER);
-    assert_eq!(heard["trust"], "BridgeAsserted");
-    assert_eq!(heard["attachment_urls"], serde_json::json!([]));
-    // An answer lost after the event was taken: sent again it is the same event, not another.
-    r.fake.fail_next(Fault::LostAnswer);
-    r.bob_says("rolling back").await;
-    r.shows("rolling back").await;
-    r.bob_says("rolled back").await;
-    r.shows("rolled back").await;
-    assert_eq!(
-        r.posted(),
-        ["the build is green", "rolling back", "rolled back"]
-    );
-
-    // An edit, another bot's notice, an encrypted event and a redacted one add nothing.
-    r.fake.matrix_event(
-        room,
-        ann,
-        "m.room.message",
-        serde_json::json!({
-            "msgtype": "m.text", "body": "* ship it not",
-            "m.relates_to": {"rel_type": "m.replace", "event_id": first},
-        }),
-    );
-    r.fake.matrix_event(
-        room,
-        "@bot:matrix.example",
-        "m.room.message",
-        serde_json::json!({"msgtype": "m.notice", "body": "beep"}),
-    );
-    r.fake.matrix_event(
-        room,
-        ann,
-        "m.room.encrypted",
-        serde_json::json!({"ciphertext": "x"}),
-    );
-    r.fake
-        .matrix_event(room, ann, "m.room.message", serde_json::json!({}));
-    // The room says more at once than one sync tells. All of it arrives, in order.
-    let burst: Vec<String> = (0..130).map(|n| format!("line {n}")).collect();
-    for line in &burst {
-        r.fake.matrix_says(room, ben, line);
-    }
-    r.hears("line 129").await;
-    assert!(r.fake.matrix_gaps_read() > 1, "the gap was read back");
-    let heard = r.heard_texts().await;
-    assert_eq!(heard[0], "ship it");
-    assert_eq!(
-        heard[1..],
-        burst[..],
-        "nothing is lost, repeated or reordered"
-    );
-
-    // A picture with a caption, then a file the other way.
-    r.fake
-        .matrix_sends(room, ann, "the site today", b"a picture");
-    let heard = r.hears("the site today").await;
-    assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
-    assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
-    r.bob_sends("the plan", &[("plan.pdf", "application/pdf", b"%PDF")])
-        .await;
-    r.shows("plan.pdf").await;
-
-    // Restored from a backup, the homeserver knows none of the positions it gave out. The bridge
-    // starts anew, and what it already took in is not taken in again.
-    let before = r.heard_texts().await.len();
-    r.fake.matrix_forgets_positions();
-    tokio::time::sleep(ROUND).await;
-    r.fake.matrix_says(room, ann, "after the restore");
-    r.hears("after the restore").await;
-    assert_eq!(r.heard_texts().await.len(), before + 1);
-
-    // Bob links his account: the code goes to a room of his own, which the bridge opens for him.
-    let bob = "@bob:matrix.example";
-    r.links_bob_in(known::HOMESERVER, bob, |fake| {
-        fake.matrix_room_of(bob).expect("a room for Bob alone")
-    })
-    .await;
-    r.fake.matrix_says(room, bob, "this is Bob");
-    let heard = r.hears("this is Bob").await;
-    assert_eq!(
-        heard["trust"]["Linked"]["principal"],
-        serde_json::to_value(r.base.bob.principal).unwrap()
-    );
-    // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
-    // bridge has joined: it joins, reads what was said, and answers there.
-    let dan = "@dan:other.example";
-    let asked = r
-        .fake
-        .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));
-    awaited("the one who asked to be told", || async {
-        r.fake
-            .posts()
-            .iter()
-            .any(|post| post.to == asked && post.text.contains("Bridged conversation"))
-    })
-    .await;
-    // The same words in the shared room are only words.
-    r.fake
-        .matrix_says(room, dan, &format!("talk {}", world::BOB_HANDLE));
-    r.hears(&format!("talk {}", world::BOB_HANDLE)).await;
-
-    r.burn(message).await;
-    awaited("the message to be redacted", || async {
-        r.fake.posts()[0].deleted
-    })
-    .await;
-    r.detach().await;
-
-    // The end-to-end-encrypted variant is not in this build, and says so before anyone is asked.
-    let sealed = r
-        .alice
-        .call::<ops::BridgeAttach>(&BridgeAttachRequest {
-            space: r.base.space,
-            principal: r.base.member.principal,
-            platform: rtk_api::dto::Platform::Matrix,
-            mode: rtk_proto::BridgeMode::RelaySealed,
-            operator: OPERATOR.into(),
-            infrastructure: "Acme Cloud".into(),
-            stance: Platform::Matrix.outbound_kind().default_stance(),
-            approval: None,
-            relay_certificate: None,
-        })
-        .await
-        .reply;
-    assert!(
-        matches!(
-            sealed,
-            Reply::Reported {
-                outcome: Outcome::CapabilityAbsent,
-                proposal_id: None,
-                ..
-            }
-        ),
-        "{sealed:?}"
-    );
-    r.close().await;
-}
-
-/// Bob's own daemon tells him on Telegram, or on Matrix, that something happened: the closed schema
-/// and nothing else, and his own name for who wrote only once he opted in to it (PRD §17.6
-/// "Notify", §25 E3 notify-egress).
-#[test]
-fn a_telegram_notice_names_its_sender_as_the_recipient_does() {
-    world::on_large_stack(|| notices(&TELEGRAM));
-}
-#[test]
-fn a_matrix_notice_names_its_sender_as_the_recipient_does() {
-    world::on_large_stack(|| notices(&MATRIX));
-}
-async fn notices(terms: &'static Terms) {
+async fn notices() {
+    let terms = &DISCORD;
     let _serial = SERIAL.lock().await;
     let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
     let ca = TestCa::new();
@@ -1785,14 +1455,6 @@ async fn notices(terms: &'static Terms) {
         Some(keys),
     )
     .await;
-    let target = match terms.provider {
-        // A bot writes only to someone who has opened it.
-        Provider::Telegram => {
-            fake.telegram_says(9001, 9001, "/start");
-            "9001"
-        }
-        _ => "@bob:matrix.example",
-    };
     let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
     let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
         platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
@@ -1806,7 +1468,7 @@ async fn notices(terms: &'static Terms) {
         choice: rtk_api::dto::DigestChoice::EveryMessage,
         cadence: rtk_api::dto::DigestCadence::Immediate,
         credential: Some(credential),
-        target: target.into(),
+        target: terms.target.into(),
     };
     // Bob's own name for Alice. A name that would not fit the schema is refused where he types it.
     let contact = |alias: &str| rtk_api::dto::ContactRequest {

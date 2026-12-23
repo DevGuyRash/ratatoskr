@@ -1102,18 +1102,11 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if platform == Platform::Slack {
         slack_response_outcome(body).map_err(Error::from)?;
     }
-    if platform == Platform::Telegram {
-        // Numbered within its chat, so named by both.
-        let number = |pointer: &str| json.pointer(pointer).and_then(serde_json::Value::as_i64);
-        return match (number("/result/chat/id"), number("/result/message_id")) {
-            (Some(chat), Some(message)) => Ok(Some(format!("{chat}/{message}"))),
-            _ => Err(Outcome::Malformed.into()),
-        };
-    }
     let value = match platform {
         Platform::Slack => json.get("ts"),
         Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
         Platform::Matrix => json.get("event_id"),
+        Platform::Telegram => json.pointer("/result/message_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

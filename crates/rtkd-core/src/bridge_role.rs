@@ -198,8 +198,6 @@ impl Role {
             BridgePlatform::Discord => rtk_bridges::Platform::Discord,
             BridgePlatform::Sms => rtk_bridges::Platform::Sms,
             BridgePlatform::Teams => rtk_bridges::Platform::Teams,
-            BridgePlatform::Matrix => rtk_bridges::Platform::Matrix,
-            BridgePlatform::Telegram => rtk_bridges::Platform::Telegram,
             // Voice needs rtk-calls media, which this build does not have (PRD §17.6).
             BridgePlatform::Voice => {
                 return Err(Error::refused(

@@ -398,18 +398,6 @@ pub(crate) mod enabled {
                 "notify is not a bridge attachment",
             ));
         }
-        if matches!(input.mode, rtk_proto::BridgeMode::RelaySealed)
-            && !rtk_bridges::registration::relay_sealed_built(platform)
-        {
-            // Only mail has a key binding to seal to (PRD §4.11, §17.6). Matrix's encrypted
-            // variant waits for its review (§22.3, §25 E3).
-            return crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("this platform has no relay-sealed bridge in this build (PRD §22.3, §25 E3)"),
-            );
-        }
         let me = runtime.principal();
         let endpoint = runtime.endpoint();
         let store = store(context)?;
@@ -605,13 +593,9 @@ pub(crate) mod enabled {
 
     fn account(view: &BridgeView, text: &str) -> Result<Account> {
         // The user is the last part: a forge's workspace is itself `owner/repository`.
-        // A Matrix user ID begins with `@` and may itself have a `/` in it.
-        let split = match view.platform {
-            Platform::Matrix => text.find("/@").map(|at| (&text[..at], &text[at + 1..])),
-            _ => text.rsplit_once('/'),
-        };
-        let (workspace, user) =
-            split.ok_or_else(|| Error::malformed("platform account (workspace/user)"))?;
+        let (workspace, user) = text
+            .rsplit_once('/')
+            .ok_or_else(|| Error::malformed("platform account (workspace/user)"))?;
         Ok(Account {
             platform: super::super::notify::enabled::platform(view.platform),
             workspace: workspace.into(),

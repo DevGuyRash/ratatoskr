@@ -30,8 +30,6 @@ notify = [
     "rtk-bridges/discord",
     "rtk-bridges/sms",
     "rtk-bridges/teams",
-    "rtk-bridges/matrix",
-    "rtk-bridges/telegram",
 ]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]

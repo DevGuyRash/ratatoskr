@@ -541,7 +541,7 @@ fn systemd_generation_stages_text_and_installation_requires_root_before_mutation
 #[test]
 fn bridge_roles_are_limited_to_the_specified_platforms() {
     for platform in [
-        "email", "slack", "github", "discord", "sms", "teams", "voice", "matrix", "telegram",
+        "email", "slack", "github", "discord", "sms", "teams", "voice",
     ] {
         let role = ProcessRole::parse(&["bridge".into(), platform.into()]).unwrap();
         assert_eq!(role.name(), format!("bridge-{platform}"));
@@ -550,7 +550,7 @@ fn bridge_roles_are_limited_to_the_specified_platforms() {
             vec![std::ffi::OsString::from("bridge"), platform.into()]
         );
     }
-    for platform in ["xmpp", "irc"] {
+    for platform in ["matrix", "telegram"] {
         assert_eq!(
             ProcessRole::parse(&["bridge".into(), platform.into()])
                 .unwrap_err()
