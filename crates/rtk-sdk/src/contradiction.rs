@@ -109,15 +109,11 @@ pub(crate) fn reject_commit(
     }
     space::contradict_with(ctx, space, "invalid-commit")
 }
-/// Who administers `space` at `at`, added to who did since the epoch began, or alone when an epoch
-/// `begins`. A member commits on what it has read: one that lost the right on the way, or whose
-/// right ran out, did nothing wrong, and only a sequencer that let its commit through anyway did.
-pub(crate) fn administrators(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    at: Timestamp,
-    begins: bool,
-) -> Result<()> {
+/// Whom the policy of `space` gives `space:admin` at any time, added to whom it did since the epoch
+/// began, or alone when an epoch `begins`. A member commits on what it has read: one that lost the
+/// right on the way did nothing wrong. The times in an annotation are the broker's word, so none of
+/// them counts here: it could stamp an administrator's grant too early or their commit too late.
+pub(crate) fn administrators(ctx: &Ctx<'_>, space: SpaceId, begins: bool) -> Result<()> {
     let policy = space::load(ctx.tx, space)?.policy;
     let mut all: BTreeSet<PrincipalId> = match begins {
         true => BTreeSet::new(),
@@ -131,7 +127,7 @@ pub(crate) fn administrators(
         policy
             .rights
             .keys()
-            .filter(|member| policy.holds_at(**member, "space:admin", at)),
+            .filter(|member| policy.ever_administers(**member)),
     );
     ctx.tx.put(ADMINISTERED, space.as_bytes(), &all)
 }

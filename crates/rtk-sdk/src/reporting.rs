@@ -402,6 +402,13 @@ pub(crate) fn burns_as_reader(
         None => policy.holds_at(principal, "burn", at),
     }
 }
+pub(crate) fn addressed_to_moderator(
+    policy: &crate::SpacePolicy,
+    header: &rtk_proto::PublicHeader,
+) -> bool {
+    matches!((policy.reporting(), header.reports_to()), (Reporting::To(moderator), Some(to))
+        if to.iter().eq([&moderator.statement.principal]))
+}
 fn moderator_key(ctx: &Ctx<'_>) -> Result<X25519Secret> {
     ctx.inner
         .keystore

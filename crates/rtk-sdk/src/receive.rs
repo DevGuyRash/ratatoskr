@@ -367,6 +367,13 @@ fn validate_steps(
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
+    // A report goes to the declared moderator and nobody else: whoever it is made to is all that
+    // can burn it besides its author.
+    if header.kind == rtk_types::Kind::Report
+        && !crate::reporting::addressed_to_moderator(&record.policy, &header)
+    {
+        return Err(Rejection::Step(4, Outcome::PolicyDenied));
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
         && name == space::ADMISSION_CONTROL
@@ -1085,14 +1092,15 @@ fn equivocation(
     if matches!(state, SpaceState::Leaving | SpaceState::Removed) {
         return Ok(());
     }
+    let key = seq_key(statement.space, statement.seq);
+    if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
+        return Ok(());
+    }
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
     tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
-    ctx.tx.put(
-        kind::EQUIVOCATION,
-        &seq_key(statement.space, statement.seq),
-        &(first.clone(), second.clone()),
-    )?;
+    ctx.tx
+        .put(kind::EQUIVOCATION, &key, &(first.clone(), second.clone()))?;
     space::contradict_with(ctx, statement.space, "broker-signed-sequence-conflict")
 }
 
