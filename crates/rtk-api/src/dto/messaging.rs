@@ -138,6 +138,21 @@ pub struct SpaceUpdateRequest {
     pub kt_max_staleness: Option<DurationMs>,
     #[serde(default)]
     pub verified_within: Option<VerifiedWithinPolicy>,
+    /// Who may write which register, as the complete table (PRD §6.13). A register it does not
+    /// name can be written by every member that may send.
+    #[serde(default)]
+    pub register_writers: Option<std::collections::BTreeMap<String, RegisterWriters>>,
+}
+
+/// The holders of the named roles and the named members; each still needs `send` (PRD §6.13).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterWriters {
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub principals: Vec<PrincipalId>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -233,10 +248,20 @@ pub struct MessageSendRequest {
     pub idempotency_key: RequestId,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub reply_to: Option<MessageRef>,
+    /// Whether a reply leaves without a person behind it (PRD §6.7 rule 6): `true` for one the
+    /// caller sends on its own, `false` for one a person asked for. Unset, an agent's reply is
+    /// automatic unless it answers a human. Automatic replies stop at `max-auto-reply-depth`,
+    /// where the agent asks its controller.
+    #[serde(default)]
+    pub automatic: Option<bool>,
     pub quote: Option<QuoteInput>,
     #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]
     pub mentions: Vec<rtk_proto::Mention>,
+    /// Roles to mention, each by the text that covers it. `@all` is everybody in the space and
+    /// needs `mention:all`. The endpoint records the membership epoch in force (PRD §6.8).
+    #[serde(default)]
+    pub role_mentions: Vec<RoleMention>,
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
@@ -258,6 +283,151 @@ pub struct MessageSendRequest {
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
 }
 
+/// A role mention before the endpoint resolves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleMention {
+    pub role: String,
+    /// First byte of the text it covers, and one past the last.
+    pub start: u32,
+    pub end: u32,
+}
+
+/// How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention
+/// was not notified.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MentionReport {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Nothing for a mention that reached its target, `valid, not delivered` for a member that
+    /// does not follow the thread, `mention-unresolved` for everything else.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+    /// What to send with `subscription.request` to offer the member the thread. Sending it is
+    /// a separate act that the host can see.
+    pub offer: Option<SubscriptionRequest>,
+}
+
+/// Allow a member's mentions to reach the caller in threads it does not follow, or stop that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MentionPullRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub allow: bool,
+}
+
+/// An open offer to follow a thread. It grants nothing: `thread.follow` takes it and
+/// `thread.unfollow` declines it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscriptionOffer {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub offered_by: PrincipalId,
+}
+
+/// What the participants of a quorum do (PRD §6.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum QuorumTarget {
+    /// Acknowledge this message of the caller's, or say they acted on it.
+    Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
+    /// Claim this request.
+    Request(#[schemars(with = "Via<RequestId>")] RequestId),
+}
+
+/// Send a message that wakes its targets once enough members have acted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuorumArrangeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Chosen by the caller. Arranging the same one again reads how it stands.
+    #[schemars(with = "Via<RequestId>")]
+    pub quorum: RequestId,
+    pub target: QuorumTarget,
+    /// How many of `participants` it takes.
+    pub required: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub participants: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+    /// The message sent when the condition is met. The host does not see it before that.
+    pub text: String,
+}
+
+/// A quorum wake as it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuorumView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub quorum: RequestId,
+    pub target: QuorumTarget,
+    pub required: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub participants: Vec<PrincipalId>,
+    /// The participants counted so far.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub arrived: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+    /// `fired` or `expired-unmet`, or why the message could not be sent once it fired. Nothing
+    /// while it is pending.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Set or clear the caller's quiet hours (PRD §11.2). The broker computes wake grants from them,
+/// so the host learns them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHoursRequest {
+    pub hours: Option<QuietHours>,
+}
+
+/// One stretch of every day on the caller's own clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHours {
+    /// `HH:MM`, the first quiet minute.
+    pub from: String,
+    /// `HH:MM`, the first minute after it. Before `from` when the stretch passes midnight.
+    pub until: String,
+    /// The clock, in minutes east of UTC.
+    pub utc_offset_minutes: i16,
+    /// The highest wake that still gets through; `none` withholds every wake.
+    #[serde(default)]
+    #[schemars(with = "Via<WakeLevel>")]
+    pub ceiling: WakeLevel,
+}
+
+/// The quiet hours in force at this endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuietHoursView {
+    pub hours: Option<QuietHours>,
+    /// Whether the broker has them too. Until it does, only this endpoint applies them.
+    pub at_broker: bool,
+}
+
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {
@@ -269,36 +439,6 @@ pub struct SendResult {
     pub granted: WakeLevel,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub wake_outcome: Option<Outcome>,
-}
-
-/// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct MessageView {
-    #[schemars(with = "Via<MessageRef>")]
-    pub message: MessageRef,
-    #[schemars(with = "Via<PrincipalId>")]
-    pub author: PrincipalId,
-    #[schemars(with = "Via<ThreadId>")]
-    pub thread: ThreadId,
-    #[schemars(with = "Via<Kind>")]
-    pub kind: Kind,
-    pub text: Option<String>,
-    /// For content from outside the space, who vouches for it and who could have made it up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<String>,
-    #[schemars(
-        description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
-    )]
-    pub secret: Option<Rce<SecretHandle>>,
-    #[schemars(with = "Option<Via<MessageRef>>")]
-    pub reply_to: Option<MessageRef>,
-    #[schemars(
-        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
-    )]
-    pub refs: Vec<Rce<rtk_proto::Locator>>,
-    pub attachments: Vec<AttachmentInfo>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub at: Timestamp,
 }
 
 /// Attachment metadata; content is read by message reference and index.
@@ -367,12 +507,15 @@ pub struct ForkRequest {
     pub sources: Vec<MessageRef>,
 }
 
-/// Record an explicit member acknowledgment.
+/// Record an explicit member acknowledgment, or the claim that the member acted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AckRequest {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
+    /// Say `acted-upon` instead of `acknowledged-by-agent` (PRD §9.2). Neither implies the other.
+    #[serde(default)]
+    pub acted_upon: bool,
 }
 
 /// Read or long-poll a bounded page. A stream uses exactly these parameters.
@@ -609,6 +752,11 @@ pub struct InterruptRequest {
 pub struct BurnRequest {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
+    /// Whether to keep, before the burn, a copy only the space's declared moderator can open, so
+    /// that the message can still be reported (§9.4). Where that is possible and this is absent,
+    /// nothing burns and the answer asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_for_report: Option<bool>,
 }
 
 /// Request a signed chain checkpoint for the space.
@@ -661,9 +809,7 @@ pub struct StateValue {
     pub seq: Seq,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
-    #[serde(with = "base64_bytes")]
-    #[schemars(schema_with = "base64_bytes::schema")]
-    pub value: Vec<u8>,
+    pub value: ValueView,
 }
 
 /// Seal a locator to an object visible to this member.
@@ -767,6 +913,11 @@ pub struct BundleResult {
 pub struct ReportRequest {
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
+    /// Messages of the same space that show what surrounded the reported ones. The moderator sees
+    /// them marked as context, and each is verified on its own.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    #[serde(default)]
+    pub context: Vec<MessageRef>,
     #[schemars(with = "Via<PrincipalId>")]
     pub moderator: PrincipalId,
     pub reason: String,

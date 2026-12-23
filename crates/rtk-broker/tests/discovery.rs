@@ -31,6 +31,7 @@ on_both! {
     a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
     a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
+    joins_are_rate_limited_per_joining_identity => joins;
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
     operator_kt_bootstrap_survives_restart_and_closes_on_conflict => bootstrap_kt;
@@ -417,6 +418,27 @@ async fn principal_probation(env: Env) {
         card: principal_card(&linked_id, 1, WakeTier::D, "Link enrollee"),
     };
     assert_eq!(refused(&linked.call(&publish).await), Outcome::PolicyDenied);
+    // Nor does it attach a bridge, even in a space of its own whose roles let it.
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(linked_id.principal);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .insert(right("bridge:attach"));
+    let created = linked
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    let bridge = rtk_broker::wire::BridgeDeclare {
+        space,
+        registration: rtk_types::RegistrationId::from_bytes([7; 16]),
+    };
+    assert_eq!(refused(&linked.call(&bridge).await), Outcome::PolicyDenied);
     open_or_refusal::<CardAck>(
         &issuer
             .call(&CardPublish {
@@ -452,6 +474,8 @@ async fn principal_probation(env: Env) {
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&linked.call(&bridge).await)
+        .expect("released from probation, its role decides");
     let replay: AuthorityAck = open_or_refusal(&issuer.call(&release).await).unwrap();
     assert!(
         replay.deduplicated,
@@ -687,6 +711,57 @@ async fn card_through_crash(env: Env) {
     let listed = search(&https, "survivor").await;
     assert_eq!(listed, vec![card], "the listing and its card both survived");
     process.stop().await;
+}
+
+/// How often one principal joins spaces is limited, whoever admits it (§13.3). Only a join its
+/// own device signed for counts against it: naming it in commits locks it out of nothing, and
+/// neither does repeating a commit it did sign.
+async fn joins(env: Env) {
+    let broker = env
+        .start(Start {
+            rates: RateLimits {
+                joins: Rate {
+                    count: 2,
+                    per_ms: 3_600_000,
+                },
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let (rival_id, owner_id, busy) = (env.org.identity(), env.org.identity(), env.org.identity());
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(busy.principal),
+        kt_entry_of(busy.principal, &busy.credential, &[&busy.certificate]),
+    );
+    let mut rival = Client::connect(broker.addr, &env.ca, &rival_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut rival).await;
+        let add = commit(&rival_id, space, 0, Generation(1), &[&busy], &[]);
+        let reply = rival.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "what nobody signed for is the committer's own"
+        );
+    }
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut owner).await;
+        let add = permitted_commit(&owner_id, &busy, space, 0, broker.id);
+        let reply = owner.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "a third space within the hour that it agreed to join"
+        );
+        if round == 0 {
+            open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&add).await).unwrap();
+        }
+    }
+    rival.close().await;
+    owner.close().await;
+    broker.stop().await;
 }
 
 /// Join requests go only to Listed or Unlisted spaces that accept them and land as notices in

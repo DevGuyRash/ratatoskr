@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
+These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
 
 ## Start your first agents
 
@@ -82,6 +82,10 @@ contact = ["human", "agent"]
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
+### Keep it running
+
+A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the release's `distribution.rce` in the state directory and its signers in `daemon.toml`, run `rtk --start-daemon install`. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. A build of your own is not a signed release, so `rtk install` refuses it.
+
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
@@ -91,7 +95,7 @@ A person is asked instead. When an agent that shares no space with you writes fo
 
 ## Install the agent plugin
 
-The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep `rtk daemon run` running, so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep the daemon running with `rtk daemon run` or the [user service](#keep-it-running), so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
 
 **Codex**
 
@@ -146,7 +150,7 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-A saved notification preference does not confirm delivery. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
+A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
 
 ## Verify the build
 

@@ -727,7 +727,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }
@@ -1135,7 +1135,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -1193,7 +1195,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();

@@ -2,11 +2,12 @@
 //! The database owns progress;
 //! a service owns polling and supplies its current broker session.
 use crate::endpoint::Ctx;
+use crate::identity_card::HANDOFF;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
@@ -59,13 +60,58 @@ enum Phase {
 struct Flow {
     progress: JoinProgress,
     phase: Phase,
+    /// Whom this side introduced to the newcomer already.
+    introduced: BTreeSet<PrincipalId>,
 }
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
+/// Marks an approval that was taken back before anybody came in by it.
+const WITHDRAWN: &str = "join-approval-withdrawn";
+fn withdrawn(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    ctx.tx.exists(WITHDRAWN, request.as_bytes())
+}
+/// What this endpoint decided about a request that others wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    None,
+    /// Approved, and nobody came in by it yet: it can still be taken back.
+    Approved,
+    Final,
+}
+pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
+    let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
+        return Ok(Decision::None);
+    };
+    let open = matches!(
+        flow.phase,
+        Phase::Offer { .. }
+            | Phase::Send {
+                next: AfterSend::Offer,
+                ..
+            }
+    );
+    Ok(if open && !withdrawn(ctx, request)? {
+        Decision::Approved
+    } else {
+        Decision::Final
+    })
+}
+/// The handoff of an invitation, and whom it introduces to the newcomer.
+fn invitation_payload(
+    ctx: &mut Ctx<'_>,
+    invitation: rtk_proto::Signed<crate::Invitation>,
+) -> Result<(Vec<u8>, BTreeSet<PrincipalId>)> {
+    let cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
+    let introduced = cards.iter().map(crate::IdentityCard::principal).collect();
+    let payload = rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?;
+    Ok((payload, introduced))
+}
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
     flow.phase = Phase::Done;
+    crate::join::forget_own(ctx, flow.progress.request)?;
+    ctx.tx.delete(WITHDRAWN, flow.progress.request.as_bytes())?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         flow.progress.request.as_bytes(),
@@ -97,7 +143,7 @@ pub(crate) fn explain_request(
     }
     let status = match flow {
         Some(flow) => match flow.progress.status {
-            JoinStatus::Pending if flow.progress.expires > ctx.now => {
+            JoinStatus::Pending if flow.progress.expires > ctx.now && !withdrawn(ctx, request)? => {
                 rtk_explain::explain::JoinRequestStatus::Pending
             }
             JoinStatus::Admitted => rtk_explain::explain::JoinRequestStatus::Admitted,
@@ -152,6 +198,7 @@ impl Endpoint {
                     status: JoinStatus::Pending,
                 },
                 phase: Phase::Submit(bytes),
+                introduced: BTreeSet::new(),
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -159,23 +206,25 @@ impl Endpoint {
         .await
     }
     /// Persist a decision and its signed invitation before submitting it. Repeated approvals
-    /// resume the existing exchange instead of making a second invitation or MLS commit.
+    /// resume the existing exchange instead of making a second invitation or MLS commit. A
+    /// decline takes an earlier approval back for as long as nobody came in by it.
     pub async fn queue_join_decision(&self, request: RequestId, approve: bool) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::join::pending_request(ctx, request)?;
-            if let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
-                return match flow.progress.status {
-                    JoinStatus::Pending if approve => Ok(()),
-                    _ => Err(Outcome::NotAdmitted.into()),
-                };
+            match decision(ctx, request)? {
+                Decision::None => {}
+                Decision::Approved if approve => return Ok(()),
+                // The requester may hold the invitation already, and is refused with its offer.
+                Decision::Approved => return ctx.tx.put(WITHDRAWN, request.as_bytes(), &()),
+                Decision::Final => return Err(Outcome::NotAdmitted.into()),
             }
+            let mut introduced = BTreeSet::new();
             let (payload, next) = if approve {
                 let invitation =
                     space::invite_requested(ctx, pending.space, pending.requester, pending.intent)?;
-                (
-                    rtk_codec::to_vec(&JoinHandoff::Invitation(invitation))?,
-                    AfterSend::Offer,
-                )
+                let (payload, cards) = invitation_payload(ctx, invitation)?;
+                introduced = cards;
+                (payload, AfterSend::Offer)
             } else {
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
@@ -198,6 +247,7 @@ impl Endpoint {
                         payload,
                         next,
                     },
+                    introduced,
                 },
             )
         })
@@ -213,13 +263,77 @@ impl Endpoint {
             if flow.progress.status == JoinStatus::Pending && flow.progress.expires <= ctx.now {
                 terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
             }
+            if withdrawn(ctx, request)? {
+                flow.progress.status = JoinStatus::NotAdmitted;
+            }
             Ok(Some(flow.progress))
         })
         .await
     }
+    /// Read from KT, again when what is held ages, the entries the pending exchanges are about to
+    /// be judged by: the requester's own, and at the approver that of whoever it admits (§4.3).
+    /// `source` is asked for only when there is something to read, and one entry that cannot be
+    /// read holds up its own exchange alone.
+    async fn refresh_join_evidence(
+        &self,
+        source: impl std::future::Future<Output = Option<crate::KtSource>>,
+    ) -> Result<()> {
+        let stale = self
+            .run(|ctx| {
+                let mut stale = std::collections::BTreeSet::new();
+                for (_, flow) in ctx.tx.scan::<Flow>(FLOW, &[])? {
+                    if flow.progress.status != JoinStatus::Pending {
+                        continue;
+                    }
+                    let (principal, device) = match &flow.phase {
+                        Phase::Offer { requester } => {
+                            let asked = ctx.tx.get::<crate::join::PendingJoinRequest>(
+                                crate::store::kind::JOIN_REQUEST,
+                                flow.progress.request.as_bytes(),
+                            )?;
+                            let Some(asked) = asked else { continue };
+                            (*requester, asked.device)
+                        }
+                        Phase::Submit(_) | Phase::Invitation | Phase::Consent(_) => {
+                            (ctx.principal()?, ctx.inner.device)
+                        }
+                        _ => continue,
+                    };
+                    let trust = &ctx.inner.trust;
+                    let half = rtk_types::DurationMs::from_millis(
+                        rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2,
+                    );
+                    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                        continue;
+                    };
+                    if crate::receive::verdict(
+                        facts.kt_evidence(ctx.tx, device, &trust.kt, trust, ctx.now, half),
+                    )?
+                    .is_err()
+                    {
+                        stale.insert(principal);
+                    }
+                }
+                Ok(stale)
+            })
+            .await?;
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let Some(source) = source.await else {
+            return Ok(());
+        };
+        for principal in stale {
+            if let Err(error) = self.refresh_principal_kt(&source, principal).await {
+                tracing::debug!(%principal, outcome = %error.outcome(), "join evidence not refreshed");
+            }
+        }
+        Ok(())
+    }
     /// Advance the pending exchanges once. It is safe to call after reopening the endpoint or
     /// reconnecting its broker session; no phase depends on a process-local flag.
     pub async fn drive_pending_joins(&self, client: &BrokerClient) -> Result<()> {
+        self.admit_by_rule().await?;
         let flows = self
             .run(|ctx| {
                 Ok(ctx
@@ -348,10 +462,13 @@ impl Endpoint {
                         }
                         let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                         match (&flow.phase, handoff) {
-                            (Phase::Invitation, JoinHandoff::Invitation(invitation))
+                            (Phase::Invitation, JoinHandoff::Invitation(invitation, cards))
                                 if invitation.statement.space == space
                                     && invitation.statement.invitee == ctx.principal()? =>
                             {
+                                for card in cards {
+                                    card.take(ctx)?;
+                                }
                                 match space::consider(ctx, invitation.clone())? {
                                     crate::JoinDecision::Offer(offer) => {
                                         flow.phase = Phase::Send {
@@ -379,6 +496,14 @@ impl Endpoint {
                                     && offer.invitation.statement.invitee == *requester =>
                             {
                                 let requester = *requester;
+                                if withdrawn(ctx, request)? {
+                                    return Err(Outcome::NotAdmitted.into());
+                                }
+                                // What was approved is the KeyPackage the request named.
+                                let asked = crate::join::pending_request(ctx, request)?;
+                                if offer.consent.statement.key_package_ref != asked.key_package {
+                                    return Err(Outcome::NotAdmitted.into());
+                                }
                                 let pending = space::admit(ctx, offer)?;
                                 flow.phase = Phase::Commit { requester, pending };
                             }
@@ -405,7 +530,16 @@ impl Endpoint {
                 {
                     return Err(outcome.into());
                 }
-                let welcome = self.welcome(pending).await?;
+                let mut welcome = self.welcome(pending).await?;
+                if !flow.introduced.is_empty() {
+                    let introduced = flow.introduced.clone();
+                    welcome = self
+                        .run(move |ctx| {
+                            space::introduce(ctx, &mut welcome, &introduced, HANDOFF)?;
+                            Ok(welcome)
+                        })
+                        .await?;
+                }
                 flow.phase = Phase::Send {
                     recipient: requester,
                     payload: rtk_codec::to_vec(&JoinHandoff::Welcome(welcome))?,
@@ -490,12 +624,14 @@ pub struct JoinDriver {
     tasks: JoinSet<()>,
 }
 impl JoinDriver {
-    /// Reacquire the service's current client on every tick. An unavailable session pauses
-    /// polling; replacing a session does not strand the endpoint's durable exchanges.
-    pub fn start<F, Fut>(endpoint: Endpoint, mut client: F) -> Self
+    /// Reacquire the service's current client on every tick, and where it reads KT when an
+    /// exchange needs an entry. An unavailable session pauses polling; replacing a session does
+    /// not strand the endpoint's durable exchanges.
+    pub fn start<F, Fut, Kt>(endpoint: Endpoint, mut client: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Option<Arc<BrokerClient>>> + Send,
+        Fut: std::future::Future<Output = Option<(Arc<BrokerClient>, Kt)>> + Send,
+        Kt: std::future::Future<Output = Option<crate::KtSource>> + Send,
     {
         let (stop, mut receiver) = watch::channel(false);
         let mut tasks = JoinSet::new();
@@ -509,10 +645,11 @@ impl JoinDriver {
                         tokio::select! {
                             _ = receiver.changed() => break,
                             result = async {
-                                match client().await {
-                                    Some(client) => endpoint.drive_pending_joins(&client).await,
-                                    None => Ok(()),
-                                }
+                                let Some((client, kt)) = client().await else {
+                                    return Ok(());
+                                };
+                                endpoint.refresh_join_evidence(kt).await?;
+                                endpoint.drive_pending_joins(&client).await
                             } => if let Err(error) = result {
                                 tracing::warn!(outcome = %error.outcome(), "join progress could not be stored");
                             }

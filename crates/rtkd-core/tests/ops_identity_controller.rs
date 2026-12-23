@@ -17,7 +17,7 @@ use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_proto::{ControllerSetChange, ControllerStatementBody, KeyMaterial, Signed};
-use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, PrincipalId};
 use rtkd_core::endpoint::EndpointRuntime;
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, WAIT, until};
@@ -437,6 +437,7 @@ impl Clocked {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &self.root,
                 )
@@ -3863,8 +3864,10 @@ async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
             text: text.into(),
             idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,
@@ -4118,6 +4121,96 @@ async fn a_newcomer_is_admitted_after_the_policys_author_rotated_its_key() {
             == rtk_sdk::StateConfirmation::Confirmed
     })
     .await;
+    a.close().await;
+    drop(client);
+    f.close().await;
+}
+
+/// §4.5 with §5.1: a member that was away reads a rotation, the commit that installs the new key and
+/// a role signed under it from a bundle that is older than what it has heard of since. Content in
+/// it would be history only; these are the next steps of the space, and it takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let bob = f.members[1].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    f.members[1]
+        .sequencer()
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    let old = alice.device_key();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, alice, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_ne!(alice.device_key(), old);
+    let client = f.members[0].sequencer().await.unwrap();
+    let role = alice
+        .write_role(
+            f.space,
+            rtk_sdk::RoleWrite {
+                role: "caller".into(),
+                expected: Generation(0),
+                rights: [rtk_policy::Right::new("call:start").unwrap()].into(),
+                constraints: Default::default(),
+                holders: [f.members[1].principal()].into(),
+                parents: vec![],
+                expires: None,
+                reason: "signed with the new key".into(),
+                stop: Default::default(),
+            },
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(role, WAIT).await.unwrap();
+    assert!(bob.device_rotations(principal).await.unwrap().is_empty());
+
+    let bundles = alice
+        .export_bundle(
+            f.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            100_000,
+        )
+        .await
+        .unwrap();
+    let mut feeds = f.feeds.clone();
+    feeds.revocation_head = Some((
+        rtk_proto::FeedHead {
+            position: 1_000,
+            hash: [9; 32],
+        },
+        bob.now(),
+    ));
+    bob.apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .await
+        .unwrap();
+    for bundle in bundles {
+        let imported = bob.import_bundle(bundle).await.unwrap();
+        assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    }
+    assert_eq!(bob.device_rotations(principal).await.unwrap().len(), 1);
+    assert_eq!(
+        bob.space_info(f.space).await.unwrap().epoch,
+        alice.space_info(f.space).await.unwrap().epoch
+    );
+    let held = bob.role_record(f.space, "caller".into()).await.unwrap();
+    assert_eq!(held.version, Generation(1));
     a.close().await;
     drop(client);
     f.close().await;

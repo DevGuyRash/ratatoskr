@@ -290,6 +290,12 @@ const fn fixed(v: Value) -> DefaultValue {
     DefaultValue::Value(v)
 }
 
+/// How long before a mail arrives its member may have signed it (§17.6 "inside its replay window").
+/// The PRD states no value for mail. This one is a decision of 23 December 2026, which the owner
+/// has still to confirm (docs/FOLLOWUPS.md). It is no row of §3.9, so it is not in the registry
+/// below, and nothing configures it.
+pub const MAIL_SIGNATURE_WINDOW: DurationMs = DurationMs::from_days(7);
+
 // ---- §3.9 security bounds: defaults ----
 
 /// `kt-max-staleness` default (§3.9).

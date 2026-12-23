@@ -66,7 +66,11 @@ impl DeviceCodeDecision {
 
     pub fn render(&self) -> Result<String> {
         Ok(format!(
-            "Enroll this agent. The following typed fields become its credential and device certificate. The controller and recovery keys must be held outside the agent's control. The approving human signs this certificate.\n{}",
+            "Enroll this {}. The following typed fields become its credential and device certificate. The controller and recovery keys must be held outside its control. The approving human signs this certificate.\n{}",
+            match self.plan.kind {
+                PrincipalKind::Service => "service",
+                _ => "agent",
+            },
             serde_json::to_string_pretty(self).map_err(|_| Error::Refused(Outcome::Malformed))?
         ))
     }
@@ -201,7 +205,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.validate_plan(plan)?;
         // Check this after authenticated selection to avoid a public principal lookup.
         // record_enrollment repeats the uniqueness check under the writer fence.
-        if plan.kind != PrincipalKind::Agent
+        if !plan.is_headless()
             || self
                 .db
                 .raw(key("principal", &plan.principal)?)

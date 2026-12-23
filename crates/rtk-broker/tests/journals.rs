@@ -33,12 +33,11 @@ impl rtk_broker::LinkService for Everything {
     fn serve(
         &self,
         _: rtk_broker::LinkRequest,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<rtk_broker::LinkResponse>> + Send + '_>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = rtk_broker::LinkAnswer> + Send + '_>>
+    {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
-            Some(rtk_broker::LinkResponse {
+            rtk_broker::LinkAnswer::Served(rtk_broker::LinkResponse {
                 content_type: "text/plain".into(),
                 body: bytes::Bytes::from_static(b"served"),
             })

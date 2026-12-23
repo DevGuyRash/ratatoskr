@@ -259,7 +259,6 @@ impl Custodian {
         found: impl Fn() -> bool,
     ) -> Result<Checked> {
         let now = self.now();
-        let me = self.inner.keys.custodian_id();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
             let mut record = txn
@@ -277,9 +276,13 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            record
-                .state
-                .admit_comparison(&policy, me, use_name, now, &mut ledger)?;
+            record.state.admit_comparison(
+                &policy,
+                keys.named_in(&policy),
+                use_name,
+                now,
+                &mut ledger,
+            )?;
             if ledger.tier() == rtk_secrets::ledger::Tier::L {
                 txn.registry_mut().ledgers_mut().insert(lineage, ledger);
                 txn.put_handle(handle, record.clone());
@@ -982,25 +985,7 @@ async fn typed_use(
     if !session.uses.contains(&typed.use_name) {
         return Err(crate::adapter::schema::outside());
     }
-    let mut parameters = crate::adapter::ParamMap::new();
-    for (name, value) in typed.parameters {
-        let value = match value {
-            serde_json::Value::String(text) => Parameter::Text(text),
-            serde_json::Value::Bool(flag) => Parameter::Boolean(flag),
-            serde_json::Value::Number(number) => Parameter::Integer(
-                number
-                    .as_i64()
-                    .ok_or_else(|| Error::malformed("typed secret use parameter"))?,
-            ),
-            _ => return Err(Error::malformed("typed secret use parameter")),
-        };
-        // The gate binds the document by its digest and a provider call by its reservation's
-        // (§14.3); the tool names neither.
-        if name == "content_sha256" || name == "reservation_sha256" {
-            return Err(crate::adapter::schema::outside());
-        }
-        parameters.insert(name, value);
-    }
+    let parameters = crate::adapter::typed_parameters(typed.parameters)?;
     let content = typed
         .content_base64
         .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
