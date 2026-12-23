@@ -685,32 +685,48 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
     };
-    reported(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
-            admission: Rce::new(&rtk_identity::RecoveryAdmission {
-                announcement: Signed::sign(
-                    rtk_identity::RecoveryAnnouncement::recovered(&stolen),
-                    &thief,
-                )
-                .unwrap(),
-                controllers: None,
-                certificate: Signed {
-                    signature: code.sign(&stolen).unwrap(),
-                    statement: stolen,
-                },
-                device_signature: thief
-                    .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &again)
-                    .unwrap(),
-                rotation: Signed {
-                    signature: code.sign(&again).unwrap(),
-                    statement: again,
-                },
-            })
+    let admission = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
+        let admission = rtk_identity::RecoveryAdmission {
+            announcement: Signed::sign(
+                rtk_identity::RecoveryAnnouncement::recovered(&stolen),
+                &thief,
+            )
             .unwrap(),
-        }))
-        .await,
+            controllers: None,
+            certificate: Signed {
+                signature: code.sign(&stolen).unwrap(),
+                statement: stolen.clone(),
+            },
+            device_signature: thief
+                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, rotation)
+                .unwrap(),
+            rotation: Signed {
+                signature: code.sign(rotation).unwrap(),
+                statement: rotation.clone(),
+            },
+        };
+        enroll(EnrollLink::AdmitRecovery {
+            admission: Rce::new(&admission).unwrap(),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&code, &again)).await,
         Outcome::NotAdmitted,
     );
+    // The code in force admits nobody either where it cannot be replaced in the same step, as with
+    // a change dated before the last one. Nothing of it is announced, and that code stays good.
+    let backdated = RecoveryKeyRotation {
+        rotated_at: rtk_types::Timestamp::from_millis(now.as_millis() - 1),
+        ..again
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&next, &backdated)).await,
+        Outcome::PolicyInputStale,
+    );
+    assert!(!kt_devices(&f, principal).await.contains(&stolen));
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let after = d_runtime.endpoint().identity_state().await.unwrap();
+    assert_eq!(after.recoveries.len(), state.recoveries.len());
 
     // The new device takes on the recovered identity. Until its announcement reaches the
     // sequencer, and then until the objection window closes, its high-risk rights are withheld.

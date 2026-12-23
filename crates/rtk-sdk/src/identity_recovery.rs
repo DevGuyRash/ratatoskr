@@ -30,6 +30,9 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// by principal.
 const ADMITTED: &str = "recovery-admitted";
 
+/// The settlement this device signed and journals, by the device it removes.
+const SETTLING: &str = "recovery-settling";
+
 /// The recovered identity this device installed and has not yet announced.
 const UNANNOUNCED: &[u8] = b"recovery-unannounced";
 
@@ -76,20 +79,36 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
     ctx.tx.delete_prefix(kind::RECOVERY_REQUESTED, &[])
 }
 
-/// The journal record that announces `admission`, and the recovery signer in force in `facts`, which
-/// must have signed it: a spent code signs for nobody any more.
+/// An admission that was tried on the principal's device set and holds.
+struct Checked {
+    /// The journal record that announces it.
+    announced: IdentityRecord,
+    /// The recovery signer that made it.
+    signer: rtk_crypto::VerifyingKey,
+    /// The principal's facts with the device admitted and the next code in force.
+    facts: PrincipalFacts,
+}
+
+/// Check `admission` against `facts`: the recovery signer in force must have signed it, because a
+/// spent code signs for nobody any more. The device and the next code are tried together, before
+/// anything of it is journaled: a device let in while the change of the code fails would leave the
+/// person with a new code that is worthless and the used one in force.
 fn checked(
     ctx: &Ctx<'_>,
     facts: &PrincipalFacts,
     admission: &RecoveryAdmission,
-) -> Result<(IdentityRecord, rtk_crypto::VerifyingKey)> {
+) -> Result<Checked> {
     let announced = admission.announced(ctx.now)?;
     let certificate = &admission.certificate.statement;
     let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signer = set
         .recovery_key()
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    if admission.certificate.verify(&signer).is_err() {
+    if admission.certificate.verify(&signer).is_err()
+        || crate::identity_journal::state_of(ctx, facts.principal())?
+            .void_codes
+            .contains(&signer)
+    {
         return Err(Outcome::NotAdmitted.into());
     }
     if let Some(controllers) = &admission.controllers {
@@ -105,7 +124,27 @@ fn checked(
     if set.device(certificate.device).is_some() {
         return Err(Outcome::DeviceDuplicate.into());
     }
-    Ok((announced, signer))
+    let mut facts = facts.clone();
+    facts.chain.push(ChainEntry {
+        certificate: admission.certificate.clone(),
+        signer,
+    });
+    facts.recovery_changes.push(RecoveryChange {
+        after_certificates: facts.chain.len(),
+        signer: certificate.device_key,
+        rotation: admission.rotation.clone(),
+        device_signature: admission.device_signature,
+    });
+    let tried =
+        crate::receive::verdict(facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust))?;
+    if tried.ok().and_then(|set| set.recovery_key()) != Some(admission.rotation.statement.new_key) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(Checked {
+        announced,
+        signer,
+        facts,
+    })
 }
 
 /// The admission and the recovery signer's rotation go to the principal's journal too, in that
@@ -274,7 +313,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let certificate = &admission.certificate.statement;
             let principal = certificate.principal;
-            let mut facts = crate::facts::load(ctx.tx, principal)?
+            let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if facts.authority.key != authority {
                 return Err(Outcome::PolicyDenied.into());
@@ -287,17 +326,11 @@ impl Endpoint {
             {
                 return approval(&facts, entry.certificate.clone(), entry.signer);
             }
-            let (announced, signer) = checked(ctx, &facts, &admission)?;
-            facts.chain.push(ChainEntry {
-                certificate: admission.certificate.clone(),
+            let Checked {
+                announced,
                 signer,
-            });
-            facts.recovery_changes.push(RecoveryChange {
-                after_certificates: facts.chain.len(),
-                signer: certificate.device_key,
-                rotation: admission.rotation.clone(),
-                device_signature: admission.device_signature,
-            });
+                facts,
+            } = checked(ctx, &facts, &admission)?;
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
             let mut waiting: Vec<IdentityRecord> = ctx
                 .tx
@@ -446,7 +479,8 @@ impl Endpoint {
                     .map(|entry| entry.signer);
                 match known {
                     Some(signer) => Ok((carried.announced(ctx.now)?, signer)),
-                    None => checked(ctx, &facts, &carried),
+                    None => checked(ctx, &facts, &carried)
+                        .map(|checked| (checked.announced, checked.signer)),
                 }
             })
             .await?;
@@ -454,6 +488,118 @@ impl Endpoint {
         self.run(move |ctx| journal_admission(ctx, &admission, signer))
             .await?;
         self.submit_device_set_changes(client).await
+    }
+
+    /// On a device that no recovery brought: what the person's recovery client is asked, so that the
+    /// code agrees to the removal of `removed` (§4.6, §4.11).
+    pub async fn settlement_request(
+        &self,
+        removed: rtk_types::DeviceId,
+    ) -> Result<rtk_identity::SettlementRequest> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            if set.recovered_through(ctx.inner.device).is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if removed == ctx.inner.device || !set.active_devices().any(|device| device == removed)
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            Ok(rtk_identity::SettlementRequest {
+                principal,
+                device: ctx.inner.device,
+                removed,
+                not_before: facts.next_change_at(ctx.now),
+            })
+        })
+        .await
+    }
+
+    /// Settle, with what the recovery client signed: journal the removal together with the change of
+    /// the code. The same proof again goes on where it stopped. The device is then removed like any
+    /// other, and what decided that is this record. Returns that device.
+    pub async fn settle_recovery(
+        &self,
+        client: &BrokerClient,
+        proof: rtk_identity::SettlementProof,
+    ) -> Result<rtk_types::DeviceId> {
+        let removed = proof.consent.statement.device;
+        let settlement = self
+            .run(move |ctx| {
+                let held: Option<rtk_identity::RecoverySettlement> =
+                    ctx.tx.get(SETTLING, removed.as_bytes())?;
+                if let Some(held) = held
+                    .filter(|held| held.consent == proof.consent && held.rotation == proof.rotation)
+                {
+                    return Ok(held);
+                }
+                let principal = ctx.principal()?;
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+                let code = set
+                    .recovery_key()
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let rotated_at = proof.rotation.statement.rotated_at;
+                if rotated_at > facts.next_change_at(ctx.now) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let removal = rtk_identity::DeviceSetRemoval {
+                    principal,
+                    device: removed,
+                    // The change of the code comes first, and no two changes share a time.
+                    removed_at: rotated_at.saturating_add(rtk_types::DurationMs::from_millis(1)),
+                };
+                let keys = ctx.inner.keys();
+                let settlement = rtk_identity::RecoverySettlement {
+                    removal: Signed::sign(removal, keys.signing())?,
+                    signer: keys.verifying_key(),
+                    device_signature: keys
+                        .signing()
+                        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &proof.rotation.statement)?,
+                    consent: proof.consent,
+                    rotation: proof.rotation,
+                };
+                settlement.check(&set, &code)?;
+                // Both changes are tried together before anything is journaled.
+                let mut tried = facts;
+                let after_certificates = tried.chain.len();
+                tried.recovery_changes.push(RecoveryChange {
+                    after_certificates,
+                    signer: settlement.signer,
+                    rotation: settlement.rotation.clone(),
+                    device_signature: settlement.device_signature,
+                });
+                tried.removals.push(crate::facts::DeviceRemoval {
+                    after_certificates,
+                    removal: settlement.removal.clone(),
+                    signer: settlement.signer,
+                });
+                let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
+                let next = crate::receive::verdict(after)?
+                    .ok()
+                    .and_then(|set| set.recovery_key());
+                if next != Some(settlement.rotation.statement.new_key) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let key = removed.as_bytes();
+                ctx.tx.put(SETTLING, key, &settlement)?;
+                ctx.tx
+                    .put("pending-device-removal", key, &settlement.removal)?;
+                ctx.tx.put(
+                    crate::identity_confirm::REMOVAL_DECIDED,
+                    key,
+                    &rtk_broker::wire::RemovalGround::RecoveryCode,
+                )?;
+                Ok(settlement)
+            })
+            .await?;
+        self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
+            .await?;
+        Ok(removed)
     }
 
     /// On a device that installed a recovered identity: journal its recovery announcement at

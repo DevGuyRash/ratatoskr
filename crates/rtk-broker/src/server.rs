@@ -8,6 +8,8 @@
 //!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
 //!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
 //!   and nonce;
+//! - `POST /v1/recovery`: what a device without a session may say about a recovery of its principal
+//!   ([`RecoveryAppeal`](crate::wire::RecoveryAppeal)), signed with its device key;
 //! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
 //!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
 //!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
@@ -494,6 +496,9 @@ where
     }
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
+    }
+    if method == Method::POST && path == "/v1/recovery" {
+        return recovery_appeal(&server, request, ip).await;
     }
     if method == Method::POST && path == "/v1/enrollment/request" {
         return enrollment_request(&server, request, ip).await;
@@ -1191,6 +1196,44 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What a device without a session may say about a recovery of its principal (§4.6).
+async fn recovery_appeal<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if !shared.limiter.allow(
+        "recovery-appeal",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
+        ));
+    }
+    let Ok(body) = read_body(shared, request.into_body(), 4_096).await else {
+        return closing(not_found());
+    };
+    let Ok(appeal) = decode_body::<crate::wire::RecoveryAppeal>(&body) else {
+        return not_found();
+    };
+    match crate::identity::appeal(shared, appeal).await {
+        Ok(entries) => match rtk_codec::to_vec(&entries) {
+            Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes.into()),
+            Err(_) => not_found(),
+        },
+        // Which principals are here, and which of them recover, is nobody else's business.
+        Err(BrokerError::Refused(Outcome::NotAdmitted)) => not_found(),
+        Err(error) => enrollment_failure(error),
+    }
 }
 
 fn enrollment_failure(error: BrokerError) -> Response<Body> {

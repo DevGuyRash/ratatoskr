@@ -421,6 +421,67 @@ impl DeviceSet {
         })
     }
 
+    /// The device that was active at `at` with `key`.
+    pub(crate) fn member_with(&self, key: &VerifyingKey, at: JournalPoint) -> Option<DeviceId> {
+        self.devices
+            .keys()
+            .copied()
+            .find(|device| self.device_key_at(*device, at) == Some(*key))
+            .filter(|_| self.active_device_keys_at(at).any(|held| held == *key))
+    }
+
+    /// The device that holds `key`, or held it before a rotation.
+    pub(crate) fn device_with(&self, key: &VerifyingKey) -> Option<DeviceId> {
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::Certificate(held) if held.statement.device_key == *key => {
+                Some(held.statement.device)
+            }
+            DeviceSetEntryKind::DeviceKeyRotation(rotation) if rotation.new_key == *key => {
+                Some(rotation.device)
+            }
+            _ => None,
+        })
+    }
+
+    /// The recovery signers whose first use `device` agreed to: the code its own recovery brought.
+    pub(crate) fn codes_of(&self, device: DeviceId) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.entries
+            .iter()
+            .filter_map(move |entry| match &entry.kind {
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
+                    if entry.admitted_by == Admitter::Device(device) =>
+                {
+                    Some(recovery.statement.new_key)
+                }
+                _ => None,
+            })
+    }
+
+    /// The devices that were in the set immediately before `at`: admitted before it and not removed
+    /// before it. The journal's order decides both; a certificate the journal does not hold is
+    /// older than the journal.
+    pub(crate) fn members_before(&self, at: JournalPoint) -> impl Iterator<Item = DeviceId> + '_ {
+        self.devices.keys().copied().filter(move |device| {
+            self.entries.iter().all(|entry| match &entry.kind {
+                DeviceSetEntryKind::Certificate(held) if held.statement.device == *device => {
+                    match &self.sequenced {
+                        None => held.statement.issued_at <= at.at,
+                        Some(sequenced) => sequenced
+                            .get(&entry.position)
+                            .is_none_or(|journaled| *journaled < at.position),
+                    }
+                }
+                DeviceSetEntryKind::Removal(held) if held.statement.device == *device => {
+                    !self.in_force(entry, held.statement.removed_at, at)
+                }
+                DeviceSetEntryKind::RecoveryRemoval(held) if held.statement.device == *device => {
+                    !self.in_force(entry, held.statement.removed_at, at)
+                }
+                _ => true,
+            })
+        })
+    }
+
     /// The device a recovery signer admitted that `device` is in the set through: itself, or the
     /// one that admitted it or whoever did (§4.6). `None` for a device no recovery brought.
     pub fn recovered_through(&self, device: DeviceId) -> Option<DeviceId> {

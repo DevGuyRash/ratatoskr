@@ -46,6 +46,7 @@ mod recovery;
 mod renewal;
 mod rotation;
 mod separation;
+mod settlement;
 mod successor;
 mod workspace;
 
@@ -94,8 +95,8 @@ pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryRecord, RecoveryState, RevocationState, StatementRecord, StatementState,
-    replay_custody, replay_identity, replay_recoveries,
+    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, StatementRecord,
+    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
@@ -127,6 +128,7 @@ pub use separation::{
     KeyCustodyClass, ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody,
     controller_custody, render_device_removal,
 };
+pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 

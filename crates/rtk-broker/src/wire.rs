@@ -799,6 +799,9 @@ pub enum RemovalGround {
     /// The administrator of an installed service, on the word of that service: the device whose
     /// statement of itself is the first in the principal's identity journal.
     Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
@@ -1684,6 +1687,40 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             space: fields.space.0,
             org: fields.org.0,
         })
+    }
+}
+
+/// What a device may send without a session about a recovery of its principal (§4.6): the one that the
+/// recovered device removed, whose sessions the broker ended, and the person's own device, which
+/// reads no broker. Each proves itself against the devices the principal had immediately before the
+/// recovery was announced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryAppeal {
+    /// Read the recoveries it can object to, or whose contest it can settle.
+    Read(Signed<RecoveryRead>),
+    /// Object to one of them.
+    Object(Signed<rtk_identity::DeviceControllerVeto>),
+    /// Remove the device that a contested recovery brought, as a device that holds the controllers
+    /// in force.
+    Remove(Signed<rtk_identity::DeviceSetRemoval>),
+}
+
+/// The read of [`RecoveryAppeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRead {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// When it was signed; it is good for the broker's replay window.
+    pub at: Timestamp,
+}
+
+impl rtk_proto::Statement for RecoveryRead {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.recovery-read",
+            rtk_crypto::KeyClass::Device,
+        )
     }
 }
 

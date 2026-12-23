@@ -54,6 +54,8 @@ pub struct SecondDevice {
     user: Option<u32>,
     /// What starts each of its programs, as one that moves their clock.
     under: Vec<std::ffi::OsString>,
+    /// The recovery code it showed when it was linked.
+    code: std::sync::OnceLock<String>,
 }
 
 impl SecondDevice {
@@ -79,7 +81,13 @@ impl SecondDevice {
             state: state.to_owned(),
             user,
             under: Vec::new(),
+            code: Default::default(),
         }
+    }
+
+    /// The recovery code its person wrote down.
+    pub fn code(&self) -> &str {
+        self.code.get().expect("linking the device showed the code")
     }
 
     /// The same machine, with every program started by `starter`.
@@ -217,5 +225,8 @@ impl SecondDevice {
         let finished = self.step(rtkd, "finish", admitted["handover"].as_str().unwrap());
         assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
         assert_eq!(finished["other_controllers"], serde_json::json!([]));
+        if let Some(code) = finished["recovery"]["code"].as_str() {
+            let _ = self.code.set(code.to_owned());
+        }
     }
 }

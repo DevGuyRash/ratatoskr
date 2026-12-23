@@ -1751,6 +1751,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .map_err(|_| missing())?;
         if let Some(controllers) = &admission.controllers {
             controllers.named_by(&signer)?;
+            // The org manages these controllers, and a code never takes them over (§25 F1).
+            let managed: Option<rtk_proto::ControllerSet> = self
+                .db
+                .read(key("org-controller-set", &c.principal)?)
+                .await?;
+            if managed.is_some() {
+                return Err(denied());
+            }
         }
         let rotation = &admission.rotation.statement;
         if c.admitted_by != Admitter::RecoverySigner(c.principal)

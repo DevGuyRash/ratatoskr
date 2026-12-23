@@ -254,7 +254,9 @@ pub(crate) fn recovery_state(
         now,
     )?
     .into_iter()
-    .find(|record| record.announcement == *announcement)
+    .filter(|record| record.announcement == *announcement)
+    // A repetition of it, or one something was taken from, counts for nothing.
+    .min_by_key(|record| matches!(record.state, RecoveryState::Refused(_)))
     .map(|record| record.state))
 }
 
@@ -769,10 +771,8 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 /// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped.
 fn learn_device_set(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
-    if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
-        IdentityEvent::from_authority(event)
-    {
-        apply_device_set(ctx, &change)?;
+    if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(event) {
+        apply_record(ctx, &record)?;
     }
     Ok(())
 }
@@ -784,14 +784,104 @@ fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     for notice in entries_of(ctx.tx, principal, own)? {
         learn_device_set(ctx, &notice.event)?;
     }
-    Ok(())
+    drop_void(ctx, principal)
 }
 
 /// Learn what a newly recorded journal entry says about its principal's devices and credential.
 fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     learn_device_set(ctx, event)?;
     if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        drop_void(ctx, *principal)?;
         crate::credential_renewal::settle_due(ctx, *principal)?;
+    }
+    Ok(())
+}
+
+/// Apply what a journaled record changes in the device set of its principal.
+fn apply_record(ctx: &Ctx<'_>, record: &IdentityRecord) -> Result<()> {
+    match record {
+        IdentityRecord::DeviceSet(change) => apply_device_set(ctx, change),
+        IdentityRecord::Settlement(settlement) => {
+            let Some(facts) = crate::facts::load(ctx.tx, settlement.principal())? else {
+                return Ok(());
+            };
+            if facts
+                .removals
+                .iter()
+                .any(|held| held.removal == settlement.removal)
+            {
+                return Ok(());
+            }
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            // Each half alone would be an ordinary change: only both signatures together count.
+            if set
+                .recovery_key()
+                .is_none_or(|code| settlement.check(&set, &code).is_err())
+            {
+                tracing::info!(target: "rtk_sdk", principal = %settlement.principal(), "a journaled settlement did not check");
+                return Ok(());
+            }
+            settlement
+                .changes()
+                .iter()
+                .try_for_each(|change| apply_device_set(ctx, change))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Take back what counts for nothing in `principal`'s device set, because a device that a recovery
+/// brought changed it after somebody objected to that recovery (§4.6). The objection may be read
+/// after the change, so what the change kept out before is applied again, in the order of the
+/// journal: every reader comes to the same set.
+fn drop_void(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let held = entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    let has = |wanted: fn(&IdentityRecord) -> bool| {
+        held.iter()
+            .any(|entry| matches!(&entry.event, IdentityEvent::Record(record) if wanted(record)))
+    };
+    if !has(|record| matches!(record, IdentityRecord::Recovery { .. }))
+        || !has(|record| {
+            matches!(
+                record,
+                IdentityRecord::DeviceVeto(_) | IdentityRecord::RecoveryVeto(_)
+            )
+        })
+    {
+        return Ok(());
+    }
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let Some(now) = held.iter().map(|entry| entry.sequenced_at).max() else {
+        return Ok(());
+    };
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let void = rtk_identity::void_changes(
+        &held,
+        principal,
+        &set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?;
+    let mut dropped = false;
+    for entry in held.iter().filter(|entry| void.contains(&entry.position)) {
+        if let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event {
+            dropped |= facts.forget(change);
+        }
+    }
+    if !dropped {
+        return Ok(());
+    }
+    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
+    for entry in held.iter().filter(|entry| !void.contains(&entry.position)) {
+        if let IdentityEvent::Record(record) = &entry.event {
+            apply_record(ctx, record)?;
+        }
     }
     Ok(())
 }
@@ -1030,6 +1120,8 @@ fn replay(
                 ctx.now,
             )?,
             revocations: Vec::new(),
+            contests: Vec::new(),
+            void_codes: Vec::new(),
         });
     };
     let bindings = crate::identity_bindings::live(ctx, principal)?;
@@ -1323,27 +1415,30 @@ impl Endpoint {
     /// Veto, as this device of the principal, the pending statement or open recovery event shown
     /// under `proposal` (§4.6, §12.9). A device veto needs no controller key.
     pub async fn veto_as_device(&self, client: &BrokerClient, proposal: ProposalId) -> Result<()> {
-        let (record, target) = self
-            .run(move |ctx| {
-                let state = settle(ctx)?;
-                let target = target_of(&state, proposal)?;
-                let veto = Signed::sign(
-                    DeviceControllerVeto {
-                        principal: ctx.principal()?,
-                        change: target,
-                    },
-                    ctx.inner.keys().signing(),
-                )?;
-                Ok((IdentityRecord::DeviceVeto(veto), target))
-            })
-            .await?;
+        let veto = self.objection(proposal).await?;
+        let target = veto.statement.change;
         self.submit_identity(
             client,
-            IdentityEvent::Record(record),
+            IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)),
             Submission::Veto(target),
         )
         .await?;
         Ok(())
+    }
+
+    /// This device's signed veto of the pending change or open recovery shown under `proposal`.
+    pub async fn objection(&self, proposal: ProposalId) -> Result<Signed<DeviceControllerVeto>> {
+        self.run(move |ctx| {
+            let target = target_of(&settle(ctx)?, proposal)?;
+            Ok(Signed::sign(
+                DeviceControllerVeto {
+                    principal: ctx.principal()?,
+                    change: target,
+                },
+                ctx.inner.keys().signing(),
+            )?)
+        })
+        .await
     }
 
     /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native

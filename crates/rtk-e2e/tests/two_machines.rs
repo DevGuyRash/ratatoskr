@@ -273,6 +273,42 @@ impl Server {
     }
     /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
     /// they wrote down.
+    /// Another machine, which comes back as `principal` with the recovery code `written`.
+    fn recover(&self, principal: &str, written: &str) -> Machine {
+        let new = self.join();
+        let asked = new.done(&["--start-daemon", "enroll", "--recover", principal]);
+        let mut client = new
+            .command(rtkd())
+            .args(["recovery", "use"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = client.stdin.take().unwrap();
+        let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
+        let mut next =
+            || -> Value { serde_json::from_str(&said.next().unwrap().unwrap()).unwrap() };
+        writeln!(typed, "{}", asked["handover"].as_str().unwrap()).unwrap();
+        let rendered = next();
+        assert!(rendered["rendered"].as_str().unwrap().contains(principal));
+        writeln!(typed, "{written}").unwrap();
+        let sheet = next();
+        assert_eq!(sheet["principal"], principal);
+        assert_ne!(sheet["code"], written, "a code works once");
+        let confirm = next();
+        writeln!(typed, "CONFIRM {}", confirm["code"].as_str().unwrap()).unwrap();
+        let proof = next();
+        assert!(client.wait().unwrap().success());
+        // The organization's server admits the new device by itself.
+        let admitted = new.done(&[
+            "--start-daemon",
+            "enroll",
+            "--recovery-proof",
+            proof["handover"].as_str().unwrap(),
+        ]);
+        assert!(admitted["credential"].is_string(), "{admitted}");
+        new
+    }
     fn enroll_person(&self) -> (Machine, Service, String, String) {
         let machine = self.join();
         std::fs::write(machine.invitation(), self.invitation(&["--human"])).unwrap();
@@ -929,37 +965,7 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     petra_daemon.stop();
     drop(petra);
 
-    let new = server.join();
-    let asked = new.done(&["--start-daemon", "enroll", "--recover", &petra_id]);
-    let mut client = new
-        .command(rtkd())
-        .args(["recovery", "use"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut typed = client.stdin.take().unwrap();
-    let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
-    let mut next = || -> Value { serde_json::from_str(&said.next().unwrap().unwrap()).unwrap() };
-    writeln!(typed, "{}", asked["handover"].as_str().unwrap()).unwrap();
-    let rendered = next();
-    assert!(rendered["rendered"].as_str().unwrap().contains(&petra_id));
-    writeln!(typed, "{written}").unwrap();
-    let sheet = next();
-    assert_eq!(sheet["principal"], petra_id.as_str());
-    assert_ne!(sheet["code"], written.as_str(), "a code works once");
-    let confirm = next();
-    writeln!(typed, "CONFIRM {}", confirm["code"].as_str().unwrap()).unwrap();
-    let proof = next();
-    assert!(client.wait().unwrap().success());
-    // The organization's server admits the new device by itself.
-    let admitted = new.done(&[
-        "--start-daemon",
-        "enroll",
-        "--recovery-proof",
-        proof["handover"].as_str().unwrap(),
-    ]);
-    assert!(admitted["credential"].is_string(), "{admitted}");
+    let new = server.recover(&petra_id, &written);
     let (new_daemon, principal) = new.up();
     assert_eq!(principal, petra_id);
     let space = open_direct(&new, &ada_id);
@@ -980,6 +986,46 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     assert!(devices().iter().all(|item| item["device"] != lost));
     new_daemon.stop();
     ada_daemon.stop();
+    running.stop();
+}
+
+/// §4.6: somebody has the recovery code of a person who still has their computer. They come back as
+/// that person and remove the computer in the first minute, before its owner could read of it. The
+/// computer says what happened all the same, and its objection still counts.
+#[test]
+fn a_person_whose_code_was_stolen_objects_from_the_computer_that_was_removed() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let own = petra.done(&["up"])["device"].clone();
+    let thief = server.recover(&petra_id, &written);
+    let (thief_daemon, principal) = thief.up();
+    assert_eq!(principal, petra_id);
+    let revoke = json!({ "device": own }).to_string();
+    thief.done(&["device", "revoke", "--args", &revoke]);
+
+    // Their computer gets no session any more. Whatever is run there tells of the recovery.
+    let refused = petra.rtk(&["up"]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    let of_recovery = |status: &Value| -> Option<String> {
+        let expiring = status["expiring"].as_array()?;
+        let item = expiring
+            .iter()
+            .find(|item| item["what"] == "recovery-objection")?;
+        Some(item["remedy"].as_str().unwrap().to_owned())
+    };
+    let remedy = petra.wait_for(&["daemon", "status"], of_recovery);
+    let (_, proposal) = remedy.split_once("with ID ").unwrap();
+    let (proposal, _) = proposal.split_once(',').unwrap();
+    let object = json!({ "proposal": proposal }).to_string();
+    let objected = petra.rtk(&["controller", "object", "--args", &object]);
+    assert_eq!(objected["reply"]["outcome"], "durably-queued", "{objected}");
+    // The objection is in the journal, and nothing is left to object to.
+    assert_eq!(of_recovery(&petra.done(&["daemon", "status"])), None);
+    let again = petra.rtk(&["controller", "object", "--args", &object]);
+    assert_ne!(again["reply"]["outcome"], "durably-queued", "{again}");
+    thief_daemon.stop();
+    petra_daemon.stop();
     running.stop();
 }
 

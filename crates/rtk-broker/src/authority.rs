@@ -164,8 +164,13 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    // From an objection on, whom the recovery brought removes nobody.
+    let recoveries = crate::identity::recoveries(shared, principal).await?;
+    if recoveries.contested(caller.device) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     if let RevocationTarget::Device { device, .. } = submit.target {
-        removal_decided(shared, principal, device, caller.device, ground).await?;
+        removal_decided(shared, principal, device, caller.device, ground, recoveries).await?;
     }
     commit_revocation(shared, sessions, &caller.credential, submit).await
 }
@@ -178,6 +183,7 @@ async fn removal_decided<P, J>(
     device: rtk_types::DeviceId,
     caller: rtk_types::DeviceId,
     ground: Option<crate::wire::RemovalGround>,
+    recoveries: crate::identity::Recoveries,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -223,6 +229,9 @@ where
             Some(RemovalGround::Administrator) => standings
                 .first()
                 .is_some_and(|first| first.statement.device == caller),
+            Some(RemovalGround::RecoveryCode) => {
+                recoveries.through(caller).is_none() && recoveries.settled.contains(&device)
+            }
             Some(RemovalGround::Confirmed(confirmation)) => {
                 let said = &confirmation.statement;
                 let shown = rtk_proto::rendered_digest(

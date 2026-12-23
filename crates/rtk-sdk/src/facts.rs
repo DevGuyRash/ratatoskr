@@ -537,6 +537,48 @@ impl PrincipalFacts {
         self
     }
 
+    /// Take `change` out of this history, where it is in it. What follows an admission moves up.
+    pub(crate) fn forget(&mut self, change: &rtk_identity::DeviceSetChange) -> bool {
+        use rtk_identity::DeviceSetChange;
+        match change {
+            DeviceSetChange::Admitted { certificate, .. } => {
+                let Some(index) = self
+                    .chain
+                    .iter()
+                    .position(|entry| entry.certificate == *certificate)
+                    .filter(|index| *index > 0)
+                else {
+                    return false;
+                };
+                self.chain.remove(index);
+                let removals = self.removals.iter_mut();
+                let codes = self.recovery_changes.iter_mut();
+                let keys = self.rotations.iter_mut();
+                for after in removals
+                    .map(|change| &mut change.after_certificates)
+                    .chain(codes.map(|change| &mut change.after_certificates))
+                    .chain(keys.map(|change| &mut change.after_certificates))
+                    .filter(|after| **after > index)
+                {
+                    *after -= 1;
+                }
+                true
+            }
+            DeviceSetChange::Removed { removal, .. } => {
+                let before = self.removals.len();
+                self.removals.retain(|held| held.removal != *removal);
+                self.removals.len() != before
+            }
+            DeviceSetChange::RecoveryRotated { rotation, .. } => {
+                let before = self.recovery_changes.len();
+                self.recovery_changes
+                    .retain(|held| held.rotation != *rotation);
+                self.recovery_changes.len() != before
+            }
+            DeviceSetChange::KeyRotated { .. } => false,
+        }
+    }
+
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set_with_trust(
         &self,

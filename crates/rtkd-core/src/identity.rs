@@ -111,6 +111,14 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         tracing::warn!(target: "rtk_service", %error, "where this device stands was not journaled");
     }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
+    // Where a recovered device removed this one, the broker still says so, and until when this one
+    // can object. `rtk daemon status` and every other command then tell the person.
+    if let Err(error) = &published
+        && crate::appeal::may_be_removed(&error.outcome())
+        && let Err(error) = crate::appeal::read(runtime).await
+    {
+        tracing::debug!(outcome = %error.outcome(), "the broker knows of no recovery to object to");
+    }
     // What was learned moves this device's rollback counter (§4.6), which the broker keeps.
     let after = runtime.endpoint().device_state().await.map_err(domain)?;
     if after.statement.generation != before.statement.generation {
@@ -446,7 +454,7 @@ async fn recovery_proposal(
         .map_err(domain)?
         .recoveries
         .into_iter()
-        .find(|record| record.announcement == announcement)
+        .find(|record| record.announcement == announcement && record.event.is_some())
         .and_then(|record| record.event)
         .and_then(|event| event.digest().ok())
         .map(|digest| rtk_sdk::proposal_id(&digest)))
@@ -774,6 +782,10 @@ pub(crate) async fn redeem_remotely(
     };
     approved_remotely(runtime, &step).await
 }
+
+/// What a person is told once a recovery is in the journal: only then is the code they typed used up.
+const ANNOUNCED: &str =
+    "The recovery is announced, and the new recovery code counts from now on: destroy the old one.";
 
 /// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
 /// it does not: the person carries the admission to whoever enrolled them.
@@ -1447,6 +1459,39 @@ pub(crate) async fn enroll_link(
                 ..result(runtime)
             },
         ),
+        EnrollLink::AskSettlement { device } => {
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            let request = endpoint.settlement_request(device).await.map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    handover: Some(
+                        data_encoding::BASE64.encode(&rtk_codec::to_vec(&request).map_err(domain)?),
+                    ),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Settle { proof } => {
+            let proof = proof
+                .decode()
+                .map_err(|_| Error::malformed("removal with the recovery code"))?;
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            let device = endpoint
+                .settle_recovery(&client, proof)
+                .await
+                .map_err(domain)?;
+            crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on: destroy the old one. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
+                    ..result(runtime)
+                },
+            )
+        }
         EnrollLink::ReplaceDevice => completed(
             operation,
             EnrollmentResult {
@@ -1669,7 +1714,7 @@ pub(crate) async fn enroll_link(
                             operation,
                             EnrollmentResult {
                                 admission: Some(artifact(&admission, "recovery admission")?),
-                                note: Some("The recovery is announced. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
+                                note: Some("The recovery is announced, and the new recovery code counts from now on: destroy the old one. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
                                 ..result(runtime)
                             },
                         );
@@ -1691,16 +1736,16 @@ pub(crate) async fn enroll_link(
             };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), Some(note))
+                (Some(handover), format!("{ANNOUNCED} {note}"))
             } else {
-                (None, None)
+                (None, ANNOUNCED.to_owned())
             };
             completed(
                 operation,
                 EnrollmentResult {
                     approval: Some(artifact(&approval, "recovery approval")?),
                     handover,
-                    note,
+                    note: Some(note),
                     ..result(runtime)
                 },
             )
@@ -1743,7 +1788,10 @@ pub(crate) async fn enroll_link(
             let (authority, client, access) = authority_for(runtime, principal).await?;
             // Only a contested set is re-established, and only to a later version of it.
             let state = endpoint.identity_events(principal).await.map_err(domain)?;
-            if !state.contested() {
+            // An objection to a recovery is settled here only for somebody else: an agent on the
+            // machine of an org's founder could otherwise object and then establish keys of its own.
+            let settles = principal != runtime.principal() && state.contested_recovery().is_some();
+            if !state.contested() && !settles {
                 return reported(
                     operation,
                     Outcome::PolicyDenied,
@@ -2007,14 +2055,33 @@ pub(crate) async fn veto(
     recovery: Option<Rce<Signed<rtk_identity::RecoveryControllerVeto>>>,
 ) -> Result<Value> {
     let operation = OperationId::IdentityVeto;
-    let client = runtime.sequencer().await?;
     let endpoint = runtime.endpoint();
+    if recovery.is_none() {
+        let objected = async {
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            require_objector(runtime, proposal).await?;
+            endpoint
+                .veto_as_device(&client, proposal)
+                .await
+                .map_err(domain)
+        };
+        match objected.await {
+            Ok(()) => {}
+            // A recovered device may have removed this one: the broker still takes its objection.
+            Err(error) if crate::appeal::may_be_removed(&error.outcome()) => {
+                let _ = crate::appeal::read(runtime).await;
+                require_objector(runtime, proposal).await?;
+                crate::appeal::object(runtime, proposal).await?;
+            }
+            Err(error) => return Err(error),
+        }
+        return reported(operation, Outcome::DurablyQueued, None, None);
+    }
+    let client = runtime.sequencer().await?;
     endpoint.sync_identity(&client).await.map_err(domain)?;
     match recovery {
-        None => endpoint
-            .veto_as_device(&client, proposal)
-            .await
-            .map_err(domain)?,
+        None => {}
         Some(veto) => {
             let veto = veto
                 .decode()
@@ -2029,6 +2096,26 @@ pub(crate) async fn veto(
         }
     }
     reported(operation, Outcome::DurablyQueued, None, None)
+}
+
+/// On an installed service, an objection to a recovery is root's or the person's own device's
+/// (§4.6, §17.5): it stops for good whoever recovered from deciding, and the operator's credential is
+/// their agents' too.
+async fn require_objector(runtime: &EndpointRuntime, proposal: ProposalId) -> Result<()> {
+    if !runtime.is_installed() || crate::api::by_administrator() {
+        return Ok(());
+    }
+    let recovery = crate::appeal::open(runtime)
+        .await?
+        .iter()
+        .any(|(record, _)| crate::appeal::proposal(record) == Some(proposal));
+    if recovery {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "root objects to a recovery on a system install: `sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`; or your own device does, with `rtkd recovery object`",
+        ));
+    }
+    Ok(())
 }
 
 /// The controller-key vetoes in this principal's identity journal, for `explain`.

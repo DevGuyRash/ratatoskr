@@ -1,8 +1,11 @@
 //! The native client of a person's recovery code (PRD §4.6, §4.2, §20.1): the only place a code is
 //! shown, and the only place it is typed.
 //!
-//! - [`save`], on the person's second device: the daemon releases the code its device made at
-//!   enrollment, sealed to a key made here, once the person confirmed that here.
+//! - A person's own device makes the code in force when it is linked and shows it once
+//!   ([`crate::second_device::finish`]).
+//! - [`save`], on a device that decides without having been linked that way: the daemon releases the
+//!   code its device made at enrollment, sealed to a key made here, once the person confirmed that
+//!   here.
 //! - [`spend`], on any device of the person that hosts no agent, when every device of the principal
 //!   is lost: the new device's request and the code go in; a certificate for that device and the
 //!   change to a fresh code come out. The person has the fresh code before anything signed with the
@@ -12,7 +15,8 @@
 //!   there. They take over once the objection window closed without an objection. [`finish`] takes
 //!   on what the daemon hands back.
 //!
-//! No code, and nothing it is derived from, is written to a file, an argument or a daemon.
+//! No code, and nothing it is derived from, goes into an argument or leaves the machine it was made
+//! on, except to the person's eyes.
 
 use crate::{
     Error, Result,
@@ -23,8 +27,9 @@ use crate::{
 };
 use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Secret};
 use rtk_identity::{
-    ControllerRecovery, LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode,
-    RecoveryKeyRotation, RecoveryProof, RecoveryRequest, RecoveryState,
+    ControllerRecovery, DeviceSetRecoveryRemoval, LinkApproval, RecoveredControllers,
+    RecoveryAdmission, RecoveryCode, RecoveryKeyRotation, RecoveryProof, RecoveryRequest,
+    RecoveryState, SettlementProof, SettlementRequest,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
@@ -129,6 +134,15 @@ fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
     })
 }
 
+/// The same for the code a device of the person holds.
+pub(crate) fn sheet_of(principal: PrincipalId, code: &[u8]) -> Result<serde_json::Value> {
+    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
+        code.try_into()
+            .map_err(|_| Error::malformed("recovery code"))?,
+    );
+    Ok(sheet(principal, &code))
+}
+
 /// On the person's second device: receive the recovery code of its principal, once.
 pub async fn save(state: &Path) -> Result<()> {
     let device = crate::secret_confirmation::ConfirmingDevice::open(state).await?;
@@ -197,6 +211,74 @@ pub async fn spend() -> Result<()> {
     print(&serde_json::json!({ "handover": text(&proof)? }))
 }
 
+/// The signer of the code the person types now.
+async fn asked(input: &mut DeviceInput) -> Result<RecoveryCode> {
+    let line = input.text_within(256, "recovery code", PERSON).await?;
+    let code = typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)?;
+    signer(&code)
+}
+
+fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
+    let mut next = Zeroizing::new([0; CODE_BYTES]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
+    next
+}
+
+/// Show the code that will replace the one typed, until the person has it on paper.
+async fn written_down(
+    input: &mut DeviceInput,
+    principal: PrincipalId,
+    next: &[u8; CODE_BYTES],
+) -> Result<()> {
+    print(&sheet(principal, next))?;
+    input
+        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
+            print(&serde_json::json!({
+                "rendered": "Confirm once you have written down the new code. Keep the old one as well until the step on your daemon says that the new one counts: until then the old one does.",
+                "code": code,
+            }))
+        })
+        .await
+}
+
+/// Agree with the code to the removal of a device (§4.6, §4.11). The daemon's request comes first on
+/// the input, with the code typed after it.
+pub async fn settle() -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled. Type the recovery code.",
+            request.removed, request.principal, request.device,
+        ),
+    }))?;
+    let old = asked(&mut input).await?;
+    let next = fresh();
+    written_down(&mut input, request.principal, &next).await?;
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
+    let consent = DeviceSetRecoveryRemoval {
+        principal: request.principal,
+        device: request.removed,
+        removed_at: at,
+    };
+    let rotation = RecoveryKeyRotation {
+        principal: request.principal,
+        new_key: signer(&next)?.verifying_key(),
+        rotated_at: at,
+    };
+    let proof = SettlementProof {
+        consent: Signed {
+            signature: old.sign(&consent).map_err(domain)?,
+            statement: consent,
+        },
+        rotation: Signed {
+            signature: old.sign(&rotation).map_err(domain)?,
+            statement: rotation,
+        },
+    };
+    print(&serde_json::json!({ "handover": text(&proof)? }))
+}
+
 /// Have the person type the code and write down the next one, and sign with the old one what
 /// recovers the principal onto the device of `request`. `controllers` are the keys made there that
 /// take the place of the principal's controllers.
@@ -218,11 +300,8 @@ async fn authorize(
             fingerprint(&request.device_key),
         ),
     }))?;
-    let line = input.text_within(256, "recovery code", PERSON).await?;
-    let code = typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)?;
-    let old = signer(&code)?;
-    let mut next = Zeroizing::new([0; CODE_BYTES]);
-    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
+    let old = asked(input).await?;
+    let next = fresh();
     let at = rtk_env::Clock::now(&rtk_env::SystemClock);
     let certificate = DeviceCertificate {
         device: request.device,
@@ -238,15 +317,7 @@ async fn authorize(
         new_key: signer(&next)?.verifying_key(),
         rotated_at: at,
     };
-    print(&sheet(request.principal, &next))?;
-    input
-        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
-            print(&serde_json::json!({
-                "rendered": "This uses the old code up. Confirm once you have written down the new one: without it the next loss of every device is final.",
-                "code": code,
-            }))
-        })
-        .await?;
+    written_down(input, request.principal, &next).await?;
     let controllers = controllers
         .map(|set| {
             let named = ControllerRecovery {
@@ -331,7 +402,7 @@ pub(crate) async fn admitted(
                 until.rfc3339()
             ),
             RecoveryState::Vetoed => {
-                note = "A device you had before objected. The controllers stay as they are.".into();
+                note = "A device you had before objected. The controllers stay as they are, and no other recovery changes them until that is settled: the device that decides removes this one, or `rtk enroll --remove-with-code <device>` removes the one that objected.".into();
                 break;
             }
             RecoveryState::Applied { .. } => {
@@ -403,17 +474,15 @@ pub async fn finish(state: &Path) -> Result<()> {
     let runtime = second_device::second_device(state).await?;
     let endpoint = runtime.endpoint();
     let principal = recovered.approval.certificate.statement.principal;
-    let known = endpoint
-        .identity()
-        .await
-        .is_ok_and(|identity| identity.certificate == recovered.approval.certificate);
-    if !known {
-        let identity = endpoint
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
+        _ => endpoint
             .install_link(recovered.approval)
             .await
-            .map_err(domain)?;
-        runtime.save_bootstrap(identity)?;
-    }
+            .map_err(domain)?,
+    };
+    runtime.save_bootstrap(identity)?;
     endpoint
         .take_identity_notices(recovered.journal)
         .await
@@ -425,11 +494,22 @@ pub async fn finish(state: &Path) -> Result<()> {
         .filter(|key| set.keys().contains(&second_device::material(key)))
         .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(second_device::id(key)?)))
         .collect::<Result<Vec<_>>>()?;
+    let until = state.high_risk_withheld_until();
+    let note = if !controllers.is_empty() {
+        "This device decides for you."
+    } else if state.contested_recovery().is_some() {
+        "Somebody objected to a recovery. Until that is settled no recovery makes a device decide for you: see `rtk enroll --remove-with-code` on your daemon."
+    } else if until.is_some() {
+        "This device decides once the time to object is over. Until then no device of yours has a high-risk right."
+    } else {
+        "This device does not decide: your organization manages your controllers, a change of them is contested, or this device was removed before the time was over."
+    };
     print(&serde_json::json!({
         "principal": principal,
         "device": runtime.device(),
         "controllers": controllers,
-        "objection_until": state.high_risk_withheld_until().map(|until| until.rfc3339()),
+        "objection_until": until.map(|until| until.rfc3339()),
+        "note": note,
     }))
 }
 
