@@ -100,6 +100,8 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often it looks for messages whose request closed by time alone (§6.5).
+const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The attached standalone broker, and how this session reaches it.
 #[derive(Clone)]
@@ -167,6 +169,7 @@ impl BrokerSession {
         let worker = Arc::downgrade(&client);
         let follow = endpoint.clone();
         let mut roots: Option<tokio::time::Instant> = None;
+        let mut requests: Option<tokio::time::Instant> = None;
         let links = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -188,6 +191,12 @@ impl BrokerSession {
                     && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
                 {
                     tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
+                }
+                if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
+                    requests = Some(tokio::time::Instant::now());
+                    if let Err(error) = follow.settle_closed_requests().await {
+                        tracing::debug!(outcome = %error.outcome(), "closed requests keep their messages for now");
+                    }
                 }
                 // A device that shares no space with whoever changed the org's root learns of it
                 // here (§18.6).

@@ -1528,11 +1528,16 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before)?;
-            if header.statement.claimed_state_change == Some(rtk_proto::StateChange::CloseSpace)
-                && let Some(sender) = facts::principal_of(ctx.tx, header.statement.sender_device)?
-                && sender_signed(ctx, &header, sender, header.statement.sender_device, before)?
+            // What a signed header states holds for every member, whoever may read the body.
+            let device = header.statement.sender_device;
+            if (header.statement.claimed_state_change.is_some()
+                || header.statement.kind == rtk_types::Kind::Request
+                || crate::request_close::burns_with_request(&header.statement))
+                && let Some(sender) = facts::principal_of(ctx.tx, device)?
+                && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
+                crate::request_close::record(ctx, &annotation, &header, sender)?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -1548,6 +1553,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
+    crate::request_close::settle(ctx, statement.space)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
@@ -2033,6 +2039,12 @@ pub(crate) fn accept_entry(
     };
     outbox::store(ctx.tx, &entry)?;
     crate::space_close::apply(
+        ctx,
+        &annotation,
+        &header,
+        identity.certificate.statement.principal,
+    )?;
+    crate::request_close::record(
         ctx,
         &annotation,
         &header,

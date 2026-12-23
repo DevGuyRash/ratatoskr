@@ -600,10 +600,27 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
+    //
+    // A trigger that waits for a request needs one to wait for. Without it the message would stay
+    // until the ceiling, against its label, so an explicit choice is refused and a space's
+    // default does not apply.
+    if compose.request.is_none()
+        && compose
+            .burn
+            .as_ref()
+            .is_some_and(|burn| crate::request_close::waits(&burn.triggers))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let default_burn = if compose.request.is_none() {
+        crate::request_close::without_request(record.policy.default_burn.clone())
+    } else {
+        record.policy.default_burn.clone()
+    };
     let mut burn_class = match &compose.burn {
         // A message can be stricter than its space, never looser (§8.2).
         Some(burn) if space::post_right(&compose.payload.kind()) == Some("send") => {
-            let mut tightened = rtk_retention::policy::tighten(&record.policy.default_burn, burn);
+            let mut tightened = rtk_retention::policy::tighten(&default_burn, burn);
             tightened.hide_until_floor = burn.hide_until_floor;
             tightened
         }
@@ -615,9 +632,10 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         {
             HeaderBurnClass::default()
         }
-        None => record.policy.default_burn.clone(),
+        None => default_burn,
     };
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
+    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     crate::space_management::check_send(&record, &burn_class)?;
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
     if let Some(retention) = compose.retention {
