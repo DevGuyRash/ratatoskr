@@ -832,12 +832,12 @@ impl rtkd_core::api::ApiExecutor for Control {
     ) -> Result<rtkd_core::api::MintedAgent> {
         self.context.mint_agent(caller).await
     }
-    async fn review_consent(
+    async fn consent_step(
         &self,
         caller: rtkd_core::api::ApiCaller,
-        code: Option<String>,
+        step: rtkd_core::consent::Step,
     ) -> Result<serde_json::Value> {
-        self.context.review_consent(caller, code).await
+        self.context.consent_step(caller, step).await
     }
     async fn decide_in_shell(
         &self,
@@ -1050,7 +1050,7 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
-        rtkd_core::consent::apply(&endpoint, config.consent()).await?;
+        rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
         if let Some(relying_party) = config.webauthn()? {
@@ -1156,6 +1156,7 @@ async fn run(
             tokio::spawn(rtkd_core::identity::run_maintenance(
                 runtime,
                 context.agents.clone(),
+                config.consent().clone(),
                 context.lifecycle.shutdown.clone(),
             ))
         });
@@ -1168,6 +1169,7 @@ async fn run(
             .map_or_else(|| state_dir.join("api"), PathBuf::from)
             .join("rtkd.sock");
         // Published before the socket exists: whoever reaches the socket finds the token.
+        rtkd_core::api::SharedToken::clear(&state_dir)?;
         let _shared = share_token
             .then(|| rtkd_core::api::SharedToken::publish(&state_dir, &bootstrap))
             .transpose()?;

@@ -378,6 +378,7 @@ async fn authority_access(
 pub async fn run_maintenance(
     runtime: Arc<EndpointRuntime>,
     agents: crate::api::AgentDirectory,
+    consent: crate::config::ConsentConfig,
     stop: CancellationToken,
 ) {
     let mut wait = FIRST_MAINTENANCE;
@@ -391,10 +392,10 @@ pub async fn run_maintenance(
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
             let _ = maintain(&agent).await;
-            let _ = crate::consent::renew(&agent).await;
+            let _ = crate::consent::apply(&agent, &runtime, &consent).await;
         }
         let _ = maintain(&runtime).await;
-        let _ = crate::consent::renew(&runtime).await;
+        let _ = crate::consent::apply(&runtime, &runtime, &consent).await;
     }
 }
 
@@ -462,6 +463,23 @@ async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
                 "organization identity authority",
             )
         })
+}
+
+/// Whether `runtime` holds the identity authority of `org`, its own: it founded it, and is the one
+/// admin F3 lets review itself.
+pub(crate) async fn founded_org(runtime: &EndpointRuntime, org: rtk_types::OrgId) -> Result<bool> {
+    let identity = runtime.endpoint().identity().await.map_err(domain)?;
+    Ok(identity.credential.statement.org == org && org_authority(runtime).await.is_ok())
+}
+
+/// Refuse to add an agent where this installation cannot certify one, before anything is made.
+pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
+    org_authority(owner).await.map(|_| ()).map_err(|_| {
+        Error::refused(
+            Outcome::NotAdmitted,
+            "this installation belongs to an organization somebody else runs",
+        )
+    })
 }
 
 /// Enroll another agent of `owner`'s installation in the org it founded: the ordinary ticket
