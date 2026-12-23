@@ -739,10 +739,28 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
             .await
             .unwrap()
     );
+    // The principal has a code, which this device never held and does not make again.
+    let made = n_runtime.endpoint().prepare_recovery_handoff().await;
+    assert_eq!(made.unwrap(), None);
+    // Nobody is asked into a conversation this device could not open, and the refusal says why.
+    let refused = async || {
+        let template = n_runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let asked = n_runtime
+            .endpoint()
+            .open_direct(template.unwrap(), f.members[0].principal(), true, None)
+            .await;
+        match asked {
+            Err(rtk_sdk::SdkError::Withheld(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    };
     rtkd_core::identity::maintain(&n_runtime).await.unwrap();
     let state = n_runtime.endpoint().identity_state().await.unwrap();
     let record = state.recoveries.last().unwrap();
-    assert!(matches!(record.state, RecoveryState::WindowOpen { .. }));
+    let RecoveryState::WindowOpen { until: over } = record.state else {
+        panic!("{record:?}");
+    };
+    assert_eq!(refused().await, rtk_sdk::Withheld::Until(over));
     let event = record.event.clone().unwrap();
     assert_eq!(
         rtk_identity::member_visible_text_named(&event, "Alice", None),
@@ -787,6 +805,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
                 })
     })
     .await;
+    assert_eq!(refused().await, rtk_sdk::Withheld::Objected);
     n.close().await;
     d.close().await;
     a.close().await;

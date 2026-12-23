@@ -971,11 +971,17 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     let new = server.recover(&petra_id, &written);
     let (new_daemon, principal) = new.up();
     assert_eq!(principal, petra_id);
-    let space = open_direct(&new, &ada_id);
-    say(&new, &space, "I am back");
-    hears(&ada, "I am back");
-    say(&ada, &space, "welcome back");
-    hears(&new, "welcome back");
+    // The code is on the paper they wrote, and not on this computer.
+    let up = new.done(&["up"]);
+    assert!(up["recovery_proposal"].is_null(), "{up}");
+    let note = up["recovery_note"].as_str().unwrap();
+    assert!(note.contains("already has a recovery code"), "{note}");
+    // For 72 hours their other devices could object, so nothing is started in their name until then,
+    // and they are told until when.
+    let refused = new.rtk(&["dm", &ada_id]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let reason = refused["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("the time to object is over at"), "{reason}");
     // Whoever has the lost computer gets nothing with it any more.
     let devices = || {
         let listed = new.done(&["device", "list", &petra_id]);

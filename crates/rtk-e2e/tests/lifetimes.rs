@@ -407,6 +407,8 @@ struct Returned {
     admission: String,
     /// The code that replaced the one typed.
     written: String,
+    /// What the device said of itself while others could object.
+    waiting: Value,
 }
 
 impl Person {
@@ -509,10 +511,11 @@ impl Person {
         );
         let (sheet, admission) = client.spend(written);
         assert_ne!(text(&sheet, "code"), written, "a code works once");
-        let returned = Returned {
+        let mut returned = Returned {
             device,
             admission: text(&admission, "handover").to_owned(),
             written: text(&sheet, "code").to_owned(),
+            waiting: Value::Null,
         };
         let (admitted, waiting) = self.ask(&returned);
         assert!(
@@ -521,6 +524,7 @@ impl Person {
         );
         assert_eq!(waiting["controllers"], json!([]), "{waiting}");
         assert!(waiting["objection_until"].is_string(), "{waiting}");
+        returned.waiting = waiting;
         returned
     }
 
@@ -560,14 +564,24 @@ impl Person {
 #[test]
 fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     let mut person = Person::new();
+    let bob = person.home.done(Some("bob"), &["up"]);
+    let write = ["dm", text(&bob, "principal")];
     let next = person.recover("next", &person.written);
     person.does_not_decide(&next.device);
     person.decides(&person.phone);
+    // No device of theirs starts a conversation before that time is over, and they read when it is.
+    let (refused, _) = person.home.rtk(None, &write);
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    let until = text(&next.waiting, "objection_until");
+    assert!(text(&refused, "reason").contains(until), "{refused}");
 
     person.home.clock.pass(71 * HOUR);
     person.does_not_decide(&next.device);
     person.home.clock.pass(2 * HOUR);
     person.decides(&next.device);
+    person.home.eventually("the conversation opens", || {
+        (person.home.rtk(None, &write).0["status"] == "completed").then_some(())
+    });
     person.does_not_decide(&person.phone);
     let (_, decides) = person.ask(&next);
     assert_eq!(
