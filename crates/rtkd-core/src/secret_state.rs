@@ -255,7 +255,7 @@ fn save_in<T: Serialize>(
     let directory = state.join(directory);
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
-    let path = directory.join(format!("{}.rce", record.policy.handle));
+    let path = directory.join(format!("{handle}.rce"));
     write_durably(&directory, &path, &bytes)
 }
 /// Replace the file `path` of `directory` as a whole; it survives a crash once this returns.
