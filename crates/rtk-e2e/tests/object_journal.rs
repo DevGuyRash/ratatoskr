@@ -204,7 +204,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let (space, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let earlier = request_and_claim(&mut bob, space, EffectClass::E3).await;
-    open_or_refusal::<AuthorityAck>(&laptop.call(&revoke(&tablet_id)).await).unwrap();
+    let tablet: AuthorityAck = open_or_refusal(&laptop.call(&revoke(&tablet_id)).await).unwrap();
     open_or_refusal::<AttemptAck>(
         &bob.call(&attempt(
             &bob_id,
@@ -229,7 +229,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
                     org: env.org.id,
                     entry: enrolled.clone(),
                     previous: None,
-                    journal: 1,
+                    journal: tablet.position,
                     issued_at: now(),
                 }),
             })
@@ -278,8 +278,16 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let digest = Some(rtk_broker::wire::kt_entry_digest(&enrolled).unwrap());
     let grown_log: KtPublished =
         open_or_refusal(&laptop.call(&published(&grown, digest, journal)).await).unwrap();
-    let seen = checkpoint(&env, process.addr).await;
-    assert_eq!(seen.head().size, grown_log.size);
+    laptop.close().await;
+    bob.close().await;
+    process.stop().await;
+    // The witnesses see that log at the next start.
+    let before = std::fs::read(&heads).ok();
+    let process = Process::spawn(&config, None, false).await;
+    published_heads(&heads, before.as_deref()).await;
+    let seen = cosigned(&env, process.addr, grown_log.size).await;
+    let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     // A space nobody witnessed yet: the last heads were published before it existed.
     let (late, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let mut process = process;
@@ -404,29 +412,42 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let before = std::fs::read(&heads).unwrap();
     let process = Process::spawn(&config, None, false).await;
     published_heads(&heads, Some(&before)).await;
+
+    // The whole state directory is lost, and no backup of it is left but the broker's seed.
+    let last_seen = cosigned(&env, process.addr, next.size).await;
+    process.stop().await;
+    std::fs::remove_dir_all(&state).unwrap();
+    broker_directory(&state);
+    private_file(&state.join("broker.seed"), &seed);
+    private_file(&credentials, format!("{access}\n{secret}\n").as_bytes());
+    let process = Process::spawn(&config, None, true).await;
+    assert_eq!(process.mode, "Serving");
+    assert_eq!(
+        checkpoint(&env, process.addr).await.head(),
+        last_seen.head()
+    );
+    let laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    laptop.close().await;
+    let watch = Client::connect(process.addr, &env.ca, &watch_id).await;
+    watch.close().await;
+    process.stop().await;
+}
+
+/// The broker's checkpoint of `size` entries, once both witnesses co-signed it.
+async fn cosigned(env: &Env, broker: std::net::SocketAddr, size: u64) -> rtk_kt::CheckpointNote {
     tokio::time::timeout(WAIT, async {
         loop {
-            let note = checkpoint(&env, process.addr).await;
-            assert_eq!(note.head().size, next.size);
+            let note = checkpoint(env, broker).await;
+            assert_eq!(note.head().size, size);
             // The broker's own signature and both witnesses'.
             if note.signatures().len() >= 3 {
-                break;
+                return note;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("the witnesses co-sign the head that extends the one they saw");
-    process.stop().await;
-
-    // Without its log file at all, a broker rebuilds it from the journal alone.
-    std::fs::remove_file(state.join("kt.db")).unwrap();
-    for leftover in ["kt.db-wal", "kt.db-shm"] {
-        let _ = std::fs::remove_file(state.join(leftover));
-    }
-    let process = Process::spawn(&config, None, false).await;
-    assert_eq!(checkpoint(&env, process.addr).await.head().size, next.size);
-    process.stop().await;
+    .expect("the witnesses co-sign a head that extends the one they saw")
 }
 
 /// The broker's current KT checkpoint.

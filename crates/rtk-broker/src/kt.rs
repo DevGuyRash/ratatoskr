@@ -350,6 +350,8 @@ where
             return Err(BrokerError::refused(shared.journals.restore_refusal()));
         }
         let scope = scope(&shared.keys)?;
+        let lock = shared.scope_lock(scope);
+        let _serial = lock.lock().await;
         let journaled = shared.journals.authority.head(scope).await?.position;
         let held = shared.kt.head().size;
         // Every earlier position is fixed by the journal's hash chain, and the log's by its

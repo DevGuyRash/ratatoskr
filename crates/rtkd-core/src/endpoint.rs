@@ -505,13 +505,13 @@ impl EndpointRuntime {
         if let Some(provision) = load_remote_provision(&self.state_dir)? {
             return Ok(provision);
         }
-        let (origin, ca, addresses) = self.broker_http_parameters().await?;
+        let (origin, route) = self.broker_route().await?;
         Ok(RemoteBrokerProvision {
             endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
-            ca,
+            ca: route.ca,
             broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
             anchor: self.broker_anchor().await?,
-            addresses,
+            addresses: route.addresses,
         })
     }
 
