@@ -296,7 +296,8 @@ pub enum Command {
         command: TemplateCommand,
     },
     Dm(DmArgs),
-    /// Invite a principal to a group space, by ID or handle.
+    /// Invite a principal to a group space, by ID or handle, or with `--link` make a link somebody
+    /// can join by.
     Invite(InviteArgs),
     Pair(JsonArgs),
     Role {
@@ -781,13 +782,19 @@ pub struct SpaceCreateArgs {
 #[derive(Args, Debug)]
 pub struct InviteArgs {
     pub space: String,
-    pub target: String,
+    #[arg(required_unless_present = "link", conflicts_with = "link")]
+    pub target: Option<String>,
     /// A short note for the invitee's controller; it is shown as untrusted text.
-    #[arg(long, conflicts_with = "withdraw")]
+    #[arg(long, conflicts_with_all = ["withdraw", "link"])]
     pub note: Option<String>,
     /// Withdraw the invitation instead, by the principal's ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "link")]
     pub withdraw: bool,
+    /// Make a join link for the space and print it, with what to do when somebody redeems it.
+    #[arg(long)]
+    pub link: bool,
+    #[command(flatten)]
+    pub terms: crate::invite_link::Terms,
 }
 
 #[derive(Args, Debug)]
@@ -1480,12 +1487,12 @@ pub enum DaemonCommand {
 #[derive(Subcommand)]
 pub enum LinkCommand {
     Create(LinkCreateArgs),
-    Get(JsonArgs),
+    Get(crate::invite_link::LinkArgs),
     List(JsonArgs),
     Open(OpenArgs),
     Redeem(JsonArgs),
     Post(LinkPostArgs),
-    Revoke(JsonArgs),
+    Revoke(crate::invite_link::RevokeArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1880,15 +1887,19 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
 
 fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
     let space = parse_id(&args.space)?;
+    if args.link {
+        return crate::invite_link::invitation(space, &args.terms);
+    }
+    let target = args.target.as_deref().ok_or(SurfaceError::Malformed)?;
     let request = if args.withdraw {
         serde_json::to_vec(&MemberRequest {
             space,
-            principal: parse_id(&args.target)?,
+            principal: parse_id(target)?,
         })
     } else {
         serde_json::to_vec(&InviteRequest {
             space,
-            target: principal_target(&args.target),
+            target: principal_target(target),
             note: args.note.clone(),
         })
     };
@@ -1898,7 +1909,9 @@ fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 fn invite_operation(args: &InviteArgs) -> OperationId {
-    if args.withdraw {
+    if args.link {
+        OperationId::LinkCreate
+    } else if args.withdraw {
         OperationId::SpaceInviteWithdraw
     } else {
         OperationId::SpaceInvite
@@ -3101,7 +3114,13 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
             LinkCommand::Create(a) => link_create_invocation(&a),
-            LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
+            LinkCommand::Get(a) => match a.link {
+                Some(link) => Ok(Invocation::new(
+                    OperationId::LinkGet,
+                    serde_json::json!({ "link": link }).to_string().into_bytes(),
+                )),
+                None => generic(OperationId::LinkGet, &JsonArgs { args: a.args }),
+            },
             LinkCommand::List(a) => generic(OperationId::LinkList, &a),
             LinkCommand::Open(a) => open_invocation(
                 &a,
@@ -3113,7 +3132,15 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ),
             LinkCommand::Redeem(a) => generic(OperationId::LinkRedeem, &a),
             LinkCommand::Post(a) => link_post_invocation(&a),
-            LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
+            LinkCommand::Revoke(a) => match a.link {
+                Some(link) => Ok(Invocation::new(
+                    OperationId::LinkRevoke,
+                    serde_json::json!({ "link": link, "remove_guests": a.remove_guests })
+                        .to_string()
+                        .into_bytes(),
+                )),
+                None => generic(OperationId::LinkRevoke, &JsonArgs { args: a.args }),
+            },
         }
         .map(Some),
         Command::Open(args) => {
@@ -4751,6 +4778,10 @@ where
                                 passphrase.expose_secret()
                             );
                         }
+                        shown = true;
+                    } else if let Some(told) = &invocation.invited {
+                        let link = value["reply"]["result"]["link"].as_str();
+                        emit_line(told.text(link.unwrap_or("LINK"), url.as_str()));
                         shown = true;
                     } else if let Some(passphrase) = &passphrase {
                         value["reply"]["result"]["passphrase"] =

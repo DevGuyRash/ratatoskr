@@ -92,6 +92,7 @@ mod adapter;
 pub mod command;
 mod connect;
 mod delegate;
+mod invite_link;
 mod link;
 pub mod session;
 mod ticket;
@@ -892,6 +893,8 @@ pub struct Invocation {
     pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
+    /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
+    pub(crate) invited: Option<invite_link::Told>,
     pub(crate) bundle_output: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
     pub(crate) delegate_program: Option<Vec<String>>,
@@ -913,6 +916,7 @@ impl Invocation {
             decision: None,
             uploads: Vec::new(),
             passphrase: None,
+            invited: None,
             bundle_output: None,
             delegate_program: None,
         }

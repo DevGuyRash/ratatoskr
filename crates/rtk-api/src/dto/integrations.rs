@@ -81,7 +81,7 @@ pub struct OrgTicketInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkJoinInput {
-    /// The threads a guest may send in.
+    /// The threads a guest may send in; none named means the main thread.
     #[schemars(with = "Vec<Via<ThreadId>>")]
     pub threads: Vec<ThreadId>,
     /// Compare a short code with each redeeming device before it is admitted. Without it, whoever
