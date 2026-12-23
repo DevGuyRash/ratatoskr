@@ -3111,7 +3111,6 @@ pub(crate) fn check_admission(
     trust: &crate::endpoint::TrustAnchors,
     record: &SpaceRecord,
     policy: &EndpointAdmissionPolicy,
-    policy_generation: Generation,
     candidate: &DeviceCertificate,
     key_package_ref: KeyPackageRef,
     consent: &Signed<JoinConsent>,
@@ -3153,7 +3152,7 @@ pub(crate) fn check_admission(
         candidate.principal,
         committer.device,
         key_package_ref,
-        policy_generation.0,
+        record.policy.generation,
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let right = match authorization.statement.right {
@@ -3216,8 +3215,8 @@ pub(crate) fn check_admission(
         } else {
             usize::try_from(record.policy.witness_k).map_err(|_| SdkError::Invalid("witness k"))?
         },
+        policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        policy_generation: policy_generation.0,
         committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
@@ -3483,7 +3482,6 @@ fn admit_device(
                 &inner.trust,
                 &record_for_check,
                 &policy,
-                record_for_check.policy.generation,
                 candidate,
                 reference,
                 &consent_signed,
@@ -4000,7 +3998,6 @@ pub(crate) fn process_commit(
             trust,
             record,
             &policy,
-            record.policy.generation,
             &added.certificate,
             added.key_package_ref,
             &data.consent,

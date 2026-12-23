@@ -1494,6 +1494,46 @@ async fn a_member_that_never_recorded_the_recorders_posture_holds_the_same_recor
     t.close().await;
 }
 
+/// A confers a right and admits C before it hears that the first was sequenced. Its claim to admit C
+/// names the policy from before, and the commit that needs the claim comes after. The change took
+/// nothing from A, so B follows both.
+#[tokio::test]
+async fn a_right_conferred_while_the_same_member_admits_somebody_holds_nobody_back() {
+    let t = Team::new().await;
+    let c = t.enroll(15003, &[]).await;
+    let invited = t.a.endpoint.invite(t.space, c.member.principal).await;
+    let offer = match c
+        .member
+        .endpoint
+        .consider_invitation(invited.unwrap())
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&c.member, t.space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+    };
+    t.gate.hold();
+    let before = t.sequenced_by(t.a.device).await.len();
+    t.queue_rights(t.b.principal, &[("call:join", true)]).await;
+    let pending = t.a.endpoint.admit(offer).await.unwrap();
+    t.ac.flush();
+    // The change, the claim and the commit: A has heard of none of them.
+    eventually(&t.b.endpoint, || async {
+        t.sequenced_by(t.a.device).await.len() >= before + 3
+    })
+    .await;
+    t.gate.release();
+    t.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = t.a.endpoint.welcome(pending).await.unwrap();
+    c.member.endpoint.accept_welcome(welcome).await.unwrap();
+    t.settled().await;
+    t.confirmed(&c.member).await;
+    assert!(!t.contradicted(&t.b).await);
+    c.close().await;
+    t.close().await;
+}
+
 #[tokio::test]
 async fn a_control_that_skips_part_of_the_roster_is_void_for_every_receiver() {
     use rtk_proto::{Audience, ControlPayload, Payload};
