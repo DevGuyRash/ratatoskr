@@ -1342,28 +1342,38 @@ fn historical_burn_roster(
     }
     let mut roster = rtk_retention::integrity::DeviceRoster::new();
     for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
-        for entry in &facts.chain {
-            let certificate = &entry.certificate.statement;
-            if !needed.contains(&certificate.device)
-                || (certificate.device == sender
-                    && tombstone
-                        .signed_header
-                        .verify(&certificate.device_key)
-                        .is_err())
-                || request.is_some_and(|request| {
-                    request.statement.requester == certificate.device
-                        && request.verify(&certificate.device_key).is_err()
-                })
-            {
+        for device in &needed {
+            if facts.entry(*device).is_none() {
                 continue;
             }
-            roster.insert(
-                certificate.device,
-                rtk_retention::integrity::DeviceAuthority {
-                    principal: facts.principal(),
-                    key: certificate.device_key,
-                },
-            );
+            // The key it held when it signed, which it may have replaced since (§4.5).
+            let signed = |key: &VerifyingKey| match request {
+                Some(request) if request.statement.requester == *device => {
+                    request.verify(key).is_ok()
+                }
+                _ => tombstone.signed_header.verify(key).is_ok(),
+            };
+            let certified = facts
+                .chain
+                .iter()
+                .map(|entry| &entry.certificate.statement)
+                .filter(|certificate| certificate.device == *device)
+                .map(|certificate| certificate.device_key);
+            let rotated = facts
+                .rotations
+                .iter()
+                .map(|record| &record.rotation)
+                .filter(|rotation| rotation.device == *device)
+                .map(|rotation| rotation.new_key);
+            if let Some(key) = certified.chain(rotated).find(signed) {
+                roster.insert(
+                    *device,
+                    rtk_retention::integrity::DeviceAuthority {
+                        principal: facts.principal(),
+                        key,
+                    },
+                );
+            }
         }
     }
     if roster.len() != needed.len() {
