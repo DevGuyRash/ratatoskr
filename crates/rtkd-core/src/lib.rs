@@ -30,6 +30,8 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
 pub mod forms;
+#[cfg(any(unix, windows))]
+pub mod founded_root;
 pub mod frontend;
 #[cfg(any(unix, windows))]
 pub mod identity;
@@ -46,7 +48,6 @@ pub mod monitoring;
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
 pub mod ops;
-#[cfg(any(unix, windows))]
 pub mod org_root;
 pub mod platform;
 pub mod process;

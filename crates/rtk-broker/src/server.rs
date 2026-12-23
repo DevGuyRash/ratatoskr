@@ -1321,52 +1321,11 @@ where
             Err(error) => return enrollment_failure(error),
         },
     };
-    if let Some((authority, device, entry)) = reply.admission {
-        let org = authority.org;
-        let trust = crate::org_root::trust(&shared, org).await;
-        if !trust
-            .as_ref()
-            .ok()
-            .and_then(|trust| trust.current().ok())
-            .is_some_and(|(root, authorities)| {
-                authorities.contains(&authority) && authority.verify(root, shared.now()).is_ok()
-            })
-            || shared
-                .is_revoked(entry.principal, device)
-                .await
-                .unwrap_or(true)
-            || shared.journals.mode() != crate::ServingMode::Serving
-        {
-            return not_found();
-        }
-        let kt = shared.kt.clone();
-        let now = shared.now();
-        let publication = crate::space::run_compute(shared, move || {
-            // An entry the authority changed since follows the one held, compared under the KT
-            // lock; none held requires absence. A racing retry may have published the very same
-            // entry before this attempt.
-            let principal = entry.principal;
-            let held = kt.entry(principal);
-            if held.as_ref() == Some(&entry) {
-                return Ok(());
-            }
-            let previous = held
-                .as_ref()
-                .map(crate::wire::kt_entry_digest)
-                .transpose()?;
-            match kt.publish(org, previous, entry.clone(), now) {
-                Ok(_) => Ok(()),
-                Err(BrokerError::Refused(Outcome::CasConflict))
-                    if kt.entry(principal).as_ref() == Some(&entry) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        })
-        .await;
-        if let Err(error) = publication {
-            return enrollment_failure(error);
+    if let Some(listing) = reply.admission {
+        match crate::kt::list(shared, listing).await {
+            Ok(()) => {}
+            Err(BrokerError::Refused(Outcome::NotAdmitted)) => return not_found(),
+            Err(error) => return enrollment_failure(error),
         }
     }
     respond(

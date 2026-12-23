@@ -826,6 +826,23 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
+    // The org's own authority enrolled the device where this broker did not see it: a person at
+    // the authority's machine, or a device a recovery code admitted.
+    if !vouched && let Some(service) = &shared.enrollment {
+        let (principal, device) = (
+            certificate.statement.principal,
+            certificate.statement.device,
+        );
+        let listed = kt.entry(principal).is_some_and(|entry| {
+            entry
+                .devices
+                .iter()
+                .any(|listed| *listed == certificate.statement)
+        });
+        if !listed && let Some(listing) = service.listing(principal, device).await? {
+            crate::kt::list(shared, listing).await?;
+        }
+    }
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.

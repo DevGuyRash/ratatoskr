@@ -370,6 +370,25 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The installed service whose state is `state` and whose remote broker the administrator set:
+/// [`adopt`] writes that over the service's own at every start.
+pub fn administered(state: &Path) -> Result<Option<Service>> {
+    let state = state.canonicalize()?;
+    for service in std::iter::once(Service::Endpoint)
+        .chain(crate::process::BridgePlatform::ALL.map(Service::Bridge))
+    {
+        if service
+            .state()
+            .canonicalize()
+            .is_ok_and(|held| held == state)
+            && service.configured("broker", "rce").try_exists()?
+        {
+            return Ok(Some(service));
+        }
+    }
+    Ok(None)
+}
+
 /// One of the seeds systemd hands this service from root's own directory (`LoadCredential=`),
 /// so that no service identity can read another's.
 pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {

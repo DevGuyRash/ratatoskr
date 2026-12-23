@@ -632,6 +632,24 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     .unwrap();
     assert!(kt_devices(&f, principal).await.contains(&recovered));
 
+    // The authority announced it before it published the device: a device that survived learns of
+    // the recovery although the new one never connected, as one a thief changed would not.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    let announced = state.recoveries.last().unwrap();
+    assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
+    assert_eq!(
+        announced.announcement.statement.device,
+        Some(recovered.device)
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .high_risk_withheld(principal, recovered.device)
+            .await
+            .unwrap()
+    );
+
     // The code is consumed: a device it certifies now is refused.
     let thief = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::Device);
     let stolen = DeviceCertificate {
@@ -647,6 +665,11 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
             admission: Rce::new(&rtk_identity::RecoveryAdmission {
+                announcement: Signed::sign(
+                    rtk_identity::RecoveryAnnouncement::recovered(&stolen),
+                    &thief,
+                )
+                .unwrap(),
                 certificate: Signed {
                     signature: code.sign(&stolen).unwrap(),
                     statement: stolen,

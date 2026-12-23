@@ -731,7 +731,18 @@ async fn publish_principal(
             .map_err(domain)
     };
     let mut journal = read().await?;
+    // A device admitted with a recovery code is published only once its objection window is open.
+    let announce = async || -> Result<bool> {
+        let access = authority_access(endpoint, authority, principal).await?;
+        endpoint
+            .announce_admitted(client, access, principal)
+            .await
+            .map_err(domain)
+    };
     if current.entry.is_some() {
+        if announce().await? {
+            journal = read().await?;
+        }
         match declare(endpoint, client, authority, principal, false).await {
             // The publication names the journal as it now is.
             Ok(true) => journal = read().await?,

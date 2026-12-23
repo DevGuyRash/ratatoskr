@@ -2,6 +2,7 @@
 //! operator's own user, another user, the service identities, and the platform.
 use crate::{common, installed_workers, support::Process};
 #[path = "authority.rs"]
+#[allow(dead_code)]
 mod authority;
 #[path = "second_device.rs"]
 mod second_device;

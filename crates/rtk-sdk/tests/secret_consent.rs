@@ -330,6 +330,7 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         .certify_custodian(
             key,
             agent.endpoint.device_key(),
+            Vec::new(),
             CustodianClass::Sc2,
             [5; 32],
         )
