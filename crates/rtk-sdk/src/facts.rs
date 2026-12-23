@@ -1327,7 +1327,9 @@ pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Optio
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     let key = seq_key(notice.space, notice.seq);
-    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?
+        .is_none_or(|held| held.status == crate::receive::MessageStatus::Withheld)
+    {
         crate::receive::apply_burn_notice(ctx, notice)?;
         ctx.tx.put(kind::BURN, &key, notice)?;
     }

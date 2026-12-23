@@ -552,8 +552,13 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     // before the floor is refused before anything is sealed (§8.3).
     let mut burn_class = match &compose.burn {
         Some(burn) => burn.clone(),
-        // The space's own state is not content: a member that reads it late needs it all the same.
-        None if crate::state_control::of(&compose.payload).is_some() => HeaderBurnClass::default(),
+        // What maintains the space is not content: a member that reads it late needs it all the
+        // same.
+        None if crate::state_control::of(&compose.payload).is_some()
+            || !carries_content(&compose.payload)? =>
+        {
+            HeaderBurnClass::default()
+        }
         None => record.policy.default_burn.clone(),
     };
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
