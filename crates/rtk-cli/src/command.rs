@@ -288,6 +288,8 @@ pub enum Command {
         command: TemplateCommand,
     },
     Dm(DmArgs),
+    /// Invite a principal to a group space, by ID or handle.
+    Invite(InviteArgs),
     Pair(JsonArgs),
     Role {
         #[command(subcommand)]
@@ -703,6 +705,44 @@ pub struct DmArgs {
     pub args: Option<String>,
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SpaceCommand {
+    #[command(about = OperationId::SpaceCreate.spec().description)]
+    Create(SpaceCreateArgs),
+    #[command(flatten)]
+    Other(SpaceOperation),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
+pub struct SpaceCreateArgs {
+    /// What members call the space.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// A private template: `team`, `swarm` or `announce`.
+    #[arg(long, default_value = "team", conflicts_with = "args")]
+    pub template: String,
+    /// Let members hold administrative rights although nothing keeps their agents from their
+    /// controller keys, as on one machine. Everybody reads that before joining.
+    #[arg(long, conflicts_with = "args")]
+    pub without_separation: bool,
+    /// The complete JSON request instead; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct InviteArgs {
+    pub space: String,
+    pub target: String,
+    /// A short note for the invitee's controller; it is shown as untrusted text.
+    #[arg(long, conflicts_with = "withdraw")]
+    pub note: Option<String>,
+    /// Withdraw the invitation instead, by the principal's ID.
+    #[arg(long)]
+    pub withdraw: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
     #[arg(long)]
@@ -820,7 +860,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1636,6 +1676,82 @@ fn security_invocation(args: &SecurityArgs) -> Result<Invocation, SurfaceError> 
     security_question(&question)
 }
 
+fn principal_target(target: &str) -> PrincipalTarget {
+    match parse_id::<PrincipalId>(target) {
+        Ok(principal) => PrincipalTarget::Id { principal },
+        Err(_) => PrincipalTarget::Handle {
+            handle: target.to_owned(),
+        },
+    }
+}
+
+fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, SurfaceError> {
+    use rtk_policy::{SpaceTemplate, TemplateDocument};
+    let operation = OperationId::SpaceCreate;
+    let Some(name) = args.name.clone() else {
+        let raw = json_arguments(args.args.as_deref())?;
+        return Ok(Invocation::new(operation, raw));
+    };
+    let template = match args.template.as_str() {
+        "team" => SpaceTemplate::Team,
+        "swarm" => SpaceTemplate::Swarm,
+        "announce" => SpaceTemplate::Announce,
+        _ => return Err(SurfaceError::Malformed),
+    };
+    let mut policy = TemplateDocument::builtin(template).policy;
+    let (confidentiality, discoverability) = (policy.confidentiality, policy.discoverability);
+    let policy = args.without_separation.then(|| {
+        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+        policy
+    });
+    let request = SpaceCreateRequest {
+        name,
+        template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
+        confidentiality,
+        discoverability,
+        required_capabilities: Vec::new(),
+        retention: None,
+        policy,
+        profile: Default::default(),
+        history_policy: Default::default(),
+        archive_custodians: Vec::new(),
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    Ok(Invocation::new(
+        operation,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
+    let space = parse_id(&args.space)?;
+    let request = if args.withdraw {
+        serde_json::to_vec(&MemberRequest {
+            space,
+            principal: parse_id(&args.target)?,
+        })
+    } else {
+        serde_json::to_vec(&InviteRequest {
+            space,
+            target: principal_target(&args.target),
+            note: args.note.clone(),
+        })
+    };
+    Ok(Invocation::new(
+        invite_operation(args),
+        request.map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+fn invite_operation(args: &InviteArgs) -> OperationId {
+    if args.withdraw {
+        OperationId::SpaceInviteWithdraw
+    } else {
+        OperationId::SpaceInvite
+    }
+}
+
 fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = args.args.as_deref() {
         if args.target.is_some() || args.new || args.from_bridged.is_some() || args.note.is_some() {
@@ -1650,12 +1766,7 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         (Some(target), None) => DmRequest::Direct {
             new: args.new,
             note: args.note.clone(),
-            target: match parse_id::<PrincipalId>(target) {
-                Ok(principal) => PrincipalTarget::Id { principal },
-                Err(_) => PrincipalTarget::Handle {
-                    handle: target.to_owned(),
-                },
-            },
+            target: principal_target(target),
         },
         _ => return Err(SurfaceError::Malformed),
     };
@@ -2600,9 +2711,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
-        Command::Space { command } => generic(operation, command.request().1).map(Some),
+        Command::Space { command } => match command {
+            SpaceCommand::Create(args) => space_create_invocation(&args),
+            SpaceCommand::Other(command) => generic(operation, command.request().1),
+        }
+        .map(Some),
         Command::Template { command } => generic(operation, command.request().1).map(Some),
         Command::Dm(args) => dm_invocation(&args).map(Some),
+        Command::Invite(args) => invite_invocation(&args).map(Some),
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
@@ -2799,9 +2915,13 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Rehearse(_) => OperationId::Rehearse,
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
-        Command::Space { command } => command.request().0,
+        Command::Space { command } => match command {
+            SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::Other(command) => command.request().0,
+        },
         Command::Template { command } => command.request().0,
         Command::Dm(_) => OperationId::Dm,
+        Command::Invite(args) => invite_operation(args),
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,

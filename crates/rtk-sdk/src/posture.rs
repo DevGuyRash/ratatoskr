@@ -173,6 +173,16 @@ pub(crate) fn floor(
     }
     let facts =
         crate::facts::load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if policy.floor.without_separation() {
+        // The weakest class is enough here, and that is what an absent declaration stands for.
+        let set = &facts.credential.statement.controller_set;
+        let keys = set.as_ref().map_or(0, |set| set.keys().len());
+        return if keys < usize::from(policy.floor.min_controller_keys) {
+            Err(Outcome::SeparationRequired.into())
+        } else {
+            Ok(())
+        };
+    }
     // A root this endpoint learned of before the org's new posture leaves it without one for a
     // while. That is no word against the device: whatever needs the posture waits for it.
     let posture = current(tx, trust, device, now)?.ok_or(match stored(tx, trust, device)? {

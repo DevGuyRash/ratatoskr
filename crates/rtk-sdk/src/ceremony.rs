@@ -473,6 +473,19 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             }
             text.push_str(&transparent_notice(&airlock.policy));
+            text.push_str(&format!(
+                "The space is meant to be {}. {}\n",
+                airlock.policy.label,
+                if airlock.policy.policy.history_none {
+                    "You will see nothing sent before you join."
+                } else {
+                    "Messages sent before you join may be shown to you, and later members may be shown yours."
+                }
+            ));
+            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+                text.push_str(crate::space::WITHOUT_SEPARATION);
+                text.push('\n');
+            }
             text.push_str("Accept?\n");
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }

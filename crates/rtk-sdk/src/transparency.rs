@@ -770,12 +770,21 @@ pub(crate) async fn fetch_proof(
     broker: &str,
     principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
+    fetch_proof_of(network, broker, kt_lookup_request(principal)?).await
+}
+
+/// The answer to the lookup `request` with the checkpoint it was answered at, neither verified yet.
+pub(crate) async fn fetch_proof_of(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<crate::KtProof> {
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
         let lookup = fetch(
             network,
             &format!("{broker}{KT_LOOKUP_PATH}"),
-            kt_lookup_request(principal)?,
+            request.clone(),
         )
         .await?;
         let checkpoint = fetch(
