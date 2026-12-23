@@ -55,7 +55,7 @@ pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> 
 }
 
 /// The staging binding a pending import's value is sealed under, to this custodian only.
-fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
+pub(crate) fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
     let mut staged = policy.clone();
     staged.uses.clear();
     staged
@@ -815,7 +815,17 @@ impl Custodian {
         let now = self.now();
         let mut envelopes = Vec::with_capacity(recipients.len());
         for recipient in recipients {
-            envelopes.push(envelope::seal(value, &bundle.policy, recipient)?);
+            // The policy may have been signed for a key this custodian has rotated since.
+            let mut recipient = recipient.clone();
+            if self
+                .inner
+                .keys
+                .earlier_keys()
+                .contains(&recipient.custodian_key)
+            {
+                recipient.custodian_key = self.inner.keys.custodian_key();
+            }
+            envelopes.push(envelope::seal(value, &bundle.policy, &recipient)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
         let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer);

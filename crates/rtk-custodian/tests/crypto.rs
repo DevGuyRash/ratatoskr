@@ -1509,3 +1509,288 @@ async fn cryptographic_domains_and_low_entropy_outputs_are_enforced_at_use() {
         .await;
     assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
 }
+
+/// The custodian's device, and its word for replacing `old` with `new` (§4.5).
+fn rotation(
+    device: &rtk_crypto::SigningKey,
+    old: rtk_crypto::X25519Public,
+    new: rtk_crypto::X25519Public,
+    at: rtk_types::Timestamp,
+) -> rtk_custodian::KeyRotation {
+    let certify = |custodian_key| {
+        rtk_proto::Signed::sign(
+            rtk_proto::CustodianKeyCertificate {
+                device: DeviceId::from_bytes([AGENT; 16]),
+                custodian_key,
+                custodian_class: CustodianClass::Sc1,
+                issued_at: at,
+            },
+            device,
+        )
+        .unwrap()
+    };
+    rtk_custodian::KeyRotation {
+        old: certify(old),
+        new: certify(new),
+        device_key: device.verifying_key(),
+    }
+}
+
+async fn rotate(custodian: &Custodian, device: &rtk_crypto::SigningKey, env: &Env) {
+    let old = custodian.identity();
+    let next = custodian.next_key().await.unwrap();
+    let word = rotation(device, old.custodian_key, next, env.now());
+    let new = custodian.rotate_key(&word).await.unwrap();
+    assert_eq!(new, custodian.identity());
+    assert_eq!(new.custodian_key, next);
+    assert_eq!(new.statement_key, old.statement_key);
+    assert_eq!(new.earlier.first(), Some(&old.custodian_key));
+}
+
+/// A failpoint is the process's: the tests that rotate take turns.
+static ROTATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cut(point: &str) {
+    rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+}
+
+fn remaining(explanation: &rtk_custodian::Explanation) -> (Option<u64>, f64) {
+    (
+        explanation.handle.budget_remaining(),
+        explanation.remaining_bits,
+    )
+}
+
+/// §4.5: a rotation seals what the custodian holds to its new key and destroys the old one. The
+/// slice moves with its spent counter, the lineage with its bits, the message delivered before
+/// the rotation still names the secret, a pending import still activates, and what others sealed
+/// to the old key afterwards is not opened. It holds over restarts and over a second rotation.
+#[tokio::test]
+async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
+    let _turn = ROTATING.lock().await;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let device = device_key();
+    let first = custodian.identity().custodian_key;
+    let counted = policy(
+        &creator,
+        first,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        Some(4),
+        env.now(),
+    );
+    let request = creator.request(&counted, IngestOrigin::Generate, first, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let facts = creator.facts(IngestOrigin::Generate);
+    custodian
+        .accept(payload.clone(), facts.clone())
+        .await
+        .unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let used = jwt_call(&cell, &creator, &counted, 60, &env);
+    done(&custodian.use_secret(used.clone()).await);
+    let before = remaining(&custodian.explain(counted.handle).await.unwrap());
+    assert_eq!(before.0, Some(3));
+
+    // An import that waits for its activation, and one its creator prepares for the old key.
+    let waiting = policy(&creator, first, SecretKind::Token, vec![], None, env.now());
+    let value = format!("tok_{}", data_encoding::HEXLOWER.encode(&random32()));
+    let late = policy(&creator, first, SecretKind::Token, vec![], None, env.now());
+    let request = creator.request(
+        &waiting,
+        IngestOrigin::Import,
+        first,
+        value.len(),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian
+            .put(
+                &creator.context(),
+                request,
+                value.clone().into_bytes().into()
+            )
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+
+    rotate(&custodian, &device, &env).await;
+    let second = custodian.identity().custodian_key;
+
+    // The use spent before the rotation stays spent, its passport stays used, and the same
+    // policy goes on where it was.
+    assert_eq!(
+        remaining(&custodian.explain(counted.handle).await.unwrap()),
+        before
+    );
+    refusal(&custodian.use_secret(used.clone()).await);
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+            .await,
+    );
+    // The endpoint delivers the message it stored before the rotation again: nothing changes.
+    let again = custodian
+        .accept(payload.clone(), facts.clone())
+        .await
+        .unwrap();
+    assert_eq!(again.budget_remaining(), Some(2));
+
+    // The waiting import activates for the policy its creator signed.
+    let approver = device_key();
+    let confirmation = creator.confirm(&approver, waiting.handle, waiting.generation, env.now());
+    let activated = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                waiting.handle,
+                &confirmation,
+                &approver.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    assert_eq!(activated.envelopes[0].custodian_key, second);
+    custodian
+        .accept(activated, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+
+    // Another custodian seals to the key it read before the rotation: nobody opens that.
+    let elsewhere = Env::new();
+    let sender = open(&elsewhere).await;
+    let mut stale = creator.request(
+        &late,
+        IngestOrigin::ImportFromDevice,
+        first,
+        value.len(),
+        env.now(),
+    );
+    stale.recipients[0].custodian_key = first;
+    let stale = sealed(
+        sender
+            .put(&creator.context(), stale, value.clone().into_bytes().into())
+            .await,
+    );
+    assert_eq!(
+        custodian
+            .accept(stale, creator.facts(IngestOrigin::ImportFromDevice))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::DecryptFailed
+    );
+
+    // Over a restart and a second rotation the count still runs out where it was signed to.
+    drop(custodian);
+    env.closed().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, second);
+    rotate(&custodian, &device, &env).await;
+    assert_eq!(custodian.identity().earlier, vec![second, first]);
+    for _ in 0..2 {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await,
+        );
+    }
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        remaining(&custodian.explain(counted.handle).await.unwrap()).1,
+        before.1,
+        "no rotation mints leakage budget"
+    );
+}
+
+/// §4.5: only the certifying device's word for exactly this custodian's keys rotates it, and a
+/// rotation cut off on either side of its commit leaves one whole custodian: the old one with the
+/// old key, or the new one with the new. The store from before the rotation is then no way back
+/// to the old key.
+#[tokio::test]
+async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
+    let _turn = ROTATING.lock().await;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let device = device_key();
+    let (counted, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(9)).await;
+    let first = custodian.identity().custodian_key;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let usable = async |custodian: &Custodian| {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await,
+        );
+    };
+
+    // Nobody certified the next key; another key was certified; two devices signed.
+    assert_eq!(
+        custodian
+            .rotate_key(&rotation(&device, first, first, env.now()))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+    let next = custodian.next_key().await.unwrap();
+    let other = open(&Env::new()).await.identity().custodian_key;
+    let mut mixed = rotation(&device, first, next, env.now());
+    mixed.old = rotation(&device_key(), first, next, env.now()).old;
+    for word in [
+        rotation(&device, first, other, env.now()),
+        rotation(&device, other, next, env.now()),
+        mixed,
+    ] {
+        custodian.rotate_key(&word).await.unwrap_err();
+        assert_eq!(custodian.identity().custodian_key, first);
+    }
+
+    let word = rotation(&device, first, next, env.now());
+    cut("custodian.rotation.before_commit");
+    custodian.rotate_key(&word).await.unwrap_err();
+    rtk_env::failpoints::remove("custodian.rotation.before_commit");
+    drop(custodian);
+    env.closed().await;
+    let before = env.snapshot().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, first);
+    usable(&custodian).await;
+
+    let next = custodian.next_key().await.unwrap();
+    let word = rotation(&device, first, next, env.now());
+    cut("custodian.rotation.after_commit");
+    custodian.rotate_key(&word).await.unwrap_err();
+    rtk_env::failpoints::remove("custodian.rotation.after_commit");
+    drop(custodian);
+    env.closed().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, next);
+    usable(&custodian).await;
+    drop(custodian);
+
+    // A copy of the store from before the rotation, with the present key store.
+    env.restore(&before).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    assert_eq!(
+        Custodian::open(config).await.err().unwrap().outcome,
+        Outcome::DecryptFailed,
+        "the old key is destroyed with its wrapping key"
+    );
+}
