@@ -867,7 +867,7 @@ impl EndpointRuntime {
         self.save_public("device-code-ticket", reference.as_bytes())
     }
 
-    fn save_public(&self, file: &str, contents: &[u8]) -> Result<()> {
+    pub(crate) fn save_public(&self, file: &str, contents: &[u8]) -> Result<()> {
         use std::io::Write;
         let mut pending = tempfile::NamedTempFile::new_in(&self.state_dir)?;
         pending.write_all(contents)?;

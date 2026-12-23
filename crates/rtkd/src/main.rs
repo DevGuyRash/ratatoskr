@@ -6,10 +6,10 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
-#[cfg(all(any(unix, windows), feature = "broker"))]
-mod server;
 #[cfg(any(unix, windows))]
 mod release;
+#[cfg(all(any(unix, windows), feature = "broker"))]
+mod server;
 
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
@@ -1636,12 +1636,6 @@ async fn run(
             (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),
             _ => endpoint,
         };
-        // Its stores opened under this version. What follows acts for its principal: from here on
-        // an upgrade is not taken back.
-        #[cfg(target_os = "linux")]
-        if let Some((service, custodian)) = &installed {
-            custodian.installation().mark_serving(*service)?;
-        }
         endpoint
             .endpoint()
             .configure_operational_defaults(config.operational().clone())
@@ -1671,6 +1665,28 @@ async fn run(
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
+        // The stores of the installation's other agents open before anything acts for anyone.
+        let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
+        let endpoint = Arc::new(endpoint);
+        let agents = rtkd_core::api::AgentDirectory::open(
+            bootstrap.id(),
+            &tokens,
+            &state_dir,
+            endpoint.clone(),
+        )
+        .await?;
+        agents
+            .configure_operational_defaults(config.operational())
+            .await?;
+        let delegates = rtkd_core::delegates::Delegates::default();
+        delegates.open(&state_dir, &endpoint, &agents).await?;
+        agents.apply_consent(config.consent()).await?;
+        // Every store opened under this version. What follows attaches to a broker and acts for its
+        // principals: from here on an upgrade is not taken back.
+        #[cfg(target_os = "linux")]
+        if let Some((service, custodian)) = &installed {
+            custodian.installation().mark_serving(*service)?;
+        }
         // Every start reopens an installation's local broker: the links it serves live until
         // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
         // resuming never recreates a missing store.
@@ -1699,8 +1715,6 @@ async fn run(
         };
         // Only a one-command session must see its broker accept a send before it ends.
         let embedded_broker = (resumed || attached) && resume_embedded;
-        let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
-        let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(endpoint.clone()),
             config: config_store,
@@ -1711,26 +1725,14 @@ async fn run(
             state_dir: state_dir.clone(),
             embedded_broker,
             gateway: Default::default(),
-            delegates: Default::default(),
+            delegates,
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(
-                bootstrap.id(),
-                &tokens,
-                &state_dir,
-                endpoint,
-            )
-            .await?,
+            agents,
             caller: None,
             lifecycle: Default::default(),
         });
-        context
-            .agents
-            .configure_operational_defaults(config.operational())
-            .await?;
-        context.delegates.open(&context).await?;
-        context.agents.apply_consent(config.consent()).await?;
         context.agents.attach().await;
         context.resume_joins().await;
         context.resume_calls().await;

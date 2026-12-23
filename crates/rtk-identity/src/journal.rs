@@ -1527,11 +1527,7 @@ pub fn replay_custody(
                 if let Some(key) = device_set.device_key_at(device, entry.point())
                     && let Ok(standing) = DeviceStanding::verify(signed, owner, &key)
                 {
-                    records
-                        .standings
-                        .entry(device)
-                        .or_default()
-                        .push(standing.clone());
+                    records.state(standing.clone());
                 }
             }
             IdentityRecord::OrgCustody(custody) => {
