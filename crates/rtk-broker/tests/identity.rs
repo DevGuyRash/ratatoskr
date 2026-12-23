@@ -11,6 +11,7 @@ use rtk_broker::wire::{
     KtPublish, KtPublished, KtRead, kt_entry_digest,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_env::Clock;
 use rtk_proto::{
     AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody,
     PrincipalKind, SendAccepted, Signed, SignedControllerStatement,
@@ -24,6 +25,7 @@ on_both! {
     frames_sent_before_authority_access_and_journal_positions_are_served => earlier_frames;
     an_add_made_by_a_clock_that_is_ahead_is_refused_before_it_is_sequenced => clock_ahead;
     a_device_its_principal_removed_is_added_to_no_space => removed_device;
+    a_clock_set_back_leaves_the_identity_journal_in_order => clock_set_back;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -787,6 +789,58 @@ async fn earlier_frames(env: Env) {
         refused(&client.call(&publish(&entry)).await),
         Outcome::CasConflict
     );
+    broker.stop().await;
+}
+
+/// Every computer's clock is set back by a little now and then. The principal's devices take its
+/// journal in order, so an entry made after that is not dated before the last one. A clock that was
+/// days ahead is another matter: going on from its last entry would date the journal in the future.
+async fn clock_set_back(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let alice = env.org.identity();
+    let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut times = Vec::new();
+    let start = clock.now();
+    let days = DurationMs::from_days(40);
+    for (byte, at) in [
+        (1, start),
+        (2, rtk_types::Timestamp::from_millis(start.as_millis() - 2_000)),
+        (3, rtk_types::Timestamp::from_millis(start.as_millis() - 1_000)),
+        (4, start.saturating_add(DurationMs::from_secs(5))),
+        (5, start.saturating_add(days)),
+        (6, start.saturating_add(DurationMs::from_secs(6))),
+    ] {
+        clock.set(at);
+        let receipt: IdentityReceipt = open_or_refusal(
+            &laptop
+                .call(&IdentitySubmit {
+                    event: statement(
+                        alice.principal,
+                        ControllerStatementBody::Veto { change: [byte; 32] },
+                    ),
+                    authority: None,
+                })
+                .await,
+        )
+        .unwrap();
+        times.push(
+            receipt
+                .receipt
+                .verify(&broker.key)
+                .unwrap()
+                .sequenced_at
+                .as_millis()
+                - start.as_millis(),
+        );
+    }
+    assert_eq!(times, [0, 1, 2, 5_000, days.as_millis(), 6_000]);
+    laptop.close().await;
     broker.stop().await;
 }
 

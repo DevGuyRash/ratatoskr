@@ -1333,13 +1333,15 @@ fn apply_heads(
         .unwrap_or_default();
     // Version 2 blinds private journal digests. Rebind each hash namespace once, while
     // retaining the existing position and timestamp checks for old endpoint stores (§8.5).
+    // A held time that has not come was the broker's while its clock ran ahead. It orders nothing;
+    // the position and the hash still do.
     let check_head =
         |old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp), private: bool| {
             let old = old.map(|(mut head, at)| {
                 if !private {
                     head.hash = new.0.hash;
                 }
-                (head, at)
+                (head, if at > ctx.now { new.1 } else { at })
             });
             advance(old, new)
         };
@@ -1367,7 +1369,7 @@ fn apply_heads(
         }
         marks.kt = Some(kt);
         // A replay proves only the original observation; receiving it again adds no freshness.
-        if marks.kt_at > feeds.kt_at {
+        if marks.kt_at.filter(|at| *at <= ctx.now) > feeds.kt_at {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         marks.kt_at = feeds.kt_at;
