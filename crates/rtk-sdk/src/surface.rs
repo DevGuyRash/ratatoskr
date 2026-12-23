@@ -13,9 +13,12 @@ use rtk_api::dto::{
     MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView,
     ValueView,
 };
-use rtk_proto::{ControlPayload, Payload, PublicHeader};
+use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
 use serde::{Serialize, de::DeserializeOwned};
+
+/// The source of content derived from another space, which carries its own manifest.
+const DERIVED: &str = "ratatoskr:space/";
 
 /// A message's prose, typed content and secret handle.
 #[derive(Default)]
@@ -244,6 +247,11 @@ pub(crate) fn held_view(
                 ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
             introduced(&bytes, human)
         }
+        // A derived message says itself what it was made from.
+        Payload::External(external) if !external.source.starts_with(DERIVED) => {
+            let told = crate::external::read(ctx, message.space, held.sender, &external)?;
+            from_outside(external, told)
+        }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
     };
     let state = match held.status {
@@ -268,6 +276,25 @@ pub(crate) fn held_view(
         superseded_by,
         ..withheld(held, state, view.lineage.trust_floor.into())
     })
+}
+
+/// What came from outside the space, as `told` says who vouches for it (§17.3, §17.6).
+fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Content {
+    let provenance = Some(told.statement());
+    let (text, value) = match String::from_utf8(told.body) {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(untyped(error.as_bytes()))),
+    };
+    Content {
+        text,
+        provenance,
+        ..Content::typed(MessageContent::External {
+            source: payload.source,
+            event_id: payload.event_id,
+            received_at: payload.received_at,
+            value,
+        })
+    }
 }
 
 /// What the signed header and the broker's annotation say, and nothing the body carries.
@@ -457,28 +484,13 @@ fn content(
             value: untyped(&write.value),
             if_seq: write.if_seq,
         }),
-        Payload::External(external) if external.source.starts_with("ratatoskr:space/") => {
+        Payload::External(external) if external.source.starts_with(DERIVED) => {
             derived(&external.content)
         }
+        // `held_view` knows who sealed a held one. A copy does not show it.
         Payload::External(external) => {
-            let (words, provenance) = match outside(&external) {
-                Some((words, statement)) => (words, Some(statement)),
-                None => (external.content, None),
-            };
-            let (text, value) = match String::from_utf8(words) {
-                Ok(text) => (Some(text), None),
-                Err(error) => (None, Some(untyped(error.as_bytes()))),
-            };
-            Content {
-                text,
-                provenance,
-                ..Content::typed(MessageContent::External {
-                    source: external.source,
-                    event_id: external.event_id,
-                    received_at: external.received_at,
-                    value,
-                })
-            }
+            let told = crate::external::copied(&external);
+            from_outside(external, told)
         }
         Payload::Extension { body, .. } => Content::typed(MessageContent::Extension {
             body: untyped(&body),
@@ -504,40 +516,6 @@ fn content(
         }
         Payload::Introduction(bytes) => introduced(&bytes, false),
     })
-}
-
-/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
-/// mode", §17.6). `None` is content this build cannot read.
-pub fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
-    if rtk_webhooks::ingest::Sender::records(&external.source) {
-        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
-        let statement = sealed.statement();
-        return Some((sealed.body, statement));
-    }
-    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
-    // word.
-    if rtk_links::dropbox::deposited(&external.source) {
-        return Some((
-            external.content.clone(),
-            "left in a drop box by whoever held its link, not by a member".into(),
-        ));
-    }
-    // A bridge seals what someone wrote with the account it came from.
-    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
-        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
-        && let Some(user) = said
-            .pointer("/account/user")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Some((
-            text.as_bytes().to_vec(),
-            format!("asserted by its bridge: {user} on {}", external.source),
-        ));
-    }
-    Some((
-        external.content.clone(),
-        "asserted by the member that brought it in, not by its author".into(),
-    ))
 }
 
 fn derived(bytes: &[u8]) -> Content {

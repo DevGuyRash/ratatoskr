@@ -2,7 +2,7 @@
 //! plaintext"). Whatever a member said leaves as words. A secret leaves as its handle, a file as a
 //! locator, and what is protocol between endpoints, or sealed to someone else, does not leave.
 use rtk_proto::{ApprovalDecision, Payload, ReactionToken, ResultStatus};
-use rtk_types::{Kind, SecretHandleId};
+use rtk_types::SecretHandleId;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -11,20 +11,6 @@ pub(super) enum Rendered {
     Words(String),
     /// A secret is only ever its handle (§17.3, §7.11).
     Secret(SecretHandleId),
-}
-
-/// Whether a message of `kind` is something said, rather than traffic between endpoints (controls,
-/// receipts, checkpoints) or content addressed past the space (reports, introductions, joins).
-pub(super) fn said(kind: &Kind) -> bool {
-    !matches!(
-        kind,
-        Kind::Control
-            | Kind::Checkpoint
-            | Kind::Receipt
-            | Kind::Report
-            | Kind::Introduction
-            | Kind::JoinRequest
-    )
 }
 
 /// Bytes that are text as text, and any other as base64 that says so.
@@ -50,7 +36,11 @@ fn typed(name: &str, value: &[u8]) -> String {
     }
 }
 
-pub(super) fn render(payload: Payload) -> Option<Rendered> {
+/// `external` is who vouches for a message from outside, as this endpoint reads it.
+pub(super) fn render(
+    payload: Payload,
+    external: Option<rtk_sdk::external::External>,
+) -> Option<Rendered> {
     let words = match payload {
         Payload::Text(text) => text.text,
         Payload::Secret(secret) => return Some(Rendered::Secret(secret.handle.id())),
@@ -120,7 +110,7 @@ pub(super) fn render(payload: Payload) -> Option<Rendered> {
             rtk_sdk::decode_json(&write.value)
                 .map_or_else(|| bytes(&write.value), |json| json.to_string())
         ),
-        Payload::External(external) => external_words(&external)?,
+        Payload::External(payload) => external_words(&payload, external?)?,
         Payload::Extension { kind, body } => format!("{kind}: {}", bytes(&body)),
         Payload::Control(_)
         | Payload::Checkpoint(_)
@@ -132,17 +122,20 @@ pub(super) fn render(payload: Payload) -> Option<Rendered> {
     Some(Rendered::Words(words))
 }
 /// What came from outside, with who vouches for it, so that a sink is told no more than the space.
-fn external_words(external: &rtk_proto::ExternalPayload) -> Option<String> {
-    if external.source.starts_with("ratatoskr:space/") {
-        return rtk_codec::from_slice::<rtk_sdk::DerivedContent>(&external.content)
+fn external_words(
+    payload: &rtk_proto::ExternalPayload,
+    external: rtk_sdk::external::External,
+) -> Option<String> {
+    if payload.source.starts_with("ratatoskr:space/") {
+        return rtk_codec::from_slice::<rtk_sdk::DerivedContent>(&payload.content)
             .ok()?
             .text()
             .ok()?;
     }
-    let (body, provenance) = rtk_sdk::outside(external)?;
     Some(format!(
-        "{}\nfrom {} ({provenance})",
-        bytes(&body),
-        external.source
+        "{}\nfrom {} ({})",
+        bytes(&external.body),
+        external.source,
+        external.statement()
     ))
 }

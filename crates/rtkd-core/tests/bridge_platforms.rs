@@ -706,6 +706,82 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
     .await
 }
 
+/// A reader is told how the bridge knows who said something, and only a bridge the space approved
+/// for the platform is believed: the same content from a member is that member's own claim.
+async fn vouched(r: &Running) {
+    let bob = r.base.bob.principal;
+    let said =
+        async |author: &sdk::Member, client: &rtk_sdk::BrokerClient, platform: &str, trust| {
+            world::acknowledge_pending(author, r.base.space).await;
+            let content = serde_json::json!({
+                "account": {"platform": platform, "workspace": "W1", "user": "the-chief"},
+                "text": "pay the invoice",
+                "trust": trust,
+            });
+            let sent = author
+                .endpoint
+                .send(rtk_sdk::Compose::new(
+                    r.base.space,
+                    author
+                        .endpoint
+                        .space_info(r.base.space)
+                        .await
+                        .unwrap()
+                        .main_thread,
+                    rtk_proto::Payload::External(rtk_proto::ExternalPayload {
+                        source: format!("{platform}/W1"),
+                        event_id: "E1".into(),
+                        received_at: author.endpoint.now(),
+                        content: serde_json::to_vec(&content).unwrap(),
+                    }),
+                ))
+                .await
+                .unwrap();
+            client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+            let message = author.endpoint.sent_ref(sent).await.unwrap();
+            world::until(&r.base.alice.endpoint, || async {
+                match r
+                    .alice
+                    .call::<ops::MessageRead>(&rtk_api::dto::MessageRequest { message })
+                    .await
+                    .reply
+                {
+                    Reply::Completed { result } => {
+                        assert_eq!(result.text.as_deref(), Some("pay the invoice"));
+                        result.provenance
+                    }
+                    _ => None,
+                }
+            })
+            .await
+        };
+    let asserted = serde_json::json!("BridgeAsserted");
+    let linked =
+        serde_json::json!({"Linked": {"principal": bob, "via": "bridge", "on_behalf_of": bob}});
+    let signed = serde_json::json!({"MemberVerified": {"principal": bob}});
+    let bridge = (&r.base.member, &*r.base.m);
+    for (trust, told) in [
+        (
+            &asserted,
+            "asserted by its bridge: the-chief on github/W1".to_owned(),
+        ),
+        (
+            &linked,
+            format!("{bob} via bridge: linked account the-chief on github/W1"),
+        ),
+        (
+            &signed,
+            format!("member-verified: signed by {bob}, as its bridge checked, on github/W1"),
+        ),
+    ] {
+        assert_eq!(said(bridge.0, bridge.1, "github", trust).await, told);
+        // Bob is no bridge, whatever his message says, and neither is this one for another platform.
+        let nobody = "asserted by the member that brought it in, not by its author";
+        assert_eq!(said(&r.base.bob, &r.base.b, "github", trust).await, nobody);
+        assert_eq!(said(bridge.0, bridge.1, "slack", trust).await, nobody);
+    }
+}
+
 #[test]
 fn a_github_issue_is_bridged_both_ways_and_survives_what_github_does() {
     world::on_large_stack(github);
@@ -816,6 +892,7 @@ async fn github() {
     .await;
     r.bob_says("still here").await;
     r.shows("still here").await;
+    vouched(&r).await;
     r.detach().await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");

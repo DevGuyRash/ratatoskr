@@ -101,7 +101,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    BridgeAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
+    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, BridgeAnnouncement, BridgeApproved, BridgeAsk,
+    BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
+    RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
+    platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -128,6 +131,7 @@ mod endpoint;
 mod error;
 mod evidence;
 mod extension;
+pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
@@ -208,7 +212,7 @@ mod summary;
 #[cfg(feature = "surface")]
 mod surface;
 #[cfg(feature = "surface")]
-pub use surface::{HistoricalMessage, outside};
+pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
@@ -258,8 +262,8 @@ pub use derivation::{
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
-    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
-    LookupAnswer,
+    EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};

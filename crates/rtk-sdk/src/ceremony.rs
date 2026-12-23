@@ -709,13 +709,13 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 plan.projection
             ))
         }
-        crate::bridge_approval::OP => Ok(rtk_codec::from_slice::<crate::BridgeAttachment>(
-            &value.args,
-        )?
-        .render(value.approval.space_id)),
-        crate::bridge_approval::EGRESS_OP => {
-            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
-                .render(value.approval.space_id))
+        op @ (crate::bridge_approval::OP | crate::bridge_approval::EGRESS_OP) => {
+            crate::bridge_approval::render_standing(
+                op,
+                &value.args,
+                value.approval.space_id,
+                &value.scope,
+            )
         }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)

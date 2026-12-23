@@ -2268,6 +2268,8 @@ async fn publish_member_webhook(team: &Team) -> rtk_webhooks::records::Declared 
             registrant: team.alice.principal,
             device: team.alice.device,
             space: team.space,
+            operator: None,
+            infrastructure: None,
             space_handle: "diagnostics fixture".into(),
             sink_url: "https://example.org/member-delivery".into(),
             sink_generation: Generation(1),
@@ -2387,6 +2389,8 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
     for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
         let request = WebhookRegisterRequest {
             include: Vec::new(),
+            operator: None,
+            infrastructure: None,
             signing_handle: None,
             space: team.space,
             kind,
@@ -2447,6 +2451,8 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     let (a, b) = team.sockets().await;
     let mut request = WebhookRegisterRequest {
         include: Vec::new(),
+        operator: None,
+        infrastructure: None,
         signing_handle: None,
         space: team.space,
         kind: WebhookKind::MemberDelivery,

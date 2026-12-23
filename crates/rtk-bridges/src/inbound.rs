@@ -276,7 +276,8 @@ impl<T> Bridge<T> {
     /// A mail as its own signature attributes it (PRD §17.6 "Email", §4.11). A valid OpenPGP or
     /// S/MIME signature by a key that a live mail-signing binding of a member names makes it that
     /// member's. Mail with no signature, one this build cannot check, one that does not verify or
-    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. Only a
+    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. So is one
+    /// signed too long ago or for other recipients, which says so. Only a
     /// fault in reading a binding that may exist defers it, so an outage never costs a member
     /// their name.
     #[cfg(feature = "email")]
@@ -353,7 +354,14 @@ impl<T> Bridge<T> {
                 known.drain(..excess);
                 self.store.put(certificates_key, known).await?;
             }
-            parsed.signed_by(&mail.mime, &signed, holder.principal)
+            parsed.signed_by(
+                &mail.mime,
+                &signed,
+                key.signed_at,
+                holder.principal,
+                &mail.namespace,
+                now,
+            )
         }
     }
 

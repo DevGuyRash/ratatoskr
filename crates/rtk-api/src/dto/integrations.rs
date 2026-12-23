@@ -461,6 +461,13 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
+    /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// On whose infrastructure an egress webhook's sink runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure: Option<String>,
     /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
     /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
