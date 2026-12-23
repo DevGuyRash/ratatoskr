@@ -1679,6 +1679,12 @@ impl Endpoint {
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
             crate::safety::retire(ctx, space, &lifecycle)?;
+            // Until somebody takes the request, an executor's refusal is what became of it.
+            let open = record.claim.is_none() && record.result.is_none();
+            let declined = match open && record.requester == ctx.principal()? {
+                true => crate::client::denial(ctx.tx, record.message())?,
+                false => None,
+            };
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 request: record.request_id(),
@@ -1686,7 +1692,7 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: lifecycle.outcome_at(ctx.now),
+                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record
