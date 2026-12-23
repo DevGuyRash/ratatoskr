@@ -2480,9 +2480,11 @@ fn admission_world(
 ) -> Result<(ConsentAction, rtk_policy::ConsentWorld)> {
     let direct = matches!(group.membership, MembershipLock::Pair(..));
     let bridged = matches!(group.membership, MembershipLock::BridgedPair { .. });
+    let credential = facts::load(ctx.tx, inviter)?.map(|f| f.credential.statement);
     let world = rtk_policy::ConsentWorld {
         sender: Some(inviter),
-        sender_org: facts::load(ctx.tx, inviter)?.map(|f| f.credential.statement.org),
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
         space_confidentiality: Some(policy.policy.confidentiality),
         sender_rights: policy.rights_of(inviter),
@@ -3052,8 +3054,12 @@ pub(crate) fn check_admission(
         device_set: candidate_facts.device_set_with_trust(now, trust)?,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
-        witness_k: usize::try_from(record.policy.witness_k)
-            .map_err(|_| SdkError::Invalid("witness k"))?,
+        // The deployment's own log may have no witnesses for the space to require (§7.6).
+        witness_k: if trust.kt.witnesses.is_member_operated() {
+            0
+        } else {
+            usize::try_from(record.policy.witness_k).map_err(|_| SdkError::Invalid("witness k"))?
+        },
         committer: authorization,
         policy_generation: policy_generation.0,
         committer_device_set: committer_facts.device_set_with_trust(now, trust)?,

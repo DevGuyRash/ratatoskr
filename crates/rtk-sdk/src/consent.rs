@@ -183,10 +183,11 @@ pub(crate) fn world(
     sender: PrincipalId,
     thread: Option<ThreadId>,
 ) -> Result<rtk_policy::ConsentWorld> {
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     Ok(rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread,
         shared_space: true,

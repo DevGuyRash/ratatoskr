@@ -89,6 +89,9 @@ pub struct ConsentWorld {
     pub sender: Option<PrincipalId>,
     /// Sender org, if known.
     pub sender_org: Option<OrgId>,
+    /// What the sender's org certifies it to be. It is the sender's role in its org, which is
+    /// all a recipient that shares no space with it can know of its roles (F3).
+    pub sender_kind: Option<PrincipalKind>,
     /// Sender roles in each space.
     pub sender_roles: BTreeSet<(SpaceId, String)>,
     /// Whether delivery is through a bridge.
@@ -128,7 +131,8 @@ pub struct ConsentWorld {
 pub struct AgentConsentPolicy {
     /// Organization the agent belongs to.
     pub own_org: Option<OrgId>,
-    /// Roles in which another principal's membership is trusted for contact/admission.
+    /// Roles in which another principal's membership is trusted for contact/admission: a role
+    /// name in a space, or [`org_role`], the role an org gives a principal by its credential.
     pub allowed_org_roles: BTreeSet<(OrgId, String)>,
     /// Explicitly allowed principals for contained secret delivery.
     pub contained_secret_principals: BTreeSet<PrincipalId>,
@@ -136,6 +140,31 @@ pub struct AgentConsentPolicy {
     pub operation_allow_list: BTreeSet<String>,
     /// Approved egress destinations for space posture.
     pub approved_destinations: BTreeSet<String>,
+}
+
+/// The role a principal holds in its org by the kind its credential certifies (F3).
+pub fn org_role(kind: PrincipalKind) -> &'static str {
+    match kind {
+        PrincipalKind::Human => "human",
+        PrincipalKind::Agent => "agent",
+        PrincipalKind::Service => "service",
+        PrincipalKind::ExtensionHost => "extension-host",
+    }
+}
+
+impl AgentConsentPolicy {
+    /// Whether the operator lists a role the sender holds in its org.
+    fn lists(&self, world: &ConsentWorld) -> bool {
+        let Some(org) = world.sender_org else {
+            return false;
+        };
+        world
+            .sender_kind
+            .map(org_role)
+            .into_iter()
+            .chain(world.sender_roles.iter().map(|(_, role)| role.as_str()))
+            .any(|role| self.allowed_org_roles.contains(&(org, role.to_owned())))
+    }
 }
 
 /// The opt-in coarse consent subset disclosed to a broker. It is itself a Biscuit token and is
@@ -610,12 +639,7 @@ fn agent_allow_matches(
             !world.via_bridge
                 && !world.unknown_sender
                 && world.sender.is_some()
-                && world.sender_roles.iter().any(|(_, role)| {
-                    policy
-                        .allowed_org_roles
-                        .iter()
-                        .any(|(org, allowed)| Some(*org) == world.sender_org && allowed == role)
-                })
+                && policy.lists(world)
         }
         ConsentAction::Admission => {
             world.space_confidentiality == Some(Confidentiality::Sealed)
@@ -640,17 +664,7 @@ pub fn default_consent(
         .and_then(|p| p.own_org)
         .zip(world.sender_org)
         .is_some_and(|(own, sender)| own == sender);
-    let listed_org_role = policy
-        .and_then(|p| {
-            let org = world.sender_org?;
-            Some(
-                world
-                    .sender_roles
-                    .iter()
-                    .any(|(_, role)| p.allowed_org_roles.contains(&(org, role.clone()))),
-            )
-        })
-        .unwrap_or(false);
+    let listed_org_role = policy.is_some_and(|p| p.lists(world));
     let own_org_or_listed = sender_is_own_org || listed_org_role;
     match action {
         ConsentAction::Contact => {

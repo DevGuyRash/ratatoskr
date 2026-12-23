@@ -663,6 +663,30 @@ pub(crate) fn apply_role_update(
     )
 }
 
+/// Require this principal's controller set to have signed `statement` at its use threshold.
+pub(crate) fn require_use_threshold(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let set = current_controller_set(ctx)?;
+    let count = rtk_identity::valid_controller_signature_count(
+        &set,
+        statement,
+        &crate::identity_bindings::live(ctx, statement.statement.principal)?,
+        ctx.now,
+        ctx.now,
+        crate::facts::marks(ctx.tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
+        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.inner.webauthn(),
+    )?;
+    if count == 0 || count < usize::from(set.use_threshold()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
 /// the set's use threshold. Everything else is an authority event of the principal's journal.
 fn apply_routine(
@@ -679,22 +703,7 @@ fn apply_routine(
     ) {
         return Err(Outcome::JournalUnavailable.into());
     }
-    let set = current_controller_set(ctx)?;
-    let count = rtk_identity::valid_controller_signature_count(
-        &set,
-        &statement,
-        &crate::identity_bindings::live(ctx, principal)?,
-        ctx.now,
-        ctx.now,
-        crate::facts::marks(ctx.tx)?
-            .kt_at
-            .unwrap_or(Timestamp::from_millis(0)),
-        rtk_types::defaults::KT_MAX_STALENESS,
-        ctx.inner.webauthn(),
-    )?;
-    if count == 0 || count < usize::from(set.use_threshold()) {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    require_use_threshold(ctx, &statement)?;
     match &statement.statement.body {
         ControllerStatementBody::AskAnswer { proposal, answer } => {
             let held = crate::ceremony::pending(ctx.tx, *proposal)?
@@ -762,6 +771,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx
                 .put(kind::SINGLETON, b"consent-manifest", &replacement)?;
+            crate::consent_review::reviewed(ctx, &replacement, statement.statement.signed_at)?;
         }
         ControllerStatementBody::ConsentReplace(manifest) => {
             let old = ctx
@@ -773,6 +783,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             }
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
+            crate::consent_review::reviewed(ctx, manifest, statement.statement.signed_at)?;
         }
         ControllerStatementBody::BridgeOptIn {
             target,
