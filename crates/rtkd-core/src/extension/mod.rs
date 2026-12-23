@@ -3,7 +3,7 @@
 //! Operators provision signed modules and the keys that vouch for them in private files under
 //! the daemon's state directory. Nothing a sender, a guest or an API caller supplies can install
 //! code, name a signer, or widen a budget.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 mod broker;
 mod catalog;
@@ -18,11 +18,30 @@ pub use service::{Extensions, Installation, Invocation, SwapPlan, Swapped};
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, os::unix::fs::MetadataExt, path::Path};
+use std::{fs::File, io::Read, path::Path};
 use zeroize::Zeroizing;
 
 /// A provision holds one package of at most 512 KiB plus its manifest.
 const MAX_PROVISION: usize = 1024 * 1024;
+
+/// Open a provision file that only this user can change; anything else is `PermissionDenied`.
+#[cfg(unix)]
+fn open_provision(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    File::open(path)
+}
+/// Open a provision file that only this user can change; anything else is `PermissionDenied`.
+#[cfg(windows)]
+fn open_provision(path: &Path) -> std::io::Result<File> {
+    rtk_crypto::private_fs::open(path)
+}
 
 /// Read an operator-owned provision file. Absence is `None`; a file that is not a regular file
 /// owned by this user and closed to writes by anyone else, is oversized, or does not decode is
@@ -30,22 +49,20 @@ const MAX_PROVISION: usize = 1024 * 1024;
 pub(crate) fn read_provision<T: Serialize + for<'de> Deserialize<'de>>(
     path: &Path,
 ) -> Result<Option<T>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let file = match open_provision(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(Error::malformed("extension provision file"));
+        }
         Err(error) => return Err(error.into()),
     };
-    if !metadata.is_file()
-        || metadata.len() > MAX_PROVISION as u64
-        || metadata.mode() & 0o022 != 0
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-    {
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_PROVISION as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PROVISION {
         return Err(Error::malformed("extension provision file"));
     }
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(path)?
-        .take(MAX_PROVISION as u64 + 1)
-        .read_to_end(&mut bytes)?;
     rtk_codec::from_slice_with_limits(
         &bytes,
         rtk_codec::Limits {

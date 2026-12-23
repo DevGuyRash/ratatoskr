@@ -283,7 +283,7 @@ impl EndpointRuntime {
                 operations.register(descriptor).map_err(domain)?;
             }
         }
-        #[cfg(all(unix, feature = "notify"))]
+        #[cfg(all(any(unix, windows), feature = "notify"))]
         for descriptor in crate::webhooks::operation_descriptors()? {
             operations.register(descriptor).map_err(domain)?;
         }

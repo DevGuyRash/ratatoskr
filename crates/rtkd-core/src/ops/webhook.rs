@@ -57,7 +57,7 @@ pub(super) async fn remove(
         .await
         .map_err(domain)?;
     // The journal has ended it; what this endpoint keeps of it goes too, now or in the next round.
-    #[cfg(all(unix, feature = "notify"))]
+    #[cfg(all(any(unix, windows), feature = "notify"))]
     own::retired(context, &runtime, &client, registration).await?;
     Ok(rtk_api::dto::Committed {
         generation: committed.head.generation,
@@ -400,9 +400,9 @@ pub(super) async fn register(
         .await
         .map_err(domain)?;
     let Some(url) = check_registration(&input, &view.rights, endpoint)? else {
-        #[cfg(all(unix, feature = "notify"))]
+        #[cfg(all(any(unix, windows), feature = "notify"))]
         return own::register(operation, context, &runtime, input).await;
-        #[cfg(not(all(unix, feature = "notify")))]
+        #[cfg(not(all(any(unix, windows), feature = "notify")))]
         return crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,
@@ -442,9 +442,9 @@ pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Res
         return Err(Error::refused(Outcome::PolicyDenied, "webhook removed"));
     }
     if !entry.own_transport {
-        #[cfg(all(unix, feature = "notify"))]
+        #[cfg(all(any(unix, windows), feature = "notify"))]
         return own::verify(context, entry).await;
-        #[cfg(not(all(unix, feature = "notify")))]
+        #[cfg(not(all(any(unix, windows), feature = "notify")))]
         return Err(Error::refused(Outcome::PolicyDenied, "webhook owner"));
     }
     let space = entry.view.space;
@@ -477,11 +477,11 @@ pub(super) async fn rotate(
             "no signing key of this registration rotates",
         ));
     }
-    #[cfg(all(unix, feature = "notify"))]
+    #[cfg(all(any(unix, windows), feature = "notify"))]
     {
         own::rotate(context, entry, input).await
     }
-    #[cfg(not(all(unix, feature = "notify")))]
+    #[cfg(not(all(any(unix, windows), feature = "notify")))]
     {
         let _ = input;
         Err(Error::refused(Outcome::PolicyDenied, "webhook owner"))
@@ -499,7 +499,7 @@ pub(super) async fn redrive(
             "only an egress event is redriven",
         ));
     }
-    #[cfg(all(unix, feature = "notify"))]
+    #[cfg(all(any(unix, windows), feature = "notify"))]
     crate::webhooks::redrive(context, input.registration, input.message).await?;
     Ok(rtk_api::dto::Committed {
         generation: entry.view.generation,
@@ -514,13 +514,13 @@ async fn own(
     runtime: &EndpointRuntime,
     entry: &mut Observed,
 ) -> Result<()> {
-    #[cfg(all(unix, feature = "notify"))]
+    #[cfg(all(any(unix, windows), feature = "notify"))]
     own::fill(context, runtime, entry).await?;
-    #[cfg(not(all(unix, feature = "notify")))]
+    #[cfg(not(all(any(unix, windows), feature = "notify")))]
     let _ = (context, runtime, entry);
     Ok(())
 }
 
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 #[path = "webhook_own.rs"]
 mod own;

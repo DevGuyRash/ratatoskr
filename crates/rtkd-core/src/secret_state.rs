@@ -198,10 +198,10 @@ pub(crate) fn wrap(
     .map_err(super::custody::domain)
 }
 
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 const WEBHOOK: &[u8] = b"ratatoskr.daemon.webhook-signing-key";
 /// A webhook signing seed (§17.3), kept wrapped beside its registration.
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) fn wrap_webhook(
     keys: &FileKeyStore,
     registration: rtk_types::RegistrationId,
@@ -215,7 +215,7 @@ pub(crate) fn wrap_webhook(
     )
     .map_err(super::custody::domain)
 }
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) fn open_webhook(
     keys: &FileKeyStore,
     registration: rtk_types::RegistrationId,

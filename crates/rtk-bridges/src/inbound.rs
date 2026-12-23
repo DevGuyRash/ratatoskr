@@ -18,7 +18,7 @@ use std::future::Future;
 /// What a source hands over.
 pub enum Inbound {
     Event(VerifiedEvent),
-    #[cfg(all(unix, feature = "email"))]
+    #[cfg(feature = "email")]
     Mail(crate::transport::MailboxEvent),
 }
 
@@ -65,11 +65,11 @@ enum Proposer {
     /// Whoever this platform account is linked to, if anyone.
     Account(crate::identity::Account),
     /// The member whose own signature carried it.
-    #[cfg_attr(not(all(unix, feature = "email")), allow(dead_code))]
+    #[cfg_attr(not(feature = "email"), allow(dead_code))]
     Member(rtk_types::PrincipalId),
 }
 /// Certificates of bound signing keys one attachment keeps.
-#[cfg(all(unix, any(feature = "openpgp", feature = "smime")))]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 const KNOWN_CERTIFICATES: usize = 64;
 
 /// Events taken per pass from one source, bounding the time one attachment holds the loop.
@@ -174,7 +174,7 @@ impl<T> Bridge<T> {
                     .await?;
                 (outbox, replay, typed)
             }
-            #[cfg(all(unix, feature = "email"))]
+            #[cfg(feature = "email")]
             Inbound::Mail(mail) => {
                 let parsed = self.attributed(registration, &mail, now).await?;
                 let taken = ingest
@@ -279,7 +279,7 @@ impl<T> Bridge<T> {
     /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. Only a
     /// fault in reading a binding that may exist defers it, so an outage never costs a member
     /// their name.
-    #[cfg(all(unix, feature = "email"))]
+    #[cfg(feature = "email")]
     async fn attributed(
         &self,
         registration: &Registration,

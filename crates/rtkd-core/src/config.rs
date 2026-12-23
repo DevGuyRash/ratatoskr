@@ -649,7 +649,7 @@ impl ConfigStore {
         })
     }
     /// The webhook settings as last written. A new listener starts with the next daemon.
-    #[cfg(all(unix, feature = "notify"))]
+    #[cfg(all(any(unix, windows), feature = "notify"))]
     pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
         Ok(self
             .current
