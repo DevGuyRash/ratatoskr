@@ -841,6 +841,26 @@ async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
         p.bob.endpoint.superseded_by(first).await.unwrap(),
         Some(edit.seq)
     );
+    // A reply can be corrected after the message it answers has burned.
+    let asked = p.text(&p.alice, &p.bob, "do you agree?").await;
+    let id = p
+        .bob
+        .endpoint
+        .reply(asked, p.thread, "I agre".into(), None)
+        .await
+        .unwrap();
+    let reply = p.delivered(&p.bob, id, &p.alice).await;
+    p.alice.endpoint.burn_local(asked).await.unwrap();
+    p.bob.endpoint.burn_local(asked).await.unwrap();
+    let id = p
+        .bob
+        .endpoint
+        .edit(reply, p.thread, "I agree".into())
+        .await
+        .unwrap();
+    let corrected = p.delivered(&p.bob, id, &p.alice).await;
+    let body = p.alice.endpoint.body(corrected).await.unwrap();
+    assert_eq!(body.reply_to, Some(asked));
     // It burns when the message it replaces would have.
     let mut compose = rtk_sdk::Compose::new(
         p.space,

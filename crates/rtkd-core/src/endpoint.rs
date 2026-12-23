@@ -188,6 +188,11 @@ impl BrokerSession {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
                 }
                 if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.burn_copies().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
                     && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
                 {
                     tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");

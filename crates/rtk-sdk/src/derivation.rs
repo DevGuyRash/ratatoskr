@@ -2,17 +2,19 @@
 //! The adapter runs through EffectRunner: approval consumption and a disclosure intent are
 //! durably journaled before an idempotent destination outbox write can expose any content.
 use crate::endpoint::Ctx;
-use crate::store::seq_key;
+use crate::store::{kind, seq_key};
 use crate::{
-    CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
+    BrokerClient, CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
 };
 pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
 use rtk_proto::{
     ControlPayload, DerivativeValue, DisclosedObject, DisclosurePath, ExternalPayload,
     HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
 };
-use rtk_types::{DurationMs, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
+use rtk_types::{
+    DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -24,6 +26,9 @@ const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
+/// Copies this principal posted in another space whose source burned for everyone, until their
+/// own burn is sequenced there.
+const BURNS: &str = "derived-copy-burns";
 const MANIFEST: &str = "projection-manifest";
 /// The control that tells the members of a transparent space where a copy in it came from: the
 /// signed statement the copy itself only gives without its source. Controls stay sealed there.
@@ -39,9 +44,7 @@ pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
 
 /// Retained source and destination references. Content-derived provenance is deliberately
 /// absent; it is available through `projection_manifest` only while the copy is readable.
-/// References survive burn so
-/// the service driver can propagate a source's global burn through `request_burn` even after
-/// the projector has erased its local copy. A recipient-local burn is never forwarded.
+/// References survive the burn of the copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionCopy {
     pub message: MessageRef,
@@ -677,6 +680,14 @@ fn attribute(
     let sources = &manifest.statement.selection.sources;
     for source in sources {
         record_copy(ctx, *source, reference)?;
+        // The source burned while this device's copy was on its way.
+        if manifest.statement.projector == ctx.inner.device
+            && ctx
+                .tx
+                .exists(kind::BURN, &seq_key(source.space, source.seq))?
+        {
+            ask_burn(ctx, reference)?;
+        }
     }
     if let Some(first) = sources.first() {
         let key = [
@@ -1376,6 +1387,78 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+}
+
+fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
+    ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
+}
+
+/// `source` burned for everyone (§8.5). What this principal copied from it into other spaces burns
+/// there too: the members of such a space who are not in the source's never hear of this burn, and
+/// the host of a transparent one goes on showing the copy. [`BrokerClient::burn_copies`] asks for
+/// it. A burn of one recipient's own copy is never forwarded.
+pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
+    let me = ctx.principal()?;
+    let prefix = seq_key(source.space, source.seq);
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (key, (from, copy)) in rows {
+            if from == source
+                && copy.space != source.space
+                && crate::receive::message(ctx.tx, copy.space, copy.seq)?
+                    .is_some_and(|held| held.reference() == copy && held.sender == me)
+            {
+                ask_burn(ctx, copy)?;
+            }
+            after = Some(key);
+        }
+    }
+}
+
+impl BrokerClient {
+    /// Burn the copies whose source burned, in the spaces they were posted to (§8.5, §8.8), and
+    /// say how many. A driver calls this for as long as it has a session. A copy that its space
+    /// has to keep for now is asked about again.
+    pub async fn burn_copies(&self) -> Result<usize> {
+        let waiting = self
+            .endpoint
+            .run(|ctx| ctx.tx.scan::<MessageRef>(BURNS, &[]))
+            .await?;
+        let mut burned = 0;
+        for (key, copy) in waiting {
+            let asked = match self.endpoint.request_burn(copy).await {
+                Ok(request) => self.burn(request).await.map(drop),
+                Err(error) => Err(error),
+            };
+            match asked.map_err(|error| (crate::receive::item_error(&error), error)) {
+                Ok(()) => burned += 1,
+                Err((true, error))
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotFound | Outcome::PolicyDenied | Outcome::TargetBurned
+                    ) =>
+                {
+                    tracing::debug!(outcome = %error.outcome(), "a copy is not this device's to burn");
+                }
+                // One space's refusal does not keep the copies in the others.
+                Err((true, error)) => {
+                    tracing::debug!(outcome = %error.outcome(), "a copy of a burned message stays for now");
+                    continue;
+                }
+                Err((false, error)) => return Err(error),
+            }
+            self.endpoint
+                .run(move |ctx| ctx.tx.delete(BURNS, &key))
+                .await?;
+        }
+        Ok(burned)
     }
 }
 

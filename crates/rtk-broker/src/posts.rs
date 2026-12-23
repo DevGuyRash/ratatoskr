@@ -45,8 +45,10 @@ const SEARCH_PAGE: usize = 16;
 const SEARCH_BYTES: usize = 16 * 1024 * 1024;
 /// The posts kept at hand for the feed: more than it carries, for those that burn or are hidden.
 const RECENT: usize = 2 * FEED_POSTS;
-/// About how many bytes a feed reads below those when too many of them are gone.
+/// About how many bytes a feed reads below those when too many of them are gone, and how many
+/// positions at a time.
 const REFILL_BYTES: usize = 2 * 1024 * 1024;
+const REFILL_PAGE: usize = 4;
 /// The most posts a space ranks. A post that drops out returns with its next reaction, because
 /// its own standing keeps the count.
 const RANKED: usize = 1024;
@@ -452,6 +454,29 @@ impl Reading {
         item: SequencedItem,
         wanted: impl Fn(&str) -> bool,
     ) -> BrokerResult<Option<Post>> {
+        let seq = item.seq;
+        let Some(post) = self.read(item, wanted)? else {
+            return Ok(None);
+        };
+        Ok(shown(primary, space, seq)
+            .await?
+            .map(|standing| self.with_standing(post, &standing)))
+    }
+
+    fn with_standing(&self, mut post: Post, standing: &Standing) -> Post {
+        if self.listed {
+            post.reactions = standing.counts();
+        }
+        post
+    }
+
+    /// The post `item` is, if the reader may see such a message; whether it is still shown is for
+    /// [`shown`] to say.
+    fn read(
+        &self,
+        item: SequencedItem,
+        wanted: impl Fn(&str) -> bool,
+    ) -> BrokerResult<Option<Post>> {
         if item.seq < self.since {
             return Ok(None);
         }
@@ -472,20 +497,6 @@ impl Reading {
         if !wanted(&text) {
             return Ok(None);
         }
-        let Some(place) = primary.read_register(space, place_key(item.seq)).await? else {
-            return Ok(None);
-        };
-        let place: Place = decode(&place)?;
-        let Some(standing) = primary
-            .read_register(space, standing_key(place.root))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let standing: Standing = decode(&standing)?;
-        if standing.hidden || standing.current != item.seq {
-            return Ok(None);
-        }
         let signed = self.member.is_some()
             || header.wake_targets.is_empty() && body.mentions.is_empty() && body.quote.is_none();
         Ok(Some(Post {
@@ -494,13 +505,38 @@ impl Reading {
             generation: item.generation,
             record,
             text,
-            reactions: if self.listed {
-                standing.counts()
-            } else {
-                BTreeMap::new()
-            },
+            reactions: BTreeMap::new(),
         }))
     }
+}
+
+/// How the post at `seq` stands, if that is its current version and no moderator hid it. This
+/// reads nothing of what the post says.
+async fn shown<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    seq: Seq,
+) -> BrokerResult<Option<Standing>> {
+    let Some(place) = primary.read_register(space, place_key(seq)).await? else {
+        return Ok(None);
+    };
+    let root = decode::<Place>(&place)?.root;
+    let Some(standing) = primary.read_register(space, standing_key(root)).await? else {
+        return Ok(None);
+    };
+    let standing: Standing = decode(&standing)?;
+    Ok((!standing.hidden && standing.current == seq).then_some(standing))
+}
+
+/// What a look through a space's log may cost.
+#[derive(Clone, Copy)]
+struct Bounds {
+    /// The most bytes of posts to answer with.
+    answer: usize,
+    /// About the most bytes to read, whatever is found: one page more at the most.
+    read: usize,
+    /// How many positions to read at a time.
+    page: usize,
 }
 
 /// The newest posts below `before` that are `wanted`, newest first, and where the search stopped
@@ -511,7 +547,7 @@ async fn newest<P: PrimaryStore>(
     reading: &Reading,
     before: Option<Seq>,
     limit: usize,
-    (budget, most): (usize, usize),
+    bounds: Bounds,
     wanted: impl Fn(&str) -> bool,
 ) -> BrokerResult<(Vec<Post>, Option<Seq>)> {
     let first = reading.since.max(Seq(1));
@@ -520,11 +556,11 @@ async fn newest<P: PrimaryStore>(
     let mut posts = Vec::new();
     let (mut size, mut read) = (0usize, 0usize);
     while end > stop {
-        if read >= most {
+        if read >= bounds.read {
             return Ok((posts, Some(end)));
         }
-        let from = Seq(end.0.saturating_sub(SEARCH_PAGE as u64)).max(stop);
-        let items = primary.read_space_from(space, from, SEARCH_PAGE).await?;
+        let from = Seq(end.0.saturating_sub(bounds.page as u64)).max(stop);
+        let items = primary.read_space_from(space, from, bounds.page).await?;
         read += items
             .iter()
             .map(|item| item.ciphertext.len())
@@ -532,7 +568,7 @@ async fn newest<P: PrimaryStore>(
         for item in items.into_iter().rev().filter(|item| item.seq < end) {
             let (seq, bytes) = (item.seq, item.ciphertext.len());
             if let Some(post) = reading.post(primary, space, item, &wanted).await? {
-                if !posts.is_empty() && size.saturating_add(bytes) > budget {
+                if !posts.is_empty() && size.saturating_add(bytes) > bounds.answer {
                     return Ok((posts, Some(Seq(seq.0 + 1))));
                 }
                 size = size.saturating_add(bytes);
@@ -664,7 +700,11 @@ where
                 &reading,
                 search.before,
                 limit,
-                (budget, SEARCH_BYTES),
+                Bounds {
+                    answer: budget,
+                    read: SEARCH_BYTES,
+                    page: SEARCH_PAGE,
+                },
                 wanted,
             )
             .await?
@@ -739,31 +779,42 @@ where
         None => Recent::default(),
     };
     let mut posts = Vec::new();
+    let most = shared.limits.max_body_bytes;
     let mut read = 0usize;
     for seq in recent.posts.range(reading.since..).rev() {
+        // What a moderator hid costs nothing to leave out.
+        let Some(standing) = shown(primary, space, *seq).await? else {
+            continue;
+        };
         let items = primary.read_space_from(space, *seq, 1).await?;
         let Some(item) = items.into_iter().find(|item| item.seq == *seq) else {
             continue;
         };
-        // Every byte read counts, whether or not it is shown.
+        // Every byte read counts, whether or not there is a post in it.
         read += item.ciphertext.len();
-        if !posts.is_empty() && read > shared.limits.max_body_bytes {
+        if read > most {
             break;
         }
-        posts.extend(reading.post(primary, space, item, |_| true).await?);
+        if let Some(post) = reading.read(item, |_| true)? {
+            posts.push(reading.with_standing(post, &standing));
+        }
         if posts.len() == FEED_POSTS {
             break;
         }
     }
     // What was burned or hidden must not take the older posts with it.
-    if recent.older && posts.len() < FEED_POSTS && read <= shared.limits.max_body_bytes {
+    if recent.older && posts.len() < FEED_POSTS && read <= most {
         let (older, _) = newest(
             primary,
             space,
             &reading,
             recent.posts.first().copied(),
             FEED_POSTS - posts.len(),
-            (shared.limits.max_body_bytes - read, REFILL_BYTES),
+            Bounds {
+                answer: most - read,
+                read: REFILL_BYTES,
+                page: REFILL_PAGE,
+            },
             |_| true,
         )
         .await?;

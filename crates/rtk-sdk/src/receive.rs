@@ -2524,6 +2524,7 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
         seq: notice.seq,
         header_digest: notice.header_digest,
     };
+    crate::derivation::burn_elsewhere(ctx, target)?;
     match message(ctx.tx, notice.space, notice.seq)? {
         Some(record) if record.reference() == target => {
             burn_copy(ctx, notice.space, notice.seq)?;

@@ -66,6 +66,10 @@ pub enum SdkError {
     /// client completes (§20.1). Fetch it with [`Endpoint::proposal`](crate::Endpoint::proposal).
     #[error("ceremony-required: {0}")]
     CeremonyRequired(rtk_types::ProposalId),
+    /// An agent's first message to a transparent space since that is public (§6.2): refused once,
+    /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
+    #[error("policy-denied: the space is public now")]
+    SpaceIsPublic,
 }
 
 impl SdkError {
@@ -123,6 +127,7 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
+            SdkError::SpaceIsPublic => Outcome::PolicyDenied,
         }
     }
 

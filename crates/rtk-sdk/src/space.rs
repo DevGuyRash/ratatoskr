@@ -2030,7 +2030,8 @@ impl Endpoint {
     /// growth covers no later one: the answer is `ceremony-required` with what is pending now.
     ///
     /// A transparent space that somebody else made public asks for the same ceremony, and what was
-    /// written before that waits for it. To decline it withdraws those messages.
+    /// written before that waits for it. To decline it withdraws those messages, and nothing is
+    /// sent there until it is confirmed after all.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
@@ -2063,9 +2064,9 @@ impl Endpoint {
                         Err(declined @ SdkError::Outcome(Outcome::DeclinedByRecipientPolicy))
                             if public =>
                         {
+                            // The answer stands: whatever they write next is asked about again,
+                            // until they confirm or the space is public no more.
                             crate::outbox::withdraw_unsent(ctx, unpublished)?;
-                            crate::transparent::publish_decided(ctx, space)?;
-                            ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                             return Ok(Err(declined));
                         }
                         completed => completed?,
@@ -4669,6 +4670,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let rejoined = previous.is_some();
+    // A returning device was in the space with the policy it still holds. Anybody else's human saw
+    // the invitation's; an agent saw none.
+    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    let known = match &previous {
+        Some(record) if !returns => Some(record.policy.clone()),
+        _ => human.then(|| statement.policy.clone()),
+    };
     // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
     // device that comes back after its removal has nothing in flight: the space's word is all.
     let own = previous.as_ref().filter(|_| !returns);
@@ -4718,6 +4726,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
     crate::contradiction::administrators(ctx, space, true)?;
     let record = load(ctx.tx, space)?;
+    crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
         // Whether its right went and came back meanwhile, the state it was handed does not say.
