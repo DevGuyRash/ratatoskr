@@ -833,10 +833,7 @@ impl Endpoint {
                             .find(|p| p.invitation.as_ref() == Some(&invitation));
                         if let Some(pending) = pending {
                             let offer = crate::JoinOffer {
-                                egress: ctx.tx.get(
-                                    "prepared-join-egress",
-                                    invitation.statement.space.as_bytes(),
-                                )?,
+                                egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
                                 permission: space::journal_permission(
                                     ctx,
                                     &invitation,

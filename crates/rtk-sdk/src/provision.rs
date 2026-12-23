@@ -5,12 +5,12 @@
 //! replaces that file decides whom its reader trusts, so a person compares its
 //! [`Connection::fingerprint`] with the operator over a channel that did not carry the file.
 use crate::local_broker::TrustAnchor;
-use crate::{KtTrust, Result, SdkError};
+use crate::{KtSource, KtTrust, Result, SdkError, WssConnector};
 use data_encoding::{BASE32_NOPAD, BASE64, HEXLOWER};
 use rtk_kt::{TransparencyPublicKey, VrfPublicKey, WitnessPolicy, WitnessRecord};
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// The largest connection file read.
 pub const MAX_CONNECTION: usize = 128 * 1024;
@@ -405,5 +405,123 @@ impl Connection {
         }
         connection.validate()?;
         Ok(connection)
+    }
+}
+
+/// How a program of this organization reaches its broker, its log and the log's witnesses.
+impl Connection {
+    /// The session of an endpoint with the broker.
+    pub fn connector(&self, clock: Arc<dyn rtk_env::Clock>) -> Result<WssConnector> {
+        let destination = rtk_net::Destination::parse(&self.broker.endpoint)?;
+        let network = network(
+            &[(
+                destination.clone(),
+                self.broker.addresses.clone(),
+                self.broker.ca.clone(),
+            )],
+            clock,
+        )?;
+        Ok(WssConnector::new(
+            network,
+            destination,
+            rtk_net::Limits {
+                request_bytes: rtk_proto::MAX_FRAME_LEN,
+                response_bytes: rtk_proto::MAX_FRAME_LEN,
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Where the broker's log and operator statement are read, and the log's witnesses are asked
+    /// directly. A log that only its own broker watches has no witness to ask (§7.6).
+    pub fn kt_source(&self, clock: Arc<dyn rtk_env::Clock>) -> Result<KtSource> {
+        let broker = self.broker.origin();
+        let mut destinations = vec![(
+            rtk_net::Destination::parse(&broker)?,
+            self.broker.addresses.clone(),
+            self.broker.ca.clone(),
+        )];
+        if !self.kt.witnesses.is_member_operated() {
+            for witness in &self.kt.witnesses.witnesses {
+                let route = self.witness_routes.get(&witness_origin(witness)?);
+                let route = route.cloned().unwrap_or_default();
+                destinations.push((
+                    rtk_net::Destination::parse(&witness.cosigning_endpoint)?,
+                    route.addresses,
+                    route.ca,
+                ));
+            }
+        }
+        Ok(KtSource {
+            network: network(&destinations, clock)?,
+            broker,
+        })
+    }
+}
+
+/// A network that reaches these origins and nothing else: one with addresses at exactly those,
+/// wherever they are, and one without at the public addresses its name resolves to. The public web
+/// roots count only while some destination names no certificate authority of its own.
+fn network(
+    destinations: &[(rtk_net::Destination, Vec<IpAddr>, Vec<u8>)],
+    clock: Arc<dyn rtk_env::Clock>,
+) -> Result<rtk_net::Network> {
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy.allowed_ports.clear();
+    let mut pinned = BTreeMap::new();
+    let mut private: Vec<Vec<u8>> = Vec::new();
+    let mut public = false;
+    for (destination, addresses, ca) in destinations {
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
+        policy.allowed_origins.insert(destination.origin().clone());
+        if ca.is_empty() {
+            public = true;
+        } else if !private.contains(ca) {
+            private.push(ca.clone());
+        }
+        if !addresses.is_empty() {
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin: destination.origin().clone(),
+                    addresses: addresses.iter().copied().collect(),
+                });
+            pinned.insert(destination.host().to_owned(), addresses.clone());
+        }
+    }
+    let private: Vec<_> = private.into_iter().map(Into::into).collect();
+    let roots = match (public, private.is_empty()) {
+        (true, true) => rtk_net::tls::TrustRoots::Public,
+        (true, false) => rtk_net::tls::TrustRoots::PublicAnd(private),
+        (false, _) => rtk_net::tls::TrustRoots::Private(private),
+    };
+    let tls = rtk_net::tls::ClientTls::new(roots, None, None, clock)?;
+    let others = rtk_net::SystemDns::new()?;
+    Ok(rtk_net::Network::new(
+        policy,
+        Arc::new(PinnedDns { pinned, others }),
+        tls,
+    ))
+}
+
+/// The addresses a connection file gives; every other name resolves as usual.
+struct PinnedDns {
+    pinned: BTreeMap<String, Vec<IpAddr>>,
+    others: rtk_net::SystemDns,
+}
+
+impl rtk_net::Dns for PinnedDns {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>,
+    > {
+        match self.pinned.get(host) {
+            Some(addresses) => Box::pin(std::future::ready(Ok(addresses.clone()))),
+            None => self.others.resolve(host),
+        }
     }
 }

@@ -2004,6 +2004,45 @@ impl Endpoint {
         .await
     }
 
+    /// Mint what this device lets a delegate of its own do (§12.5, §17.4): held by this device,
+    /// for these threads alone and with rights its principal exercises now. It is worth nothing
+    /// to anybody else, so it needs no right to issue to others.
+    pub async fn delegate_capability(
+        &self,
+        space: SpaceId,
+        threads: BTreeSet<ThreadId>,
+        rights: BTreeSet<Right>,
+        expires: Timestamp,
+    ) -> Result<rtk_proto::CapabilityRef> {
+        if threads.is_empty() {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            for thread in &threads {
+                if *thread != record.main_thread
+                    && !ctx.tx.exists(kind::THREAD, &thread_key(space, *thread))?
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
+            let holder = ctx.inner.keys().verifying_key();
+            let (token, _) = crate::capability::mint(
+                ctx,
+                &record,
+                crate::capability::Mint {
+                    holder,
+                    rights,
+                    expires,
+                    threads,
+                    constraints: BTreeSet::new(),
+                },
+            )?;
+            Ok(rtk_proto::CapabilityRef(token.to_bytes()))
+        })
+        .await
+    }
+
     /// Authorize this device's own request in a space. This does not issue authority to another
     /// principal: the token is limited to rights this requester already holds and remains subject
     /// to the receiver's current authority intersection.
@@ -3139,6 +3178,23 @@ fn admission_consent(
         && !find(ctx.tx, invitation.space)?
             .is_some_and(|record| record.state == SpaceState::Rejoining);
     let introduction = !shares_a_space;
+    // A service asks to join when its operator has it ask (§13.9), and no agent can make it: the
+    // invitation that answers its own live request is not put to the operator a second time.
+    let own_request = identity.credential.statement.kind == rtk_proto::PrincipalKind::Service
+        && match &invitation.join_intent {
+            Some(intent) if intent.statement.device == ctx.inner.device => {
+                crate::receive::verdict(crate::join::verify_intent(
+                    ctx.tx,
+                    ctx.now,
+                    &ctx.inner.trust,
+                    intent,
+                    invitation.space,
+                    identity.certificate.statement.principal,
+                ))?
+                .is_ok()
+            }
+            _ => false,
+        };
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
@@ -3149,6 +3205,9 @@ fn admission_consent(
                     && (!(direct && introduction)
                         || crate::consent_review::controller_allows(ctx, action, &world)?) =>
             {
+                rtk_proto::ConsentDecision::Allow
+            }
+            rtk_policy::ConsentResult::Ask if own_request && !(direct && introduction) => {
                 rtk_proto::ConsentDecision::Allow
             }
             _ => rtk_proto::ConsentDecision::Ask,
@@ -3283,16 +3342,19 @@ pub(crate) fn join_offer(
         accepted_in_ceremony,
     };
     ctx.tx.put(kind::JOIN, &key_package.1.0, &pending)?;
-    let egress = ctx.tx.get(
-        "prepared-join-egress",
-        invitation.statement.space.as_bytes(),
-    )?;
+    let egress = crate::egress::prepared_for(ctx, &invitation.statement)?;
     crate::egress::check_join_declaration(
         egress.as_ref(),
         &cert,
         invitation.statement.space,
         &invitation.statement.policy,
         ctx.now,
+    )?;
+    crate::egress::check_host_operated(
+        ctx,
+        egress.as_ref(),
+        invitation.statement.space,
+        &invitation.statement.policy,
     )?;
     let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
@@ -3311,10 +3373,7 @@ fn offer_of(ctx: &Ctx<'_>, pending: PendingJoin) -> Result<Option<JoinOffer>> {
         return Ok(None);
     };
     Ok(Some(JoinOffer {
-        egress: ctx.tx.get(
-            "prepared-join-egress",
-            invitation.statement.space.as_bytes(),
-        )?,
+        egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
         permission: journal_permission(ctx, &invitation, &pending.consent)?,
         invitation,
         key_package: pending.key_package,
@@ -3944,6 +4003,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         &record.policy,
         ctx.now,
     )?;
+    crate::egress::check_host_operated(ctx, offer.egress.as_ref(), space, &record.policy)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",

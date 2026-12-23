@@ -185,6 +185,11 @@ The daemon, local API and CLI create, list, inspect, open, revoke and explain L0
     - OAuth itself offers no standard listing, and RFC 7009 revocation needs the token, which the custodian never received.
   - *References:* `.git/review-claude-w2-secrets.md` first review, finding F8; `.git/lane-secrets-report.md` Session 4 "F8: stopped".
 
+## rtk-gateway
+
+- **What a header-only delegate may claim (reading of PRD §13.5 against §17.4)**. §13.5 closes every right whose operation class is `act` to links, bridges and bearer-class delegates. §17.4 gives the R1 class claims and results by name, and its mandatory success case has an agent that can only send a header and a `POST` claim a request and return a result. A gateway's bearer credential may therefore carry `claim` (`rtk_policy::gateway_bearer_allowed`). Links and bridges stay closed to it, and every other `act` right stays closed to all three.
+- **A bearer credential lasts an hour at most (§3.9)**. The operator creates the next one with the same principal. The PRD describes no way for a delegate to renew its own.
+
 ## Local delegates
 
 - **No hosted model for a D1 delegate** (PRD §12.5, §17.5). The sandbox's only network peer is the daemon, so a confined delegate runs local programs, `rtk` and `rtk-mcp`, and cannot call a model provider. A route would be a provider credential used through the custodian's proxy. An agent that calls a hosted model runs as D2.

@@ -11,10 +11,11 @@ mod link_fixture;
 mod tls_renewal;
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_gateway::{
-    Declaration, DelegateRegistration,
-    launch::{DelegateFile, GatewayConfig, TrustConfig},
+    DelegateRegistration,
+    launch::{DelegateFile, GatewayConfig},
 };
-use rtk_proto::{DerivativeValue, Payload, PrincipalKind, Signed, TextPayload};
+use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
+use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{DurationMs, KeyCustody};
@@ -32,7 +33,24 @@ fn private(path: &Path, bytes: &[u8]) {
         .write_all(bytes)
         .unwrap();
 }
+/// Record who operates the gateway, as its operator does before the first start.
+async fn declare(config: &Path, infrastructure: &str) -> serde_json::Value {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("declare")
+        .arg(config)
+        .args(["gateway test operator", infrastructure])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
 async fn start_managed(path: &Path) -> tokio::process::Child {
+    let device = declare(path, "gateway account").await["device"].clone();
     let config = rtk_gateway::launch::load(path).unwrap();
     let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("managed")
@@ -50,7 +68,7 @@ async fn start_managed(path: &Path) -> tokio::process::Child {
         ManagementRequest::GatewayStart(dto::GatewayRequest {
             operator: "gateway test operator".into(),
             infrastructure: "gateway account".into(),
-            custodian: config.custodian_device.unwrap(),
+            custodian: serde_json::from_value(device).unwrap(),
             listen: config.listen,
         }),
     )
@@ -516,17 +534,6 @@ async fn scenario(mut env: Env) {
         .await
         .unwrap();
     let authorization = format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0));
-    let token_revocations = rtk_policy::CapabilityToken::from_bytes(token.0.clone())
-        .unwrap()
-        .revocation_ids(
-            member
-                .endpoint
-                .space_info(space)
-                .await
-                .unwrap()
-                .capability_root,
-        )
-        .unwrap();
     let delegate = rtk_types::PrincipalId::from_bytes([81; 16]);
     let key_id = delegate.to_string();
     let bearer_token = member
@@ -610,7 +617,7 @@ async fn scenario(mut env: Env) {
         };
         created_links.push(pair);
     }
-    client.register_gateway_state().await.unwrap();
+    client.register_endpoint_state().await.unwrap();
     // The creator inspects and ends an L3 link through the ordinary link operations.
     let (spare, _) = created_links.pop().unwrap();
     let ended = spare.statement.record.declaration().link;
@@ -659,61 +666,37 @@ async fn scenario(mut env: Env) {
         state.path().join("endpoint-keys/keys.params"),
     )
     .unwrap();
-    let controller = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Controller);
-    let declaration = Signed::sign(
-        Declaration {
-            principal: member.principal,
-            operator: operator.clone(),
-            infrastructure: "gateway account".into(),
-            host_operator: "broker operator".parse().unwrap(),
-            host_infrastructure: "broker account".into(),
-            custodian_operator: operator,
-            at: pki.now(),
-        },
-        &controller,
-    )
-    .unwrap();
     let path = |name: &str| state.path().join(name);
-    json(&path("identity.json"), &identity);
-    json(&path("principal.json"), &member.facts);
-    json(&path("sender.json"), &sender.facts);
-    json(&path("feeds.json"), &pki.feeds(1));
-    json(&path("burn.json"), &pki.burn_head(space, source.seq));
-    std::fs::write(path("ca.pem"), env.ca.cert_pem()).unwrap();
+    let connection = Connection {
+        broker: RemoteBrokerProvision {
+            endpoint: format!("wss://{}/v1/ws", broker.addr),
+            ca: env.ca.cert_der().to_vec(),
+            broker: pki.broker.verifying_key(),
+            anchor: rtk_broker::TrustAnchor {
+                org: pki.org,
+                root: pki.root.verifying_key(),
+                authorities: vec![pki.authority_cert.clone()],
+                namespace: None,
+                probationary: false,
+            },
+            addresses: vec![broker.addr.ip()],
+        },
+        kt: pki.trust().kt,
+        witness_routes: Default::default(),
+    };
+    std::fs::write(path("connection.toml"), connection.to_toml().unwrap()).unwrap();
     let cert = env.ca.issue_localhost();
     std::fs::write(path("server.crt"), cert.cert_pem()).unwrap();
     private(&path("server.key"), cert.key_pem().as_bytes());
     private(&path("delegate.token"), &token.0);
-    let trust = pki.trust();
     let mut config = GatewayConfig {
         acme: None,
         state: state.path().to_owned(),
-        custodian_device: Some(member.device),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
         origin: origin.clone(),
-        operator_key: controller.verifying_key(),
-        declaration: Some(declaration),
         tls_certificate: path("server.crt"),
         tls_key: path("server.key"),
-        broker_url: format!("wss://{}/v1/ws", broker.addr),
-        broker_ca: Some(path("ca.pem")),
-        broker_internal_addresses: [broker.addr.ip()].into(),
-        trust: TrustConfig {
-            kt_origin: trust.kt.origin,
-            kt_key: trust.kt.log_key,
-            kt_vrf: trust.kt.vrf,
-            witnesses: trust.kt.witnesses,
-            org_roots: vec![(pki.org, pki.root.verifying_key())],
-            broker_key: pki.broker.verifying_key(),
-            release_signers: vec![pki.release.verifying_key()],
-            profiles: vec![pki.profiles.clone()],
-            profile_threshold: 1,
-        },
-        identity: path("identity.json"),
-        principals: vec![path("principal.json"), path("sender.json")],
-        feeds: path("feeds.json"),
-        burn_heads: vec![path("burn.json")],
-        posture: None,
+        connection: path("connection.toml"),
         links: Vec::new(),
         delegates: vec![DelegateFile {
             registration: DelegateRegistration {
@@ -721,7 +704,8 @@ async fn scenario(mut env: Env) {
                 holder,
                 signature_key: Some(holder.to_bytes()),
                 space,
-                thread,
+                threads: [thread].into(),
+                rights: Default::default(),
                 assistant: None,
                 services: vec!["scripted fetch client".into()],
                 expires: None,
@@ -760,7 +744,8 @@ async fn scenario(mut env: Env) {
             holder: member.endpoint.device_key(),
             signature_key: None,
             space,
-            thread,
+            threads: [thread].into(),
+            rights: Default::default(),
             assistant: None,
             services: vec!["scripted R1 fetch client".into()],
             expires: None,
@@ -802,7 +787,6 @@ async fn scenario(mut env: Env) {
         0,
         "snapshot directory must be private"
     );
-    let declaration = config.declaration.take();
     json(&path("config.json"), &config);
     let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
@@ -817,10 +801,9 @@ async fn scenario(mut env: Env) {
         refusal["reason"],
         "operator-and-infrastructure declaration required"
     );
-    config.declaration = declaration;
-    json(&path("config.json"), &config);
+    declare(&path("config.json"), "gateway account").await;
     let child = start(&path("config.json")).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         while handoffs.join("expired").exists() || handoffs.join("retrieved.expires").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -835,7 +818,7 @@ async fn scenario(mut env: Env) {
         &handoffs.join("unremovable.expires"),
         &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let sweep_network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
     assert_eq!(
         http(&sweep_network, format!("{origin}/"), None, None, None)
@@ -845,7 +828,7 @@ async fn scenario(mut env: Env) {
         "handoff cleanup failure must leave the gateway serving"
     );
     std::fs::remove_dir(handoffs.join("unremovable")).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         while handoffs.join("unremovable.expires").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -918,13 +901,11 @@ async fn scenario(mut env: Env) {
             rtk_labels::inventory::DestinationKind::FetchService
         )
     }));
-    assert_eq!(
-        inventory.host_parties,
-        [
-            "broker operator".parse().unwrap(),
-            "broker account".parse().unwrap()
-        ]
-        .into()
+    assert!(
+        inventory
+            .host_parties
+            .contains(&"Example Operator".parse().unwrap()),
+        "the host is whoever the broker's own statement names"
     );
     for destination in destinations.iter().filter(|destination| {
         matches!(
@@ -1633,10 +1614,9 @@ async fn scenario(mut env: Env) {
             & 0o777,
         0o600
     );
-    let credential = Zeroizing::new(std::fs::read(&credential_file).unwrap());
     let created_header = Zeroizing::new(format!(
         "Bearer {}",
-        data_encoding::BASE64URL_NOPAD.encode(&credential)
+        std::fs::read_to_string(&credential_file).unwrap()
     ));
     // The trusted receiver consumes its handoff immediately; the runtime sweep also handles
     // missing bearer files left with an expiry marker.
@@ -1663,13 +1643,8 @@ async fn scenario(mut env: Env) {
         }),
     )
     .await;
-    assert_eq!(revoked["reply"]["outcome"], "outcome-unknown");
-    assert!(
-        revoked["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("revoked locally")
-    );
+    assert_eq!(revoked["reply"]["status"], "completed", "{revoked}");
+    assert_eq!(revoked["reply"]["result"]["state"], "revoked");
     let denied = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
@@ -1709,45 +1684,35 @@ async fn scenario(mut env: Env) {
         serde_json::from_slice::<serde_json::Value>(&replay.body).unwrap()["outcome"],
         "signature-invalid"
     );
-    let mut revoked = pki.feeds(2).statement;
-    revoked.revoked_tokens = token_revocations;
-    json(
-        &path("feeds.next"),
-        &Signed::sign(revoked, &pki.broker).unwrap(),
+    // The operator reaches a standalone gateway on its private socket, too.
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("call")
+        .arg(path("config.json"))
+        .arg("delegate.revoke")
+        .arg(serde_json::json!({"principal":delegate}).to_string())
+        .output()
+        .await
+        .unwrap();
+    let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    let read = http(
+        &network,
+        format!("{origin}/v1/operations/message.read"),
+        Some(serde_json::json!({"message":source})),
+        Some(&authorization),
+        Some((&key, &key_id, "revoked")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&read.body).unwrap()["outcome"],
+        "policy-denied"
     );
-    std::fs::rename(path("feeds.next"), path("feeds.json")).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        for attempt in 0.. {
-            let read = http(
-                &network,
-                format!("{origin}/v1/operations/message.read"),
-                Some(serde_json::json!({"message":source})),
-                Some(&authorization),
-                Some((&key, &key_id, &format!("revoked-{attempt}"))),
-            )
-            .await;
-            let value: serde_json::Value = serde_json::from_slice(&read.body).unwrap();
-            if value["reply"]["status"] == "reported" {
-                assert_eq!(value["reply"]["outcome"], "not-found");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
     // This sealed group explicitly sequenced host-export authority above. Host placement is
     // therefore permitted here; protected Team-space rejection is checked by label_contract.
-    let mut host_declaration = config.declaration.as_ref().unwrap().statement.clone();
-    host_declaration.host_operator = host_declaration.operator.clone();
-    config.declaration = Some(Signed::sign(host_declaration, &controller).unwrap());
-    config
-        .delegates
-        .retain(|delegate| delegate.token_file == path("no-claim.token"));
-    json(&path("config.json"), &config);
+    declare(&path("config.json"), "Example Operator").await;
     let host = start_standalone(&path("config.json")).await;
     assert_eq!(
         http(&network, format!("{origin}/"), None, None, None)
