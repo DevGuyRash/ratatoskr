@@ -16,6 +16,10 @@
     "out_of_band_verified": true,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "airlock.decline": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "airlock.list": {},
   "andon": {
     "control": "pause-dispatch",
     "raised": false,
@@ -39,6 +43,14 @@
   "approve": {
     "approval": null,
     "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "archive.read": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "after": null,
+    "limit": 16
+  },
+  "archive.rotate": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "attachment.read": {
     "index": 0,
@@ -66,6 +78,33 @@
   },
   "availability.list": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "backup.create": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "history": {
+      "kind": "messages",
+      "messages": [
+        {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 0,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "recovery_key": "0000000000000000000000000000000000000000000000000000000000000000",
+    "passphrase": null,
+    "expires": 5000
+  },
+  "backup.read": {
+    "after": null,
+    "limit": 16
+  },
+  "backup.restore": {
+    "backup": "00000000000000000000000000000000",
+    "key": {
+      "kind": "recovery",
+      "upload": "01010101010101010101010101010101"
+    }
   },
   "blob.read": {
     "length": 1,
