@@ -1899,7 +1899,9 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         swapped.statement.link.approving_key = other;
         let forged = Signed::sign(swapped.statement, &agent).unwrap();
         let forged = second_device::invitation(&text(&forged).unwrap()).unwrap();
-        let (answer, code) = second_device::answer(&person, forged, elsewhere(principal))
+        // A device answers one invitation in its life.
+        let (_fooled_dir, fooled) = new_device(&f).await;
+        let (answer, code) = second_device::answer(&fooled, forged, elsewhere(principal))
             .await
             .unwrap();
         reported(admit(answer, code).await, Outcome::PolicyDenied);
@@ -2021,6 +2023,25 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         }
         assert!(person.endpoint().identity().await.is_err(), "{part}");
     }
+    // The daemon's controllers are destroyed by now. A spoiled or withheld result leaves nobody
+    // without control: the device keeps to its answer, whatever else it is asked, and the same
+    // admission gives the result again.
+    assert_eq!(
+        second_device::answer(&person, later, elsewhere(principal))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let genuine = second_device::invitation(&shown).unwrap();
+    let again = second_device::answer(&person, genuine, elsewhere(principal))
+        .await
+        .unwrap();
+    assert_eq!(again, (answered.clone(), code.clone()));
+    let handover = api::completed(admit(answered.clone(), code.clone()).await)
+        .handover
+        .unwrap();
+    assert_eq!(state().await.0, after.0);
     // What the daemon signed for this answer is no other device's.
     assert_eq!(
         second_device::take_on(&agents_device, &handover)

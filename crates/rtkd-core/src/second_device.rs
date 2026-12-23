@@ -264,7 +264,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     if endpoint.had_separate_device().await.map_err(domain)? {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this principal's own device confirms new ones: link another with `rtk enroll --args` and confirm it there (PRD §20.1)",
+            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
         ));
     }
     let controllers = match endpoint.controller_set().await {
@@ -299,6 +299,10 @@ fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
 /// carry back and the code the person types on the daemon's machine.
 pub async fn join(state: &Path) -> Result<()> {
     let invitation = invitation(&read().await?)?;
+    if let Some(answered) = answered(state)? {
+        let (answer, code) = again(&answered, &invitation)?;
+        return print(&serde_json::json!({ "handover": answer, "code": code }));
+    }
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -317,6 +321,29 @@ pub async fn join(state: &Path) -> Result<()> {
     print(&serde_json::json!({ "handover": answer, "code": code }))
 }
 
+/// The answer the second device in `state` gave, if it gave one.
+fn answered(state: &Path) -> Result<Option<Answer>> {
+    match std::fs::read(state.join(ANSWERED)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("second device answer")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The answer given before, for the same invitation. It is never replaced: the daemon may have
+/// made the keys in it the controllers already, and what comes back belongs to it alone.
+fn again(answered: &Answer, invitation: &Signed<Invitation>) -> Result<(String, String)> {
+    if answered.invitation != *invitation {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this device answered another invitation. If the daemon admitted it, repeat that admission with the same answer and code and carry the result here; to start over, use a new --state-dir",
+        ));
+    }
+    Ok((text(answered)?, answered.code()?))
+}
+
 /// This device's answer to `invitation`, a device on the machine `host` marks, and the code that
 /// goes with it.
 pub async fn answer(
@@ -324,6 +351,9 @@ pub async fn answer(
     invitation: Signed<Invitation>,
     host: HostMark,
 ) -> Result<(String, String)> {
+    if let Some(answered) = answered(runtime.state_directory())? {
+        return again(&answered, &invitation);
+    }
     let endpoint = runtime.endpoint();
     let shown = &invitation.statement;
     let principal = shown.link.principal;
@@ -373,10 +403,7 @@ pub async fn answer(
         changes,
     };
     // The hand-over is checked against what was answered here, not against what comes with it.
-    std::fs::write(
-        runtime.state_directory().join(ANSWERED),
-        rtk_codec::to_vec(&answer).map_err(domain)?,
-    )?;
+    runtime.save_public(ANSWERED, &rtk_codec::to_vec(&answer).map_err(domain)?)?;
     Ok((text(&answer)?, answer.code()?))
 }
 
@@ -636,9 +663,8 @@ pub async fn finish(state: &Path) -> Result<()> {
 /// answer. It is refused before anything changes unless the daemon that made the invitation
 /// signed it, and unless this device's keys are the controllers in force.
 pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
-    let answered: Answer =
-        rtk_codec::from_slice(&std::fs::read(runtime.state_directory().join(ANSWERED))?)
-            .map_err(|_| Error::malformed("second device answer"))?;
+    let answered = answered(runtime.state_directory())?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
     let handover: Signed<Handover> = parse(handover, "device approval")?;
     let handover = handover
@@ -646,14 +672,14 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         .map_err(|_| {
             Error::refused(
                 Outcome::SignatureInvalid,
-                "the daemon this device answered did not sign this",
+                "the daemon this device answered did not sign this: something changed it on its way. Repeat the admission there with the same answer and code, and carry the result again",
             )
         })?
         .clone();
     if handover.answer != answered.digest()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this belongs to another answer than the one this device gave",
+            "this belongs to another answer than the one this device gave: repeat the admission with this device's answer and code, which `rtkd device join` prints again",
         ));
     }
     if let Some(until) = handover.pending {

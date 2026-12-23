@@ -59,7 +59,7 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
 4. `rtkd device finish --state-dir DIR` on the other machine takes the result in.
 
-The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If a step refuses, start again from step 1.
+The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If something changed or lost the result on its way back, repeat step 3 with the same answer and code: it finishes what is missing and prints the result again. `rtkd device join` with the same invitation prints that answer and code again and never replaces them. Only while nothing was admitted can you start over from step 1, with a new `--state-dir`.
 
 For a service of a system install, root does step 3, because the operator's credential is their agents' too and whoever links a device decides from then on: `sudo /opt/ratatoskr/rtkd device admit --service endpoint --code CODE`, with the answer on its input. That file is root's; do not run an `rtk` as root that your own account can write to. A daemon you run yourself shares its account with your agents, so one of them could link a device of its own before you do. The class still says where the keys are, and its basis says that this is the installation's own word.
 
