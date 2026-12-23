@@ -265,6 +265,11 @@ async fn publish_with(
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
     let _ = endpoint.announce_recovery(client).await;
+    // Its own renewed credential goes there as well (§4.1). One that is refused now, because the
+    // principal was revoked, stays unjournaled and changes nothing else.
+    if let Err(error) = endpoint.journal_renewal(client).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "a renewed credential was not journaled");
+    }
     // The device-set changes this device made go to the principal's journal, where every other
     // device of the principal and the org's identity authority read them.
     endpoint
@@ -538,12 +543,32 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintain(&agent).await;
-            let _ = crate::consent::apply(&agent, &runtime, &consent).await;
+            let _ = maintenance_round(&agent, &runtime, &consent).await;
         }
-        let _ = maintain(&runtime).await;
-        let _ = crate::consent::apply(&runtime, &runtime, &consent).await;
+        let _ = maintenance_round(&runtime, &runtime, &consent).await;
     }
+}
+
+/// One round of [`run_maintenance`] for one principal: what certifies it is renewed first, so the
+/// rest of the round and the broker session after it rest on that. `founder` is the endpoint whose
+/// installation `runtime` belongs to, or `runtime` itself.
+pub async fn maintenance_round(
+    runtime: &EndpointRuntime,
+    founder: &EndpointRuntime,
+    consent: &crate::config::ConsentConfig,
+) -> Result<()> {
+    if let Err(error) = crate::renewal::renew_own(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
+    }
+    if let Err(error) = crate::renewal::ask(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization's authority gave no renewed credential");
+    }
+    let maintained = maintain(runtime).await.map(drop);
+    let erased = runtime.endpoint().erase_ended_key_packages().await;
+    let consented = crate::consent::apply(runtime, founder, consent).await;
+    maintained
+        .and(consented)
+        .and(erased.map(drop).map_err(domain))
 }
 
 /// Complete a confirmed identity proposal and publish what it changed.
@@ -786,6 +811,16 @@ async fn publish_principal(
         if announce().await? {
             journal = read().await?;
         }
+        // Its credential, where it is due (§4.1): the renewal goes to its journal, where its
+        // devices read it, and then into the entry published here. The broker journals none for a
+        // revoked principal, and what else its journal says is still published.
+        match renew_principal(endpoint, client, authority, principal).await {
+            Ok(true) => journal = read().await?,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %principal, %error, "a credential was not renewed");
+            }
+        }
         match declare(endpoint, client, authority, principal, false).await {
             // The publication names the journal as it now is.
             Ok(true) => journal = read().await?,
@@ -843,6 +878,29 @@ async fn publish_principal(
         return Box::pin(publish_principal(endpoint, client, authority, principal)).await;
     }
     Ok(Some(published))
+}
+
+/// Journal a renewed credential for `principal`, whose journal was just read, when it is due and the
+/// principal is in good standing. `true` when it was.
+async fn renew_principal(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<bool> {
+    let Some(renewal) = endpoint
+        .renewal_for(principal, authority.clone())
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(false);
+    };
+    let access = authority_access(endpoint, authority, principal).await?;
+    endpoint
+        .authority_submit(client, access, renewal)
+        .await
+        .map_err(domain)?;
+    Ok(true)
 }
 
 fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(

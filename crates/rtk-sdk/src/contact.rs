@@ -317,7 +317,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         device,
         &trust.kt,
         trust,
-        (ctx.now, ctx.now),
+        ctx.now,
         rtk_types::defaults::KT_MAX_STALENESS,
     ))?
     .is_ok())

@@ -209,6 +209,19 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                         entry: *entry,
                         recoveries,
                     }),
+                    (
+                        protocol::Reply::Completed(AuthorityResponse::Certified {
+                            renewal,
+                            device,
+                            entry,
+                        }),
+                        None,
+                    ) => Some(Listing {
+                        authority: renewal.authority,
+                        device,
+                        entry: *entry,
+                        recovery: None,
+                    }),
                     _ => None,
                 };
             Ok(DeviceCodeReply { body, admission })

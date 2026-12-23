@@ -148,9 +148,9 @@ where
 }
 
 /// Whether `event` is one of the records the identity authority of `access` journals for
-/// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
-/// re-establishment it announced, each about `principal` and signed by the access's authority
-/// key; its declaration of one of the principal's devices (§12.1), whose signature every
+/// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
+/// re-establishment it announced, or a renewed credential, each about `principal` and signed by
+/// the access's authority key; its declaration of one of the principal's devices (§12.1), whose signature every
 /// reader checks; or the announcement of a device it admitted on the recovery signer's word, which
 /// that device signed and cannot be trusted to send. Anything else a device or the recovery signer
 /// signs goes in only through the principal's own sessions.
@@ -191,11 +191,27 @@ fn authority_record(
             authority: None,
             certificate: Some(certificate),
         }) => announces_recovery(&announcement, &certificate, principal, now),
+        Ok(IdentityRecord::Renewal(renewal)) => {
+            renewal.credential.statement.principal_id == principal
+                && renewal.authority == access.authority
+                && renewal.credential.verify(&access.authority.key).is_ok()
+        }
         Ok(IdentityRecord::Posture {
             principal: declared,
             ..
         }) => declared == principal,
         _ => false,
+    }
+}
+
+/// The renewed principal credential `event` carries, if it is one.
+fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCredential> {
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match rtk_identity::IdentityRecord::decode(record) {
+        Ok(rtk_identity::IdentityRecord::Renewal(renewal)) => Some(renewal.credential.statement),
+        _ => None,
     }
 }
 
@@ -378,6 +394,18 @@ where
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7). One that a
+    // clock far ahead renewed is taken by nobody whose clock is right, so it is not journaled.
+    if let Some(renewed) = renewed_credential(event)
+        && (rtk_identity::overlong(renewed.expiry, shared.now())
+            || shared
+                .journals
+                .authority_state(scope, crate::journal::revoked_principal_key())
+                .await?
+                .is_some())
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let lease = crate::authority::scope_lease(shared, scope).await?;
     let now = shared.now();
     let outcome = shared

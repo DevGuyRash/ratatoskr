@@ -36,14 +36,8 @@ pub(crate) fn verify_intent(
     if value.space != space || value.requester != requester || value.expires <= now {
         return Err(Outcome::NotAdmitted.into());
     }
-    intent.verify(&crate::facts::device_key(
-        tx,
-        now,
-        trust,
-        requester,
-        value.device,
-    )?)?;
-    Ok(())
+    let keys = crate::facts::device_keys_at(tx, now, trust, requester, value.device)?;
+    crate::facts::verify_with_one(intent, &keys)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +68,9 @@ pub(crate) fn requested_package(
 }
 
 pub(crate) fn forget_own(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    if let Some((_, package)) = requested_package(ctx, request)? {
+        crate::join_packages::end(ctx, package)?;
+    }
     ctx.tx.delete(OWN_REQUEST, request.as_bytes())?;
     ctx.tx.delete(REQUESTED_PACKAGE, request.as_bytes())
 }
@@ -243,14 +240,13 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                // It has to live as long as the request may wait for an approver.
                 let window = ctx.operational()?.airlock_window;
                 let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
                         ctx.inner.keys().mls(),
                         &certificate,
-                        window.saturating_add(rtk_types::DurationMs::from_days(1)),
+                        rtk_mls::KEY_PACKAGE_LIFETIME,
                         validation,
                     )?;
                     Ok((key_package.encode()?, key_package.reference()))

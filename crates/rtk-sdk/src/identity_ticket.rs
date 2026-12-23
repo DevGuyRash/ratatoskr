@@ -137,8 +137,6 @@ impl TicketBearer {
 
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
-/// How long the identity authority certifies a principal enrolled by ticket.
-const CREDENTIAL_LIFETIME: DurationMs = DurationMs::from_days(30);
 
 /// A refused ticket is `not-admitted` (§4.2): unknown, already redeemed, expired, or presented
 /// without its bearer token.
@@ -548,7 +546,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                     expiry: ctx
                         .now
-                        .saturating_add(CREDENTIAL_LIFETIME)
+                        .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
                         .min(identity.authority.expiry),
                 },
                 &authority,

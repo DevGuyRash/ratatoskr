@@ -88,8 +88,14 @@ impl IdentityCard {
         self.facts.principal()
     }
 
-    /// Check the card and keep what it proves.
-    pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+    /// The log's proofs of the principal's devices, as the card was made.
+    pub(crate) fn lookups(&self) -> &[facts::KtProof] {
+        &self.facts.kt
+    }
+
+    /// Check the card and keep what it proves. Its credential is judged at `at`: now, or when the
+    /// item that presents it was sequenced, however late this endpoint reads that.
+    fn learn_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
         let principal = self.principal();
         let held = facts::load(ctx.tx, principal)?;
         if !self
@@ -102,7 +108,7 @@ impl IdentityCard {
             Some(held) => self.facts.joined(held),
             None => self.facts,
         };
-        match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        match facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, facts) {
             // A history that parts from the one held proves nothing against it.
             Err(error) if held.is_some() && error.outcome() == Outcome::PolicyInputStale => {}
             result => result?,
@@ -118,11 +124,16 @@ impl IdentityCard {
         Ok(())
     }
 
-    /// [`learn`](Self::learn) of somebody the receiver can do without: a card that does not hold
+    /// [`learn_at`](Self::learn_at) of somebody the receiver can do without: a card that does not hold
     /// refuses nobody, and whoever needs those facts judges by what it has, or waits.
     pub(crate) fn take(self, ctx: &Ctx<'_>) -> Result<()> {
+        self.take_at(ctx, ctx.now)
+    }
+
+    /// [`take`](Self::take) a card presented in an item sequenced at `at`.
+    pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
         let principal = self.principal();
-        if let Err(outcome) = crate::receive::verdict(self.learn(ctx))? {
+        if let Err(outcome) = crate::receive::verdict(self.learn_at(ctx, at))? {
             tracing::debug!(%principal, %outcome, "identity card not recorded");
         }
         Ok(())

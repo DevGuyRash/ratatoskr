@@ -431,6 +431,9 @@ impl Sessions {
             Ok(statement.clone())
         })
         .await?;
+        if let Some(authority) = &prove.authority {
+            shared.renew_authority(decode(authority)?).await?;
+        }
         let credential = verify_credential(shared, &prove.credential, now).await?;
         if credential.principal_id != certificate.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -470,7 +473,11 @@ impl Sessions {
         let expires = verified
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
-            .min(credential.expiry);
+            .min(certified_until(
+                &prove.credential.statement,
+                &credential,
+                now,
+            ));
         if expires <= now {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
@@ -580,6 +587,7 @@ impl Sessions {
     {
         let now = shared.now();
         let verified = verify_credential(shared, &credential, now).await?;
+        let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -632,8 +640,7 @@ impl Sessions {
             origin,
             session_key: statement.device_key,
             selection,
-            expires: verified
-                .expiry
+            expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
@@ -776,6 +783,31 @@ impl Sessions {
     }
 }
 
+/// How long a session lasts that a device opened with a lapsed credential its identity authority
+/// has renewed in the log: enough to read the renewal from the principal's journal.
+const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
+
+/// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
+/// presented one has lapsed and the log carries its renewal, the device gets the time to read that,
+/// and comes back with it.
+fn certified_until(
+    presented: &rtk_proto::PrincipalCredential,
+    verified: &rtk_proto::PrincipalCredential,
+    now: Timestamp,
+) -> Timestamp {
+    if presented == verified {
+        verified.expiry
+    } else {
+        verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
+    }
+}
+
+/// Verify a credential under the pinned root of its org and a currently certified authority key.
+///
+/// A credential that has lapsed counts as the one the hosted log carries in its place, when the
+/// org's authority renewed it there (§4.1): the entry was checked under a current authority key
+/// when it was published. The device must still be listed in that same entry, and neither it nor
+/// its principal may be revoked, which the callers check for every credential alike.
 pub(crate) async fn verify_credential<P, J>(
     shared: &Shared<P, J>,
     credential: &Signed<rtk_proto::PrincipalCredential>,
@@ -789,10 +821,13 @@ where
     let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let known = kt
-            .entry(credential.statement.principal_id)
-            .is_some_and(|entry| entry.credentials.contains(&credential.statement));
-        let (root, authorities) = trust.known(known)?;
+        let held = &credential.statement;
+        let listed = kt
+            .entry(held.principal_id)
+            .into_iter()
+            .flat_map(|entry| entry.credentials)
+            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+        let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =
                 rtk_identity::verify_principal_credential(&credential, authority, root, now)
@@ -800,7 +835,16 @@ where
                 return Ok(verified);
             }
         }
-        Err(BrokerError::refused(Outcome::NotAdmitted))
+        listed
+            .filter(|listed| {
+                listed != held
+                    && now >= listed.issued_at
+                    && now < listed.expiry
+                    && authorities
+                        .iter()
+                        .any(|authority| credential.verify(&authority.key).is_ok())
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
     })
     .await
 }
@@ -2729,7 +2773,17 @@ where
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
     federation
-        .forward(peer, space, session, frame, probationary)
+        .forward(
+            peer,
+            space,
+            session,
+            frame,
+            probationary,
+            crate::org_root::trust(shared, session.caller.org)
+                .await?
+                .authorities()
+                .to_vec(),
+        )
         .await
 }
 
@@ -3007,7 +3061,11 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    if credential.principal_id != certificate.principal || credential.expiry <= now {
+    // A lapsed credential opens a session to read its renewal and sends nothing.
+    if credential.principal_id != certificate.principal
+        || credential != relayed.credential.statement
+        || credential.expiry <= now
+    {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     if shared

@@ -208,7 +208,11 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
 }
 
 /// The journal notices this endpoint holds for `principal`, in position order.
-fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+pub(crate) fn entries_of(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<IdentityNotice>> {
     let store = if own {
         kind::IDENTITY_JOURNAL
     } else {
@@ -359,7 +363,7 @@ pub(crate) fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set_with_trust(tx, now, trust)?;
+    let device_set = facts.clone().device_set_at(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -737,12 +741,15 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 
 /// Learn what a newly recorded journal entry says about its principal's device set: the
 /// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
         IdentityEvent::from_authority(event)
     {
         apply_device_set(ctx, &change)?;
+    }
+    if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        crate::credential_renewal::settle_due(ctx, *principal)?;
     }
     Ok(())
 }
@@ -921,6 +928,7 @@ fn record_read(
     keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    crate::credential_renewal::settle_due(ctx, principal)?;
     Ok(through)
 }
 
@@ -1457,6 +1465,7 @@ impl Endpoint {
             }
         }
         self.run_changed(move |ctx| {
+            crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;

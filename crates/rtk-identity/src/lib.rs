@@ -42,6 +42,7 @@ mod openpgp;
 mod org;
 mod pairing;
 mod recovery;
+mod renewal;
 mod rotation;
 mod separation;
 mod successor;
@@ -108,6 +109,9 @@ pub use recovery::{
     SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
+};
+pub use renewal::{
+    CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
 };
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,

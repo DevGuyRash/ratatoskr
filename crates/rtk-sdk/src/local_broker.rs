@@ -186,7 +186,10 @@ async fn provision(
     // Bootstrap is not an identity-authority update. In particular, restarting an endpoint
     // must not replace a device set that may have acquired other devices or revocations.
     let enrollment = directory.join("enrollment.rce");
-    let digest = rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/1", identity)?;
+    // The device's certificate names whose broker this is. The credential beside it is renewed
+    // (§4.1), so it is no part of that.
+    let digest =
+        rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/2", &identity.certificate)?;
     match std::fs::read(&enrollment) {
         Ok(previous) if previous == digest => return Ok(()),
         Ok(_) => return Err(Outcome::PolicyInputStale.into()),

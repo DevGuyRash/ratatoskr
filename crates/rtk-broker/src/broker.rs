@@ -489,6 +489,7 @@ where
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
+            renewed: Default::default(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             revoked: Default::default(),
