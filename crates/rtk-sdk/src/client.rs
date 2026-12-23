@@ -1726,47 +1726,49 @@ async fn handle_frame(
         }
     } else if frame.is::<CursorEnd>() {
         let end: CursorEnd = frame.open()?;
-        if let Some(after) = inflight.read_after.get(&end.space).copied() {
-            if end.through < after {
-                // Nothing more of this space can be read, and it holds up no other.
-                inflight.read_after.remove(&end.space);
-                inflight.catching_up.remove(&end.space);
-                report_regression(endpoint, status, end.space, after, end.through).await?;
-                return Ok(None);
-            }
-            if end.through > after {
-                // A page boundary is not the stream's high-water mark. Read until the
-                // broker answers the same cursor before releasing the offline outbox.
-                inflight.read_after.insert(end.space, end.through);
-                inflight.read_next.insert(end.space, end.through);
-            } else {
-                inflight.read_after.remove(&end.space);
-                inflight.catching_up.remove(&end.space);
-            }
+        if let Some(after) = inflight.read_after.get(&end.space).copied()
+            && end.through > after
+        {
+            // A page boundary is not the stream's high-water mark. Read until the
+            // broker answers the same cursor before releasing the offline outbox.
+            inflight.read_after.insert(end.space, end.through);
+            inflight.read_next.insert(end.space, end.through);
             return Ok(None);
         }
-        let held = endpoint
-            .run(move |ctx| Ok(space::find(ctx.tx, end.space)?.map(|r| r.cursor)))
-            .await?;
+        // Nothing more of this space can be read, and it holds up no other.
+        inflight.read_after.remove(&end.space);
         inflight.catching_up.remove(&end.space);
-        if let Some(held) = held
-            && end.through < held
-        {
-            report_regression(endpoint, status, end.space, held, end.through).await?;
-        } else if held.is_some() && endpoint.broker_regressed() {
-            // The operator restored what was missing: this space's record is whole again.
-            let space = end.space;
-            let left = endpoint
-                .run_changed(move |ctx| {
-                    crate::contradiction::caught_up(ctx, Some(space))?;
-                    crate::contradiction::held(ctx.tx)
+        let space = end.space;
+        let held = endpoint
+            .run(move |ctx| {
+                Ok(match space::find(ctx.tx, space)? {
+                    Some(record) => {
+                        Some((record.cursor, crate::contradiction::lost(ctx.tx, space)?))
+                    }
+                    None => None,
                 })
-                .await?;
-            endpoint.set_regressed(left);
-            if !left {
-                // A new session says that it is connected, and sends what was held.
-                return Ok(Some(SessionEnd::Lost(None)));
+            })
+            .await?;
+        match held {
+            Some((held, _)) if end.through < held => {
+                report_regression(endpoint, status, space, held, end.through).await?;
             }
+            Some((_, true)) => {
+                // The operator restored what was missing: this space's record is whole again.
+                let holds = endpoint
+                    .run_changed(move |ctx| {
+                        crate::contradiction::caught_up(ctx, Some(space))?;
+                        crate::contradiction::held(ctx.tx)
+                    })
+                    .await?;
+                let held = endpoint.broker_regressed();
+                endpoint.set_regressed(holds);
+                if held && !holds {
+                    // A new session says that it is connected, and sends what was held.
+                    return Ok(Some(SessionEnd::Lost(None)));
+                }
+            }
+            _ => {}
         }
     } else if frame.is::<Receipts>() {
         endpoint.quorum_receipts(&frame.open()?).await?;

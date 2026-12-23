@@ -1267,7 +1267,15 @@ pub(crate) fn verify_tombstone_with(
             .rights
             .keys()
             // The right counts when the burn was decided, whenever this endpoint learns of it.
-            .filter(|principal| record.policy.holds_at(**principal, "burn", statement.time))
+            .filter(|principal| {
+                let header = &statement.signed_header.statement;
+                crate::reporting::burns_as_reader(
+                    &record.policy,
+                    header,
+                    **principal,
+                    statement.time,
+                )
+            })
             .copied(),
     );
     if verified_generation.is_some()

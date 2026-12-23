@@ -1078,7 +1078,12 @@ impl EffectRunner {
         system: &S,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
-        if self.endpoint.broker_regressed() {
+        if self.endpoint.broker_regressed()
+            || self
+                .endpoint
+                .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
+                .await?
+        {
             return Err(SdkError::Outcome(Outcome::BrokerRecordRegressed));
         }
         let held = self.request_record(space, request).await?;

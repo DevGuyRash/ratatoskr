@@ -128,13 +128,17 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .windows(b"franked source text".len())
             .any(|window| window == b"franked source text")
     );
+    // Every member's group key opens this message, so the reason is sealed to Bob as well.
+    let reason = request.reason.as_bytes();
+    assert!(!bytes.windows(reason.len()).any(|window| window == reason));
     let rtk_sdk::ReportBundle {
-        reason,
         reported: packets,
         context,
+        ..
     } = rtk_codec::from_slice(&bytes).unwrap();
     assert!(context.is_empty());
-    assert_eq!(reason, request.reason);
+    let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
+    assert_eq!(read.reason, request.reason);
     assert_eq!(packets.len(), 1);
     use rtk_types::HasOutcome;
     let mut wrong_device = packets[0].clone();
@@ -150,7 +154,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
                 .send_report_packets(
                     team.space,
                     team.bob.principal,
-                    rtk_sdk::ReportBundle {
+                    rtk_sdk::ReportDraft {
                         reason: "rejected packet".into(),
                         reported: vec![packet],
                         context: vec![],

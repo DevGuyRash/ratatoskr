@@ -667,19 +667,16 @@ fn content(
         // A report needs the moderator's key: `held_view` opens the one it holds, and a copy claims
         // nothing about what was reported.
         Payload::Report(bytes) => match rtk_codec::from_slice::<crate::ReportBundle>(&bytes) {
-            Ok(bundle) => Content::with_text(
-                bundle.reason,
-                MessageContent::Report {
-                    reported: bundle
-                        .reported
-                        .iter()
-                        .map(|packet| ReportedMessage::Unverified {
-                            source: packet.source,
-                            outcome: Outcome::NotVisible,
-                        })
-                        .collect(),
-                },
-            ),
+            Ok(bundle) => Content::typed(MessageContent::Report {
+                reported: bundle
+                    .reported
+                    .iter()
+                    .map(|packet| ReportedMessage::Unverified {
+                        source: packet.source,
+                        outcome: Outcome::NotVisible,
+                    })
+                    .collect(),
+            }),
             Err(_) => Content::typed(MessageContent::Malformed),
         },
         Payload::Introduction(bytes) => introduced(&bytes),
@@ -806,6 +803,11 @@ fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
     let Ok(bundle) = rtk_codec::from_slice::<crate::ReportBundle>(bytes) else {
         return Ok(Content::typed(MessageContent::Malformed));
     };
+    // The reporter's own words are for the moderator's device alone.
+    let reason = match bundle.reported.first() {
+        Some(packet) => crate::receive::verdict(bundle.reason(ctx, packet.source.space))?.ok(),
+        None => return Ok(Content::typed(MessageContent::Malformed)),
+    };
     let reported = bundle
         .reported
         .iter()
@@ -816,10 +818,10 @@ fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
             })
         })
         .collect();
-    Ok(Content::with_text(
-        bundle.reason,
-        MessageContent::Report { reported },
-    ))
+    Ok(Content {
+        text: reason,
+        ..Content::typed(MessageContent::Report { reported })
+    })
 }
 
 fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMessage> {
