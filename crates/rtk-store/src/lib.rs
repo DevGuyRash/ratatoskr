@@ -269,6 +269,13 @@ pub trait PrimaryStore: Send + Sync {
         async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
     }
 
+    /// Reads what a recipient acknowledged last, without the space's writer session.
+    fn read_cursor(
+        &self,
+        space: SpaceId,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
+
     /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.
     fn sequenced(

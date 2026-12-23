@@ -245,6 +245,9 @@ impl PrimaryStore for SqliteShardRouter {
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         self.route(space).await?.read_register(space, key).await
     }
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.route(space).await?.read_cursor(space, recipient).await
+    }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         self.route(space).await?.sequenced(space, lease).await
     }
