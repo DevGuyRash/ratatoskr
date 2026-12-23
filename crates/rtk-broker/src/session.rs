@@ -2243,10 +2243,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
             member_of(shared, &caller, expire.space).await?;
-            shared
-                .blobs
-                .expire(caller.device, &expire)
-                .await?;
+            shared.blobs.expire(caller.device, &expire).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
