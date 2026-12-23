@@ -600,6 +600,7 @@ fn send(space: SpaceId, text: &str) -> MessageSendRequest {
         text: text.into(),
         idempotency_key: RequestId::from_bytes([71; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
         refs: Vec::new(),

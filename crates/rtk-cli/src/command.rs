@@ -401,6 +401,13 @@ pub struct SendArgs {
     pub idempotency_key: Option<String>,
     #[arg(long)]
     pub reply_to: Option<String>,
+    /// The reply is the agent's own, with no person behind it. Such replies stop at the depth
+    /// cap; an agent's reply to anyone but a human counts as one unless `--directed` is given.
+    #[arg(long, requires = "reply_to", conflicts_with = "directed")]
+    pub automatic: bool,
+    /// A person asked for this reply.
+    #[arg(long, requires = "reply_to")]
+    pub directed: bool,
     #[arg(long)]
     pub quote: Option<String>,
     #[arg(long = "mention")]
@@ -806,6 +813,8 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || args.text.is_some()
             || args.idempotency_key.is_some()
             || args.reply_to.is_some()
+            || args.automatic
+            || args.directed
             || args.quote.is_some()
             || !args.mentions.is_empty()
             || !args.refs.is_empty()
@@ -850,6 +859,7 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         text,
         idempotency_key,
         reply_to,
+        automatic: (args.automatic || args.directed).then_some(args.automatic),
         quote,
         mentions,
         refs,
@@ -3003,6 +3013,8 @@ mod tests {
             text: Some("hello".to_owned()),
             idempotency_key: None,
             reply_to: None,
+            automatic: false,
+            directed: false,
             quote: None,
             mentions: Vec::new(),
             refs: Vec::new(),

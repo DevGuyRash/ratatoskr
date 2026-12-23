@@ -1126,8 +1126,86 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
         compose.retention.unwrap_or(retention),
         retention,
     )?);
-    compose.reply_depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
     Ok(())
+}
+
+/// Check a reply before it is queued and return the depth it claims (§6.7 rules 2, 3 and 6):
+/// its target is a message of the same space that this endpoint holds, its depth is one more
+/// than the chain it answers, and an automatic reply stops where rule 6 stops it.
+pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32> {
+    let Some(target) = compose.reply_to else {
+        return if compose.automatic.is_some() {
+            Err(Outcome::Malformed.into())
+        } else {
+            Ok(0)
+        };
+    };
+    if target.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let held = receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|held| held.reference() == target)
+        .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+    if held.status == MessageStatus::Burned {
+        return Err(Outcome::TargetBurned.into());
+    }
+    let chain = match receive::message_body(ctx.tx, target.space, target.seq)? {
+        Some(plaintext) => {
+            let body = crate::store::stored_body(&plaintext)?;
+            derived_depth(ctx.tx, body.reply_depth, body.reply_to)?
+        }
+        None => rtk_wake::ReplyDepth {
+            depth: 0,
+            verified: false,
+        },
+    };
+    let automatic = match compose.automatic {
+        Some(stated) => stated,
+        None => replies_automatically(ctx, held.sender)?,
+    };
+    if automatic {
+        automatic_reply(ctx, &held, chain)?;
+    }
+    Ok(chain.depth.saturating_add(1))
+}
+
+/// What a reply is when its sender does not say. An agent answers on its own, so its reply is
+/// automatic unless it answers a human: two agents that answer each other then stop, whatever
+/// started them, and a person can talk with an agent for as long as they like.
+fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool> {
+    use rtk_proto::PrincipalKind::{Agent, Human};
+    let agent = ctx.delegate.is_some() || ctx.identity()?.credential.statement.kind == Agent;
+    Ok(agent
+        && crate::facts::load(ctx.tx, author)?
+            .is_none_or(|facts| facts.credential.statement.kind != Human))
+}
+
+/// §6.7 rule 6 and §25 C1: automatic replies stop at the depth cap, and in a chain whose depth
+/// cannot be verified each sender gets a few in each thread and window. Past either the agent
+/// asks its controller. The count is kept in the transaction that queues the reply, so only a
+/// reply that is queued counts.
+fn automatic_reply(
+    ctx: &mut Ctx<'_>,
+    target: &receive::MessageRecord,
+    chain: rtk_wake::ReplyDepth,
+) -> Result<()> {
+    let limits = ctx.operational()?;
+    rtk_wake::check_auto_reply_depth(u64::from(chain.depth), None, limits.max_auto_reply_depth)?;
+    if chain.verified {
+        return Ok(());
+    }
+    let header = &target.header.statement;
+    let mut key = header.space.as_bytes().to_vec();
+    key.extend_from_slice(target.sender.as_bytes());
+    key.extend_from_slice(header.thread.as_bytes());
+    let budget = limits.unverified_depth_auto_replies;
+    let mut times: Vec<Timestamp> = ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
+    times.retain(|at| ctx.now.saturating_since(*at) < budget.per);
+    if times.len() as u64 >= budget.count {
+        return Err(rtk_wake::WakeError::ReplyDepthLimit.into());
+    }
+    times.push(ctx.now);
+    ctx.tx.put(kind::AUTO_REPLY, &key, &times)
 }
 
 impl Endpoint {
@@ -1177,8 +1255,7 @@ impl Endpoint {
     }
 
     /// Reply to a message in the same space (§6.7), quoting `excerpt` from it when given. The
-    /// quote is checked here against the held target; the claimed depth is derived from held
-    /// ancestors. A quoting reply's header takes the target's burn class so it is never weaker.
+    /// quote is checked here against the held target. A quoting reply's header takes the target's burn class so it is never weaker.
     pub async fn reply(
         &self,
         target: MessageRef,
@@ -1199,7 +1276,6 @@ impl Endpoint {
             {
                 return Ok(Err(outcome));
             }
-            let depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
             let mut compose = Compose::new(
                 target.space,
                 thread,
@@ -1209,7 +1285,6 @@ impl Endpoint {
                 }),
             );
             compose.reply_to = Some(target);
-            compose.reply_depth = depth;
             if let Some(excerpt) = excerpt {
                 let body = receive::held_body(ctx.tx, &held)?;
                 let excerpt = match &body.payload {
@@ -1227,51 +1302,6 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
-    }
-
-    /// An automatic reply by an agent endpoint (§6.7 rule 6, C1): refused at the reply-depth
-    /// cap (the controller is asked instead), and on chains whose depth cannot be verified
-    /// limited to 4 automatic replies per sender per thread per 24 hours.
-    pub async fn auto_reply(
-        &self,
-        target: MessageRef,
-        thread: ThreadId,
-        text: String,
-    ) -> Result<OutboxId> {
-        let checked = self
-            .run(move |ctx| {
-                let held = receive::message(ctx.tx, target.space, target.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                if held.reference() != target {
-                    return Err(Outcome::TargetMismatch.into());
-                }
-                let body = receive::held_body(ctx.tx, &held)?;
-                let derived = derived_depth(ctx.tx, body.reply_depth, body.reply_to)?;
-                rtk_wake::check_auto_reply_depth(
-                    u64::from(body.reply_depth),
-                    Some(u64::from(derived.depth)),
-                    ctx.operational()?.max_auto_reply_depth,
-                )?;
-                if !derived.verified {
-                    let mut key = target.space.as_bytes().to_vec();
-                    key.extend_from_slice(held.sender.as_bytes());
-                    key.extend_from_slice(thread.as_bytes());
-                    let mut times: Vec<Timestamp> =
-                        ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
-                    let window = ctx.operational()?.unverified_depth_auto_replies.per;
-                    times.retain(|at| ctx.now.saturating_since(*at) < window);
-                    if times.len() as u64 >= ctx.operational()?.unverified_depth_auto_replies.count
-                    {
-                        return Err(SdkError::Wake(rtk_wake::WakeError::ReplyDepthLimit));
-                    }
-                    times.push(ctx.now);
-                    ctx.tx.put(kind::AUTO_REPLY, &key, &times)?;
-                }
-                Ok(())
-            })
-            .await;
-        checked?;
-        self.reply(target, thread, text, None).await
     }
 
     /// Resolve a held reply against its target (§6.7): resolved, target-unavailable,

@@ -25,6 +25,7 @@ pub(super) async fn dispatch(
                 }),
             );
             compose.reply_to = input.reply_to;
+            compose.automatic = input.automatic;
             compose.quote = input
                 .quote
                 .map(|quote| {
@@ -738,9 +739,17 @@ pub(super) async fn queued_changes(
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+            crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
+        }
         Err(error) => Err(domain(error)),
     }
 }
+
+/// What an agent is told when its automatic replies stop (§6.7 rule 6).
+const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
+    (`rtk send --directed`)";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,

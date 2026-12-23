@@ -616,6 +616,7 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
                 text: "squirrelrawsource".into(),
                 idempotency_key: RequestId::from_bytes([241; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
                 refs: vec![],

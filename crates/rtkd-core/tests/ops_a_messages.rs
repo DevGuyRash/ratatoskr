@@ -13,6 +13,7 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
         text: "durable offline draft".into(),
         idempotency_key: RequestId::from_bytes([17; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
         refs: Vec::new(),

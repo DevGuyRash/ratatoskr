@@ -305,6 +305,7 @@ async fn completed_send(daemon: &Daemon, space: SpaceId, text: &str) -> bool {
                 text: text.into(),
                 idempotency_key: RequestId::from_bytes([90; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: Vec::new(),
                 refs: Vec::new(),

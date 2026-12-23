@@ -50,6 +50,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                 text: text.into(),
                 idempotency_key: RequestId::from_bytes([17; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
                 refs: vec![],

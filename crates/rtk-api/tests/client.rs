@@ -607,6 +607,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
         text: "surface parity".into(),
         idempotency_key: RequestId::from_bytes([5; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: vec![],
         refs: vec![],

@@ -229,6 +229,12 @@ pub struct MessageSendRequest {
     pub idempotency_key: RequestId,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub reply_to: Option<MessageRef>,
+    /// Whether a reply leaves without a person behind it (PRD §6.7 rule 6): `true` for one the
+    /// caller sends on its own, `false` for one a person asked for. Unset, an agent's reply is
+    /// automatic unless it answers a human. Automatic replies stop at `max-auto-reply-depth`,
+    /// where the agent asks its controller.
+    #[serde(default)]
+    pub automatic: Option<bool>,
     pub quote: Option<QuoteInput>,
     #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]

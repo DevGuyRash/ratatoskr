@@ -3665,6 +3665,7 @@ async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
             text: text.into(),
             idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
             refs: vec![],

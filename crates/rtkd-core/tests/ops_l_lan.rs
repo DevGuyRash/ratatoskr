@@ -105,6 +105,7 @@ async fn lan_requires_client_tls_and_delivers_a_local_api_send() {
             text: "mutual TLS delivery proof".into(),
             idempotency_key: rtk_types::RequestId::from_bytes([95; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
             refs: vec![],

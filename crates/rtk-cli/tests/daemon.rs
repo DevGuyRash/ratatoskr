@@ -149,6 +149,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 text: "native locator content".into(),
                 idempotency_key: rtk_types::RequestId::from_bytes([97; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
                 refs: vec![],

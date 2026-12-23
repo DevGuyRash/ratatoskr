@@ -41,6 +41,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         text: "hello @member".into(),
         idempotency_key: RequestId::from_bytes([4; 16]),
         reply_to: Some(message),
+        automatic: None,
         quote: Some(QuoteInput {
             excerpt: rtk_proto::Excerpt::Text("hello".into()),
         }),
