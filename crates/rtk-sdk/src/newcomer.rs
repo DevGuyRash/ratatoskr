@@ -139,6 +139,9 @@ struct Handoff {
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
+    /// What the space's label rests on, for a newcomer whose invitation could not show it: it
+    /// names members, and rosters are for members (§13.9).
+    labels: Option<crate::LabelStateSnapshot>,
     /// How the roots of its members' orgs came to be the ones they are: a newcomer may have been
     /// installed before. Each authenticates itself.
     roots: Vec<crate::trust::OrgRootStatement>,
@@ -352,7 +355,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
 }
 
 /// Whether nothing is left that the admission of `device` could be checked against: every other
-/// device in the roster belongs to its source or is itself an open admission no older than it.
+/// device in `roster`, the holders whose word counts ([`crate::join_link::holders`]), belongs to its source or is itself an open admission no older than it.
 fn sole(
     roster: &[DeviceCertificate],
     open: &BTreeMap<DeviceId, Admission>,
@@ -449,9 +452,12 @@ pub(crate) fn epoch_started(
             },
         );
     }
-    settle(&group.members, &mut open);
-    put_admissions(ctx, space, &open)?;
     let mut record = space::load(ctx.tx, space)?;
+    settle(
+        &crate::join_link::holders(&record.policy, &group.members),
+        &mut open,
+    );
+    put_admissions(ctx, space, &open)?;
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
@@ -495,6 +501,7 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
+    by_link: bool,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
@@ -507,6 +514,9 @@ pub(crate) fn handoff(
     for principal in signers(ctx, &state)?.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
+    let labels = by_link
+        .then(|| crate::label_state::snapshot(ctx, space))
+        .transpose()?;
     let signed = Signed::sign(
         Handoff {
             space,
@@ -514,6 +524,7 @@ pub(crate) fn handoff(
             newcomer,
             state,
             departed,
+            labels,
             roots: crate::trust::rotations(ctx.tx, &ctx.inner.trust)?,
             missed: gaps(ctx.tx, space)?.before(u64::MAX),
         },
@@ -534,6 +545,7 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
         .map(|role| role.statement.editor)
         .chain(policy.grants.iter().map(|grant| grant.statement.issuer))
         .chain([policy.creator])
+        .chain(crate::join_link::signers(policy))
         .collect();
     // Whoever waits to be readmitted is not in the group either.
     signers.extend(crate::facts::principal_of(
@@ -553,7 +565,7 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     sealed: &[u8],
-) -> Result<()> {
+) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
     let opened = key
@@ -566,6 +578,7 @@ pub(crate) fn accept(
     if handoff.space != space || handoff.commit != commit || handoff.newcomer != me {
         return Err(Outcome::HeaderMismatch.into());
     }
+    let labels = handoff.labels.clone();
     let state = handoff.state.clone();
     crate::trust::follow(ctx, space, &handoff.roots)?;
     for facts in &handoff.departed {
@@ -630,7 +643,8 @@ pub(crate) fn accept(
             anchored: None,
         },
     )?;
-    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
+    Ok(labels)
 }
 
 /// The handed open admissions are ones this newcomer could find: its own is the youngest, open
@@ -658,7 +672,8 @@ fn check_admissions(
                 && other.epoch < epoch
                 && roster.iter().any(|member| member.device == *device))
     });
-    let expected = (!sole(roster, &state.admissions, me, &own)).then_some(own);
+    let holders = crate::join_link::holders(&state.policy, roster);
+    let expected = (!sole(&holders, &state.admissions, me, &own)).then_some(own);
     if !others_older || state.admissions.get(&me).copied() != expected {
         return Err(Outcome::HeaderMismatch.into());
     }
@@ -684,6 +699,7 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
         return Err(Outcome::HeaderMismatch.into());
     }
     space::verify_policy(ctx, space, policy, &state.statement)?;
+    crate::transparent::check_agreement(policy, &space::load(ctx.tx, space)?.group)?;
     for (device, change) in &state.pending {
         crate::space_management::verify_pending(ctx, space, *device, change)?;
     }
@@ -871,7 +887,8 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     // One device answers for a principal: the lowest of those whose own state is confirmed.
     let mut holders: BTreeMap<PrincipalId, DeviceId> = BTreeMap::new();
-    for member in space::roster(ctx, space)? {
+    let policy = space::load(ctx.tx, space)?.policy;
+    for member in crate::join_link::holders(&policy, &space::roster(ctx, space)?) {
         if !open.contains_key(&member.device) {
             holders
                 .entry(member.principal)

@@ -157,7 +157,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds_at(ctx.principal()?, "send", ctx.now) {
+            let kind = rtk_types::Kind::Text;
+            let to = thread.unwrap_or(record.main_thread);
+            if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let info = crate::space::info(ctx, space)?;
@@ -370,7 +372,7 @@ impl Endpoint {
                             *principal,
                             RecipientPolicy {
                                 kind,
-                                published: None,
+                                published: crate::consent::published_rules(ctx, space, *principal)?,
                                 quiet_hours_ceiling: WakeLevel::Interrupt,
                                 local_policy_ceiling: WakeLevel::Interrupt,
                             },

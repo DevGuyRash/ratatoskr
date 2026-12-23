@@ -105,6 +105,38 @@ impl Statement for RecoveryAnnouncement {
 }
 
 impl RecoveryAnnouncement {
+    /// What the device `certificate` admits announces about its own recovery with the recovery
+    /// signer. It is dated by the certificate, so the same admission always announces the same.
+    pub fn recovered(certificate: &DeviceCertificate) -> Self {
+        Self {
+            principal: certificate.principal,
+            kind: RecoveryEventKind::RecoveredWithRecoveryKey,
+            signer: AnnouncementSigner::Device(certificate.device),
+            device: Some(certificate.device),
+            approving_device: None,
+            removed_device: None,
+            org: None,
+            controller_set: None,
+            proposed_at: certificate.issued_at,
+        }
+    }
+
+    /// Check that `signed` is that announcement, signed by the device `certificate` admits.
+    pub fn of_recovered(
+        signed: &Signed<Self>,
+        certificate: &DeviceCertificate,
+    ) -> Result<(), IdentityError> {
+        if certificate.admitted_by != Admitter::RecoverySigner(certificate.principal)
+            || signed.statement != Self::recovered(certificate)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        signed
+            .verify(&certificate.device_key)
+            .map(|_| ())
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+
     /// Verify the announcement journaled at `journaled` under the authority its loss case names
     /// and build the event whose objection window starts at its sequencing time (§4.6).
     ///

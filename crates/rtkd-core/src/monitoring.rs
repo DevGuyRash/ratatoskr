@@ -20,8 +20,10 @@ pub struct MonitoringConfiguration {
     pub internal_destinations: Vec<MonitoringDestination>,
 }
 
+pub(crate) const FILE: &str = "monitoring.rce";
+
 pub(crate) fn load(directory: &Path) -> Result<Option<MonitoringConfiguration>> {
-    let path = directory.join("monitoring.rce");
+    let path = directory.join(FILE);
     match std::fs::metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -42,6 +44,40 @@ pub(crate) fn load(directory: &Path) -> Result<Option<MonitoringConfiguration>> 
     .map_err(|_| Error::malformed("monitoring configuration"))
 }
 
+impl MonitoringConfiguration {
+    /// The network the monitor may use: the broker, the witnesses and the release log, with
+    /// their provisioned certificates and addresses. Refuses a configuration it cannot run on.
+    pub(crate) fn network(&self) -> Result<rtk_net::Network> {
+        self.kt.witnesses.validate_log().map_err(domain)?;
+        let mut endpoints = vec![self.broker.clone()];
+        // A member-operated log has no witness to reach (§7.6).
+        if !self.kt.witnesses.is_member_operated() {
+            endpoints.extend(
+                self.kt
+                    .witnesses
+                    .witnesses
+                    .iter()
+                    .map(|w| w.cosigning_endpoint.clone()),
+            );
+        }
+        if let Some((_, endpoint)) = &self.release {
+            endpoints.push(endpoint.clone());
+        }
+        let internal = self
+            .internal_destinations
+            .iter()
+            .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
+            .collect::<Vec<_>>();
+        rtk_net::Network::https(
+            &endpoints,
+            &self.ca,
+            &internal,
+            Arc::new(rtk_env::SystemClock),
+        )
+        .map_err(domain)
+    }
+}
+
 pub(crate) struct Monitor {
     stop: watch::Sender<bool>,
     /// Whether the first cycle has ended.
@@ -56,34 +92,7 @@ impl Monitor {
         endpoint: rtk_sdk::Endpoint,
         config: MonitoringConfiguration,
     ) -> Result<Self> {
-        config.kt.witnesses.validate_log().map_err(domain)?;
-        let mut endpoints = vec![config.broker.clone()];
-        // A member-operated log has no witness to reach (§7.6).
-        if !config.kt.witnesses.is_member_operated() {
-            endpoints.extend(
-                config
-                    .kt
-                    .witnesses
-                    .witnesses
-                    .iter()
-                    .map(|w| w.cosigning_endpoint.clone()),
-            );
-        }
-        if let Some((_, endpoint)) = &config.release {
-            endpoints.push(endpoint.clone());
-        }
-        let internal = config
-            .internal_destinations
-            .iter()
-            .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
-            .collect::<Vec<_>>();
-        let network = rtk_net::Network::https(
-            &endpoints,
-            &config.ca,
-            &internal,
-            Arc::new(rtk_env::SystemClock),
-        )
-        .map_err(domain)?;
+        let network = config.network()?;
         let kt = rtk_sdk::KtSource {
             network: network.clone(),
             broker: config.broker.trim_end_matches('/').to_owned(),

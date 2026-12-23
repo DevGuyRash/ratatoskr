@@ -207,6 +207,15 @@ pub(super) async fn dispatch(
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
             search(operation, &endpoint, input).await
         }
+        (OperationId::MessageModerate, Request::MessageModerate(input)) => {
+            endpoint
+                .sequencer()
+                .await?
+                .moderate_post(input.message, input.hidden)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Empty {})
+        }
         (OperationId::Inbox, Request::Inbox(input))
         | (OperationId::InboxWatch, Request::InboxWatch(input)) => {
             let mut changes = context.changes.subscribe();

@@ -292,7 +292,7 @@ impl Statement for PrincipalCredential {
 pub struct KeyPackageRef(pub [u8; 32]);
 
 /// Join-consent (§4.3): signed by the invitee's endpoint before any commit or Welcome exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct JoinConsent {
     /// The space.
     pub space: SpaceId,
@@ -302,6 +302,35 @@ pub struct JoinConsent {
     pub inviter_principal: PrincipalId,
     /// When the consent lapses.
     pub expiry: Timestamp,
+    /// What the invitee answers, when it came by a join link: the digest of the link's
+    /// declaration and its own redemption (§13.8). It consents to that link's guest role, so an
+    /// Add that shows no redemption, or another one, is not what it consented to. A consent to an
+    /// ordinary invitation keeps the encoding consents had before links existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redemption: Option<[u8; 32]>,
+}
+
+impl<'de> Deserialize<'de> for JoinConsent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            key_package_ref: KeyPackageRef,
+            inviter_principal: PrincipalId,
+            expiry: Timestamp,
+            #[serde(default)]
+            redemption: crate::compat::Newer<Option<[u8; 32]>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(JoinConsent {
+            space: fields.space,
+            key_package_ref: fields.key_package_ref,
+            inviter_principal: fields.inviter_principal,
+            expiry: fields.expiry,
+            redemption: fields.redemption.0,
+        })
+    }
 }
 
 impl Statement for JoinConsent {

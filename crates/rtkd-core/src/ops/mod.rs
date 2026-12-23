@@ -41,6 +41,7 @@ mod reminder;
 mod reports;
 pub mod request;
 pub mod secret;
+mod security;
 pub mod space;
 pub mod thread;
 pub mod transfer;
@@ -138,7 +139,7 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, async move { endpoint.kt_reader().await.ok() }))
+                Some((client, endpoint.kt_reader().await.ok()))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -275,8 +276,7 @@ pub async fn dispatch_with_caller(
                         .proposal(proposal)
                         .await
                         .map_err(domain)?;
-                    let decision: rtk_sdk::TypedDecision =
-                        rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                    let decision = rtk_sdk::proposal_decision(&pending.proposal).map_err(domain)?;
                     referenced_spaces(
                         &serde_json::to_value(decision)
                             .map_err(|_| Error::malformed("proposal decision"))?,
@@ -347,8 +347,7 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        let decision: rtk_sdk::TypedDecision =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        let decision = rtk_sdk::proposal_decision(&proposal.proposal).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
         #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
@@ -423,7 +422,8 @@ pub async fn dispatch_with_caller(
         AvailabilityDeclare | AvailabilityList => {
             directory::availability(operation, request, context).await
         }
-        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
+        | DeviceAcceptAlerts | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
         CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
@@ -441,6 +441,7 @@ pub async fn dispatch_with_caller(
         | SpaceInvite
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
         | SpaceLegalHoldApply
         | Dm
@@ -451,8 +452,8 @@ pub async fn dispatch_with_caller(
             thread::dispatch(operation, request, context).await
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
+        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
         | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
@@ -465,7 +466,7 @@ pub async fn dispatch_with_caller(
         SpaceRecovery | SpaceRecover => {
             Box::pin(recovery::dispatch(operation, request, context)).await
         }
-        NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
+        NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
         | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
@@ -484,6 +485,7 @@ pub async fn dispatch_with_caller(
         | MessageDerived
         | Summarize
         | DerivativeConsentPublish
+        | ConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet
@@ -538,6 +540,7 @@ pub async fn dispatch_with_caller(
         | JoinList
         | JoinGet
         | Andon
+        | AndonList
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve | LocatorRotate => {
@@ -563,6 +566,7 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
+        SecurityAnswer => security::dispatch(operation, request, context).await,
         StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
         | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };

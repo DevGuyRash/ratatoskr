@@ -163,6 +163,7 @@ mod invariants {
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_NEW,
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,

@@ -70,6 +70,75 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     open(runtime, &state).await.map(|_| ())
 }
 
+const FORMER: &str = "former-authorities.rce";
+
+/// The authority keys of the roots before this one, certified again for reading this authority's
+/// own records and nothing else: no certificate here leaves the machine.
+fn former_authorities(
+    directory: &Path,
+) -> Result<Vec<rtk_identity::IdentityAuthorityKeyCertificate>> {
+    match std::fs::read(directory.join(FORMER)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(domain),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `held`, or its next version where the root that signed it was replaced
+/// ([`crate::founded_root`]).
+fn under_root(
+    held: Signed<OrgConfiguration>,
+    directory: &Path,
+    root: &SigningKey,
+    authority: &rtk_identity::IdentityAuthorityKeyCertificate,
+) -> Result<Signed<OrgConfiguration>> {
+    if held.verify(&root.verifying_key()).is_ok() {
+        return Ok(held);
+    }
+    let mut former = former_authorities(directory)?;
+    if former
+        .iter()
+        .all(|old| old.key != held.statement.authority.key)
+    {
+        former.push(held.statement.authority.clone());
+    }
+    let former = former
+        .into_iter()
+        .map(|old| {
+            rtk_identity::IdentityAuthorityKeyCertificate::sign(
+                old.org,
+                old.key,
+                old.issued_at,
+                old.expiry,
+                root,
+            )
+            .map_err(domain)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::org_root::write(
+        &directory.join(FORMER),
+        &rtk_codec::to_vec(&former).map_err(domain)?,
+    )?;
+    let next = Signed::sign(
+        OrgConfiguration {
+            version: held
+                .statement
+                .version
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("org configuration version"))?,
+            authority: authority.clone(),
+            ..held.statement
+        },
+        root,
+    )
+    .map_err(domain)?;
+    crate::org_root::write(
+        &directory.join("configuration.rce"),
+        &rtk_codec::to_vec(&next).map_err(domain)?,
+    )?;
+    Ok(next)
+}
+
 async fn open_local(
     runtime: &EndpointRuntime,
     state_dir: &Path,
@@ -78,7 +147,7 @@ async fn open_local(
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
     let root_key = keys
-        .signing_key("daemon-org-root")
+        .signing_key(crate::endpoint::ROOT_KEY)
         .map_err(domain)?
         .ok_or_else(|| Error::denied("local authority root"))?;
     // Absent once the principal's controllers are on another device: the authority is configured
@@ -92,13 +161,16 @@ async fn open_local(
     };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
-    let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
+    let generation = runtime.broker_anchor().await?.generation;
+    let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key())
+        .pinned(generation, None)
+        .map_err(domain)?;
     root.pin_namespace(
         &Signed::sign(
             rtk_identity::OrgNamespace {
                 org,
                 domain: "local.invalid".into(),
-                root_generation: 0,
+                root_generation: generation,
             },
             &root_key,
         )
@@ -111,7 +183,10 @@ async fn open_local(
         .await
         .map_err(domain)?;
     let config: Signed<OrgConfiguration> = match std::fs::read(directory.join(CONFIGURATION)) {
-        Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(domain)?,
+        Ok(bytes) => {
+            let held: Signed<OrgConfiguration> = rtk_codec::from_slice(&bytes).map_err(domain)?;
+            under_root(held, &directory, &root_key, &identity.authority)?
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = Signed::sign(
                 OrgConfiguration {
@@ -161,10 +236,14 @@ async fn open_local(
     } else {
         config
     };
+    for former in former_authorities(&directory)? {
+        root.recertify(former).map_err(domain)?;
+    }
     let primary = Arc::new(SqlitePrimaryStore::open(directory.join("primary.db")).map_err(domain)?);
     let journal = Arc::new(SqliteJournalStore::open(directory.join("journal.db")).map_err(domain)?);
     let lease = rtk_store::SequencerLease::new(
-        Generation(1),
+        // The root names the holder, so another root is another generation.
+        Generation(generation.saturating_add(1)),
         rtk_proto::BrokerId::from_bytes(root_key.verifying_key().to_bytes()),
     );
     journal
@@ -238,11 +317,10 @@ async fn open_local(
             .zip(&facts.recovery_changes)
             .map(|(entry, change)| rtk_authority::Recovery {
                 signer: entry.signer,
-                admission: rtk_identity::RecoveryAdmission {
-                    certificate: entry.certificate.clone(),
-                    rotation: change.rotation.clone(),
-                    device_signature: change.device_signature,
-                },
+                certificate: entry.certificate.clone(),
+                rotation: change.rotation.clone(),
+                device_signature: change.device_signature,
+                announcement: None,
             })
             .collect::<Vec<_>>();
         authority
@@ -258,7 +336,7 @@ async fn open_local(
                     },
                     recovery_key: recoveries
                         .last()
-                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .map(|recovery| recovery.rotation.statement.new_key)
                         .or(facts.recovery_key),
                     recovery_binding: facts.recovery_binding,
                     recoveries,
