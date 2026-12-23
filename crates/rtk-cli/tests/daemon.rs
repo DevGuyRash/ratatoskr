@@ -152,6 +152,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,

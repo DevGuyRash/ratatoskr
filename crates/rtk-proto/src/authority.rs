@@ -115,6 +115,35 @@ pub enum VisibilityTarget {
     Principal(PrincipalId),
 }
 
+/// When a principal does not want to be woken (§11.2): one stretch of every day on its own clock,
+/// and the highest wake that still gets through in it. The broker computes grants from it, so it
+/// is disclosed to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QuietHours {
+    /// The first quiet minute of the day.
+    pub from_minute: u16,
+    /// The first minute after it; before `from_minute` when the stretch passes midnight.
+    pub until_minute: u16,
+    /// The principal's clock, in minutes east of UTC.
+    pub utc_offset_minutes: i16,
+    /// The highest wake level granted meanwhile.
+    pub ceiling: rtk_types::WakeLevel,
+}
+impl QuietHours {
+    /// Minutes in a day.
+    pub const DAY: u16 = 24 * 60;
+
+    /// Whether the times are times of day, the stretch is not empty, the offset is one a clock
+    /// has, and the ceiling withholds something.
+    pub fn is_valid(&self) -> bool {
+        self.from_minute < Self::DAY
+            && self.until_minute < Self::DAY
+            && self.from_minute != self.until_minute
+            && self.utc_offset_minutes.unsigned_abs() <= 14 * 60
+            && self.ceiling < rtk_types::WakeLevel::Interrupt
+    }
+}
+
 /// An authority event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -265,6 +294,15 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         filter: Vec<u8>,
     },
+    /// A change of the quiet hours the broker applies to a principal's wakes (§11.2).
+    QuietHoursChange {
+        /// The principal.
+        principal: PrincipalId,
+        /// When the principal chose them. The latest choice is in force.
+        at: Timestamp,
+        /// The hours, or none.
+        hours: Option<QuietHours>,
+    },
 }
 
 impl AuthorityEvent {
@@ -289,7 +327,9 @@ impl AuthorityEvent {
             AuthorityEvent::LinkEnded { .. } => AuthorityCategory::LinkEnd,
             AuthorityEvent::RegistrationDeclared { .. }
             | AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
-            AuthorityEvent::ConsentFilterChange { .. } => AuthorityCategory::ConsentFilter,
+            // Both are what a recipient chose to have the broker enforce.
+            AuthorityEvent::ConsentFilterChange { .. }
+            | AuthorityEvent::QuietHoursChange { .. } => AuthorityCategory::ConsentFilter,
         }
     }
 
@@ -312,6 +352,7 @@ impl AuthorityEvent {
             AuthorityEvent::DeviceRemoval { principal, .. }
             | AuthorityEvent::CustodianKeyRevocation { principal, .. }
             | AuthorityEvent::ConsentFilterChange { principal, .. }
+            | AuthorityEvent::QuietHoursChange { principal, .. }
             | AuthorityEvent::IdentityRecord { principal, .. } => Scope::Principal(*principal),
             AuthorityEvent::RoleDowngrade { space, .. }
             | AuthorityEvent::PolicyGeneration { space, .. }

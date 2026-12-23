@@ -1052,6 +1052,7 @@ pub(crate) fn apply_role_edit(
         });
     }
     let role = edit.role.clone();
+    crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
     prune_grants(ctx, &mut record.policy, ctx.now)?;

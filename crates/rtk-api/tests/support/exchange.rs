@@ -63,6 +63,16 @@ pub fn exchange(
             Box::pin(unary::<ops::CallSetSpeakingMode>(client, args))
         }
         Request::ApprovalRevoke(args) => Box::pin(unary::<ops::ApprovalRevoke>(client, args)),
+        Request::MentionResults(args) => Box::pin(unary::<ops::MentionResults>(client, args)),
+        Request::MentionPull(args) => Box::pin(unary::<ops::MentionPull>(client, args)),
+        Request::SubscriptionList(args) => Box::pin(unary::<ops::SubscriptionList>(client, args)),
+        Request::QuietHoursSet(args) => Box::pin(unary::<ops::QuietHoursSet>(client, args)),
+        Request::QuietHoursGet(args) => Box::pin(unary::<ops::QuietHoursGet>(client, args)),
+        Request::QuorumArrange(args) => Box::pin(unary::<ops::QuorumArrange>(client, args)),
+        Request::QuorumList(args) => Box::pin(unary::<ops::QuorumList>(client, args)),
+        Request::LocatorRotate(args) => Box::pin(unary::<ops::LocatorRotate>(client, args)),
+        Request::NoticeCancel(args) => Box::pin(unary::<ops::NoticeCancel>(client, args)),
+        Request::StateWriters(args) => Box::pin(unary::<ops::StateWriters>(client, args)),
         Request::SubscriptionRequest(args) => {
             Box::pin(unary::<ops::SubscriptionRequest>(client, args))
         }

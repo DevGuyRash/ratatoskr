@@ -79,6 +79,19 @@ pub(super) async fn dispatch(
                 }
             }
             compose.mentions = input.mentions;
+            compose
+                .mentions
+                .extend(input.role_mentions.into_iter().map(|mention| {
+                    rtk_proto::Mention {
+                        target: rtk_proto::MentionTarget::Role {
+                            role: mention.role,
+                            // Zero asks the endpoint for the epoch in force when it queues this.
+                            membership_epoch: 0,
+                        },
+                        start: mention.start,
+                        end: mention.end,
+                    }
+                }));
             compose.refs = input
                 .refs
                 .into_iter()
@@ -183,11 +196,12 @@ pub(super) async fn dispatch(
         }
         (OperationId::Ack, Request::Ack(input)) => {
             entry(&endpoint, input.message).await?;
-            endpoint
-                .endpoint()
-                .acknowledge(input.message)
-                .await
-                .map_err(domain)?;
+            if input.acted_upon {
+                endpoint.endpoint().acted_upon(input.message).await
+            } else {
+                endpoint.endpoint().acknowledge(input.message).await
+            }
+            .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));

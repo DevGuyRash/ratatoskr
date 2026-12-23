@@ -20,6 +20,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![AttachmentInput {
             name: "proof.txt".into(),
@@ -298,6 +299,7 @@ fn text_request(space: rtk_types::SpaceId, key: u8, text: &str) -> MessageSendRe
         automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::None,

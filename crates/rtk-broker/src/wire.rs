@@ -79,6 +79,8 @@ pub mod ops {
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
+    pub const QUIET_HOURS: &str = "authority.quiet-hours";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -660,6 +662,15 @@ pub struct ConsentFilterSubmit {
     pub projection: rtk_proto::BrokerConsentFilter,
 }
 
+/// The quiet hours the broker applies when it grants a wake of the caller's principal (§11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursSubmit {
+    /// When the principal chose them. The latest choice stands.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_proto::QuietHours>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -996,6 +1007,7 @@ frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
+frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);

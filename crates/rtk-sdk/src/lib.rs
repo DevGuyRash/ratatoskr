@@ -161,6 +161,8 @@ pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
+mod quiet_hours;
+mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 mod outbound;
@@ -259,7 +261,7 @@ pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
-pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
+pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
     ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
@@ -269,6 +271,8 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
+pub use quiet_hours::QuietHoursView;
+pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
@@ -285,11 +289,12 @@ pub use reputation::{
     REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
     SignalKind,
 };
+pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,
-    SpaceState, Welcome,
+    PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,
+    SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

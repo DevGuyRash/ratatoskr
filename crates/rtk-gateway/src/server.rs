@@ -362,6 +362,8 @@ impl Gateway {
                     || !args.attachments.is_empty()
                     || !args.refs.is_empty()
                     || !args.mentions.is_empty()
+                    || !args.role_mentions.is_empty()
+                    || (args.automatic.is_some() && args.reply_to.is_none())
                     || args.burn.is_some()
                     || args.retention.is_some()
                     || args.derivative_policy.is_some()
@@ -372,7 +374,13 @@ impl Gateway {
                 let id = match args.reply_to {
                     Some(target) => {
                         endpoint
-                            .reply(args.space, registration.thread, target, args.text)
+                            .reply(
+                                args.space,
+                                registration.thread,
+                                target,
+                                args.text,
+                                args.automatic,
+                            )
                             .await?
                     }
                     None => {

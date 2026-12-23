@@ -138,6 +138,21 @@ pub struct SpaceUpdateRequest {
     pub kt_max_staleness: Option<DurationMs>,
     #[serde(default)]
     pub verified_within: Option<VerifiedWithinPolicy>,
+    /// Who may write which register, as the complete table (PRD §6.13). A register it does not
+    /// name can be written by every member that may send.
+    #[serde(default)]
+    pub register_writers: Option<std::collections::BTreeMap<String, RegisterWriters>>,
+}
+
+/// The holders of the named roles and the named members; each still needs `send` (PRD §6.13).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterWriters {
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub principals: Vec<PrincipalId>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -239,6 +254,10 @@ pub struct MessageSendRequest {
     #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]
     pub mentions: Vec<rtk_proto::Mention>,
+    /// Roles to mention, each by the text that covers it. `@all` is everybody in the space and
+    /// needs `mention:all`. The endpoint records the membership epoch in force (PRD §6.8).
+    #[serde(default)]
+    pub role_mentions: Vec<RoleMention>,
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
@@ -258,6 +277,151 @@ pub struct MessageSendRequest {
     pub burn: Option<Vec<BurnTrigger>>,
     #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
+}
+
+/// A role mention before the endpoint resolves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleMention {
+    pub role: String,
+    /// First byte of the text it covers, and one past the last.
+    pub start: u32,
+    pub end: u32,
+}
+
+/// How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention
+/// was not notified.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MentionReport {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Nothing for a mention that reached its target, `valid, not delivered` for a member that
+    /// does not follow the thread, `mention-unresolved` for everything else.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+    /// What to send with `subscription.request` to offer the member the thread. Sending it is
+    /// a separate act that the host can see.
+    pub offer: Option<SubscriptionRequest>,
+}
+
+/// Allow a member's mentions to reach the caller in threads it does not follow, or stop that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MentionPullRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub allow: bool,
+}
+
+/// An open offer to follow a thread. It grants nothing: `thread.follow` takes it and
+/// `thread.unfollow` declines it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscriptionOffer {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub offered_by: PrincipalId,
+}
+
+/// What the participants of a quorum do (PRD §6.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum QuorumTarget {
+    /// Acknowledge this message of the caller's, or say they acted on it.
+    Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
+    /// Claim this request.
+    Request(#[schemars(with = "Via<RequestId>")] RequestId),
+}
+
+/// Send a message that wakes its targets once enough members have acted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuorumArrangeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Chosen by the caller. Arranging the same one again reads how it stands.
+    #[schemars(with = "Via<RequestId>")]
+    pub quorum: RequestId,
+    pub target: QuorumTarget,
+    /// How many of `participants` it takes.
+    pub required: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub participants: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+    /// The message sent when the condition is met. The host does not see it before that.
+    pub text: String,
+}
+
+/// A quorum wake as it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuorumView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub quorum: RequestId,
+    pub target: QuorumTarget,
+    pub required: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub participants: Vec<PrincipalId>,
+    /// The participants counted so far.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub arrived: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+    /// `fired` or `expired-unmet`, or why the message could not be sent once it fired. Nothing
+    /// while it is pending.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Set or clear the caller's quiet hours (PRD §11.2). The broker computes wake grants from them,
+/// so the host learns them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHoursRequest {
+    pub hours: Option<QuietHours>,
+}
+
+/// One stretch of every day on the caller's own clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHours {
+    /// `HH:MM`, the first quiet minute.
+    pub from: String,
+    /// `HH:MM`, the first minute after it. Before `from` when the stretch passes midnight.
+    pub until: String,
+    /// The clock, in minutes east of UTC.
+    pub utc_offset_minutes: i16,
+    /// The highest wake that still gets through; `none` withholds every wake.
+    #[serde(default)]
+    #[schemars(with = "Via<WakeLevel>")]
+    pub ceiling: WakeLevel,
+}
+
+/// The quiet hours in force at this endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuietHoursView {
+    pub hours: Option<QuietHours>,
+    /// Whether the broker has them too. Until it does, only this endpoint applies them.
+    pub at_broker: bool,
 }
 
 /// Sequenced message and the separately reported wake result.
@@ -366,12 +530,15 @@ pub struct ForkRequest {
     pub sources: Vec<MessageRef>,
 }
 
-/// Record an explicit member acknowledgment.
+/// Record an explicit member acknowledgment, or the claim that the member acted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AckRequest {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
+    /// Say `acted-upon` instead of `acknowledged-by-agent` (PRD §9.2). Neither implies the other.
+    #[serde(default)]
+    pub acted_upon: bool,
 }
 
 /// Read or long-poll a bounded page. A stream uses exactly these parameters.

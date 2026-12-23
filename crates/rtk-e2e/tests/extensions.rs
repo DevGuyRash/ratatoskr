@@ -308,6 +308,7 @@ async fn completed_send(daemon: &Daemon, space: SpaceId, text: &str) -> bool {
                 automatic: None,
                 quote: None,
                 mentions: Vec::new(),
+                role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: WakeLevel::None,

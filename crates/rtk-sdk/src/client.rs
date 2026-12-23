@@ -1248,6 +1248,13 @@ async fn run_session<T: FrameTransport>(
     if rotated {
         endpoint.switch_device_key().await?;
     }
+    // Whatever was acknowledged or claimed between two sessions was not announced here.
+    endpoint
+        .run(|ctx| {
+            crate::quorum::touch(ctx);
+            Ok(())
+        })
+        .await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
         status.send_replace(ClientStatus::Connected {
@@ -1300,6 +1307,9 @@ async fn run_session<T: FrameTransport>(
         }
         steps
             .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
+            .await?;
+        steps
+            .take(SessionStep::Reports, read_quorums(endpoint, &mut session))
             .await?;
         tokio::select! {
             frame = session.transport.recv() => {
@@ -1579,6 +1589,24 @@ async fn send_frame(
     }
 }
 
+/// Ask how the pending quorum wakes stand when one of them may have been decided (§6.6).
+async fn read_quorums<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+) -> Result<()> {
+    if !endpoint.quorums_due() {
+        return Ok(());
+    }
+    let mut frames = Vec::new();
+    for watch in endpoint.run(crate::quorum::due).await? {
+        frames.push(Frame::wrap(session.corr(), &watch)?);
+    }
+    if !frames.is_empty() {
+        session.send(frames).await?;
+    }
+    Ok(())
+}
+
 /// Report queued receipts and typed denials, deleting them once the session has sent them; a
 /// session lost before that reports them again on the next one.
 async fn flush_receipts<T: FrameTransport>(
@@ -1770,6 +1798,13 @@ async fn handle_frame(
                 broker: end.through,
             });
         }
+    } else if frame.is::<Receipts>() {
+        endpoint.quorum_receipts(&frame.open()?).await?;
+    } else if frame.is::<rtk_broker::quorum::QuorumState>() {
+        let state: rtk_broker::quorum::QuorumState = frame.open()?;
+        endpoint
+            .run_changed(move |ctx| crate::quorum::settle(ctx, state))
+            .await?;
     } else if frame.is::<Denial>() {
         let denial: Denial = frame.open()?;
         endpoint

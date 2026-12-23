@@ -610,6 +610,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
         automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,

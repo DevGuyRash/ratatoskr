@@ -907,6 +907,19 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
                 filter: vec![46],
             },
         ),
+        (
+            "quiet-hours-change",
+            AuthorityEvent::QuietHoursChange {
+                principal: principal(),
+                at: T0,
+                hours: Some(rtk_proto::QuietHours {
+                    from_minute: 22 * 60,
+                    until_minute: 7 * 60,
+                    utc_offset_minutes: -420,
+                    ceiling: rtk_types::WakeLevel::Urgent,
+                }),
+            },
+        ),
     ]
 }
 

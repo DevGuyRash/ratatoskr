@@ -114,6 +114,7 @@ pub(super) async fn dispatch(
                 kt_max_staleness: input.kt_max_staleness,
                 verified_within: input.verified_within.map(verified_within),
                 witness_k,
+                register_writers: input.register_writers.map(register_writers),
                 ..Default::default()
             };
             commit_policy(
@@ -509,6 +510,23 @@ pub(super) async fn commit_policy(
         crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
     }
 }
+fn register_writers(
+    table: std::collections::BTreeMap<String, rtk_api::dto::RegisterWriters>,
+) -> std::collections::BTreeMap<String, rtk_sdk::RegisterWriters> {
+    table
+        .into_iter()
+        .map(|(register, writers)| {
+            (
+                register,
+                rtk_sdk::RegisterWriters {
+                    roles: writers.roles.into_iter().collect(),
+                    principals: writers.principals.into_iter().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,

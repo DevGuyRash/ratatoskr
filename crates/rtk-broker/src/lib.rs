@@ -87,6 +87,7 @@ pub mod pg;
 pub mod policy;
 mod pool;
 mod push;
+pub mod quorum;
 #[cfg(feature = "raft")]
 mod raft;
 #[cfg(feature = "raft")]

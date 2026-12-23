@@ -185,6 +185,31 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .confirm_mention_pull(confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                let info = endpoint
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?;
+                return crate::api::completed(
+                    operation,
+                    rtk_api::dto::Committed {
+                        generation: info.policy_generation,
+                        seq: info.cursor,
+                    },
+                );
+            }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),

@@ -603,6 +603,7 @@ fn send(space: SpaceId, text: &str) -> MessageSendRequest {
         automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,

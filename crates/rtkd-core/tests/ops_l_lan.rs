@@ -108,6 +108,7 @@ async fn lan_requires_client_tls_and_delivers_a_local_api_send() {
             automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,

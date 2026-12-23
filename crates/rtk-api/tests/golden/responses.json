@@ -28,7 +28,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.ack/2"
+    "schema": "cli.json.ack/3"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
@@ -7651,6 +7651,40 @@
     },
     "schema": "cli.json.locator.resolve/3"
   },
+  "locator.rotate": {
+    "operation": "locator.rotate",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.locator.rotate/1"
+  },
+  "mention.pull": {
+    "operation": "mention.pull",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.mention.pull/1"
+  },
+  "mention.results": {
+    "operation": "mention.results",
+    "reply": {
+      "result": [
+        {
+          "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "outcome": "valid, not delivered",
+          "offer": {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "status": "completed"
+    },
+    "schema": "cli.json.mention.results/1"
+  },
   "message.cross-post": {
     "operation": "message.cross-post",
     "reply": {
@@ -7789,7 +7823,24 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/5"
+    "schema": "cli.json.message.send/6"
+  },
+  "notice.cancel": {
+    "operation": "notice.cancel",
+    "reply": {
+      "result": {
+        "granted": "none",
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "requested": "none",
+        "wake_outcome": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.notice.cancel/1"
   },
   "notice.list": {
     "operation": "notice.list",
@@ -8087,6 +8138,73 @@
       "status": "completed"
     },
     "schema": "cli.json.proposal.get/2"
+  },
+  "quorum.arrange": {
+    "operation": "quorum.arrange",
+    "reply": {
+      "result": {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "target": {
+          "kind": "message",
+          "value": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 0,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "required": 1,
+        "participants": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "deadline": 5000,
+        "wake": "normal",
+        "wake_targets": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "arrived": [],
+        "outcome": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.quorum.arrange/1"
+  },
+  "quorum.list": {
+    "operation": "quorum.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "target": {
+              "kind": "message",
+              "value": {
+                "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "seq": 0,
+                "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            "required": 1,
+            "participants": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "deadline": 5000,
+            "wake": "normal",
+            "wake_targets": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "arrived": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "outcome": "fired"
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.quorum.list/1"
   },
   "reaction.send": {
     "operation": "reaction.send",
@@ -8871,7 +8989,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/6"
+    "schema": "cli.json.space.update/7"
   },
   "state.history": {
     "operation": "state.history",
@@ -8933,6 +9051,40 @@
       "status": "completed"
     },
     "schema": "cli.json.state.write/2"
+  },
+  "state.writers": {
+    "operation": "state.writers",
+    "reply": {
+      "result": {
+        "plan": {
+          "roles": [
+            "planner"
+          ],
+          "principals": [
+            "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.state.writers/1"
+  },
+  "subscription.list": {
+    "operation": "subscription.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "offered_by": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.subscription.list/1"
   },
   "subscription.request": {
     "operation": "subscription.request",
@@ -9100,6 +9252,33 @@
       "status": "completed"
     },
     "schema": "cli.json.up/5"
+  },
+  "wake.quiet-hours": {
+    "operation": "wake.quiet-hours",
+    "reply": {
+      "result": {
+        "hours": null,
+        "at_broker": false
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.wake.quiet-hours/1"
+  },
+  "wake.set-quiet-hours": {
+    "operation": "wake.set-quiet-hours",
+    "reply": {
+      "result": {
+        "hours": {
+          "from": "22:00",
+          "until": "07:00",
+          "utc_offset_minutes": -420,
+          "ceiling": "none"
+        },
+        "at_broker": true
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.wake.set-quiet-hours/1"
   },
   "webhook.get": {
     "operation": "webhook.get",

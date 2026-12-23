@@ -451,6 +451,7 @@ where
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
+            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),

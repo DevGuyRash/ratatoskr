@@ -4,7 +4,7 @@
 mod support;
 
 use rtk_types::{MessageRef, Outcome, SpaceId};
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::Daemon;
 
 async fn send(daemon: &Daemon, space: SpaceId, text: &str, more: &[&str]) -> Value {
@@ -62,4 +62,101 @@ async fn an_agents_replies_stop_at_the_depth_cap_until_a_person_directs_one() {
     );
     // A new message is no reply, so nothing stops it.
     sent(&send(&daemon, space, "something else", &[]).await);
+}
+
+/// Each operation on a conversation has its command, and the daemon answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_manages_its_conversation_from_the_command_line() {
+    let daemon = Daemon::start().await;
+    let (_, up) = daemon.cli(&["up"], None).await;
+    let me = up["reply"]["result"]["principal"].clone();
+    let space: SpaceId =
+        serde_json::from_value(up["reply"]["result"]["solo"]["space"].clone()).unwrap();
+    let run = async |command: &[&str], args: Value| {
+        let args = args.to_string();
+        let command = [command, &["--args", &args]].concat();
+        daemon.cli(&command, None).await.1["reply"].clone()
+    };
+    let completed = |reply: Value| {
+        assert_eq!(reply["status"], "completed", "{reply}");
+        reply["result"].clone()
+    };
+    let page = json!({"space": space, "cursor": null, "limit": 16});
+
+    // A role mention: the text names what is mentioned, and nobody else holds the role.
+    let role = json!({
+        "space": space, "role": "keeper", "if_generation": 0, "rights": ["mention:all"],
+        "constraints": [], "holders": [me], "parents": [], "expires": null, "reason": "tidying",
+    });
+    let created = run(&["role", "create"], role).await;
+    assert_eq!(created["outcome"], "durably-queued", "{created}");
+    let unnamed = send(
+        &daemon,
+        space,
+        "no name here",
+        &["--mention-role", "keeper"],
+    )
+    .await;
+    assert_eq!(unnamed["outcome"], "malformed", "{unnamed}");
+    let mentions = ["--mention-role", "keeper", "--mention-all"];
+    let message = tokio::time::timeout(support::WAIT, async {
+        loop {
+            // The role holds from its sequenced position on.
+            let reply = send(&daemon, space, "@keeper and @all: done", &mentions).await;
+            if reply["status"] == "completed" {
+                break sent(&reply);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let results = run(&["mention", "results"], json!({ "message": message })).await;
+    assert_eq!(
+        completed(results),
+        json!([]),
+        "a role never reports its sender"
+    );
+    assert_eq!(
+        completed(run(&["subscription", "list"], page.clone()).await)["items"],
+        json!([])
+    );
+
+    let night =
+        json!({"from": "22:00", "until": "07:00", "utc_offset_minutes": -420, "ceiling": "urgent"});
+    let set = run(&["wake", "set-quiet-hours"], json!({ "hours": night })).await;
+    assert_eq!(completed(set), json!({"hours": night, "at_broker": true}));
+    assert_eq!(
+        completed(run(&["wake", "quiet-hours"], json!({})).await)["hours"],
+        night
+    );
+
+    let rotated = run(&["locator", "rotate"], json!({ "space": space })).await;
+    assert_eq!(rotated["outcome"], "durably-queued", "{rotated}");
+    assert_eq!(
+        completed(run(&["state", "writers"], json!({ "space": space })).await),
+        json!({})
+    );
+
+    let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    let notice = json!({"text": "pinned", "scope": "space", "expiry": expiry, "supersedes": null});
+    run(
+        &["notice", "post"],
+        json!({"space": space, "notice": notice}),
+    )
+    .await;
+    let pins = async || completed(run(&["notice", "list"], page.clone()).await)["items"].clone();
+    tokio::time::timeout(support::WAIT, async {
+        let pin = loop {
+            if let Some(pin) = pins().await.get(0) {
+                break pin["message"].clone();
+            }
+        };
+        let cancelled = run(&["notice", "cancel"], json!({ "message": pin })).await;
+        assert_eq!(cancelled["outcome"], "durably-queued", "{cancelled}");
+        while pins().await != json!([]) {}
+    })
+    .await
+    .unwrap();
 }

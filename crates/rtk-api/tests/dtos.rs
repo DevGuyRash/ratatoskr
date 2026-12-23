@@ -46,6 +46,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
             excerpt: rtk_proto::Excerpt::Text("hello".into()),
         }),
         mentions: vec![rtk_proto::Mention {
+            role_mentions: Vec::new(),
             target: rtk_proto::MentionTarget::Principal(PrincipalId::from_bytes([6; 16])),
             start: 6,
             end: 13,

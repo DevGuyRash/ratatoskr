@@ -728,3 +728,39 @@ fn w4_routes_five_hundred_distinct_agents_through_grants_dispatch_and_activation
     activations.finish();
     assert_eq!(activations.try_start(), Ok(()));
 }
+
+#[test]
+fn quiet_hours_follow_the_recipients_clock_and_pass_midnight() {
+    use rtk_wake::quiet_hours_ceiling;
+    let at = |hour: u64, minute: u64| {
+        rtk_types::Timestamp::from_millis(((20_000 * 24 + hour) * 60 + minute) * 60_000)
+    };
+    let hours = |from: u16, until: u16, utc_offset_minutes: i16| rtk_proto::QuietHours {
+        from_minute: from,
+        until_minute: until,
+        utc_offset_minutes,
+        ceiling: WakeLevel::Urgent,
+    };
+    let open = WakeLevel::Interrupt;
+    // 22:00 to 07:00 in UTC-7 is 05:00 to 14:00 UTC.
+    let night = hours(22 * 60, 7 * 60, -420);
+    for (now, expected) in [
+        (at(4, 59), open),
+        (at(5, 0), WakeLevel::Urgent),
+        (at(13, 59), WakeLevel::Urgent),
+        (at(14, 0), open),
+    ] {
+        assert_eq!(quiet_hours_ceiling(Some(&night), now), expected, "{now:?}");
+    }
+    // The same day's stretch, east of UTC.
+    let noon = hours(12 * 60, 13 * 60, 330);
+    assert_eq!(quiet_hours_ceiling(Some(&noon), at(6, 29)), open);
+    assert_eq!(
+        quiet_hours_ceiling(Some(&noon), at(6, 30)),
+        WakeLevel::Urgent
+    );
+    assert_eq!(quiet_hours_ceiling(Some(&noon), at(7, 30)), open);
+    assert_eq!(quiet_hours_ceiling(None, at(6, 30)), open);
+    assert!(!hours(60, 60, 0).is_valid() && !hours(0, 1440, 0).is_valid());
+    assert!(night.is_valid() && !hours(0, 60, 900).is_valid());
+}

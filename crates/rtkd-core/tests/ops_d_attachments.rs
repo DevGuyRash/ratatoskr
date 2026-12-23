@@ -127,6 +127,7 @@ fn send(
         automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments,
         wake: rtk_types::WakeLevel::None,
