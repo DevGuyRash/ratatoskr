@@ -583,6 +583,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         proposal: proposal.clone(),
         confirmation: confirmation.clone(),
         rendered: rendered.to_owned(),
+        first_separate_device: false,
     };
     assert!(
         validate_device_link(

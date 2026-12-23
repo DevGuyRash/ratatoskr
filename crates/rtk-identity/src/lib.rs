@@ -43,6 +43,7 @@ mod org;
 mod pairing;
 mod recovery;
 mod rotation;
+mod separation;
 mod successor;
 mod workspace;
 
@@ -90,7 +91,8 @@ pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, IdentityContext, IdentityEvent,
     IdentityRecord, IdentityState, JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY,
     RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement, RecoveryRecord, RecoveryState,
-    RevocationState, StatementRecord, StatementState, replay_identity, replay_recoveries,
+    RevocationState, StatementRecord, StatementState, replay_custody, replay_identity,
+    replay_recoveries,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
@@ -110,6 +112,11 @@ pub use rotation::{
     CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
     RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
     require_role, revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
+};
+pub use separation::{
+    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CUSTODIAN,
+    DEVICE_STANDING, DeviceCustodian, DeviceStanding, HostMark, KeyCustodyClass,
+    ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody, controller_custody,
 };
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};

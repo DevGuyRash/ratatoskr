@@ -879,6 +879,9 @@ pub struct DeviceLinkRequest {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// Exact text shown to the user before confirmation.
     pub rendered: String,
+    /// The principal has no separate device yet: the comparison may be confirmed in the approving
+    /// machine's own shell, "without a separated confirmation" (§20.1).
+    pub first_separate_device: bool,
 }
 
 /// An unforgeable result that can be supplied to the device-set append path.
@@ -944,10 +947,7 @@ pub fn validate_device_link(
         || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || !matches!(
-            confirmation.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || (confirmation.channel == CeremonyChannel::SharedShell && !request.first_separate_device)
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered
