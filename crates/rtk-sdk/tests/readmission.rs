@@ -573,6 +573,61 @@ async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is()
     }
 }
 
+/// Whom the broker named to readmit a device, as the device keeps it.
+#[derive(serde::Serialize)]
+struct Named {
+    principals: Vec<rtk_types::PrincipalId>,
+    asked: Timestamp,
+}
+
+/// The broker says whom to ask, and is trusted for no more than that. Mallory was a member once
+/// and still has its signed policy. If the restored creator asked her, she could bring its device
+/// into a false copy of the group and read what it sends. It asks only members it knew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_device_returns_through_no_one_its_own_record_does_not_name_a_member() {
+    let world = Deployment::start().await;
+    let mut alice = member(&world, 7191).await;
+    let carol = member(&world, 7192).await;
+    let mallory = member(&world, 7193).await;
+    for (one, other) in [(&alice, &carol), (&alice, &mallory), (&carol, &mallory)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let c = world.client(&carol).await;
+    let m = world.client(&mallory).await;
+    let group = space(&world, &alice, &a, &[(&carol, &c), (&mallory, &m)], false).await;
+    let id = alice.endpoint.remove_device(group, mallory.device).await;
+    let gone = a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
+    for member in [&alice, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(group).await.unwrap().cursor >= gone
+        })
+        .await;
+    }
+    let a = restore(&world, &mut alice, a, group).await;
+
+    let lie = Named {
+        principals: vec![mallory.principal],
+        asked: alice.endpoint.now(),
+    };
+    let say = "INSERT INTO sdk_records(kind, key, value) VALUES ('rejoin-readmitters', ?1, ?2)";
+    let bytes = rtk_codec::to_vec(&lie).unwrap();
+    let database = rusqlite::Connection::open(&alice.db).unwrap();
+    database.execute(say, (group.as_bytes(), bytes)).unwrap();
+    let refused = alice.endpoint.drive_rejoin(&a).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    let refused = alice.endpoint.rejoin_request(group, mallory.principal);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(state(&alice, group).await, SpaceState::Rejoining);
+
+    let forget = "DELETE FROM sdk_records WHERE kind = 'rejoin-readmitters'";
+    assert_eq!(database.execute(forget, []).unwrap(), 1);
+    returned((&alice, &a), &[(&carol, &c)], &[group]).await;
+    for client in [a, c, m] {
+        close_broker_client(client).await;
+    }
+}
+
 /// The readmitter commits, and is gone before the device hears of it, until the device's consent
 /// has lapsed. The device never left the roster, so it asks again. A member that was away all the
 /// while judges the commit by when it was sequenced, not by when it reads it.
