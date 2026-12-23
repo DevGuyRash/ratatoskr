@@ -2152,11 +2152,22 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
-            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
+            let read = ask_session(session, retry, handle(shared, request.space), |reply| {
                 Command::JoinCard { reply }
             })
-            .await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
+            .await;
+            match read {
+                Ok(accepted) => Ok(vec![Frame::wrap(0, &accepted)?]),
+                Err(error) => Err(at_a_peer(
+                    shared,
+                    session,
+                    request.space,
+                    frame,
+                    caller.probationary,
+                    error,
+                )
+                .await),
+            }
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
@@ -2810,6 +2821,43 @@ where
                 .to_vec(),
         )
         .await
+}
+
+/// Why `error` answered a read of `space`'s join card. A peer may sequence the space, and show its
+/// card to whoever asks: then it is no secret that it exists, and the caller learns that this
+/// build does not join spaces across brokers (§18.1). A card the peer shows nobody stays as
+/// unknown here as one that never was (§13.9).
+async fn at_a_peer<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    space: SpaceId,
+    frame: Frame,
+    probationary: bool,
+    error: BrokerError,
+) -> BrokerError
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if error.outcome() != Outcome::NotFound {
+        return error;
+    }
+    let Some(peer) = remote_space(shared, session, space).await else {
+        return error;
+    };
+    let shown = forward(shared, peer, space, session, frame, probationary)
+        .await
+        .is_ok_and(|frames| {
+            frames.iter().any(|frame| {
+                frame
+                    .open::<wire::Accepted>()
+                    .is_ok_and(|card| card.data.is_some())
+            })
+        });
+    match shown {
+        true => BrokerError::refused(Outcome::CapabilityAbsent),
+        false => error,
+    }
 }
 
 /// The peer through which this broker reaches `space`'s sequencer, when this broker does not

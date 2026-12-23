@@ -119,6 +119,10 @@ Source reviews: `.git/verify-final-w3-rtk-sdk.md` and `.git/verify-final-w3-rtk-
 - **Copies shared with newcomers**. When the original burns, members delete a shared copy of it too. The broker's ciphertext of the copy stays until the copy's own deadline.
 - **Space closure and restored brokers**. The closure is stored with the space's log and is no event of the authority journal, so a broker restored from an older primary can forget it. The burns it caused are journaled. Members keep the signed close statement and stay closed.
 
+## Spaces across brokers
+
+- **A space with members at two brokers is not available (PRD §18.1)**. Brokers of two orgs peer and relay a space's traffic, but an endpoint pins one org's root and log and one broker's key, so it can be a member only of spaces its own broker sequences. `rtk join` says so for a space at a peer, an endpoint refuses such an invitation before anybody consents, and `rtk dm` to somebody the inviter's broker does not serve answers `not-found`. [The note](notes/federated-spaces.md) lists the four gaps, the order to close them in, and the decision that trust between orgs comes from a list an administrator installs. That decision was made by the coordinating agent and is open to change by the owner.
+
 ## rtk-secrets
 
 - **Operator-created bridge credential**. PRD §17.3 and §17.5 give a bridge its platform credential as a handle used through its custodian's bound adapters, created by the operator. The operator does this through the bridge's local API from their own account: `up` makes the space only the bridge belongs to and confers `secret:create` and `secret:use` on it there (§12.1), and `secret put` streams the value from the operator's process straight to the bridge's custodian, so the bridge principal holds the handle. `secret.put` can now also seal to another principal's custodian, so an operator could create the credential from a space of their own that the bridge belongs to; no journey proves that for a bridge yet.

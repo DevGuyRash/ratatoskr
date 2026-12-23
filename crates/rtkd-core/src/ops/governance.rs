@@ -1033,7 +1033,13 @@ async fn join(
     let key = client
         .space_join_key(endpoint.endpoint(), space, kt.as_ref())
         .await
-        .map_err(domain)?;
+        .map_err(|error| match rtk_types::HasOutcome::outcome(&error) {
+            // Said by the person's own broker of a space that a peer sequences (§18.1).
+            Outcome::CapabilityAbsent => Error::absent(
+                "this space is run by another organization's server, and this version cannot join it",
+            ),
+            _ => domain(error),
+        })?;
     // The request introduces this principal to an approver that may never have met it.
     if let Some(kt) = &kt {
         endpoint

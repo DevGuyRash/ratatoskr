@@ -588,6 +588,17 @@ async fn introduced(
         let info = endpoint.endpoint().space_info(space).await;
         return crate::api::completed(operation, space_view(&info.map_err(domain)?));
     }
+    // The broker knows nobody to hold it for, so it waits for no person (§12.9, §18.1).
+    if sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotFound) {
+        return crate::api::reported(
+            operation,
+            Outcome::NotFound,
+            Some(proposal),
+            Some(
+                "nobody with this identity takes introductions at your server; this version cannot invite people whose server is another organization's",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,

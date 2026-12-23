@@ -3045,6 +3045,17 @@ fn check_note(note: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+/// A space that another broker than this endpoint's own sequences is not joined in this build
+/// (§18.1): the endpoint pins one org's root and log and its own broker's key, so it could check
+/// neither the members of another org nor what that broker signs. Said before anything of the
+/// invitation is taken up, so that nobody consents to a space they would then wait for in vain.
+fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
+    let own = rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker);
+    match invitation.sequencer {
+        Some(sequencer) if sequencer != own => Err(Outcome::CapabilityAbsent.into()),
+        _ => Ok(()),
+    }
+}
 
 /// Verify an invitation's signature under its inviter device's recorded key.
 pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
@@ -3063,6 +3074,7 @@ fn verify_invitation_signature(
     invitation: &Signed<Invitation>,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
+    require_own_sequencer(ctx, statement)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
