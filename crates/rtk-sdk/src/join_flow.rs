@@ -466,6 +466,18 @@ impl Endpoint {
                                 if invitation.statement.space == space
                                     && invitation.statement.invitee == ctx.principal()? =>
                             {
+                                // Before the inviter's card, which this endpoint could not check.
+                                // The inviter is told: it would wait for an offer otherwise.
+                                if let Err(refused) =
+                                    space::require_own_sequencer(ctx, &invitation.statement)
+                                {
+                                    flow.phase = Phase::Send {
+                                        recipient: invitation.statement.inviter,
+                                        payload: DECLINED.to_vec(),
+                                        next: AfterSend::Failed(refused.outcome()),
+                                    };
+                                    return store(ctx, &flow);
+                                }
                                 for card in cards {
                                     card.take(ctx)?;
                                 }

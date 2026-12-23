@@ -310,6 +310,16 @@ pub(super) async fn dispatch(
                     if let Some(info) = context.introduced(&endpoint, peer, space).await {
                         return crate::api::completed(operation, space_view(&info));
                     }
+                    if context.unreachable(&endpoint, space).await {
+                        return crate::api::reported(
+                            operation,
+                            Outcome::NotFound,
+                            None,
+                            Some(
+                                "nobody with this identity takes introductions at your server; this version cannot invite people whose server is another organization's",
+                            ),
+                        );
+                    }
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)

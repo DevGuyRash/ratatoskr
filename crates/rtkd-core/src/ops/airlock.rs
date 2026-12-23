@@ -95,6 +95,36 @@ impl DispatchContext {
             .ok()?
     }
 
+    /// Whether the broker knows nobody to hold the introduction for: its answer comes at once, and
+    /// without it the introduction would look like one that waits for a person (§12.9, §18.1).
+    pub(super) async fn unreachable(
+        &self,
+        endpoint: &EndpointRuntime,
+        space: rtk_types::SpaceId,
+    ) -> bool {
+        let answered = async {
+            loop {
+                self.lifecycle.introductions.notify_one();
+                let sent = endpoint.endpoint().sent_introductions().await.ok()?;
+                let sent = sent.into_iter().find(|sent| sent.space == space)?;
+                match sent.status {
+                    IntroductionStatus::Ended(outcome) => {
+                        return Some(outcome == rtk_types::Outcome::NotFound);
+                    }
+                    IntroductionStatus::Pending if !sent.delivered => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => return Some(false),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
     /// Send, receive and answer introductions for the owner and managed agents.
     pub async fn run_introductions(self: Arc<Self>) {
         let stop = &self.lifecycle.shutdown;
