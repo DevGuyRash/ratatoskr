@@ -139,12 +139,15 @@ where
 }
 
 /// Revoke a device or the whole principal. A principal's own device may revoke another of its
-/// devices or the principal; the org's identity authority revokes through its own service.
+/// devices or the principal; the org's identity authority revokes through its own service. The
+/// device that holds the principal's controllers is removed only on `ground`: whoever can use the
+/// key of another device could otherwise take away the one its person decides on (§4.6, §20.1).
 pub(crate) async fn revoke<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
     caller: &Caller,
     submit: RevokeSubmit,
+    ground: Option<crate::wire::RemovalGround>,
 ) -> BrokerResult<AuthorityAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -161,7 +164,92 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    if let RevocationTarget::Device { device, .. } = submit.target {
+        removal_decided(shared, principal, device, caller.device, ground).await?;
+    }
     commit_revocation(shared, sessions, &caller.credential, submit).await
+}
+
+/// Refuse to remove `device` of `principal` for `caller` where it holds the controllers in force and
+/// nobody who may decide that did.
+async fn removal_decided<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+    caller: rtk_types::DeviceId,
+    ground: Option<crate::wire::RemovalGround>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::wire::RemovalGround;
+    let Some(entry) = shared.kt.entry(principal)? else {
+        return Ok(());
+    };
+    let Some(set) = entry.controller_set else {
+        return Ok(());
+    };
+    let Some(certificate) = entry
+        .devices
+        .iter()
+        .find(|held| held.device == device)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let standings = crate::identity::standings(shared, principal).await?;
+    let devices = entry.devices;
+    crate::space::run_compute(shared, move || {
+        let mut records = rtk_identity::CustodyRecords::default();
+        for signed in &standings {
+            if let Some(held) = devices
+                .iter()
+                .find(|held| held.device == signed.statement.device)
+                && let Ok(standing) =
+                    rtk_identity::DeviceStanding::verify(signed, principal, &held.device_key)
+            {
+                records.state(standing.clone());
+            }
+        }
+        if !records.holds_controllers(device, &set) {
+            return Ok(());
+        }
+        let decided = match &ground {
+            None => false,
+            // The daemon the principal began on states itself before it lets any device in, so no
+            // later one gets in front of it. Certificates do not tell: a rotated key is admitted
+            // by its own device, and a recovered device by the recovery signer.
+            Some(RemovalGround::Administrator) => standings
+                .first()
+                .is_some_and(|first| first.statement.device == caller),
+            Some(RemovalGround::Confirmed(confirmation)) => {
+                let said = &confirmation.statement;
+                let shown = rtk_proto::rendered_digest(
+                    &rtk_proto::Proposal {
+                        id: said.proposal,
+                        class: said.class,
+                        principal,
+                        decision: Vec::new(),
+                        created_at: said.confirmed_at,
+                        expiry: said.confirmed_at,
+                    },
+                    &rtk_identity::render_device_removal(principal, device),
+                );
+                said.device == device
+                    && said.decision == rtk_proto::CeremonyDecision::Confirm
+                    && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
+                    && shown.is_ok_and(|shown| shown == said.rendered)
+                    && confirmation.verify(&certificate.device_key).is_ok()
+            }
+        };
+        if decided {
+            Ok(())
+        } else {
+            Err(BrokerError::refused(Outcome::SeparationRequired))
+        }
+    })
+    .await
 }
 
 /// Expel a principal on the word of the identity authority that certified it (§4.1, §4.7): its

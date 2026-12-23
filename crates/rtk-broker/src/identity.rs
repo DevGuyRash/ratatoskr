@@ -716,6 +716,47 @@ where
     page(shared, read.principal, read.after).await
 }
 
+/// Everything the devices of `principal` stated of themselves in its identity journal, in order.
+pub(crate) async fn standings<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<Vec<rtk_proto::Signed<rtk_identity::DeviceStanding>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Principal(principal);
+    shared.journals.settle(scope).await?;
+    let head = shared
+        .journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?;
+    let mut stated = Vec::new();
+    let mut next = 1;
+    while next <= head.position {
+        let page = shared
+            .journals
+            .authority
+            .read_from(scope, next, LOG_PAGE)
+            .await?;
+        let Some(last) = page.last().map(|entry| entry.position()) else {
+            break;
+        };
+        for entry in &page {
+            if let Some((event, _)) = crate::journal::recorded_event(entry.body())?
+                && let Ok(Some(rtk_identity::IdentityEvent::Record(
+                    rtk_identity::IdentityRecord::DeviceStanding(standing),
+                ))) = rtk_identity::IdentityEvent::from_authority(&event)
+            {
+                stated.push(standing);
+            }
+        }
+        next = last.saturating_add(1);
+    }
+    Ok(stated)
+}
+
 /// A page of `principal`'s identity journal after `after`, with this broker's receipts.
 async fn page<P, J>(
     shared: &Arc<Shared<P, J>>,
