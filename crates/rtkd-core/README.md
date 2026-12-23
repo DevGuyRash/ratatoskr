@@ -14,7 +14,21 @@ The launcher reports success over a separate setup channel only after all layers
 
 `frontend::classify_frontend` requires loopback for a signed local bundle and always labels host-origin code host-trusting. Host-trusting sessions are refused from host-confidential spaces through the shared PC-02 rule. `ceremony::unavailable` returns a proposal-bound `ceremony-required`, or `separation-required` for a CC-3 human-required approval, and the exact “without a separated confirmation” label. It exposes no completion function that could mistake API access, a TTY or a boolean for human consent.
 
-The optional `lan` feature uses mdns-sd with bounded channels and explicit shutdown acknowledgment. It disconnects the browse receiver before waiting for shutdown, so backpressure from a stopped consumer cannot strand the mDNS thread. Each discovery owner admits one local announcement, withdraws it with an mDNS goodbye on shutdown, and waits for the daemon to exit. Announcements contain a fresh opaque service/host name, port and the fixed `protocol=rtk/1` TXT record, with no caller-supplied principal, space, human hostname or capabilities. Returned services are unauthenticated routing hints; mutual TLS, sequencing and unreachable-sender queuing belong to Part B.
+### A sequencer on the LAN
+
+`rtk up --broker URL` attaches the broker that `remote-broker.rce` pins. When that broker is on the local network and its address changes, put a `lan.json` beside the provision (PRD §5.1):
+
+```json
+{
+  "networks": ["192.168.10.0/24"],
+  "client_certificate": "lan-client.pem",
+  "client_key": "lan-client-key.pem"
+}
+```
+
+The daemon then browses mDNS for up to ten seconds each time it attaches. It tries an announcement only if its port is the provisioned one and its address is inside a listed network, and uses it only once the peer has proved the provisioned name under the provisioned CA. The broker's key and the device's session proof are checked as usual. If nothing suitable answers, it uses the provisioned addresses. The certificate and key are for a broker that sets `server.client_ca`; without `networks` they apply to the provisioned addresses alone. A session keeps the address it found, so run `rtk up` again after the broker moves.
+
+Discovery is the `lan` feature, which is on by default. An announcement carries a fresh random name, a port, addresses and the fixed record `protocol=rtk/1`, and nothing about spaces, principals or the host. It is withdrawn at shutdown.
 
 `SystemInstall::generate` and `write` stage reviewable unit, sysusers and tmpfiles text. On Linux, `apply` and `uninstall` require effective root and validate ownership, paths and an exact installation receipt before running systemd tools. An alternate root creates an offline image and enables its units without contacting the host service manager. A live root reloads and starts the units. Existing accounts and state are not adopted, and uninstall preserves modified unit files. The namespace integration test exercises real account-file creation, the refusal to assign unmapped service UIDs, and cleanup of that partial installation. Service-manager role bootstrap remains incomplete: the generated role entries still need the persistent authenticated inter-service configuration described below. Installing artifacts does not prove that the assembled daemon is operational or earn SC-2.
 

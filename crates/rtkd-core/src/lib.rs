@@ -35,7 +35,6 @@ pub mod identity;
 mod identity_authority;
 #[cfg(any(unix, windows))]
 pub mod inbound_https;
-#[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod link_duties;

@@ -194,6 +194,8 @@ pub fn exchange(
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),
+        Request::GatewayInstall(args) => Box::pin(unary::<ops::GatewayInstall>(client, args)),
+        Request::GatewayExamine(args) => Box::pin(unary::<ops::GatewayExamine>(client, args)),
         Request::GatewayStart(args) => Box::pin(unary::<ops::GatewayStart>(client, args)),
         Request::GatewayStatus(args) => Box::pin(unary::<ops::GatewayStatus>(client, args)),
         Request::GatewayStop(args) => Box::pin(unary::<ops::GatewayStop>(client, args)),

@@ -183,6 +183,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
@@ -455,9 +457,8 @@ pub async fn dispatch_with_caller(
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(request, context).await
-        }
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop
+        | DelegateCreate | DelegateRevoke => gateway::dispatch(request, context).await,
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
         | BridgeLink | BridgeConfirm | DirectorySearch => {

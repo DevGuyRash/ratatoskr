@@ -94,13 +94,23 @@ pub struct RemoteBrokerProvision {
     pub addresses: Vec<IpAddr>,
 }
 
+/// The attached standalone broker, and how this session reaches it.
+#[derive(Clone)]
+struct RemoteRoute {
+    endpoint: String,
+    ca: Vec<u8>,
+    /// Where it answers: the operator's addresses, or the one found on the LAN (§5.1).
+    addresses: Vec<IpAddr>,
+    identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
+}
+
 /// The session and child have the same owner. A failed startup, cancelled `up`, or the last
 /// endpoint handle going away closes the driver and reaps the separate broker process.
 struct BrokerSession {
     client: Arc<rtk_sdk::BrokerClient>,
     child: Option<std::process::Child>,
     port: Option<u16>,
-    remote: Option<String>,
+    remote: Option<RemoteRoute>,
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     _links: tokio_util::task::AbortOnDropHandle<()>,
@@ -111,7 +121,7 @@ impl BrokerSession {
         client: Arc<rtk_sdk::BrokerClient>,
         child: Option<std::process::Child>,
         port: Option<u16>,
-        remote: Option<String>,
+        remote: Option<RemoteRoute>,
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
@@ -645,8 +655,8 @@ impl EndpointRuntime {
         Ok(None)
     }
 
-    /// HTTP origin and pinned trust from the attached broker's actual deployment.
-    pub(crate) async fn broker_http_parameters(&self) -> Result<(String, Vec<u8>, Vec<IpAddr>)> {
+    /// The HTTPS origin of the attached broker, and how its session reaches it.
+    async fn broker_route(&self) -> Result<(String, RemoteRoute)> {
         let mut broker = self.broker.lock().await;
         let session = broker.as_mut().ok_or_else(|| {
             Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
@@ -661,20 +671,43 @@ impl EndpointRuntime {
             let port = session
                 .port
                 .ok_or_else(|| Error::malformed("embedded broker listener"))?;
+            let origin = format!("https://127.0.0.1:{port}");
             return Ok((
-                format!("https://127.0.0.1:{port}"),
-                tokio::fs::read(self.state_dir.join("broker/tls.der")).await?,
-                vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                origin.clone(),
+                RemoteRoute {
+                    endpoint: origin,
+                    ca: tokio::fs::read(self.state_dir.join("broker/tls.der")).await?,
+                    addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    identity: None,
+                },
             ));
         }
-        let provision = load_remote_provision(&self.state_dir)?
+        let route = session
+            .remote
+            .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
-        let origin = rtk_net::Destination::parse(&provision.endpoint)
+        let origin = rtk_net::Destination::parse(&route.endpoint)
             .map_err(domain)?
             .origin()
             .as_str()
             .replacen("wss://", "https://", 1);
-        Ok((origin, provision.ca, provision.addresses))
+        Ok((origin, route))
+    }
+
+    /// The HTTPS origin of the attached broker.
+    pub(crate) async fn broker_origin(&self) -> Result<String> {
+        Ok(self.broker_route().await?.0)
+    }
+
+    /// A network that reaches the attached broker's origin, over its pinned trust, and no other.
+    pub(crate) async fn broker_network(&self) -> Result<rtk_net::Network> {
+        let (origin, route) = self.broker_route().await?;
+        pinned_network(
+            &rtk_net::Destination::parse(&origin).map_err(domain)?,
+            route.ca,
+            route.addresses,
+            route.identity.as_deref(),
+        )
     }
 
     /// A network that reaches a link's origin (§13.4): the attached broker's own origin over its
@@ -685,28 +718,24 @@ impl EndpointRuntime {
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(Error::malformed("link origin"));
         }
+        if self.broker_origin().await.is_ok_and(|broker| {
+            rtk_net::Destination::parse(&broker)
+                .is_ok_and(|broker| broker.origin() == destination.origin())
+        }) {
+            return self.broker_network().await;
+        }
         let mut policy = rtk_net::NetworkPolicy::default();
         policy.allowed_origins.insert(destination.origin().clone());
         policy
             .allowed_ports
             .insert((rtk_net::Protocol::Https, destination.port()));
-        let roots = match self.broker_http_parameters().await {
-            Ok((broker, certificate, addresses))
-                if rtk_net::Destination::parse(&broker)
-                    .is_ok_and(|broker| broker.origin() == destination.origin()) =>
-            {
-                policy
-                    .internal_destinations
-                    .push(rtk_net::InternalDestination {
-                        origin: destination.origin().clone(),
-                        addresses: addresses.into_iter().collect(),
-                    });
-                rtk_net::tls::TrustRoots::Private(vec![certificate.into()])
-            }
-            _ => rtk_net::tls::TrustRoots::Public,
-        };
-        let tls = rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(rtk_env::SystemClock))
-            .map_err(domain)?;
+        let tls = rtk_net::tls::ClientTls::new(
+            rtk_net::tls::TrustRoots::Public,
+            None,
+            None,
+            Arc::new(rtk_env::SystemClock),
+        )
+        .map_err(domain)?;
         Ok(rtk_net::Network::new(
             policy,
             Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
@@ -777,15 +806,15 @@ impl EndpointRuntime {
             return Ok(false);
         }
         let broker = self.state_dir.join("broker");
-        if ![
-            "primary.db",
-            "authority.db",
-            "evidence.db",
-            "enrollment.rce",
-            "tls.der",
-        ]
-        .iter()
-        .all(|name| broker.join(name).is_file())
+        let journals: &[&str] = if rtk_sdk::local_broker::independent_journals(&broker) {
+            &[]
+        } else {
+            &["authority.db", "evidence.db"]
+        };
+        if !["primary.db", "enrollment.rce", "tls.der"]
+            .iter()
+            .chain(journals)
+            .all(|name| broker.join(name).is_file())
         {
             return Ok(false);
         }
@@ -930,26 +959,49 @@ impl EndpointRuntime {
                 "remote broker endpoint is not provisioned",
             ));
         }
+        let lan = crate::lan::Lan::load(&self.state_dir)?;
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
             let running = match session.child.as_mut() {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
-            if running && (session.remote.is_none() || session.remote.as_deref() == Some(endpoint))
+            if running
+                && session
+                    .remote
+                    .as_ref()
+                    .is_none_or(|route| route.endpoint == endpoint)
             {
-                return session
+                let connected = session
                     .client
                     .connected(std::time::Duration::from_secs(15))
-                    .await
-                    .map_err(domain);
+                    .await;
+                // A sequencer on the LAN may have moved since this session found it (§5.1).
+                if connected.is_ok() || session.remote.is_none() || lan.is_none() {
+                    return connected.map_err(domain);
+                }
             }
             if let Some(session) = slot.take() {
                 let _ = session.client.stop().await;
             }
         }
-        let connector =
-            remote_connector(endpoint, provision.ca.clone(), provision.addresses.clone())?;
+        let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
+        let mut route = RemoteRoute {
+            endpoint: endpoint.to_owned(),
+            ca: provision.ca,
+            addresses: provision.addresses,
+            identity: lan.as_ref().and_then(crate::lan::Lan::identity),
+        };
+        if let Some(lan) = &lan {
+            match lan.find(&destination, &route.ca).await {
+                Ok(Some(addresses)) => route.addresses = addresses,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
+                }
+            }
+        }
+        let connector = routed_connector(&route)?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),
             connector,
@@ -975,7 +1027,7 @@ impl EndpointRuntime {
             client,
             None,
             None,
-            Some(endpoint.to_owned()),
+            Some(route),
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
@@ -1118,18 +1170,36 @@ pub fn remote_connector(
     ca: Vec<u8>,
     addresses: Vec<IpAddr>,
 ) -> Result<rtk_sdk::WssConnector> {
-    if ca.is_empty() || ca.len() > 64 * 1024 || addresses.is_empty() || addresses.len() > 16 {
+    routed_connector(&RemoteRoute {
+        endpoint: endpoint.to_owned(),
+        ca,
+        addresses,
+        identity: None,
+    })
+}
+
+fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
+    if route.ca.is_empty()
+        || route.ca.len() > 64 * 1024
+        || route.addresses.is_empty()
+        || route.addresses.len() > 16
+    {
         return Err(Error::malformed("remote broker provisioning"));
     }
-    let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
-    let path = url::Url::parse(endpoint)
+    let destination = rtk_net::Destination::parse(&route.endpoint).map_err(domain)?;
+    let path = url::Url::parse(&route.endpoint)
         .map_err(|_| Error::malformed("remote broker endpoint"))?
         .path()
         .to_owned();
     if destination.protocol() != rtk_net::Protocol::Wss || path != "/v1/ws" {
         return Err(Error::malformed("remote broker endpoint"));
     }
-    let network = pinned_network(&destination, ca, addresses)?;
+    let network = pinned_network(
+        &destination,
+        route.ca.clone(),
+        route.addresses.clone(),
+        route.identity.as_deref(),
+    )?;
     Ok(rtk_sdk::WssConnector::new(
         network,
         destination,
@@ -1145,6 +1215,7 @@ pub(crate) fn pinned_network(
     destination: &rtk_net::Destination,
     ca: Vec<u8>,
     addresses: Vec<IpAddr>,
+    identity: Option<&rtk_net::tls::TlsIdentity>,
 ) -> Result<rtk_net::Network> {
     let mut policy = rtk_net::NetworkPolicy::default();
     policy.allowed_ports.clear();
@@ -1160,7 +1231,7 @@ pub(crate) fn pinned_network(
     let tls = rtk_net::tls::ClientTls::new(
         rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
         None,
-        None,
+        identity,
         Arc::new(rtk_env::SystemClock),
     )
     .map_err(domain)?;
