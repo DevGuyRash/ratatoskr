@@ -1842,18 +1842,28 @@ impl Endpoint {
     ) -> Result<rtk_proto::CapabilityRef> {
         self.run_changed(move |ctx| {
             let record = load(ctx.tx, space)?;
-            let principal = ctx.principal()?;
             let rights = ctx.inner.registry.resolve(&operation).required_rights;
-            for right in &rights {
-                if !crate::authority::may(ctx, &record, principal, right)? {
-                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
-                }
-            }
-            let holder = ctx.inner.keys().verifying_key();
-            mint_capability(ctx, &record, holder, rights, lifetime)
+            own_capability(ctx, &record, rights, lifetime)
         })
         .await
     }
+}
+
+/// A token for this device's own request, over `rights` its principal may exercise now.
+pub(crate) fn own_capability(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    rights: BTreeSet<Right>,
+    lifetime: DurationMs,
+) -> Result<rtk_proto::CapabilityRef> {
+    let principal = ctx.principal()?;
+    for right in &rights {
+        if !crate::authority::may(ctx, record, principal, right)? {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+    }
+    let holder = ctx.inner.keys().verifying_key();
+    mint_capability(ctx, record, holder, rights, lifetime)
 }
 
 // Use the same space snapshot for checking the requester's rights and minting.

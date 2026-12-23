@@ -874,7 +874,16 @@ struct Dropbox {
 }
 
 async fn made_drop(world: &World, input: LinkCreate, pass: Option<&str>) -> Dropbox {
-    let endpoint = &world.alice.endpoint;
+    made_drop_by(world, (&world.alice, &world.client), input, pass).await
+}
+
+async fn made_drop_by(
+    world: &World,
+    (creator, client): (&Member, &BrokerClient),
+    input: LinkCreate,
+    pass: Option<&str>,
+) -> Dropbox {
+    let endpoint = &creator.endpoint;
     let space = input.space;
     let pass = pass.map(|p| zeroize::Zeroizing::new(p.as_bytes().to_vec()));
     // The space's authority reaches this device with the broker's first deliveries.
@@ -893,7 +902,7 @@ async fn made_drop(world: &World, input: LinkCreate, pass: Option<&str>) -> Drop
     })
     .await;
     let prepared = slot.into_inner().unwrap().unwrap();
-    let created = world.client.create_link(prepared.link).await.unwrap();
+    let created = client.create_link(prepared.link).await.unwrap();
     let url = LinkCredential::parse(created.credential.as_ref().unwrap())
         .unwrap()
         .share_url()
@@ -1770,6 +1779,61 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
         !counts_link(&bob.endpoint, space, link).await
     })
     .await;
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// Bob made neither the space nor any grant: a role that names him is what lets him open a drop
+/// box (§12.2), and no longer once he is taken out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_lets_a_member_create_links() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 316).await;
+    let input = drop_input(space, LinkLevel::L1, 2, &world);
+    let prepare = || {
+        bob.endpoint
+            .prepare_link(input.clone(), world.origin(), None)
+    };
+    assert_eq!(
+        prepare().await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let write = async |expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
+        let id = world
+            .alice
+            .endpoint
+            .write_role(
+                space,
+                rtk_sdk::RoleWrite {
+                    role: "publishers".into(),
+                    expected: rtk_types::Generation(expected),
+                    rights: ["link:create:L1", "declassify", "request:root"]
+                        .into_iter()
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .collect(),
+                    constraints: Default::default(),
+                    holders: holders.iter().copied().collect(),
+                    parents: Vec::new(),
+                    expires: None,
+                    reason: "they publish for us".into(),
+                    stop: Default::default(),
+                },
+                mutation,
+            )
+            .await
+            .unwrap();
+        world.client.wait_accepted(id, WAIT).await.unwrap();
+    };
+    write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
+    assert!(world.fetch(&boxed.url, false).await.is_ok());
+    write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    common::eventually(&bob.endpoint, || async { prepare().await.is_err() }).await;
+    assert_eq!(
+        prepare().await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
