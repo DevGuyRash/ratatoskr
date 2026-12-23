@@ -78,7 +78,7 @@ pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::Public
         ),
         profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
         trust: TrustAnchors {
-            kt: rtkd_core::endpoint::local_kt_trust(),
+            kt: rtk_sdk::local_broker::kt_trust(&state.join("broker")).unwrap(),
             org_roots: vec![rtk_identity::OrgRoot::new(anchor.org, anchor.root)],
             broker,
             release_signers: vec![release.verifying_key()],

@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "static_kt.rs"]
+pub mod static_kt;
 use rtk_crypto::{
     FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, SeededRng, SigningKey, Unlock,
 };
@@ -182,6 +184,12 @@ impl Fixture {
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
         };
+        std::fs::write(
+            dirs[0].path().join("remote-broker.rce"),
+            rtk_codec::to_vec(&provision).unwrap(),
+        )
+        .unwrap();
+        static_kt::pin(dirs[0].path());
         let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
             let store = keys(dir.path()).await;
@@ -195,6 +203,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
+            static_kt::pin(dir.path());
             drop(open_runtime(dir.path()).await);
             let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
