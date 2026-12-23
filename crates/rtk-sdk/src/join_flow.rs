@@ -63,14 +63,42 @@ struct Flow {
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
-/// Whether this endpoint already decided `request`.
-pub(crate) fn decided(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
-    ctx.tx.exists(FLOW, request.as_bytes())
+/// Marks an approval that was taken back before anybody came in by it.
+const WITHDRAWN: &str = "join-approval-withdrawn";
+fn withdrawn(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    ctx.tx.exists(WITHDRAWN, request.as_bytes())
+}
+/// What this endpoint decided about a request that others wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    None,
+    /// Approved, and nobody came in by it yet: it can still be taken back.
+    Approved,
+    Final,
+}
+pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
+    let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
+        return Ok(Decision::None);
+    };
+    let open = matches!(
+        flow.phase,
+        Phase::Offer { .. }
+            | Phase::Send {
+                next: AfterSend::Offer,
+                ..
+            }
+    );
+    Ok(if open && !withdrawn(ctx, request)? {
+        Decision::Approved
+    } else {
+        Decision::Final
+    })
 }
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
     flow.phase = Phase::Done;
     crate::join::forget_own(ctx, flow.progress.request)?;
+    ctx.tx.delete(WITHDRAWN, flow.progress.request.as_bytes())?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         flow.progress.request.as_bytes(),
@@ -102,7 +130,7 @@ pub(crate) fn explain_request(
     }
     let status = match flow {
         Some(flow) => match flow.progress.status {
-            JoinStatus::Pending if flow.progress.expires > ctx.now => {
+            JoinStatus::Pending if flow.progress.expires > ctx.now && !withdrawn(ctx, request)? => {
                 rtk_explain::explain::JoinRequestStatus::Pending
             }
             JoinStatus::Admitted => rtk_explain::explain::JoinRequestStatus::Admitted,
@@ -164,15 +192,17 @@ impl Endpoint {
         .await
     }
     /// Persist a decision and its signed invitation before submitting it. Repeated approvals
-    /// resume the existing exchange instead of making a second invitation or MLS commit.
+    /// resume the existing exchange instead of making a second invitation or MLS commit. A
+    /// decline takes an earlier approval back for as long as nobody came in by it.
     pub async fn queue_join_decision(&self, request: RequestId, approve: bool) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::join::pending_request(ctx, request)?;
-            if let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
-                return match flow.progress.status {
-                    JoinStatus::Pending if approve => Ok(()),
-                    _ => Err(Outcome::NotAdmitted.into()),
-                };
+            match decision(ctx, request)? {
+                Decision::None => {}
+                Decision::Approved if approve => return Ok(()),
+                // The requester may hold the invitation already, and is refused with its offer.
+                Decision::Approved => return ctx.tx.put(WITHDRAWN, request.as_bytes(), &()),
+                Decision::Final => return Err(Outcome::NotAdmitted.into()),
             }
             let (payload, next) = if approve {
                 let invitation =
@@ -218,6 +248,9 @@ impl Endpoint {
             };
             if flow.progress.status == JoinStatus::Pending && flow.progress.expires <= ctx.now {
                 terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+            }
+            if withdrawn(ctx, request)? {
+                flow.progress.status = JoinStatus::NotAdmitted;
             }
             Ok(Some(flow.progress))
         })
@@ -426,6 +459,9 @@ impl Endpoint {
                                     && offer.invitation.statement.invitee == *requester =>
                             {
                                 let requester = *requester;
+                                if withdrawn(ctx, request)? {
+                                    return Err(Outcome::NotAdmitted.into());
+                                }
                                 // What was approved is the KeyPackage the request named.
                                 let asked = crate::join::pending_request(ctx, request)?;
                                 if offer.consent.statement.key_package_ref != asked.key_package {
@@ -542,9 +578,9 @@ pub struct JoinDriver {
     tasks: JoinSet<()>,
 }
 impl JoinDriver {
-    /// Reacquire the service's current client, and where it reads KT, on every tick. An
-    /// unavailable session pauses polling; replacing a session does not strand the endpoint's
-    /// durable exchanges.
+    /// Reacquire the service's current client on every tick, and where it reads KT when an
+    /// exchange needs an entry. An unavailable session pauses polling; replacing a session does
+    /// not strand the endpoint's durable exchanges.
     pub fn start<F, Fut>(endpoint: Endpoint, mut client: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,

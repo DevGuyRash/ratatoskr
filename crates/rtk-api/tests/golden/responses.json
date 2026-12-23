@@ -924,6 +924,7 @@
         "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "principal_kind": "service",
+        "approved": false,
         "key_custody": "operated-by Example Org",
         "destinations": [
           {
@@ -954,6 +955,7 @@
             "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "principal_kind": "service",
+            "approved": false,
             "key_custody": "operated-by Example Org",
             "destinations": [
               {
