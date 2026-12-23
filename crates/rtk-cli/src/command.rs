@@ -600,6 +600,9 @@ pub struct EnrollArgs {
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// Cancel an invitation that nobody used yet (`@FILE` reads it).
+    #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub cancel_ticket: Option<String>,
     /// On the operator's daemon: redeem a claim that was carried here (`@FILE` reads it), and
     /// print the approval to carry back.
     #[arg(long, value_name = "CLAIM", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
@@ -1359,6 +1362,18 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(invitation) = &args.cancel_ticket {
+        let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
+        let request = serde_json::json!({
+            "new_device": false,
+            "display_name": "",
+            "link": { "step": "cancel-ticket", "ticket": ticket },
+        });
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            request.to_string().into_bytes(),
+        ));
+    }
     let carried = [
         (&args.redeem, "redeem-ticket", "claim"),
         (&args.accept, "install", "approval"),

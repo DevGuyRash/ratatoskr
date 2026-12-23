@@ -836,7 +836,7 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
-            "the organization's identity authority did not answer; nothing was spent, so try again or carry the claim to its operator",
+            "the organization's identity authority did not answer. Repeat the same command on this machine: the invitation stays good for it, whether or not the request arrived. Or carry the claim to its operator",
         )
     };
     let provision = runtime.enrollment()?;
@@ -1394,7 +1394,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
             let sealed = endpoint
-                .seal_recovery_handoff(confirmation, None)
+                .seal_recovery_handoff(confirmation)
                 .await
                 .map_err(domain)?;
             completed(
@@ -1546,6 +1546,30 @@ pub(crate) async fn enroll_link(
                     ..result(runtime)
                 },
             )
+        }
+        EnrollLink::CancelTicket { ticket } => {
+            let ticket = ticket
+                .decode()
+                .map_err(|_| Error::malformed("enrollment ticket"))?;
+            match endpoint
+                .cancel_enrollment_ticket(ticket.id)
+                .await
+                .map_err(domain)?
+            {
+                None => completed(
+                    operation,
+                    EnrollmentResult {
+                        note: Some("Nobody can enroll with this invitation any more.".into()),
+                        ..result(runtime)
+                    },
+                ),
+                Some(principal) => reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(&format!("{principal} enrolled with this invitation already")),
+                ),
+            }
         }
         EnrollLink::SubmitClaim { claim } => {
             let claim = claim

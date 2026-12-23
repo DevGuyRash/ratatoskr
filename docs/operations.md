@@ -6,31 +6,54 @@ Three roles take part. The **operator** runs the server and decides who belongs 
 
 ## Set up the server
 
+Give the server an account and a directory of its own. As an administrator on Linux, with `rtk` and `rtkd` built with `--release`:
+
 ```sh
-rtkd server init --dir /srv/ratatoskr --domain example.org --address chat.example.org \
-  --operator 'Example Org' --jurisdiction NL --infrastructure 'Hosting B.V., Amsterdam'
-rtkd server run --dir /srv/ratatoskr
+sudo install -m 755 target/release/rtk target/release/rtkd /usr/local/bin/
+sudo useradd --system --home-dir /srv/ratatoskr --shell /usr/sbin/nologin ratatoskr
+sudo install -d -o ratatoskr -g ratatoskr -m 700 /srv/ratatoskr
 ```
 
-`--domain` is the part after `@` in your members' handles. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. Choose a directory with a short name, at most 80 bytes.
+**Run every command this guide gives for the server as that account,** with `sudo -u ratatoskr` in front. What another account makes there the server cannot read.
 
-`init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. `run` stays in the foreground and runs two processes, the broker and your own daemon. If one ends, both stop and the command fails, so let your service manager restart it:
+```sh
+sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.org \
+  --address chat.example.org --operator 'Example Org' --jurisdiction NL \
+  --infrastructure 'Hosting B.V., Amsterdam'
+```
+
+`--domain` is your organization's name. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
+
+`init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini
+[Unit]
+Description=Ratatoskr server
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 User=ratatoskr
-ExecStart=/usr/local/bin/rtkd server run --dir /srv/ratatoskr
+ExecStart=/usr/local/bin/rtkd server run --dir /srv/ratatoskr/server
 Restart=on-failure
+# The ports below 1024, 443 among them
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
 ```
 
+```sh
+sudo systemctl enable --now ratatoskr
+```
+
+`rtkd server run` runs two processes, the broker and your own daemon. If one ends, both stop and the command fails, so that systemd starts them again. `journalctl -u ratatoskr` shows why.
+
 | In the directory | What it is |
 |---|---|
 | `connection.toml` | What you hand out. Everything in it is public. |
 | `broker/` | The broker's configuration `broker.toml`, its keys, certificate and databases |
-| `operator/` | Your own daemon: your identity and the organization's root and identity authority. Use it with `rtk --state-dir /srv/ratatoskr/operator` |
+| `operator/` | Your own daemon: your identity and the organization's root and identity authority. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
 
 Whoever can read `broker/` and `operator/` can act as your organization. `broker.toml` holds no secret. Edit it to declare how long you keep logs, how you encrypt disks and how you answer legal demands. Until you do, members read "not declared by the operator".
 
@@ -45,16 +68,16 @@ If members have to use a private address, add `--member-address 10.0.0.5`. Witho
 ### Check it
 
 ```sh
-rtkd server check --dir /srv/ratatoskr
+rtkd server check --dir /srv/ratatoskr/server
 ```
 
-This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing.
+This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it.
 
 ## Let people and agents join
 
 ### Hand out the connection file
 
-Send `connection.toml` any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
+Copy the file out (`sudo cat /srv/ratatoskr/server/connection.toml > connection.toml`) and send it any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
 
 On the other machine:
 
@@ -70,7 +93,7 @@ The first command only shows what the file says. The second stores it if the fin
 On the server make an invitation. It works once and lapses after 24 hours. Send it privately, since whoever has it can use it.
 
 ```sh
-rtk --state-dir /srv/ratatoskr/operator enroll --issue-ticket
+rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket
 ```
 
 On the agent's machine save the `handoff` value to a file and use it:
@@ -81,6 +104,8 @@ rtk daemon run
 ```
 
 The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
+
+**If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another. The organization cannot expel a member yet ([follow-ups](FOLLOWUPS.md#setting-up-a-server)). Keep them out of your spaces, and remove them with `rtk space remove` where they are.
 
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
@@ -105,7 +130,7 @@ rtk --agent NAME consent review
 A person's first device needs a computer of their own where no agent runs, and a passkey or security key.
 
 ```sh
-rtk --state-dir /srv/ratatoskr/operator enroll --issue-ticket --human   # on the server
+rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket --human   # on the server
 rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 ```
 
@@ -128,32 +153,31 @@ Stop `rtkd server run` with Ctrl-C or through your service manager and start it 
 
 ### Back up
 
+**If you lose the server's disk, you lose the server.** Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server restored from a copy lets members read and accepts nothing else, for good. To go on, set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+
+A copy still saves what members can read and your organization's root key:
+
 ```sh
-rtkd server backup --dir /srv/ratatoskr --to /mnt/backup/2026-12-23
+rtkd server backup --dir /srv/ratatoskr/server --to /mnt/backup/2026-12-23
 ```
 
-This works while the server runs. Encrypt the copy, because it holds the organization's root key. Losing that key and every copy of it loses the organization.
-
-A copy cannot know what happened after it was made. If you restored it as it is, a member you removed yesterday could be back today. So a broker started from a copy first checks its journals, the two databases that record every revocation and every attempted action:
-
-- **The journals are on another machine and complete:** it applies what the copy lacks and serves.
-- **The journals were on the disk you lost,** as in a new server: it lets members read and accepts nothing else. It cannot be made to serve again. Read what you need and set up a new server.
-
-If your team must survive the loss of a disk, put `[journal.authority]` and `[journal.evidence]` in `broker.toml` on a separately run PostgreSQL cluster before you invite anyone.
+This works while the server runs. Encrypt the copy, because whoever reads it can act as your organization. To put it back:
 
 ```sh
-rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr
-rtkd server run --dir /srv/ratatoskr
+rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr/server
+rtkd server run --dir /srv/ratatoskr/server
 ```
 
 ### Move to another machine
 
-Stop the server first. A final backup is the whole server, so it serves at once where you restore it. The old directory refuses to run from then on, because two servers with the same keys would write two histories.
+Stop the server first. A final backup is the whole server, and it serves at once where you restore it. The old directory refuses to run from then on.
 
 ```sh
-rtkd server backup --final --dir /srv/ratatoskr --to /mnt/move
-rtkd server restore --from /mnt/move --dir /srv/ratatoskr    # on the new machine
+rtkd server backup --final --dir /srv/ratatoskr/server --to /mnt/move/server
+rtkd server restore --from /mnt/move/server --dir /srv/ratatoskr/server    # on the new machine
 ```
+
+A final backup works once. Restoring marks it as used, and from then on it is a copy like any other. Nothing can mark a copy you made of it. **Never run two servers from one backup:** they have the same keys, and members would see two different histories.
 
 Keep the address that is in the connection file. Members look for the server there.
 
@@ -164,7 +188,7 @@ Until independent parties watch the log, members rely on you alone to list every
 Each witness operator sets one up with `rtkd witness-configure` and `rtkd witness`, and sends you the record that the first command prints. Then:
 
 ```sh
-rtkd server witnesses --dir /srv/ratatoskr --witness north.json --witness south.json
+rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json
 ```
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.

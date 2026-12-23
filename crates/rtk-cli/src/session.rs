@@ -120,6 +120,7 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         Outcome::NotAdmitted => SurfaceError::NotFounder,
         Outcome::Malformed => SurfaceError::Malformed,
         Outcome::PolicyDenied => SurfaceError::Authentication,
+        _ if agent.ticket.is_some() => SurfaceError::Unanswered,
         _ => SurfaceError::TargetUnavailable,
     })?;
     Ok(SurfaceClient::new(

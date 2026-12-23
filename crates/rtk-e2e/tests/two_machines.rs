@@ -495,8 +495,11 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
         path.to_str().unwrap().to_owned()
     };
     let directory = path("server");
-    let (_, stopped) = keep(&["check", "--dir", &directory]);
-    assert!(stopped.contains("does not answer"), "{stopped}");
+    let (usable, stopped) = keep(&["check", "--dir", &directory]);
+    assert!(
+        !usable && stopped.contains("does not answer"),
+        "{stopped}"
+    );
 
     let running = server.run();
     let (ada, ada_daemon, _) = server.enroll_agent();
@@ -504,7 +507,8 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before the restart");
     hears(&bob, "before the restart");
-    let (_, answering) = keep(&["check", "--dir", &directory]);
+    let (usable, answering) = keep(&["check", "--dir", &directory]);
+    assert!(usable, "{answering}");
     assert!(answering.contains("The broker answers at"), "{answering}");
     assert!(answering.contains("No independent witness"), "{answering}");
 

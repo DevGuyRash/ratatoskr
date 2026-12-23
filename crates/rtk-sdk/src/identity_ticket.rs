@@ -407,6 +407,29 @@ impl Endpoint {
         .await
     }
 
+    /// On the issuing device: cancel the ticket `id`, so that nobody can enroll with it. Returns
+    /// the principal that already did, whom this no longer touches. A ticket this device did not
+    /// issue is `not-found`.
+    pub async fn cancel_enrollment_ticket(
+        &self,
+        id: EnrollmentTicketId,
+    ) -> Result<Option<PrincipalId>> {
+        self.run_changed(move |ctx| {
+            if let Some((_, approval)) = ctx
+                .tx
+                .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
+            {
+                return Ok(Some(approval.certificate.statement.principal));
+            }
+            if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
+                return Err(Outcome::NotFound.into());
+            }
+            ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
+            Ok(None)
+        })
+        .await
+    }
+
     /// On the issuing device: redeem `claim` once (§4.2). The bearer token sealed back to this
     /// device, the ticket's expiry and single use, and the proof of possession are checked by
     /// `rtk_identity`; then `authority`, the org's identity-authority key this endpoint's own

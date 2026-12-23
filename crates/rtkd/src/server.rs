@@ -257,13 +257,23 @@ async fn check(dir: &Path) -> Result<()> {
         fingerprint(&connection)?
     );
     for finding in &findings {
-        println!(
-            "{} {}",
-            if finding.good { "ok      " } else { "look at " },
-            finding.text
-        );
+        let mark = match finding.state {
+            upkeep::State::Good => "ok      ",
+            upkeep::State::Notable => "look at ",
+            upkeep::State::Broken => "BROKEN  ",
+        };
+        println!("{mark} {}", finding.text);
     }
     println!("\nNothing was changed.");
+    if findings
+        .iter()
+        .any(|finding| finding.state == upkeep::State::Broken)
+    {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "members cannot use this server, or soon cannot",
+        ));
+    }
     Ok(())
 }
 

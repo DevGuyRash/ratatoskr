@@ -175,6 +175,8 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 
 /// The file in an agent's directory that holds the name its user calls it by on this machine.
 const AGENT_NAME: &str = "name";
+/// In the directory of an agent whose organization has not answered its enrollment yet.
+const ENROLLING: &str = "enrolling";
 fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
@@ -254,6 +256,10 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            // Its user repeats `rtk up --agent NAME --ticket` to finish it.
+            if entry.path().join(ENROLLING).try_exists()? {
+                continue;
+            }
             // One agent that cannot open leaves the others and the daemon working.
             let opened = if state.agents.len() >= MAX_AGENTS {
                 Err(Error::refused(Outcome::Overloaded, "local agents"))
@@ -515,21 +521,44 @@ impl AgentDirectory {
         if ticket.is_none() {
             crate::identity::require_founder(&owner).await?;
         }
+        let invited = ticket.is_some();
+        let unfinished = name.filter(|_| invited).and_then(|name| {
+            agent_directory(&context.state_dir, name)
+                .filter(|directory| directory.join(ENROLLING).is_file())
+        });
         // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
+        let directory = unfinished.unwrap_or_else(|| {
+            let mut random = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+            context.state_dir.join("agents").join(agent_directory_name(
+                rtk_types::PrincipalId::from_bytes(random),
+            ))
+        });
+        if let Some(name) = name.filter(|_| invited) {
+            rtk_ipc::ensure_secure_socket_dir(&directory)?;
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+            std::fs::write(directory.join(ENROLLING), b"")?;
+        }
         let added = Self::add_in(&directory, &owner, context, name, ticket).await;
         let (endpoint, token) = match added {
             Ok(added) => added,
+            // The organization may have admitted these keys already, and its answer is lost: the
+            // invitation is spent for any others.
+            Err(error)
+                if invited
+                    && !matches!(error.outcome(), Outcome::NotAdmitted | Outcome::Malformed) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 // Nobody was told about this agent: leave nothing that looks like one.
                 let _ = std::fs::remove_dir_all(&directory);
                 return Err(error);
             }
         };
+        if invited {
+            std::fs::remove_file(directory.join(ENROLLING))?;
+        }
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Without a broker session the agent works offline until the installation has one.

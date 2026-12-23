@@ -218,7 +218,7 @@ mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
 pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
-pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+pub use recovery_handoff::{RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
 mod rejoin;

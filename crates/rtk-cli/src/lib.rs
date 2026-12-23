@@ -126,6 +126,10 @@ pub enum SurfaceError {
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
     Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
@@ -136,7 +140,9 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable | Self::Startup | Self::Unanswered => {
+                Outcome::TargetUnavailable
+            }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,

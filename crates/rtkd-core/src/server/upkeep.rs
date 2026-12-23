@@ -74,8 +74,25 @@ impl Layout {
 
 /// One thing an operator should know about their server.
 pub struct Finding {
-    pub good: bool,
+    pub state: State,
     pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Good,
+    /// A choice that is the operator's, and that members can see.
+    Notable,
+    /// Members cannot use the server, or soon cannot.
+    Broken,
+}
+impl State {
+    fn broken_unless(good: bool) -> Self {
+        if good { Self::Good } else { Self::Broken }
+    }
+    fn notable_unless(good: bool) -> Self {
+        if good { Self::Good } else { Self::Notable }
+    }
 }
 
 fn day(at: Timestamp) -> String {
@@ -93,7 +110,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     let connection = layout.read_connection()?;
     let config = rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
     let mut findings = Vec::new();
-    let mut found = |good: bool, text: String| findings.push(Finding { good, text });
+    let mut found = |state: State, text: String| findings.push(Finding { state, text });
     let broker = layout.broker();
     let keys = rtk_sdk::local_broker::key(&broker).map_err(domain)?;
     let log = rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?;
@@ -101,7 +118,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         && connection.kt.log_key == log.log_key
         && connection.kt.vrf == log.vrf;
     found(
-        same,
+        State::broken_unless(same),
         if same {
             "The connection file names this broker's keys.".into()
         } else {
@@ -112,7 +129,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     let now = rtk_env::SystemClock.now();
     let chain = config.state_path(&config.server.tls_cert);
     if config.acme.is_some() && !chain.try_exists()? {
-        found(true, "The certificate comes over ACME.".into());
+        found(State::Good, "The certificate comes over ACME.".into());
     } else {
         let text = std::fs::read_to_string(&chain)?;
         let leaf = text
@@ -123,7 +140,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         let until = rtk_net::tls::certificate_expiry(&der).map_err(domain)?;
         let left = until.saturating_since(now);
         found(
-            left > rtk_types::DurationMs::from_days(30),
+            State::broken_unless(left > rtk_types::DurationMs::from_days(30)),
             format!(
                 "The certificate is valid until {}{}",
                 day(until),
@@ -137,7 +154,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     }
     let witnesses = &connection.kt.witnesses;
     found(
-        !witnesses.is_member_operated(),
+        State::notable_unless(!witnesses.is_member_operated()),
         if witnesses.is_member_operated() {
             "No independent witness watches the transparency log: spaces here are sealed, never host-confidential.".into()
         } else {
@@ -153,7 +170,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         .count();
     if undeclared > 0 {
         found(
-            false,
+            State::Notable,
             format!(
                 "{undeclared} answers about retention, encryption and legal demands in {} say \"{}\". Members read them.",
                 layout.broker_configuration().display(),
@@ -163,7 +180,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     }
     let answer = reach(&connection).await;
     found(
-        answer.is_ok(),
+        State::broken_unless(answer.is_ok()),
         match answer {
             Ok(()) => format!(
                 "The broker answers at {} with its own log, as members see it.",

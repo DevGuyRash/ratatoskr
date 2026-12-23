@@ -354,6 +354,11 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
+    /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
+    CancelTicket {
+        #[schemars(description = "Canonical RCE artifact: EnrollmentTicket.")]
+        ticket: Rce<rtk_identity::EnrollmentTicket>,
+    },
     /// On the enrolling device: send the ticket's claim to the org's identity authority through
     /// the broker this device is provisioned for, and take on the identity it approves. When the
     /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
