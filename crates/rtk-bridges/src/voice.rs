@@ -252,7 +252,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<Done> {
         let rings = matches!(phone, Phone::Ring { .. });
         let now = self.clock.now();
-        let delivery = Delivery::phone(registration, about, phone, now)?;
+        let delivery = Delivery::phone(registration, about, phone, now)?.carried_in(self.carrier);
         if rings {
             registration.spend(about).await?;
         }

@@ -531,9 +531,12 @@ impl<G: Gate + 'static> Serving<G> {
                     self.refusals.spawn(async move {
                         let about = nothing(registration.config().space);
                         let leg = incoming.leg;
-                        let _ = bridge
+                        if let Err(error) = bridge
                             .phone(&registration, about, Phone::Reject { leg })
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(outcome = %error.0, "a caller was not turned away");
+                        }
                     });
                 }
             }
@@ -655,8 +658,16 @@ impl<G: Gate + 'static> Telephone<G> {
             .await;
         // A call the provider no longer knows is one its caller gave up on, or a report somebody
         // kept and sent again: nobody waits for an answer to it.
-        if !matches!(rejected, Ok(Done::Taken { .. })) {
-            return;
+        match rejected {
+            Ok(Done::Taken { .. }) => {}
+            Ok(done) => {
+                tracing::info!(?done, "a caller did not wait to be turned away");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(outcome = %error.0, "a caller was not turned away");
+                return;
+            }
         }
         let Some(call) = call else {
             tracing::info!("a telephone called while its space had no call");
