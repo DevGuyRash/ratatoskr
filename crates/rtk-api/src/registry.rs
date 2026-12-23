@@ -649,7 +649,7 @@ catalogue! {
     ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.";
     ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
     SubscriptionRequest: "subscription.request", 2, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
-    ReputationInspect: "reputation.inspect", 2, PageRequest => Page<ReputationInput>, Read, false, "Read the caller's local reputation inputs and whether their evidence survives.";
+    ReputationInspect: "reputation.inspect", 3, PageRequest => Page<ReputationInput>, Read, false, "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.";
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
@@ -685,6 +685,9 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
+    JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Read one pending join request, as its approver or as its requester.";
+    SpaceAutoAdmit: "space.auto_admit", 1, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
     MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 3, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
@@ -842,9 +845,11 @@ catalogue! {
     Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
-    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal and its card as the public sees it.";
-    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.";
-    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.";
-    DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take this principal's card out of the directory for the future without claiming recall of what was seen.";
+    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal or space, and its card as the public sees it.";
+    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
+    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
+    DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
+    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare quiet hours and dormant capability to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
+    AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }
