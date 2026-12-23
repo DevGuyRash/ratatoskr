@@ -157,7 +157,12 @@ pub async fn serve(live: &Live, request: Request) -> Result<Value> {
     let operation = request.operation();
     match act(live, request).await {
         Ok(value) => Ok(value),
-        Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        Err(error) => crate::api::reported(
+            operation,
+            error.outcome(),
+            error.proposal(),
+            error.context(),
+        ),
     }
 }
 
