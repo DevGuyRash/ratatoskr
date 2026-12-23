@@ -119,6 +119,8 @@ pub struct AuthorityView {
     /// For an operation the caller named, the effective-authority decision at a dispatch
     /// boundary now: `None` when it is allowed, else the typed denial.
     pub decision: Option<(String, Option<Outcome>)>,
+    /// What the policy issuer's snapshot states about the member.
+    pub rules: AuthorityRules,
 }
 
 /// An action a member may take in a space without a capability token: a registry operation, in
@@ -235,25 +237,30 @@ fn floored(record: &SpaceRecord, granted: &BTreeSet<Right>) -> bool {
 
 /// The org-signed postures the receivers of a conferral judge the template floor by: one for
 /// every device in the space of each principal it brings a floor right. A device whose posture
-/// this endpoint does not hold is a stale input, never a pass.
+/// this endpoint does not hold is a stale input, never a pass. A root of the org the space has not
+/// seen is sequenced ahead of the conferral.
 pub(crate) fn postures(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     roster: &[DeviceCertificate],
     conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
 ) -> Result<Vec<Signed<crate::MemberPosture>>> {
-    roster
-        .iter()
-        .filter(|member| {
-            conferred
-                .get(&member.principal)
-                .is_some_and(|rights| floored(record, rights))
-        })
-        .map(|member| {
-            crate::posture::signed(ctx.tx, member.device)?
-                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
-        })
-        .collect()
+    let mut postures = Vec::new();
+    for member in roster {
+        if !conferred
+            .get(&member.principal)
+            .is_some_and(|rights| floored(record, rights))
+        {
+            continue;
+        }
+        let facts = crate::facts::load(ctx.tx, member.principal)?.ok_or(Outcome::NotAdmitted)?;
+        postures.push(
+            crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)?
+                .ok_or(Outcome::PolicyInputStale)?,
+        );
+        crate::trust::tell(ctx, record.space, facts.credential.statement.org)?;
+    }
+    Ok(postures)
 }
 
 /// The template floor (§25 F1) for rights newly conferred: when any of them is a floor right,
@@ -266,7 +273,6 @@ pub(crate) fn check_floor(
     conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
     postures: &[Signed<crate::MemberPosture>],
 ) -> Result<()> {
-    let floor = &record.policy.policy.floor;
     for (principal, rights) in conferred {
         if !floored(record, rights) {
             continue;
@@ -281,22 +287,34 @@ pub(crate) fn check_floor(
         for member in devices {
             let presented = postures
                 .iter()
-                .find(|posture| posture.statement.device == member.device)
-                .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
-            let posture = crate::posture::presented(
-                ctx.tx,
-                &ctx.inner.trust,
-                presented,
-                member.device,
-                ctx.now,
-            )?;
-            if posture.principal != *principal
-                || posture.controllers.len() < usize::from(floor.min_controller_keys)
-                || posture.declaration.controller_separation > floor.max_separation
-            {
-                return Err(Outcome::SeparationRequired.into());
-            }
+                .find(|posture| posture.statement.device == member.device);
+            let device = (*principal, member.device);
+            check_device_floor(ctx, record, device, rights, presented, ctx.now)?;
         }
+    }
+    Ok(())
+}
+
+/// The template floor for `rights` of one device, by the posture `presented` for it, at the
+/// sequenced time `at`.
+pub(crate) fn check_device_floor(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    device: (PrincipalId, DeviceId),
+    rights: &BTreeSet<Right>,
+    presented: Option<&Signed<crate::MemberPosture>>,
+    at: Timestamp,
+) -> Result<()> {
+    if !floored(record, rights) {
+        return Ok(());
+    }
+    let floor = &record.policy.policy.floor;
+    let presented = presented.ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, presented, device, at)?;
+    if posture.controllers.len() < usize::from(floor.min_controller_keys)
+        || posture.declaration.controller_separation > floor.max_separation
+    {
+        return Err(Outcome::SeparationRequired.into());
     }
     Ok(())
 }
@@ -599,6 +617,9 @@ impl Endpoint {
             };
             Ok(AuthorityView {
                 guest: record.policy.guest(principal).cloned(),
+                rules: rules_of(&record, principal)
+                    .unwrap_or_default()
+                    .into_owned(),
                 generation: record.policy.generation,
                 rights: record.policy.rights_at(principal, ctx.now),
                 grants: rules_of(&record, principal)
@@ -625,6 +646,31 @@ impl Endpoint {
                 authority_generation: record.policy.authority_generation(),
                 decision,
             })
+        })
+        .await
+    }
+
+    /// As the space's policy issuer, change what `principal`'s authority snapshot states, made at the
+    /// policy generation `base`. What `change` leaves alone stays as it is.
+    pub async fn change_authority(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        base: Generation,
+        change: impl FnOnce(&mut AuthorityRules, Timestamp) + Send + 'static,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if record.policy.generation != base
+                || crate::outbox::generation_in_flight(ctx.tx, space)?
+            {
+                return Err(Outcome::CasConflict.into());
+            }
+            let mut rules = rules_of(&record, principal)
+                .unwrap_or_default()
+                .into_owned();
+            change(&mut rules, ctx.now);
+            queue_authority(ctx, space, principal, rules)
         })
         .await
     }

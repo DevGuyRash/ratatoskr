@@ -11,7 +11,7 @@ mod provisioned;
 mod support;
 
 use common::{Backend, Env};
-use provisioned::provisioned_org;
+use provisioned::{device_key, strangers};
 use rtk_api::{dto::*, ops};
 use rtk_types::*;
 use serde_json::{Value, json};
@@ -107,9 +107,10 @@ async fn inbox_has(daemon: &Daemon, space: SpaceId, text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, _broker, remote) = provisioned_org(&env, &["", ""]).await;
-    let (mut guest, _) = daemons.remove(1);
-    let (mut host, key) = daemons.remove(0);
+    let (mut daemons, _broker, remote) = strangers(&env, &["", ""]).await;
+    let mut guest = daemons.remove(1);
+    let mut host = daemons.remove(0);
+    let key = device_key(&mut host).await;
     let mut people = Vec::new();
     for daemon in [&host, &guest] {
         let up = UpRequest {
@@ -273,8 +274,9 @@ async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, _broker, remote) = provisioned_org(&env, &[""]).await;
-    let (host, key) = daemons.remove(0);
+    let (mut daemons, _broker, remote) = strangers(&env, &[""]).await;
+    let mut host = daemons.remove(0);
+    let key = device_key(&mut host).await;
     let up = UpRequest {
         broker: Some(remote),
         display_name: None,

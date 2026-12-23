@@ -1,160 +1,269 @@
-//! Shipped daemons provisioned the way an operator's deployment is before `rtk up`: one org's
-//! declaration of each, a standalone broker that trusts the org, and the KT bootstrap. No right is
-//! conferred, and no daemon is told who the others are.
+//! Shipped daemons provisioned the way an operator's deployment is before `rtk up`: one org, its
+//! declarations about their devices, a standalone broker that trusts it, and the KT bootstrap.
+//! Several daemons know each other's identity beforehand, as principals of one org's directory do.
+//! No right is conferred and nobody is a member of anything.
+#![allow(dead_code)]
 use crate::common::{Env, Stores, write_config_for};
 use crate::support::{Daemon, Process, WAIT};
-use rtk_crypto::KeyStore;
-use rtk_types::{DurationMs, Generation};
+use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
+use rtk_kt::{KtEntry, LookupIdentifier, TransparencySigningKey};
+use rtk_proto::Signed;
+use rtk_sdk::{MemberPosture, PrincipalFacts};
+use rtk_types::{DurationMs, Generation, Timestamp};
 use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use std::path::Path;
 
-async fn keys_released(state: &std::path::Path) {
+/// The keys of the org, which its first daemon made and every other one of it is given.
+const ORG_KEYS: [&str; 3] = [
+    "daemon-org-root",
+    "daemon-identity-authority",
+    "daemon-release-signer",
+];
+
+/// The key store of the daemon in `state`, once whoever held it has let go of it.
+async fn keys(state: &Path) -> FileKeyStore {
     let directory = state.join("endpoint");
+    rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let file = directory.join("keys.rce");
+    let unlock = || rtk_crypto::Unlock::MachineKey(&key);
+    if !file.exists() {
+        return FileKeyStore::create(&file, unlock(), Default::default(), &machine).unwrap();
+    }
     tokio::time::timeout(WAIT, async {
         loop {
-            match rtk_crypto::FileKeyStore::open(
-                &directory.join("keys.rce"),
-                rtk_crypto::Unlock::MachineKey(&key),
-                &machine,
-            ) {
-                Ok(store) => {
-                    drop(store);
-                    break;
-                }
+            match FileKeyStore::open(&file, unlock(), &machine) {
+                Ok(store) => return store,
                 Err(rtk_crypto::KeyStoreError::InUse) => tokio::task::yield_now().await,
                 Err(error) => panic!("endpoint key store: {error}"),
             }
         }
     })
     .await
-    .unwrap();
-}
-
-fn key_store(state: &std::path::Path) -> rtk_crypto::FileKeyStore {
-    let directory = state.join("endpoint");
-    rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
-    let machine = rtk_crypto::MachineId::detect().unwrap();
-    let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let unlock = rtk_crypto::Unlock::MachineKey(&key);
-    let file = directory.join("keys.rce");
-    if file.exists() {
-        rtk_crypto::FileKeyStore::open(&file, unlock, &machine).unwrap()
-    } else {
-        rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine).unwrap()
-    }
-}
-
-/// The org's controller-placement declaration for one of its daemons.
-fn posture(
-    identity: &rtk_sdk::Identity,
-    now: rtk_types::Timestamp,
-    root: &rtk_crypto::SigningKey,
-) -> rtk_proto::Signed<rtk_sdk::MemberPosture> {
-    let separation = rtk_types::ControllerSeparation::Cc2;
-    let controllers = identity
-        .credential
-        .statement
-        .controller_set
-        .as_ref()
-        .unwrap()
-        .keys()
-        .iter()
-        .cloned()
-        .map(|key| rtk_sdk::ControllerLocation {
-            key,
-            separation,
-            on_agent_host: false,
-        })
-        .collect();
-    rtk_proto::Signed::sign(
-        rtk_sdk::MemberPosture {
-            principal: identity.credential.statement.principal_id,
-            device: identity.certificate.statement.device,
-            generation: Generation(1),
-            at: now,
-            expires: now.saturating_add(DurationMs::from_days(1)),
-            declaration: rtk_policy::MemberDeclaration {
-                controller_separation: separation,
-                ..Default::default()
-            },
-            controllers,
-        },
-        root,
-    )
     .unwrap()
 }
 
-/// One daemon with `config` attached to a standalone broker, with its org's controller-placement
-/// declaration recorded, which a multi-party space's creator needs (§25 F1).
-pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
-    let (mut daemons, broker, endpoint) = provisioned_org(env, &[config]).await;
-    (daemons.remove(0).0, broker, endpoint)
+/// The org declares that the controller keys of `identity` are kept apart from its host, which a
+/// multi-party space asks of whoever creates it or decides who is in it (§25 F1).
+fn declared(
+    identity: &rtk_sdk::Identity,
+    root: &SigningKey,
+    now: Timestamp,
+) -> Signed<MemberPosture> {
+    let separation = rtk_types::ControllerSeparation::Cc2;
+    let credential = &identity.credential.statement;
+    let controllers = credential.controller_set.as_ref().unwrap().keys();
+    let posture = MemberPosture {
+        principal: credential.principal_id,
+        device: identity.certificate.statement.device,
+        generation: Generation(1),
+        at: now,
+        expires: now.saturating_add(DurationMs::from_days(1)),
+        declaration: rtk_policy::MemberDeclaration {
+            controller_separation: separation,
+            ..Default::default()
+        },
+        controllers: controllers
+            .iter()
+            .cloned()
+            .map(|key| rtk_sdk::ControllerLocation {
+                key,
+                separation,
+                on_agent_host: false,
+            })
+            .collect(),
+    };
+    Signed::sign(posture, root).unwrap()
 }
 
-/// As [`provisioned`], one daemon of the same org for each of `configs`, each with a principal of
-/// its own, and the device key that principal's human confirms ceremonies with elsewhere.
-pub async fn provisioned_org(
+fn entry(identity: &rtk_sdk::Identity) -> KtEntry {
+    let credential = &identity.credential.statement;
+    KtEntry {
+        principal: credential.principal_id,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: vec![],
+        credentials: vec![credential.clone()],
+        controller_set: credential.controller_set.clone(),
+        attributes: vec![],
+    }
+}
+
+/// What the org's directory says of `identities`, with each one's place in the log the daemons pin
+/// ([`rtkd_core::endpoint::local_kt_trust`]), co-signed by its witnesses.
+fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalFacts> {
+    use rtk_kt::{CheckpointNote, Cosignature, LookupResult, NoteRole, TransparencyLog, VrfKey};
+    let vrf = VrfKey::from_secret(&[0x32; 32]);
+    let mut log = TransparencyLog::open("rtkd/kt", vrf, rtk_kt::MemoryStore::new()).unwrap();
+    for identity in identities {
+        let of = LookupIdentifier::Principal(identity.credential.statement.principal_id);
+        log.append(of, entry(identity), now).unwrap();
+    }
+    let key = |name: String, role, seed: u8| {
+        TransparencySigningKey::from_seed(name, role, &[seed; 32]).unwrap()
+    };
+    let signer = key("daemon-kt-log".into(), NoteRole::Log, 0x31);
+    let mut checkpoint = CheckpointNote::sign(log.head(), &signer).unwrap();
+    for seed in [1, 2] {
+        let witness = key(format!("daemon-witness-{seed}"), NoteRole::Witness, seed);
+        let signature = Cosignature::sign(&witness, &checkpoint, now)
+            .unwrap()
+            .to_note_signature(&witness.public_key());
+        checkpoint = checkpoint.with_signature(signature).unwrap();
+    }
+    identities
+        .iter()
+        .map(|identity| {
+            let of = LookupIdentifier::Principal(identity.credential.statement.principal_id);
+            let LookupResult::Found(lookup) = log.lookup(of).unwrap() else {
+                panic!("a recorded identity");
+            };
+            PrincipalFacts {
+                credential: identity.credential.clone(),
+                authority: identity.authority.clone(),
+                chain: vec![rtk_sdk::ChainEntry {
+                    certificate: identity.certificate.clone(),
+                    signer: identity.certificate_signer,
+                }],
+                recovery_key: None,
+                recovery_binding: None,
+                recovery_changes: vec![],
+                kt: vec![rtk_sdk::KtProof {
+                    checkpoint: checkpoint.clone(),
+                    lookup: *lookup,
+                }],
+                removals: vec![],
+                rotations: vec![],
+            }
+        })
+        .collect()
+}
+
+/// This principal lets others of its org invite it and share a space with it without asking its
+/// human each time.
+async fn trusts_its_org(runtime: &EndpointRuntime, org: rtk_types::OrgId, now: Timestamp) {
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    };
+    let rules = [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::SpacePosture,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+        ConsentAction::Mention,
+        ConsentAction::ReplyNotification,
+    ]
+    .into_iter()
+    .map(|action| {
+        let expires = Some(now.saturating_add(DurationMs::from_days(1)));
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            expires,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    })
+    .collect();
+    let manifest = ConsentManifest {
+        principal: runtime.principal(),
+        version: 1,
+        base_version: None,
+        rules,
+        issued_at: now,
+    };
+    let policy = rtk_policy::AgentConsentPolicy {
+        own_org: Some(org),
+        ..Default::default()
+    };
+    runtime
+        .endpoint()
+        .configure_consent(Some(manifest), Some(policy))
+        .await
+        .unwrap();
+}
+
+/// One daemon with `config` attached to a standalone broker.
+pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
+    let (mut daemons, broker, remote) = team(env, &[config]).await;
+    (daemons.remove(0), broker, remote)
+}
+
+/// One daemon for each of `configs`, all of one org and attached to one standalone broker.
+pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, true).await
+}
+
+/// As [`team`], but no daemon was told who the others are.
+pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, false).await
+}
+
+/// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
+/// daemon is stopped while the key is read.
+pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
+    drop(daemon.process.take());
+    let key = keys(daemon.state.path())
+        .await
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    daemon.restart().await;
+    key
+}
+
+async fn deployment(
     env: &Env,
     configs: &[&str],
-) -> (Vec<(Daemon, rtk_crypto::SigningKey)>, Process, String) {
-    const ORG_KEYS: [&str; 3] = [
-        "daemon-org-root",
-        "daemon-identity-authority",
-        "daemon-release-signer",
-    ];
-    let mut org: Option<(rtk_broker::TrustAnchor, Vec<rtk_crypto::SigningKey>)> = None;
-    let mut states = Vec::new();
+    introduced: bool,
+) -> (Vec<Daemon>, Process, String) {
+    let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
+    let mut anchor = None;
+    let mut now = Timestamp::from_millis(0);
     for config in configs {
         let state = tempfile::tempdir().unwrap();
         std::fs::write(state.path().join("daemon.toml"), config).unwrap();
-        if let Some((anchor, keys)) = &org {
-            let store = key_store(state.path());
-            for (name, key) in ORG_KEYS.iter().zip(keys) {
-                store.put_signing_key(name, key).unwrap();
+        if let Some(first) = states.first() {
+            let (org, own) = (keys(first.path()).await, keys(state.path()).await);
+            for name in ORG_KEYS {
+                let key = org.signing_key(name).unwrap().unwrap();
+                own.put_signing_key(name, &key).unwrap();
             }
-            drop(store);
-            std::fs::write(state.path().join("daemon.org"), anchor.org.as_bytes()).unwrap();
+            std::fs::copy(
+                first.path().join("daemon.org"),
+                state.path().join("daemon.org"),
+            )
+            .unwrap();
         }
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
-        let now = runtime.endpoint().now();
-        let identity = runtime.endpoint().identity().await.unwrap();
-        let anchor = runtime.broker_anchor().await.unwrap();
-        drop(runtime);
-        keys_released(state.path()).await;
-        let store = key_store(state.path());
-        let device = store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
-        if org.is_none() {
-            let keys = ORG_KEYS
-                .iter()
-                .map(|name| store.signing_key(name).unwrap().unwrap())
-                .collect();
-            org = Some((anchor, keys));
+        now = runtime.endpoint().now();
+        identities.push(runtime.endpoint().identity().await.unwrap());
+        if anchor.is_none() {
+            anchor = Some(runtime.broker_anchor().await.unwrap());
         }
-        drop(store);
-        keys_released(state.path()).await;
-        let root = &org.as_ref().unwrap().1[0];
-        identities.push((posture(&identity, now, root), identity, device));
+        drop(runtime);
         states.push(state);
     }
-    let (anchor, keys) = org.expect("a daemon");
-    drop(keys);
+    let anchor = anchor.unwrap();
+    let root = keys(states[0].path())
+        .await
+        .signing_key(ORG_KEYS[0])
+        .unwrap()
+        .unwrap();
+
     let broker_state = env.path("provisioned-broker");
     std::fs::create_dir_all(&broker_state).unwrap();
-    for (index, (_, identity, _)) in identities.iter().enumerate() {
-        let credential = &identity.credential.statement;
+    for (index, identity) in identities.iter().enumerate() {
         std::fs::write(
             broker_state.join(format!("kt-bootstrap-{index}.rce")),
-            rtk_codec::to_vec(&rtk_kt::KtEntry {
-                principal: credential.principal_id,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![credential.clone()],
-                controller_set: credential.controller_set.clone(),
-                attributes: vec![],
-            })
-            .unwrap(),
+            rtk_codec::to_vec(&entry(identity)).unwrap(),
         )
         .unwrap();
     }
@@ -172,26 +281,44 @@ pub async fn provisioned_org(
         anchor,
         addresses: vec![address.ip()],
     };
+
+    // The deployment hands every endpoint its org's declarations while attached to its broker,
+    // before the daemon runs. One daemon alone has nobody to know.
+    let known = if introduced && configs.len() > 1 {
+        directory(&identities, now)
+    } else {
+        Vec::new()
+    };
     let mut daemons = Vec::new();
-    for (state, (posture, _, device)) in states.into_iter().zip(identities) {
+    for (index, state) in states.into_iter().enumerate() {
         std::fs::write(
             state.path().join("remote-broker.rce"),
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
-        // The deployment hands the endpoint its org's declaration while attached to its broker,
-        // before the daemon runs.
+        drop(keys(state.path()).await);
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
-        runtime.endpoint().record_posture(posture).await.unwrap();
+        let endpoint = runtime.endpoint();
+        if known.is_empty() {
+            let posture = declared(&identities[index], &root, now);
+            endpoint.record_posture(posture).await.unwrap();
+        } else {
+            for (facts, identity) in known.iter().zip(&identities) {
+                endpoint.record_principal(facts.clone()).await.unwrap();
+                let posture = declared(identity, &root, now);
+                endpoint.record_posture(posture).await.unwrap();
+            }
+            trusts_its_org(&runtime, remote.anchor.org, now).await;
+        }
         let client = runtime.sequencer().await.unwrap();
         client.register_endpoint_state().await.unwrap();
         client.stop().await.unwrap();
         drop(client);
         runtime.stop_monitoring().await;
         drop(runtime);
-        keys_released(state.path()).await;
-        daemons.push((Daemon::resume(state).await, device));
+        drop(keys(state.path()).await);
+        daemons.push(Daemon::resume(state).await);
     }
     (daemons, broker, remote.endpoint)
 }

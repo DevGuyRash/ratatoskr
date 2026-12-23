@@ -618,9 +618,23 @@ pub fn complete(
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     confirmation.verify(&device.current_key())?;
+    if devices.principal() != proposal.principal {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    decided(proposal, confirmed, separation, now)
+}
+
+/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves:
+/// it confirms exactly this proposal, in time, over a channel that `separation` accepts. Whose
+/// device signed it is not among them.
+pub(crate) fn decided(
+    proposal: &Proposal,
+    confirmed: &CeremonyConfirmation,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
     let rendered = render(proposal)?;
-    if devices.principal() != proposal.principal
-        || confirmed.proposal != proposal.id
+    if confirmed.proposal != proposal.id
         || confirmed.class != proposal.class
         || confirmed.rendered != rendered.digest
     {

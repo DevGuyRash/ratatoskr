@@ -36,6 +36,8 @@ pub use authority::{
     ROLE_DOCUMENT, ReadGrant, Right, RoleDocument, ScopedGrant, SpaceMinimums, effective_authority,
     proposal_digest, proposal_id,
 };
+/// The holder key [`CapabilityToken::attenuate_to`] takes, and its algorithm.
+pub use biscuit_auth::{PrivateKey, builder::Algorithm};
 pub use consent::{
     AgentConsentPolicy, BrokerConsentFilter, ConsentProjection, ConsentResult, ConsentWorld,
     DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,

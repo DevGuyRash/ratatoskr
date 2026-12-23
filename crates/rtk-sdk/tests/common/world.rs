@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{Member, WAIT, loopback_network};
+use crate::common::{Member, WAIT, loopback_network};
 use rtk_broker::config::OperatorConfig;
 use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
@@ -17,7 +17,7 @@ use rtk_types::SpaceId;
 
 pub struct World {
     pub primary: SqlitePrimaryStore,
-    pub pki: super::Pki,
+    pub pki: crate::common::Pki,
     pub alice: Member,
     pub client: BrokerClient,
     pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
@@ -55,8 +55,8 @@ pub async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -
     connect_world(pki, alice).await
 }
 
-pub fn broker_pki() -> super::Pki {
-    let mut pki = super::system_pki();
+pub fn broker_pki() -> crate::common::Pki {
+    let mut pki = crate::common::system_pki();
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
     rtk_crypto::hkdf_sha256(
@@ -70,7 +70,7 @@ pub fn broker_pki() -> super::Pki {
     pki
 }
 
-pub async fn connect_world(pki: super::Pki, alice: Member) -> World {
+pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
     let dir = tempfile::tempdir().unwrap();
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
@@ -216,7 +216,7 @@ pub fn connect(world: &World, member: &Member) -> BrokerClient {
 pub async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member, BrokerClient) {
     let bob = Member::enroll(&world.pki, seed, PrincipalKind::Agent).await;
     let client = session(world, &bob).await;
-    super::introduce(&world.alice, &bob).await;
-    super::join(&world.pki, &world.alice, &world.client, &bob, space).await;
+    crate::common::introduce(&world.alice, &bob).await;
+    crate::common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
     (bob, client)
 }
