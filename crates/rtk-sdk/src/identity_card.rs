@@ -94,7 +94,7 @@ impl IdentityCard {
     ) -> Result<Self> {
         let (now, trust) = (ctx.now, &ctx.inner.trust);
         let shown = facts::load(ctx.tx, principal)?.and_then(|facts| facts.for_stranger(devices));
-        let refused = |why| {
+        let refused = |why: &str| {
             tracing::warn!(target: "rtk_sdk", %principal, why, "nobody who never met this member can be introduced to it");
             Outcome::PolicyInputStale
         };
