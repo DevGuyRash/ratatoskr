@@ -1678,6 +1678,10 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
 /// principal's identity journal, and grants a high-authority right to it on their strength.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     let f = Fixture::new().await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let member = f.members[1].principal();

@@ -24,6 +24,8 @@ mod world {
 
 use member_daemon::Daemon;
 use rtk_api::{dto::*, ops};
+// The enrollment fixture installs the bridges' operations with these.
+use rtk_bridges::{Platform, outbound::operation_descriptors};
 use rtk_crypto::{KeyStore, OsRng};
 use rtk_custodian::remote::serve_remote;
 use rtk_custodian::{
@@ -32,8 +34,7 @@ use rtk_custodian::{
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
-    CeremonyChannel, CeremonyConfirmation, CeremonyDecision, KeyCustody, PrincipalKind,
-    RelayTarget, Signed,
+    CeremonyChannel, CeremonyConfirmation, CeremonyDecision, PrincipalKind, RelayTarget, Signed,
 };
 use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind};
 use rtk_secrets::custody::Conformance;
@@ -43,12 +44,13 @@ use rtk_testkit::{
     canary::{Canary, CanaryScanner},
 };
 use rtk_types::{
-    CustodianClass, DurationMs, EnforcementClass, Outcome, PrincipalId, RequestId, SecretHandleId,
-    SpaceId,
+    CustodianClass, DurationMs, EnforcementClass, KeyCustody, Outcome, PrincipalId, RequestId,
+    SecretHandleId, SpaceId,
 };
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
-    supervisor::{ProcessRole, RestartPolicy, Supervisor, SupervisorPlan},
+    process::ProcessRole,
+    supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
 };
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
@@ -237,7 +239,6 @@ impl Party {
                 Ok(result.handle.decode().unwrap().budget_remaining().unwrap())
             }
             Reply::Reported { outcome, .. } => Err(outcome),
-            reply => panic!("{reply:?}"),
         }
     }
 }

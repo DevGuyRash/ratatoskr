@@ -1025,7 +1025,7 @@ impl RevealDevice {
             .try_into()
             .unwrap()
     }
-    fn send<T: serde::Serialize>(&mut self, field: &str, value: &T) {
+    fn send<T: serde::Serialize + serde::de::DeserializeOwned>(&mut self, field: &str, value: &T) {
         let artifact = serde_json::json!({ field: Rce::new(value).unwrap() });
         let line = serde_json::json!({"reply": {"status": "completed", "result": artifact}});
         writeln!(self.stdin, "{line}").unwrap();

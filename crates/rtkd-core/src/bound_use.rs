@@ -67,7 +67,6 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
-        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
         record: &secret_state::Usable,
@@ -157,7 +156,7 @@ impl BoundUses {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let record = usable(context, handle)?;
-        self.hold(context, gate, handle, &record).await?;
+        self.hold(gate, handle, &record).await?;
         let clause: &UseClause = record
             .policy
             .uses

@@ -840,5 +840,9 @@ catalogue! {
     Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
+    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal and its card as the public sees it.";
+    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.";
+    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.";
+    DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take this principal's card out of the directory for the future without claiming recall of what was seen.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }
