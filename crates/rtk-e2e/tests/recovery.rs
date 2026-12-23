@@ -99,6 +99,11 @@ async fn blank(issuer: &Daemon) -> (Daemon, String) {
         .unwrap(),
     )
     .unwrap();
+    std::fs::write(
+        state.path().join("kt-trust.rce"),
+        rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker).unwrap()).unwrap(),
+    )
+    .unwrap();
     (Daemon::resume(state).await, endpoint)
 }
 
