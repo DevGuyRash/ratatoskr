@@ -162,11 +162,39 @@ pub struct VerifiedReport {
     pub evidence: EvidenceStatus,
 }
 
+/// The checks of a moderator the broker's operator runs (§9.4): it holds the franking key, so it
+/// computes the broker's tag again. Any other moderator uses [`verify_signed_report`].
 pub fn verify_report(
     report: &FrankedReport,
     devices: &DeviceRoster,
     broker_signing_key: &VerifyingKey,
     broker_franking_key: &BrokerFrankingKey,
+) -> Result<VerifiedReport, Error> {
+    let verified = verify_signed_report(report, devices, broker_signing_key)?;
+    let h = &report.header.statement;
+    let a = &report.annotation.statement;
+    rtk_crypto::verify_broker_tag(
+        broker_franking_key,
+        &h.content_commitment,
+        &FrankingContext {
+            sender: h.sender_device,
+            space: h.space,
+            epoch: a.epoch,
+            seq: a.seq,
+        },
+        &a.franking_tag,
+    )?;
+    Ok(verified)
+}
+
+/// The checks of a moderator without the franking key (§9.4). The tag is a MAC only the broker can
+/// compute again, so its authenticity rests on the broker's signature over the annotation that
+/// carries it, which names the same header, epoch and position: it shows, as the tag does, that
+/// the broker accepted this commitment from this sender.
+pub fn verify_signed_report(
+    report: &FrankedReport,
+    devices: &DeviceRoster,
+    broker_signing_key: &VerifyingKey,
 ) -> Result<VerifiedReport, Error> {
     let h = verify_sender(&report.header, devices)?;
     let a = report.annotation.verify(broker_signing_key)?;
@@ -180,17 +208,6 @@ pub fn verify_report(
         &report.opening,
         &h.commitment_input()?,
         &report.plaintext,
-    )?;
-    rtk_crypto::verify_broker_tag(
-        broker_franking_key,
-        &h.content_commitment,
-        &FrankingContext {
-            sender: h.sender_device,
-            space: h.space,
-            epoch: a.epoch,
-            seq: a.seq,
-        },
-        &a.franking_tag,
     )?;
     Ok(VerifiedReport {
         message: a.message_ref(),
@@ -247,12 +264,13 @@ impl Reportability {
         }
         Ok(())
     }
+    /// Keep the message reportable after it burns: a declassification under the `report` right
+    /// (§9.4). The journaled intent of the report being sealed is its durable record.
     pub fn preserve(
         &mut self,
         report_right: Result<(), Outcome>,
         policy: &ReportPolicy,
-        record: Option<&rtk_proto::Signed<crate::audit::AuditRecord>>,
-        broker: &VerifyingKey,
+        disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
         devices: &DeviceRoster,
     ) -> Result<ReportDisclosure, Error> {
         if !policy.enabled {
@@ -262,34 +280,11 @@ impl Reportability {
             return Err(Error::Refused(Outcome::TargetBurned));
         }
         report_right.map_err(Error::Refused)?;
-        let record = record
-            .ok_or(Error::Refused(Outcome::JournalUnavailable))?
-            .verify(broker)?;
-        if record.broker != rtk_proto::BrokerId::from_key(broker)
-            || record.entry.scope() != rtk_proto::Scope::Space(self.target.space)
-        {
-            return Err(Error::Refused(Outcome::TargetMismatch));
-        }
-        let event: crate::audit::AuditEvent =
-            rtk_codec::from_slice_with_limits(record.entry.body(), crate::DECODE_LIMITS)?;
-        let actor = event.actor.ok_or(Error::Refused(Outcome::PolicyDenied))?;
-        let authority = devices
-            .get(&actor)
-            .ok_or(Error::Unverifiable("preservation actor unavailable"))?;
-        if authority.principal != self.principal {
-            return Err(Error::Refused(Outcome::PolicyDenied));
-        }
-        if event.kind != crate::audit::AuditKind::Declassified
-            || event.subject != crate::audit::AuditSubject::Message(self.target)
-        {
-            return Err(Error::Refused(Outcome::TargetMismatch));
-        }
-        self.preserved = true;
-        Ok(ReportDisclosure {
-            target: self.target,
-            declassification: true,
-            host_exposure_mark: false,
-        })
+        let mut preserved = self.clone();
+        preserved.preserved = true;
+        let disclosure = preserved.authorize(policy, disclosure, devices)?;
+        *self = preserved;
+        Ok(disclosure)
     }
     /// Every successful report is a ledgered disclosure. The signed intent must already be
     /// durable in the rtk-store evidence journal before the SDK sends any report bytes.

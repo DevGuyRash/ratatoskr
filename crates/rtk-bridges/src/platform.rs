@@ -18,18 +18,9 @@ pub enum Platform {
     Telegram,
 }
 impl Platform {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Email => "Email",
-            Self::Slack => "Slack",
-            Self::Github => "GitHub",
-            Self::Discord => "Discord",
-            Self::Sms => "SMS",
-            Self::Teams => "Microsoft Teams",
-            Self::Voice => "Voice",
-            Self::Matrix => "Matrix",
-            Self::Telegram => "Telegram",
-        }
+    /// The name the approval of an attachment shows, which the SDK renders.
+    pub fn display_name(self) -> &'static str {
+        rtk_sdk::platform_display(self.name()).unwrap_or(self.name())
     }
     pub const ORDER: [Self; 9] = [
         Self::Email,
@@ -84,12 +75,8 @@ impl Platform {
         }
         credential.ok_or(Error(Outcome::CapabilityAbsent))
     }
-    pub const fn outbound_kind(self) -> OutboundKind {
-        match self {
-            Self::Email => OutboundKind::BridgeEmail,
-            Self::Sms | Self::Voice => OutboundKind::BridgePhone,
-            _ => OutboundKind::BridgeChat,
-        }
+    pub fn outbound_kind(self) -> OutboundKind {
+        rtk_sdk::platform_effect(self.name()).unwrap_or(OutboundKind::BridgeChat)
     }
     /// Whether the bridge can say something to one account alone, which linking an account and
     /// starting a conversation need (PRD §17.6). A forge has no private channel to an account, and

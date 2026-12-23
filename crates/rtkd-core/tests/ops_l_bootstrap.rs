@@ -48,8 +48,10 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
                 text: "bootstrap delivery proof".into(),
                 idempotency_key: RequestId::from_bytes([94; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -188,8 +190,10 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
         text: "fresh broker comparison releases the reopened ratchet".into(),
         idempotency_key: RequestId::from_bytes([95; 16]),
         reply_to: Some(delivered.message),
+        automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: rtk_types::WakeLevel::None,
@@ -371,5 +375,5 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
             .call::<ops::RequestGet>(&RequestRef { space, request })
             .await,
     );
-    assert_eq!(reopened, closed);
+    assert_eq!(reopened.status, closed);
 }
