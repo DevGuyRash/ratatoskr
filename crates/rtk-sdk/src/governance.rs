@@ -200,6 +200,14 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     match name {
         ROLE_CONTROL => {
             let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            if role.statement.mutation == RoleMutation::ReplaceAuthority {
+                // Every grant from before it ends.
+                policy.replacement = Some(Replacement {
+                    generation: role.statement.authority_generation,
+                    since: rtk_types::Seq(u64::MAX),
+                    stop: role.statement.stop.clone(),
+                });
+            }
             policy.roles.insert(role.statement.role.clone(), role);
         }
         GRANT_REVOKE_CONTROL => {

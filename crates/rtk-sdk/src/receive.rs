@@ -1468,11 +1468,15 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
     let statement = annotation.statement.clone();
     let message = statement.message_ref();
     let digest = header.digest()?;
+    let record = space::load(ctx.tx, statement.space)?;
+    // Refused for what the broker says about it, whatever was sequenced there never reached this
+    // device: neither the header nor the position it came with says what it was.
+    ctx.unjudged.set(true);
     if statement.space != header.statement.space || statement.header_digest != digest {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    let record = space::load(ctx.tx, statement.space)?;
     observe_generation(ctx.tx, statement.space, statement.generation)?;
+    ctx.unjudged.set(false);
     let quiet = DeliveryReport {
         message,
         receipts: Vec::new(),
