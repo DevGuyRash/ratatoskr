@@ -825,6 +825,7 @@ pub async fn mirror() {
                 workspace: "team".into(),
                 target: "C-mirror".into(),
                 credential: None,
+                inbound: None,
                 private_repository: false,
             },
         },
