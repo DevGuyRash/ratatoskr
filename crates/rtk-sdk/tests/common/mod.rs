@@ -1023,6 +1023,10 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         JoinDecision::Held { .. } => accept_from_airlock(b, space).await,
         JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
     };
+    a.endpoint
+        .prepare_introductions(a_client, None, space, b.principal)
+        .await
+        .unwrap();
     let pending = a.endpoint.admit(offer).await.unwrap();
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();

@@ -338,9 +338,10 @@ async fn a_sponsored_agent_is_introduced_after_its_first_device_is_gone() {
 /// now has the size it had then, and is what an admission rests on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lookup_witnessed_again_replaces_the_older_one_of_a_quiet_log() {
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
-        rtk_types::Timestamp::from_millis(1_800_000_000_000),
-    ));
+    // It ends at the present, which MLS reads for itself.
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis();
+    let start = rtk_types::Timestamp::from_millis(now - 2 * 3_600_000);
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(start));
     let pki = common::Pki::new(clock.clone());
     let alice = Member::enroll(&pki, 9761, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 9762, PrincipalKind::Human).await;
