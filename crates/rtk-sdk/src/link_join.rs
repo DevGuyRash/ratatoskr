@@ -33,14 +33,14 @@ const WAITING: &str = "join-link-waiting";
 const PATIENCE: DurationMs = DurationMs::from_days(1);
 
 /// What a ticket box carries beside its credential: who made it, for a redeemer that never met
-/// them, and what it is a ticket to.
+/// them, and what it is a ticket to. Whoever finds the URL can read it, so it names no member but
+/// the creator (§13.9). A projection's manifest names its audience, and stays with the members,
+/// who checked the digest in the declaration against it.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum TicketContent {
     Join {
         creator: Box<IdentityCard>,
         declaration: Box<Declaration>,
-        /// What a link into a projection opens (§7.9), which the declaration names by digest.
-        manifest: Option<Box<Signed<crate::ProjectionManifest>>>,
         space_name: String,
     },
     Enroll {
@@ -98,18 +98,6 @@ pub(crate) fn open(
         OpenedTicket::from_verified(unverified.verify(&certificate, link).map_err(mapped)?)
             .map_err(mapped)?;
     let content: TicketContent = rtk_codec::from_slice(&ticket.content)?;
-    if let TicketContent::Join { manifest, .. } = &content {
-        let shown = match manifest {
-            None => None,
-            Some(manifest) => {
-                manifest.verify(&certificate.device_key)?;
-                Some(crate::join_link::manifest_digest(manifest)?)
-            }
-        };
-        if crate::join_link::projection(content.declaration()) != shown {
-            return Err(Outcome::NotAdmitted.into());
-        }
-    }
     let declaration = content.declaration().clone();
     if declaration.link != link || declaration.creator != principal || declaration.device != device
     {
@@ -178,16 +166,11 @@ pub(crate) fn redemption_view(
 }
 
 /// What the ticket box of a join link says.
-pub(crate) fn ticket_content(
-    ctx: &Ctx<'_>,
-    declaration: &Declaration,
-    manifest: Option<Signed<crate::ProjectionManifest>>,
-) -> Result<Vec<u8>> {
+pub(crate) fn ticket_content(ctx: &Ctx<'_>, declaration: &Declaration) -> Result<Vec<u8>> {
     let record = space::load(ctx.tx, declaration.space)?;
     Ok(rtk_codec::to_vec(&TicketContent::Join {
         creator: Box::new(IdentityCard::own(ctx)?),
         declaration: Box::new(declaration.clone()),
-        manifest: manifest.map(Box::new),
         space_name: record.policy.name,
     })?)
 }

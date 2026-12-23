@@ -132,6 +132,9 @@ struct Handoff {
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
+    /// What the space's label rests on, for a newcomer whose invitation could not show it: it
+    /// names members, and rosters are for members (§13.9).
+    labels: Option<crate::LabelStateSnapshot>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -406,6 +409,7 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
+    by_link: bool,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
@@ -418,6 +422,9 @@ pub(crate) fn handoff(
     for principal in signers(ctx, &state)?.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
+    let labels = by_link
+        .then(|| crate::label_state::snapshot(ctx, space))
+        .transpose()?;
     let signed = Signed::sign(
         Handoff {
             space,
@@ -425,6 +432,7 @@ pub(crate) fn handoff(
             newcomer,
             state,
             departed,
+            labels,
         },
         ctx.inner.keys().signing(),
     )?;
@@ -463,7 +471,7 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     sealed: &[u8],
-) -> Result<()> {
+) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
     let opened = key
@@ -476,6 +484,7 @@ pub(crate) fn accept(
     if handoff.space != space || handoff.commit != commit || handoff.newcomer != me {
         return Err(Outcome::HeaderMismatch.into());
     }
+    let labels = handoff.labels.clone();
     let state = handoff.state.clone();
     for facts in &handoff.departed {
         if crate::facts::load(ctx.tx, facts.principal())?.is_none() {
@@ -524,7 +533,8 @@ pub(crate) fn accept(
             anchored: None,
         },
     )?;
-    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
+    Ok(labels)
 }
 
 /// The handed open admissions are ones this newcomer could find: its own is the youngest, open

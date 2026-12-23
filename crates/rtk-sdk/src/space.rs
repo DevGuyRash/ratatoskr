@@ -2594,12 +2594,26 @@ fn invite_with_intent(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let mut policy = record.policy.clone();
-    policy
-        .rights
-        .entry(invitee)
-        .or_insert_with(|| expected_rights(&record.policy, invitee));
+    let mut label_snapshot = Default::default();
+    if link.is_some() {
+        // Whoever redeemed a link is a stranger until it joins, and a roster is for members
+        // (§13.9). It gets the space's own terms, which their author signed without any member's
+        // name, and everything else with its Welcome.
+        policy.clear_governance();
+        policy.generation = record
+            .policy_statement
+            .statement
+            .generation
+            .max(Generation(1));
+    } else {
+        policy
+            .rights
+            .entry(invitee)
+            .or_insert_with(|| expected_rights(&record.policy, invitee));
+        label_snapshot = crate::label_state::snapshot(ctx, space)?;
+    }
     let invitation = Invitation {
-        label_snapshot: crate::label_state::snapshot(ctx, space)?,
+        label_snapshot,
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -2715,6 +2729,9 @@ fn verify_invitation_signature(
         statement.join_intent.is_some(),
         ctx.now,
     ) {
+        // A link's invitation shows no rights. The redeemer checked above that it answers its own
+        // redemption, and every member checks that the link's creator may admit it.
+        Err(_) if statement.link.is_some() => AdmissionRight::Invite,
         Err(_)
             if statement.invitee == ctx.principal()?
                 && authentic.holds_at(statement.invitee, "invite", ctx.now)
@@ -3971,12 +3988,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         &welcome.state,
     );
     ctx.now = local_now;
-    accepted?;
+    let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
     let record = load(ctx.tx, space)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
     }
-    crate::label_state::accept_snapshot(ctx, space, &statement.label_snapshot)?;
+    crate::label_state::accept_snapshot(ctx, space, &labels)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
@@ -3987,10 +4004,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     for member in &members {
         if member.device == statement.policy_statement.statement.creator_device
-            && !statement
-                .label_snapshot
-                .admissions
-                .contains_key(&member.device)
+            && !labels.admissions.contains_key(&member.device)
         {
             crate::label_state::record_creator(ctx, &record, member)?;
         }
@@ -4155,7 +4169,8 @@ pub(crate) fn commit_accepted(
         }
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
+            let by_link = welcome.invitation.statement.link.is_some();
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
             introduce(
                 ctx,
                 &mut welcome,

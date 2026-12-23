@@ -161,7 +161,14 @@ async fn admit(world: &World, link: LinkId, url: &str, who: &Member, client: &Br
         assert!(who.endpoint.space_info(redemption.space).await.is_err());
         decide(world, link, &redemption, CeremonyDecision::Confirm).await;
     }
+    let space = redemption.space;
     drive(&parties, "the guest joins", || async {
+        // Its controller may want to be asked before it joins a stranger's space.
+        for held in who.endpoint.airlock().await.unwrap() {
+            if held.space == space {
+                common::accept_from_airlock(who, space).await;
+            }
+        }
         status(&who.endpoint, &redemption).await == JoinStatus::Admitted
     })
     .await;
@@ -671,6 +678,50 @@ async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
         text(space, info.main_thread, "on we go"),
     )
     .await;
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// Neither the box behind the URL nor the invitation that answers a redemption shows a stranger
+/// who the members are (§13.9): they name the link's creator and nobody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
+    let world = world().await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 383).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+
+    let boxed = world.fetch(&url, true).await.unwrap();
+    let fragment = rtk_links::urls::OpenUrl::parse(&url).unwrap().fragment;
+    let certificate = alice.identity().await.unwrap().certificate.statement;
+    let opened = rtk_links::ticket::open_box(&boxed, &fragment, None, &certificate, link).unwrap();
+    let names = |bytes: &[u8], id: &[u8; 16]| bytes.windows(16).any(|window| window == id);
+    assert!(names(&opened.content, world.alice.principal.as_bytes()));
+    for hidden in [bob.principal.as_bytes(), bob.device.as_bytes()] {
+        assert!(!names(&opened.content, hidden));
+    }
+
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    // The invitation waits at the broker for Carol, exactly as her endpoint would take it.
+    let invitation = carol_client
+        .join_request(space, seen.request, Vec::new(), None, None, WAIT)
+        .await
+        .unwrap()
+        .expect("an invitation");
+    assert!(names(&invitation, world.alice.principal.as_bytes()));
+    for hidden in [bob.principal.as_bytes(), bob.device.as_bytes()] {
+        assert!(!names(&invitation, hidden));
+    }
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }

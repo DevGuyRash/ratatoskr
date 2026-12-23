@@ -1517,11 +1517,7 @@ impl CreationSystem<'_> {
                     (_, LinkVerb::JoinGuest | LinkVerb::Enroll) => {
                         let content = match state.input.enroll {
                             Some(enroll) => crate::link_enroll::content(ctx, &declaration, enroll)?,
-                            None => crate::link_join::ticket_content(
-                                ctx,
-                                &declaration,
-                                manifest.clone(),
-                            )?,
+                            None => crate::link_join::ticket_content(ctx, &declaration)?,
                         };
                         let ticket = rtk_links::ticket::seal_box(
                             &fragment,
