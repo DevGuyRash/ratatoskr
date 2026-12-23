@@ -733,6 +733,20 @@ where
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
         let (root, authorities) = trust.current()?;
+        // An org's authority gives names in the namespace its root signed, and in no other.
+        for attribute in &signed.statement.entry.attributes {
+            if let rtk_kt::KtAttribute::Handle(binding) = attribute
+                && (binding.principal != signed.statement.entry.principal
+                    || root.namespace()
+                        != rtk_identity::normalize_handle(&binding.handle)
+                            .ok()
+                            .filter(|handle| handle.as_str() == binding.handle)
+                            .map(|handle| handle.org)
+                            .as_deref())
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
         if authorities.iter().any(|authority| {
             authority.verify(root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {

@@ -42,18 +42,22 @@ pub(super) async fn dispatch(
             let handle = rtk_identity::normalize_handle(&input.handle)
                 .map_err(domain)?
                 .as_str();
-            let handle = crate::identity_authority::handle(
-                &runtime,
-                &context.state_dir,
-                input.principal,
-                rtk_authority::HandleAction::Issue {
-                    principal: input.principal,
-                    handle,
-                },
-                None,
-                None,
-            )
-            .await?;
+            let handle = if local(&handle) {
+                crate::identity_authority::handle(
+                    &runtime,
+                    &context.state_dir,
+                    input.principal,
+                    rtk_authority::HandleAction::Issue {
+                        principal: input.principal,
+                        handle,
+                    },
+                    None,
+                    None,
+                )
+                .await?
+            } else {
+                crate::identity::give_handle(&runtime, input.principal, handle, None).await?
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -81,18 +85,28 @@ pub(super) async fn dispatch(
                     "handle forward lifetime",
                 ));
             }
-            let handle = crate::identity_authority::handle(
-                &runtime,
-                &context.state_dir,
-                input.principal,
-                rtk_authority::HandleAction::Rename {
-                    principal: input.principal,
-                    new_handle: new.as_str(),
-                },
-                Some(old.as_str()),
-                input.forward_until,
-            )
-            .await?;
+            let handle = if local(&new.as_str()) {
+                crate::identity_authority::handle(
+                    &runtime,
+                    &context.state_dir,
+                    input.principal,
+                    rtk_authority::HandleAction::Rename {
+                        principal: input.principal,
+                        new_handle: new.as_str(),
+                    },
+                    Some(old.as_str()),
+                    input.forward_until,
+                )
+                .await?
+            } else {
+                crate::identity::give_handle(
+                    &runtime,
+                    input.principal,
+                    new.as_str(),
+                    Some((old.as_str(), input.forward_until)),
+                )
+                .await?
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -104,6 +118,11 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("handle operation mismatch")),
     }
+}
+
+/// Whether `canonical` is a name of an installation without a domain, which its own daemon keeps.
+fn local(canonical: &str) -> bool {
+    canonical.ends_with("@local.invalid")
 }
 
 /// The principal a normalized handle names: from the KT facts held here, for a name of the org this
@@ -121,7 +140,7 @@ pub(super) async fn resolve(
         Ok(principal) => Ok(principal),
         Err(error)
             if error.outcome() == Outcome::TargetUnavailable
-                && canonical.ends_with("@local.invalid")
+                && local(canonical)
                 && state_dir
                     .join("identity-authority/configuration.rce")
                     .try_exists()? =>

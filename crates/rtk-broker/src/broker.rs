@@ -56,7 +56,6 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
-    embedded: bool,
     postgres: bool,
     behind_proxy: bool,
     member_operated_log: bool,
@@ -136,7 +135,6 @@ where
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
-            embedded: false,
             postgres: false,
             behind_proxy: false,
             member_operated_log: false,
@@ -283,13 +281,6 @@ where
         self
     }
 
-    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
-    /// messages flowing for its owner and refuses effects and authority changes.
-    pub fn embedded(mut self, embedded: bool) -> Self {
-        self.embedded = embedded;
-        self
-    }
-
     /// Serve behind a TLS-terminating reverse proxy (§4.9): `tls` must require the proxy's
     /// client certificate, and session proofs then carry no TLS exporter.
     pub fn behind_proxy(mut self, behind_proxy: bool) -> Self {
@@ -347,12 +338,7 @@ where
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
         let mut report = journals
-            .restore(
-                self.restored,
-                self.embedded,
-                self.witnessed.as_ref(),
-                self.clock.now(),
-            )
+            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
             .await;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");

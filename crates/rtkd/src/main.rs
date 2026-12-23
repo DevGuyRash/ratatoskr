@@ -1049,7 +1049,7 @@ fn entry() -> Result<()> {
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     // A server directory put back from a copy says so until its broker served.
                     let restored =
-                        restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
+                        restored || rtk_broker::is_restored(&config.state.dir).map_err(service_error)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {
@@ -1058,9 +1058,6 @@ fn entry() -> Result<()> {
                         })?;
                     if restored {
                         eprintln!("{}", server::restored(&broker.report));
-                        if broker.mode() == rtk_broker::ServingMode::Serving {
-                            rtkd_core::server::Layout::accept_restore(&config.state.dir)?;
-                        }
                     }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
