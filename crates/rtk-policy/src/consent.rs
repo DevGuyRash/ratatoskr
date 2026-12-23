@@ -1059,76 +1059,124 @@ pub fn compare_and_set_loosen(
     Ok(replacement)
 }
 
-/// What an endpoint without a manifest may take from one that only a backup vouches for (§7.9,
-/// §12.9): its restrictions. A backup proves neither who wrote it nor that nothing was narrowed
-/// since, and only a controller's signature loosens. So nothing in the result allows more than
-/// this principal's default does: a deny stands, for good where the default could be looser than
-/// what its end would bring, an ask stands where the default allows and otherwise denies, and an
-/// allow stands only where it caps a default allow. The controller loosens it again with a signed
-/// statement. The version follows both the backup's and `seen`, the highest one sequenced.
+/// The manifest in force after a backup's one is restored over `held` (§7.9, §12.9): `held`, and
+/// what the backup restricts beyond it. A backup proves neither who wrote it nor that nothing was
+/// changed since, and only a controller's signature loosens. So the result allows nothing that
+/// `held`, or this principal's default where it holds no manifest, does not:
+///
+/// - A deny stands, for good where the default could be looser than what its end would bring.
+/// - An ask stands where the default allows, takes an allow's place where it covers that whole
+///   rule, and denies where neither says what it would otherwise loosen.
+/// - An allow stands only where it caps a default allow.
+///
+/// The controller loosens it again with a signed statement. The version follows `held`, the
+/// backup's and `seen`, the highest one sequenced. `None` when the backup restricts nothing more.
 pub fn restrictions_of(
+    held: Option<&ConsentManifest>,
     backed_up: &ConsentManifest,
     seen: u64,
     now: Timestamp,
-) -> Result<ConsentManifest, PolicyError> {
-    let base = backed_up.version.max(seen);
-    let mut rules: Vec<ConsentRule> = Vec::new();
-    for rule in &backed_up.rules {
-        let default_cap = match rule.action() {
-            ConsentAction::Wake => Some(WakeLevel::Interrupt),
-            ConsentAction::Mention | ConsentAction::ReplyNotification => Some(WakeLevel::Normal),
-            ConsentAction::Observation => Some(WakeLevel::None),
-            ConsentAction::Derivatives => None,
-            // The default asks or denies, or allows only what the operator's own policy lists.
-            ConsentAction::Contact
-            | ConsentAction::Admission
-            | ConsentAction::Dispatch
-            | ConsentAction::Secrets
-            | ConsentAction::SpacePosture => {
-                let default_asks = matches!(
-                    rule.action(),
-                    ConsentAction::Contact | ConsentAction::Admission
-                );
-                match rule.decision() {
-                    ConsentDecision::Allow => {}
-                    ConsentDecision::Ask if default_asks => {}
-                    ConsentDecision::Ask | ConsentDecision::Deny => rules.push(denial(rule)?),
+) -> Result<Option<ConsentManifest>, PolicyError> {
+    // No controller counts this far, and a forged version may not use up those that follow.
+    if backed_up.version > u64::MAX / 2 {
+        return Err(PolicyError::NonMonotoneConsent);
+    }
+    let in_force = held.map_or(&[][..], |held| &held.rules);
+    let mut rules = in_force.to_vec();
+    for rule in backed_up.rules.iter().filter(|r| !in_force.contains(r)) {
+        let added = match (rule.action(), rule.decision()) {
+            // The default asks or denies here. Only a rule in force can allow more.
+            (ConsentAction::Contact | ConsentAction::Admission, ConsentDecision::Ask) => {
+                let mut partly = false;
+                for allow in &mut rules {
+                    if allow.action() != rule.action() || allow.decision() != ConsentDecision::Allow
+                    {
+                        continue;
+                    }
+                    if allow.bridge() == rule.bridge()
+                        && subject_narrows(rule.subject(), allow.subject())
+                        && scope_narrows(rule.scope(), allow.scope())
+                    {
+                        let (ceiling, expiry) = (allow.ceiling(), allow.expiry());
+                        *allow = decided(allow, ConsentDecision::Ask, ceiling, expiry)?;
+                    } else {
+                        partly = true;
+                    }
                 }
-                continue;
+                if !partly {
+                    continue;
+                }
+                denial(rule)?
+            }
+            // The default may deny here, or allow only what the operator's own policy lists.
+            (
+                ConsentAction::Contact
+                | ConsentAction::Admission
+                | ConsentAction::Dispatch
+                | ConsentAction::Secrets
+                | ConsentAction::SpacePosture,
+                ConsentDecision::Ask | ConsentDecision::Deny,
+            ) => denial(rule)?,
+            // The other members check that a published projection only gained denies.
+            (ConsentAction::Derivatives, ConsentDecision::Ask) => denial(rule)?,
+            (_, ConsentDecision::Ask | ConsentDecision::Deny) => rule.clone(),
+            (action, ConsentDecision::Allow) => {
+                let default_cap = match action {
+                    ConsentAction::Wake => WakeLevel::Interrupt,
+                    ConsentAction::Mention | ConsentAction::ReplyNotification => WakeLevel::Normal,
+                    ConsentAction::Observation => WakeLevel::None,
+                    _ => continue,
+                };
+                if rule.bridge().is_some()
+                    || rule.derivative().is_some()
+                    || rule.ceiling().is_none_or(|ceiling| ceiling > default_cap)
+                {
+                    continue;
+                }
+                rule.clone()
             }
         };
-        match rule.decision() {
-            ConsentDecision::Deny | ConsentDecision::Ask => rules.push(rule.clone()),
-            ConsentDecision::Allow
-                if rule.bridge().is_none()
-                    && rule.derivative().is_none()
-                    && default_cap
-                        .zip(rule.ceiling())
-                        .is_some_and(|(cap, ceiling)| ceiling <= cap) =>
-            {
-                rules.push(rule.clone());
-            }
-            ConsentDecision::Allow => {}
+        if !rules.contains(&added) {
+            rules.push(added);
         }
     }
-    Ok(ConsentManifest {
+    if held.is_some() && rules == in_force {
+        return Ok(None);
+    }
+    let version = held
+        .map_or(0, |held| held.version)
+        .max(backed_up.version)
+        .max(seen);
+    Ok(Some(ConsentManifest {
         principal: backed_up.principal,
-        version: base.checked_add(1).ok_or(PolicyError::NonMonotoneConsent)?,
-        base_version: Some(base),
+        version: version
+            .checked_add(1)
+            .ok_or(PolicyError::NonMonotoneConsent)?,
+        base_version: Some(held.map_or(version, |held| held.version)),
         rules,
         issued_at: now,
-    })
+    }))
 }
 
 /// A standing deny of `rule`'s domain.
 fn denial(rule: &ConsentRule) -> Result<ConsentRule, PolicyError> {
+    decided(rule, ConsentDecision::Deny, None, None)
+}
+
+/// `rule`'s domain with another decision.
+fn decided(
+    rule: &ConsentRule,
+    decision: ConsentDecision,
+    ceiling: Option<WakeLevel>,
+    expiry: Option<Timestamp>,
+) -> Result<ConsentRule, PolicyError> {
     ConsentRule::new(
         rule.subject().clone(),
         rule.action(),
-        ConsentDecision::Deny,
-        None,
+        decision,
+        ceiling,
         rule.scope(),
-        None,
+        expiry,
         false,
         rule.bridge().cloned(),
         rule.derivative().cloned(),
