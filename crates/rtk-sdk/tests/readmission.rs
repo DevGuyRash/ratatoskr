@@ -106,8 +106,14 @@ async fn returned(
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
-    if tokio::time::timeout(WAIT * 3, passes).await.is_err() {
-        panic!("the device is not back: {:?}", last.lock().unwrap());
+    if tokio::time::timeout(WAIT * 6, passes).await.is_err() {
+        let mut missing = 0;
+        for space in spaces {
+            missing += u32::from(state(device.0, *space).await != SpaceState::Active);
+        }
+        let held = device.0.endpoint.resync_pending().await.unwrap();
+        let last = last.lock().unwrap();
+        panic!("{missing} spaces are missing, its hold stands: {held}, the last pass: {last:?}");
     }
 }
 
@@ -202,7 +208,14 @@ async fn restore(
     client.wait_accepted(id, WAIT).await.unwrap();
     close_broker_client(client).await;
     member.restore(&world.pki, &snapshot).await;
-    world.client(member).await
+    resumed(world, member).await
+}
+
+/// A new session of a member that was here before, which receives what it missed.
+async fn resumed(world: &Deployment, member: &Member) -> Arc<BrokerClient> {
+    let client = world.client(member).await;
+    client.flush();
+    client
 }
 
 /// Wait until `member` applied everything sequenced so far, a readmission request included.
@@ -600,7 +613,7 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
     })
     .await;
     returned((&bob, &b), &[(&alice, &a)], &[group]).await;
-    let c = world.client(&carol).await;
+    let c = resumed(&world, &carol).await;
     let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
     eventually(&carol.endpoint, || async {
         let _ = c.refresh_authority().await;

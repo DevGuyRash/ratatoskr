@@ -137,7 +137,8 @@ fn a_restored_ask_narrows_an_allow_in_force() {
             };
             let action = ConsentAction::Contact;
             let human = PrincipalKind::Human;
-            let result = evaluate_private_consent(now, Some(&restored), action, &world, human, None);
+            let result =
+                evaluate_private_consent(now, Some(&restored), action, &world, human, None);
             assert_eq!(result, expected);
         }
     }
@@ -423,8 +424,8 @@ fn subset(new: &[ConsentResult], old: &[ConsentResult]) -> bool {
 }
 proptest! {
     /// What a backup's manifest restores (§7.9, §12.9) never lets through what the manifest in
-    /// force, or the default without one, would stop, nor what the backup's own rules stop where
-    /// the default would not. Restored again, it changes nothing.
+    /// force, or the default without one, would stop, nor what the backup's denies and asks stop
+    /// where the default would not. Restored again, it changes nothing.
     #[test]
     fn restored_restrictions_allow_nothing_that_was_not_allowed(backed_up in prop::collection::vec(generated_rule(), 0..6), held in prop::option::of(prop::collection::vec(generated_rule(), 0..6)), seen in 0u64..5) {
         let backed_up = manifest(3, backed_up);
@@ -439,12 +440,14 @@ proptest! {
         let again = restrictions_of(Some(after), &backed_up, seen, epoch).unwrap();
         prop_assert_eq!(again, None);
         let in_force = evaluations(held.as_ref().unwrap_or(&empty));
-        let backed_up = evaluations(&backed_up);
+        let mut refused = backed_up;
+        refused.rules.retain(|rule| rule.decision() != ConsentDecision::Allow);
+        let refused = evaluations(&refused);
         let result = evaluations(after);
         prop_assert!(subset(&result, &in_force), "{:?}", after);
         let deny = |result: &ConsentResult| matches!(result, ConsentResult::Deny { .. });
         let allow = |result: &ConsentResult| matches!(result, ConsentResult::Allow { .. });
-        for ((before, result), default) in backed_up.iter().zip(&result).zip(&evaluations(&empty)) {
+        for ((before, result), default) in refused.iter().zip(&result).zip(&evaluations(&empty)) {
             prop_assert!(deny(result) || !deny(before) || deny(default), "{:?}", after);
             prop_assert!(!allow(result) || allow(before) || !allow(default), "{:?}", after);
         }
