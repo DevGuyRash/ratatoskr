@@ -29,7 +29,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
-use sdk::{Member, Pki, WAIT, close_broker_client, eventually, introduce};
+use sdk::{Member, Pki, WAIT, close_broker_client, confirm_growth, eventually, introduce};
 use std::sync::Arc;
 
 async fn member(world: &Deployment, seed: u64) -> Member {

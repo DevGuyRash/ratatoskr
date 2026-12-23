@@ -3,7 +3,7 @@
 mod common;
 #[path = "common/gifts.rs"]
 mod gifts;
-use common::{Member, Pki, WAIT, eventually, introduce};
+use common::{Member, Pki, WAIT, confirm_growth, eventually, introduce};
 use gifts::{give, read, space_with, standing};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::PrincipalKind;

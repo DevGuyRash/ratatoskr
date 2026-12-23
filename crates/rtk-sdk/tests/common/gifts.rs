@@ -127,6 +127,15 @@ pub async fn space_with(
         let welcome = owner.0.endpoint.welcome(pending).await.unwrap();
         member.endpoint.accept_welcome(welcome).await.unwrap();
     }
+    // Content is sent only to a membership its sender took note of.
+    for member in members.iter().copied().chain([owner.0]) {
+        eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            info.devices.len() == members.len() + 1
+        })
+        .await;
+        super::confirm_growth(member, space).await;
+    }
     space
 }
 

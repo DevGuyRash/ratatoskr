@@ -342,6 +342,20 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     })
 }
 
+/// Whether a `secret` message that still waits to be sent gives what is over already: every reader
+/// would find it so.
+pub(crate) fn over_unsent(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool> {
+    let Some(authority) = &payload.authority else {
+        return Ok(false);
+    };
+    let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    let elsewhere = payload.envelopes.iter().any(|to| to.device != gift.device);
+    Ok(
+        end(ctx, &gift, &gifts(ctx, gift.space, gift.handle)?)?.is_some()
+            || elsewhere && !stayed(ctx, gift.space, gift.device, gift.after)?,
+    )
+}
+
 /// The time at which `gift` stood last, or the refusal of a use: `secret-use-denied` once it is
 /// over, `policy-input-stale` while that cannot be told.
 pub(crate) fn require(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Timestamp> {
@@ -392,6 +406,14 @@ impl Endpoint {
     /// `after`. A handle lives for one such stay: holders end what was given before a return.
     pub async fn secret_maker_stayed(&self, space: SpaceId, after: Seq) -> Result<bool> {
         self.run(move |ctx| stayed(ctx, space, ctx.inner.device, after))
+            .await
+    }
+
+    /// This principal ends the secret `handle` it made in `space`: from now on it does not stand on
+    /// this device, and a message that would give it and still waits is not sent. Everybody else
+    /// learns it from the journal ([`crate::BrokerClient::revoke_secret`]).
+    pub async fn withdraw_secret(&self, space: SpaceId, handle: SecretHandleId) -> Result<()> {
+        self.run_changed(move |ctx| revoked(ctx, space, handle, ctx.principal()?, None))
             .await
     }
 

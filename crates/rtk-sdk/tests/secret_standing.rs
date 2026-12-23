@@ -4,10 +4,11 @@
 mod common;
 #[path = "common/gifts.rs"]
 mod gifts;
-use common::{Member, Pki, WAIT, eventually, introduce, system_pki};
+use common::{Member, Pki, WAIT, confirm_growth, eventually, introduce, system_pki};
 use gifts::{burn, give, post, read, sealed, space_with, standing};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, SecretEnd, SecretRevocationAck, SecretStanding};
+use rtk_types::{HasOutcome, Outcome};
 
 fn ended(end: SecretEnd) -> SecretStanding {
     SecretStanding::Ended(end)
@@ -217,6 +218,59 @@ async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
         SecretRevocationAck::NoneOfYours
     );
     for client in [owners, creators] {
+        client.close().await;
+    }
+}
+
+/// A `secret` message that waits to be sent while its creator ends the secret is not sent, and
+/// says why. What waits behind it goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7341, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7342, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (creators, agents) = (start(&creator), start(&agent));
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, (&creator, &creators), &[&agent]).await;
+    creators.close().await;
+    let queued = async |nonce| {
+        let (payload, gift) = sealed(&creator, space, nonce, 1, &[&agent]).await;
+        let thread = creator
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        let compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Secret(payload));
+        (creator.endpoint.send(compose).await.unwrap(), gift)
+    };
+    let (ended_early, over) = queued(1).await;
+    let (sent, stands) = queued(2).await;
+    creator
+        .endpoint
+        .withdraw_secret(space, over.handle)
+        .await
+        .unwrap();
+    let creators = start(&creator);
+    assert_eq!(
+        creators
+            .wait_accepted(ended_early, WAIT)
+            .await
+            .map_err(|error| error.outcome()),
+        Err(Outcome::SecretUseDenied { reason: None })
+    );
+    creators.wait_accepted(sent, WAIT).await.unwrap();
+    read((&agent, &agents), &creator, space).await;
+    let given =
+        async |gift: rtk_sdk::SecretGift| agent.endpoint.secret_given(gift.handle).await.unwrap();
+    assert_eq!(given(over).await, None);
+    assert_eq!(given(stands).await.unwrap().gift, stands);
+    for client in [creators, agents] {
         client.close().await;
     }
 }

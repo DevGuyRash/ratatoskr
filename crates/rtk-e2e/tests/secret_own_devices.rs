@@ -308,7 +308,10 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     cut("secret.end.before_publication");
     let refused = desk
         .daemon
-        .call::<ops::Burn>(&BurnRequest { message })
+        .call::<ops::Burn>(&BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        })
         .await
         .reply;
     assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");

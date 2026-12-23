@@ -1382,6 +1382,19 @@ fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
     Ok(None)
 }
 
+/// A waiting `secret` message whose secret ended since it was queued is not sent (§7.11).
+fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
+    if entry.meta.kind != Kind::Secret || !matches!(entry.kind, EntryKind::Message) {
+        return Ok(None);
+    }
+    let body = crate::store::stored_body(&pending_body(ctx.tx, entry)?)?;
+    let Payload::Secret(secret) = &body.payload else {
+        return Ok(None);
+    };
+    Ok(crate::secret_standing::over_unsent(ctx, secret)?
+        .then_some(Outcome::SecretUseDenied { reason: None }))
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1391,7 +1404,10 @@ pub(crate) fn for_release(
     if crate::contradiction::lost(ctx.tx, entry.space)? {
         return Ok(None);
     }
-    let mut refusal = burn_refusal(ctx.tx, &entry)?;
+    let mut refusal = match burn_refusal(ctx.tx, &entry)? {
+        Some(outcome) => Some(outcome),
+        None => secret_refusal(ctx, &entry)?,
+    };
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}

@@ -622,7 +622,10 @@ pub async fn burn(party: &Party, message: MessageRef) {
 pub async fn burn_by_daemon(party: &Party, message: MessageRef) {
     let reply = party
         .daemon
-        .call::<ops::Burn>(&BurnRequest { message })
+        .call::<ops::Burn>(&BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        })
         .await
         .reply;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");

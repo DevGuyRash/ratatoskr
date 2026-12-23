@@ -95,6 +95,12 @@ pub(crate) async fn end(
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
     secret_state::remove_rotation(state, handle)?;
+    context
+        .endpoint()?
+        .endpoint()
+        .withdraw_secret(space, handle)
+        .await
+        .map_err(domain)?;
     let stopped = stop(context, handle, &end).await;
     let published = publish(context, handle, &mut end).await;
     context
