@@ -37,6 +37,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind};
 use rtk_secrets::custody::Conformance;
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind};
 use rtk_testkit::{
     TestCa,
     canary::{Canary, CanaryScanner},
@@ -350,8 +351,14 @@ async fn confer(owner: &Party, party: &Party, space: SpaceId, rights: &[&str]) {
     .await;
 }
 
-/// What a person's `rtk secret put` says of a signing key for `recipients`, each with its uses.
-fn signing_key(
+/// The first controller key the test identities give `principal`.
+fn controller_key(principal: PrincipalId) -> rtk_crypto::SigningKey {
+    let mut rng = rtk_crypto::SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
+    rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller)
+}
+
+/// What a person's `rtk secret put` says of a credential for `recipients`, each with its uses.
+fn credential(
     space: SpaceId,
     len: usize,
     recipients: &[(PrincipalId, u64)],
@@ -360,46 +367,41 @@ fn signing_key(
     let golden: Value =
         serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
     let mut metadata = golden["secret.put"]["metadata"].clone();
-    let one = |value: &str| json!({"kind": "enumeration", "values": [value]});
     metadata["space"] = json!(space);
-    metadata["display_name"] = "deploy key".into();
-    metadata["kind"] = "signing-key".into();
+    metadata["display_name"] = "deploy token".into();
     metadata["origin"] = "import".into();
     metadata["recipients"] = json!(recipients.iter().map(|(who, _)| who).collect::<Vec<_>>());
     metadata["value_len"] = len.into();
     metadata["declared_entropy_bits"] = 256.into();
-    metadata["policy"] = json!({
-        "bound_uses": [{
-            "adapter": "jwt",
-            "operation": "sign_jwt",
-            "parameters": {
-                "iss": one("https://issuer.test"),
-                "aud": one("api.test"),
-                "kid": one("k1"),
-            },
-            "charged": false,
-            "twin": null,
-            "destination": metadata["policy"]["bound_uses"][0]["destination"].clone(),
-            "rate": null,
-        }],
-        "relay_to": relay_to.iter().map(|who| json!(RelayTarget::Principal(*who))).collect::<Vec<_>>(),
-        "max_relay_depth": u32::from(!relay_to.is_empty()),
-        "budget": {
-            "mode": "partitioned",
-            "uses": recipients.iter().map(|(_, uses)| uses).sum::<u64>(),
-            "slices": recipients
-                .iter()
-                .map(|(who, uses)| json!({"recipient": who, "size": uses}))
-                .collect::<Vec<_>>(),
+    let policy = &mut metadata["policy"];
+    policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+    policy["contained_uses"] = json!([{
+        "form": {"kind": "http-header", "name": "authorization"},
+        "destination": {
+            "kind": "origin", "origin": "https://example.org", "method": "GET",
+            "path_prefix": "/resource",
         },
-        "expiry": rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_days(30)),
-        "adapter_domain": null,
-        "require_charged": false,
-        "high_value": false,
-        "require_attested": false,
-        "q_l": 0,
+        "rate": {"uses": 10, "per": 60_000},
+    }]);
+    policy["relay_to"] = json!(
+        relay_to
+            .iter()
+            .map(|who| RelayTarget::Principal(*who))
+            .collect::<Vec<_>>()
+    );
+    policy["max_relay_depth"] = u32::from(!relay_to.is_empty()).into();
+    policy["budget"] = json!({
+        "mode": "partitioned",
+        "uses": recipients.iter().map(|(_, uses)| uses).sum::<u64>(),
+        "slices": recipients
+            .iter()
+            .map(|(who, uses)| json!({"recipient": who, "size": uses}))
+            .collect::<Vec<_>>(),
     });
+    policy["expiry"] =
+        json!(rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_days(30)));
+    policy["q_l"] = 16.into();
+    policy["require_charged"] = false.into();
     metadata
 }
 
@@ -477,7 +479,38 @@ async fn give(
     };
     let proposal = result.proposal.decode().unwrap();
     let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
-    let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &[]).unwrap();
+    // Each recipient, and whoever the policy lets it be relayed to by name, needs the grant of
+    // the person's controllers for a use that places the value in a tool (§25 D4).
+    let controller = controller_key(policy.creator);
+    let relayed = policy.relay.iter().flat_map(|relay| &relay.targets);
+    let grants: Vec<_> = policy
+        .recipients
+        .iter()
+        .map(|recipient| recipient.principal)
+        .chain(relayed.filter_map(|target| match target {
+            RelayTarget::Principal(principal) => Some(*principal),
+            RelayTarget::Role { .. } => None,
+        }))
+        .flat_map(|recipient| policy.uses.iter().map(move |clause| (recipient, clause)))
+        .map(|(recipient, clause)| {
+            Signed::sign(
+                ControllerGrant {
+                    kind: ControllerGrantKind::PassThrough,
+                    creator: policy.creator,
+                    handle: policy.handle,
+                    generation: policy.generation,
+                    recipient,
+                    destination: clause.destination.clone(),
+                    use_name: clause.name.clone(),
+                    expires: policy.expires,
+                    acknowledgment: "acknowledged: reveal-equivalent".into(),
+                },
+                &controller,
+            )
+            .unwrap()
+        })
+        .collect();
+    let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
     for recipient in &policy.recipients {
         // The person can compare each custodian key with what its machine shows (§7.11).
         assert!(shown.contains(&data_encoding::HEXLOWER.encode(&recipient.custodian.0)));
@@ -503,7 +536,10 @@ async fn give(
     let confirmed = person
         .daemon
         .call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: Vec::new(),
+            secret_grants: grants
+                .iter()
+                .map(|grant| Rce::new(grant).unwrap())
+                .collect(),
             proposal: proposal.id,
             confirmation: Some(Rce::new(&confirmation).unwrap()),
         })
@@ -517,11 +553,11 @@ async fn give(
 }
 
 /// SEC-7.11-IMPORT-FROM-DEVICE, SEC-7.11-RELAY, SEC-7.11-S2-RECIPIENT-GATE: a person gives two
-/// agents a key none of their machines sees; each has exactly its slice; one relays part of its
+/// agents a credential none of their machines sees; each has exactly its slice; one relays part of its
 /// own to a third; whoever may not have it is refused before anything is sealed; a revocation
 /// reaches every custodian; and the key is in nothing an endpoint or the broker stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_person_gives_agents_a_key_that_one_of_them_relays() {
+async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let agent = async |seed| {
@@ -613,12 +649,10 @@ async fn a_person_gives_agents_a_key_that_one_of_them_relays() {
     let who = |party: &Party| party.member.principal;
 
     // ---- Who may not have it is refused before anything is sealed (§7.11, §12.9) ----
-    let mut seed = [0u8; 32];
-    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut seed);
-    let value = seed.to_vec();
-    let canary = Canary::new(value.clone()).unwrap();
+    let canary = Canary::generate(&mut OsRng);
+    let value = canary.value().to_vec();
     let ask = async |to: PrincipalId| {
-        put(&person, signing_key(space, value.len(), &[(to, 1)], &[]))
+        put(&person, credential(space, value.len(), &[(to, 1)], &[]))
             .await
             .err()
     };
@@ -640,7 +674,7 @@ async fn a_person_gives_agents_a_key_that_one_of_them_relays() {
     // ---- Two recipients, each with its own slice; one may relay (§7.11 "Budgets") ----
     let plan = put(
         &person,
-        signing_key(
+        credential(
             space,
             value.len(),
             &[(who(&b), 10), (who(&c), 5)],
