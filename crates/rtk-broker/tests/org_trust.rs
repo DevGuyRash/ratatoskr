@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 on_both! {
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
+    an_invented_past_of_a_root_stays_small => invented_past;
     a_recovered_device_is_listed_only_once_it_is_announced => announced_first;
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_busy_authority_ends_no_session => busy_authority;
@@ -227,6 +228,44 @@ async fn pinned_ahead(mut env: Env) {
     assert!(held.contains(&said(&first)));
     assert_eq!(held.last(), Some(&said(&second)));
     assert_eq!(held.len(), 5);
+    drop(client);
+    broker.stop().await;
+}
+
+/// Each invented rotation starts at a root of its inventor's own, which can have a past again. All
+/// of it together stays within what a member reads: four rotations for each generation.
+async fn invented_past(mut env: Env) {
+    let signers = signers();
+    let (second, third_root) = rotation(&env, &env.org.root, 2, &signers);
+    let (third, fourth_root) = rotation(&env, &third_root, 3, &signers);
+    env.org.anchor.root = fourth_root.verifying_key();
+    env.org.anchor.generation = 3;
+    env.org.anchor.signers = Some(signers.1.clone());
+    env.org.anchor.authorities = third.rotation.authorities.clone();
+    env.org.anchor.namespace = None;
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, said(&third)).await.unwrap();
+
+    // Four ways into the third root, and four into each root that these start from.
+    let mut roots = Vec::new();
+    for _ in 0..4 {
+        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let invented = rotation_to(&env, &own, &third_root, 2, &signers);
+        submit(&mut client, said(&invented)).await.unwrap();
+        roots.push(own);
+    }
+    let mut taken = 0;
+    for root in roots.iter().flat_map(|root| [root; 4]) {
+        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let invented = rotation_to(&env, &own, root, 1, &signers);
+        taken += usize::from(submit(&mut client, said(&invented)).await.is_ok());
+    }
+    assert_eq!(taken, 4);
+    assert_eq!(kept(&mut client, &env).await.len(), 1 + 4 + 4);
+    // The genuine one came too late, as the follow-ups say.
+    submit(&mut client, said(&second)).await.unwrap_err();
     drop(client);
     broker.stop().await;
 }

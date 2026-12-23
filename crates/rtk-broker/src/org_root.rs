@@ -120,26 +120,58 @@ impl OrgTrust {
     }
 }
 
-/// How many rotations that end in the same root are kept for members who pin an earlier one. The
-/// org makes one. Whoever holds a retired root's key can invent others that end in it, so the store
-/// takes no more than this. That leaves one way to keep the genuine one out: a broker pinned past
-/// that root before it saw how it began, given this many inventions first. Nothing it holds tells
-/// them from the genuine one. No root in force changes by it; members who pin a root before that one
-/// then repin by hand (`docs/FOLLOWUPS.md`).
+/// How many rotations to one generation are kept for members who pin an earlier root. The org makes
+/// one. Whoever holds a retired root's key can invent others that end in it, each from a root of
+/// their own that takes inventions again, so the limit is for the generation and not for each root:
+/// what every member reads stays small. That leaves one way to keep the genuine one out: a broker
+/// pinned past that root before it saw how it began, given this many inventions first. Nothing it
+/// holds tells them from the genuine one. No root in force changes by it; members who pin a root
+/// before that one then repin by hand (`docs/FOLLOWUPS.md`).
 const ALTERNATIVES: usize = 4;
+
+/// The generation `statement` leads to, if it is a rotation.
+fn leads_to(statement: &OrgRootStatement) -> Option<u64> {
+    match statement {
+        OrgRootStatement::Rotation { rotation } => Some(rotation.rotation.generation),
+        OrgRootStatement::Compromise(_) => None,
+    }
+}
 
 /// Whether `statement` is a rotation on the way to `root`, continuing `held` backwards: a broker
 /// pinned past a rotation before it saw it still hands it on, because members pin the roots before.
 fn led_to(root: &OrgRoot, held: &[OrgRootStatement], statement: &OrgRootStatement) -> bool {
-    let mut ending = held.iter().filter(|held| root.ends_here(held));
-    if root.ends_here(statement) {
-        return ending.count() < ALTERNATIVES;
+    let Some(generation) = leads_to(statement) else {
+        return false;
+    };
+    let of = |generation| {
+        held.iter()
+            .filter(move |held| leads_to(held) == Some(generation))
+    };
+    if of(generation).count() >= ALTERNATIVES {
+        return false;
     }
-    // Each step goes to an earlier generation, so this ends.
-    ending.any(|last| match last {
-        OrgRootStatement::Rotation { rotation } => led_to(&root.before(rotation), held, statement),
-        OrgRootStatement::Compromise(_) => false,
-    })
+    // The roots that lead to the one in force, one generation back at a time. Each generation keeps
+    // few rotations, so there are few roots.
+    let mut roots = vec![root.clone()];
+    let mut at = root.generation();
+    while at > generation && !roots.is_empty() {
+        let mut before: Vec<OrgRoot> = Vec::new();
+        for last in of(at) {
+            let OrgRootStatement::Rotation { rotation } = last else {
+                continue;
+            };
+            if let Some(root) = roots.iter().find(|root| root.ends_here(last))
+                && before
+                    .iter()
+                    .all(|known| known.key() != rotation.rotation.old_root)
+            {
+                before.push(root.before(rotation));
+            }
+        }
+        roots = before;
+        at -= 1;
+    }
+    roots.iter().any(|root| root.ends_here(statement))
 }
 
 async fn statements<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<Vec<OrgRootStatement>>
@@ -276,11 +308,7 @@ pub(crate) async fn apply<T: ApplyTxn>(
     let invalid = |e: rtk_codec::Error| StoreError::Invalid(e.to_string());
     let mut kept = stored(tx, org).await?;
     let statement: OrgRootStatement = rtk_codec::from_slice(statement).map_err(invalid)?;
-    let generation = |statement: &OrgRootStatement| match statement {
-        OrgRootStatement::Rotation { rotation } => Some(rotation.rotation.generation),
-        OrgRootStatement::Compromise(_) => None,
-    };
-    let later = |held: &OrgRootStatement| match (generation(held), generation(&statement)) {
+    let later = |held: &OrgRootStatement| match (leads_to(held), leads_to(&statement)) {
         (Some(held), Some(new)) => held > new,
         _ => false,
     };
