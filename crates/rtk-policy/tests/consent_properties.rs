@@ -98,6 +98,51 @@ fn unknown_subject_and_allow_ceilings_cannot_be_removed_by_narrowing() {
     );
 }
 
+/// A backed-up ask is stricter than an allow in force, although it is no stricter than the default:
+/// it takes the place of an allow it covers. Where it covers only a part, that part is denied.
+#[test]
+fn a_restored_ask_narrows_an_allow_in_force() {
+    let contact = |subject, decision| {
+        let (action, scope) = (ConsentAction::Contact, ConsentScope::Global);
+        let expiry = Some(Timestamp::from_millis(1000));
+        ConsentRule::new(
+            subject, action, decision, None, scope, expiry, false, None, None,
+        )
+        .unwrap()
+    };
+    let [one, other] = [1, 2].map(|n| PrincipalId::from_bytes([n; 16]));
+    let held = manifest(
+        5,
+        vec![contact(ConsentSubject::Anyone, ConsentDecision::Allow)],
+    );
+    let everybody = ConsentSubject::Anyone;
+    let allow = ConsentResult::Allow { ceiling: None };
+    let deny = ConsentResult::Deny {
+        revealed_rule: None,
+    };
+    for (asked, results) in [
+        (everybody, [ConsentResult::Ask, ConsentResult::Ask]),
+        (ConsentSubject::Principal(one), [deny, allow]),
+    ] {
+        let backed_up = manifest(3, vec![contact(asked, ConsentDecision::Ask)]);
+        let now = Timestamp::from_millis(10);
+        let restored = restrictions_of(Some(&held), &backed_up, 0, now)
+            .unwrap()
+            .unwrap();
+        assert!(validate_narrowing(&held, &restored).is_ok());
+        for (sender, expected) in [one, other].into_iter().zip(results) {
+            let world = ConsentWorld {
+                sender: Some(sender),
+                ..Default::default()
+            };
+            let action = ConsentAction::Contact;
+            let human = PrincipalKind::Human;
+            let result = evaluate_private_consent(now, Some(&restored), action, &world, human, None);
+            assert_eq!(result, expected);
+        }
+    }
+}
+
 #[test]
 fn shortened_allow_ceiling_lapses_to_ask() {
     let base = manifest(
@@ -377,6 +422,33 @@ fn subset(new: &[ConsentResult], old: &[ConsentResult]) -> bool {
     })
 }
 proptest! {
+    /// What a backup's manifest restores (§7.9, §12.9) never lets through what the manifest in
+    /// force, or the default without one, would stop, nor what the backup's own rules stop where
+    /// the default would not. Restored again, it changes nothing.
+    #[test]
+    fn restored_restrictions_allow_nothing_that_was_not_allowed(backed_up in prop::collection::vec(generated_rule(), 0..6), held in prop::option::of(prop::collection::vec(generated_rule(), 0..6)), seen in 0u64..5) {
+        let backed_up = manifest(3, backed_up);
+        let held = held.map(|rules| manifest(2, rules));
+        let epoch = Timestamp::UNIX_EPOCH;
+        let restored = restrictions_of(held.as_ref(), &backed_up, seen, epoch).unwrap();
+        if let Some(restored) = &restored {
+            prop_assert!(restored.version > backed_up.version.max(seen));
+        }
+        let empty = manifest(1, Vec::new());
+        let after = restored.as_ref().or(held.as_ref()).unwrap();
+        let again = restrictions_of(Some(after), &backed_up, seen, epoch).unwrap();
+        prop_assert_eq!(again, None);
+        let in_force = evaluations(held.as_ref().unwrap_or(&empty));
+        let backed_up = evaluations(&backed_up);
+        let result = evaluations(after);
+        prop_assert!(subset(&result, &in_force), "{:?}", after);
+        let deny = |result: &ConsentResult| matches!(result, ConsentResult::Deny { .. });
+        let allow = |result: &ConsentResult| matches!(result, ConsentResult::Allow { .. });
+        for ((before, result), default) in backed_up.iter().zip(&result).zip(&evaluations(&empty)) {
+            prop_assert!(deny(result) || !deny(before) || deny(default), "{:?}", after);
+            prop_assert!(!allow(result) || allow(before) || !allow(default), "{:?}", after);
+        }
+    }
     #[test]
     fn generated_narrowings_never_expand_authority(rules in prop::collection::vec(generated_rule(), 1..6), choices in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);

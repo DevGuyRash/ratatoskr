@@ -457,7 +457,6 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            #[cfg(feature = "gateway")]
             "link-created" if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
@@ -466,6 +465,13 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
+            }
+            crate::links::REVOKED_CONTROL => {
+                if let Err(error) =
+                    crate::links::receive_revocation(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::egress::REATTEST => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
@@ -517,6 +523,20 @@ pub(crate) fn apply_sequenced(
             }
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            }
+            crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_request(
+                    ctx,
+                    record,
+                    annotation.statement.seq,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::space_archive::PAGE_CONTROL if !own && !history_only => {
+                let device = header.statement.sender_device;
+                crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
             "rtk-sdk.disclosure" => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
@@ -1705,6 +1725,12 @@ impl Endpoint {
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
             crate::safety::retire(ctx, space, &lifecycle)?;
+            // Until somebody takes the request, an executor's refusal is what became of it.
+            let open = record.claim.is_none() && record.result.is_none();
+            let declined = match open && record.requester == ctx.principal()? {
+                true => crate::client::denial(ctx.tx, record.message())?,
+                false => None,
+            };
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 request: record.request_id(),
@@ -1712,7 +1738,7 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: lifecycle.outcome_at(ctx.now),
+                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record

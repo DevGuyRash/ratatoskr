@@ -48,6 +48,9 @@ pub enum AdmissionRight {
     Admit,
     /// The space's declared auto-admit rule applies.
     AutoAdmit,
+    /// The committer stands in for the only holder of `invite`, whose restored device it
+    /// readmits ([`EndpointAdmissionPolicy::stands_in`]).
+    StandIn,
 }
 
 /// Device-signed committer context. Possession proves who made the claim, never the right:
@@ -134,8 +137,24 @@ impl EndpointAdmissionPolicy {
                 self.admit_holders.contains(&claim.committer_principal)
                     && self.approved_joins.contains(&candidate)
             }
+            AdmissionRight::StandIn => {
+                claim.committer_principal != claim.candidate_principal
+                    && self.stands_in(claim.candidate_principal)
+            }
             AdmissionRight::AutoAdmit => false,
         }
+    }
+
+    /// Whether any member may readmit a restored device of `returning`: nobody else in the space
+    /// could, because that principal is its only holder of `invite`.
+    ///
+    /// This is Ratatoskr's reading of PRD §4.6 step 4. Beside the `invite` holder it names a second
+    /// route, an external commit by a verified device of the same principal, and this build
+    /// carries no external commits. Another member's commit carries that route, for a device that
+    /// is already a member ([`validate_add_commit`] checks it), on that device's own signed
+    /// request. It adds no principal and no device, and ends as soon as another holder joins.
+    pub fn stands_in(&self, returning: PrincipalId) -> bool {
+        self.invite_holders.iter().eq([&returning])
     }
 }
 
@@ -182,12 +201,14 @@ pub struct KtAdmissionEvidence {
 }
 
 impl KtAdmissionEvidence {
+    /// Whether the head is recent enough, whoever observed it.
+    fn current(&self, now: Timestamp, max_staleness: DurationMs) -> bool {
+        self.head_at <= now && now.saturating_since(self.head_at) <= max_staleness
+    }
+
     /// Checks freshness and independent-witness requirements.
     pub fn fresh(&self, now: Timestamp, max_staleness: DurationMs, required_k: usize) -> bool {
-        if self.head_at > now
-            || required_k < 2
-            || now.saturating_since(self.head_at) > max_staleness
-        {
+        if required_k < 2 || !self.current(now, max_staleness) {
             return false;
         }
         let mut unique = BTreeSet::new();
@@ -282,7 +303,8 @@ pub struct AdmissionRequest {
     pub kt: KtAdmissionEvidence,
     /// Maximum allowed KT age for the space.
     pub kt_max_staleness: DurationMs,
-    /// Required number of independent witnesses.
+    /// Required number of independent witnesses. 0 states that the log is operated by its own
+    /// members and has none (§5.1, §7.6), which no host-confidential space accepts.
     pub witness_k: usize,
     /// Device-signed claim, checked against the separately supplied endpoint policy.
     pub committer: Signed<CommitterAdmission>,
@@ -306,6 +328,9 @@ pub struct AdmissionRequest {
     pub inviter_principal: PrincipalId,
     /// Verified invitee endpoint consent.
     pub join_consent: Option<VerifiedJoinConsent>,
+    /// When the commit was sequenced, or now for a commit still being made. The consent must have
+    /// stood then: a member that reads the commit later judges it as the others did.
+    pub sequenced_at: Timestamp,
 }
 
 /// Evidence that all (a)–(f) checks passed before MLS key derivation.
@@ -343,13 +368,17 @@ pub fn validate_add_commit(
             request.kt_max_staleness,
         ))
         .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-    rtk_types::defaults::Param::KtWitnessK
-        .check(rtk_types::defaults::Value::Count(request.witness_k as u64))
-        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtWitnessK))?;
-    if !request
-        .kt
-        .fresh(now, request.kt_max_staleness, request.witness_k)
-    {
+    let fresh = if request.witness_k == 0 && request.label != SpaceLabel::HostConfidential {
+        request.kt.current(now, request.kt_max_staleness)
+    } else {
+        rtk_types::defaults::Param::KtWitnessK
+            .check(rtk_types::defaults::Value::Count(request.witness_k as u64))
+            .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtWitnessK))?;
+        request
+            .kt
+            .fresh(now, request.kt_max_staleness, request.witness_k)
+    };
+    if !fresh {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency,
         });
@@ -381,6 +410,8 @@ pub fn validate_add_commit(
             request.key_package_ref,
             request.policy_generation,
         )
+        || (committer.right == AdmissionRight::StandIn
+            && policy.members.get(&certificate.device) != Some(&certificate.principal))
     {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,
@@ -410,7 +441,7 @@ pub fn validate_add_commit(
         || consent.key_package_ref() != request.key_package_ref
         || consent.inviter_principal() != request.inviter_principal
         || *consent.verified_by() != certificate.device_key
-        || now >= consent.expiry()
+        || request.sequenced_at >= consent.expiry()
     {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::JoinConsent,

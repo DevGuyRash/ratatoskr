@@ -9,6 +9,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub const CONTENT_TYPE: &str = "application/cloudevents+json; charset=utf-8";
 /// The Ratatoskr ping event type.
 pub const ACTIVITY_TYPE: &str = "ratatoskr.activity";
+/// The Ratatoskr egress event type.
+pub const EGRESS_TYPE: &str = "ratatoskr.message";
 
 /// The fixed §17.3 activity envelope; no arbitrary CloudEvents extensions.
 #[derive(Serialize)]
@@ -64,10 +66,41 @@ pub fn egress_event(
         specversion: "1.0",
         id: id.into(),
         source: source.into(),
-        event_type: "ratatoskr.message",
+        event_type: EGRESS_TYPE,
         time: format_timestamp(created)?,
         data,
     })
+}
+
+/// The same envelope as a signer reads it back.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressWire {
+    specversion: String,
+    id: String,
+    source: String,
+    #[serde(rename = "type")]
+    event_type: String,
+    time: String,
+    data: EgressData,
+}
+/// Whether `bytes` are exactly the egress envelope of event `id`, as [`EgressEvent::to_json`]
+/// writes it: every field typed, none added, and marked untrusted. A custodian that signs a whole
+/// event with a shared secret signs nothing else (§7.11 "The object").
+pub fn check_egress(id: &str, bytes: &[u8]) -> Result<()> {
+    let event: EgressWire =
+        serde_json::from_slice(bytes).map_err(|_| Error::malformed("egress envelope"))?;
+    validate_attributes(&event.id, &event.source)?;
+    parse_timestamp(&event.time)?;
+    if event.id != id
+        || event.specversion != "1.0"
+        || event.event_type != EGRESS_TYPE
+        || event.data.trust != "untrusted"
+        || serde_json::to_vec(&event).map_err(|_| Error::malformed("egress envelope"))? != bytes
+    {
+        return Err(Error::malformed("egress envelope"));
+    }
+    Ok(())
 }
 
 /// The content-free data carried by a ping. Burn-classed pings leave `cursor` and `kind` absent.
@@ -83,9 +116,9 @@ pub struct PingData {
     /// Registrant-selected metadata kind, omitted for burned content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Whether the broker granted the requested wake level.
+    /// Registrant-selected: the highest wake level the broker granted for what it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wake_granted: Option<bool>,
+    pub wake_granted: Option<rtk_types::WakeLevel>,
 }
 
 /// Build a content-free `ratatoskr.activity` ping.
@@ -120,6 +153,8 @@ pub fn ping_event(
 pub struct EgressData {
     /// Rendered message text.
     pub text: String,
+    /// What kind of message it was, so that a request does not read as prose.
+    pub kind: String,
     /// Fixed trust tag required by §17.3.
     pub trust: String,
     /// Message provenance presented to the sink.
@@ -140,12 +175,14 @@ impl EgressData {
     /// Build the required untrusted egress payload.
     pub fn new(
         text: impl Into<String>,
+        kind: impl Into<String>,
         provenance: impl Into<String>,
         message_ref: MessageRef,
         disclosure_ledger_id: rtk_proto::LedgerId,
     ) -> Self {
         Self {
             text: text.into(),
+            kind: kind.into(),
             trust: "untrusted".to_owned(),
             provenance: provenance.into(),
             message_ref,
@@ -200,7 +237,7 @@ mod tests {
                 space: "space".to_owned(),
                 cursor: Some(42),
                 kind: Some("message".to_owned()),
-                wake_granted: Some(true),
+                wake_granted: Some(rtk_types::WakeLevel::Normal),
             },
             true,
         )

@@ -15,8 +15,7 @@ use rtk_broker::SpacePolicy;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, CardAck, CardEdit, CardPublish, CardRead, CardState, CardUnlist,
-    JoinRequestSubmit, Notice,
-    NoticeDeliver, PolicyChange, SpaceCreate,
+    JoinRequestSubmit, Notice, NoticeDeliver, PolicyChange, SpaceCreate,
 };
 use rtk_policy::Right;
 use rtk_proto::{
