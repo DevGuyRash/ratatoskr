@@ -333,6 +333,9 @@ impl Running {
             .await;
     }
     fn request(&self, kind: WebhookKind) -> WebhookRegisterRequest {
+        // Only an egress sink is somebody's that the space has to know.
+        let run_by = |party: &str| (kind == WebhookKind::Egress).then(|| party.to_owned());
+        let (operator, infrastructure) = (run_by("Acme Operations"), run_by("Acme Cloud"));
         WebhookRegisterRequest {
             space: self.base.space,
             kind,
@@ -343,8 +346,8 @@ impl Running {
             scope: ExternalEffectScope::Notify,
             stance: WebhookStance::DuplicateTolerant,
             signing: WebhookSigning::Ed25519,
-            operator: (kind == WebhookKind::Egress).then(|| "Acme Operations".into()),
-            infrastructure: (kind == WebhookKind::Egress).then(|| "Acme Cloud".into()),
+            operator,
+            infrastructure,
             signing_handle: None,
             include: Vec::new(),
             ingest: None,
@@ -861,6 +864,7 @@ async fn ping() {
         })
         .await;
     for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
+        let told = format!("{kind:?}");
         assert_eq!(
             outcome(
                 r.alice
@@ -869,7 +873,7 @@ async fn ping() {
                     .reply
             ),
             Outcome::PolicyDenied,
-            "{kind:?}"
+            "{told}"
         );
     }
     r.says("and once they are not", |_| {}).await;
@@ -1373,26 +1377,30 @@ async fn egress() {
         "{declared}"
     );
 
-    // Carol has published no decision, so what she says waits, and holds up nobody else.
+    // Carol has published no decision, so what she says waits, and holds up nobody else
+    // however much it is.
     let undecided = {
         let carol = &r.base.carol.endpoint;
         world::acknowledge_pending(&r.base.carol, r.base.space).await;
-        let mut compose = rtk_sdk::Compose::new(
-            r.base.space,
-            carol.space_info(r.base.space).await.unwrap().main_thread,
-            rtk_proto::Payload::Text(rtk_proto::TextPayload {
-                text: "nobody asked me".into(),
-                supersedes: None,
-            }),
-        );
-        compose.derivative_policy.webhook = DerivativeValue::Allow;
-        let sent = carol.send(compose).await.unwrap();
-        r.base
-            .c
-            .wait_accepted(sent, Duration::from_secs(30))
-            .await
-            .unwrap();
-        carol.sent_ref(sent).await.unwrap()
+        let thread = carol.space_info(r.base.space).await.unwrap().main_thread;
+        // More than one sink's deliveries may wait at once.
+        let mut sent = Vec::new();
+        for _ in 0..300 {
+            let mut compose = rtk_sdk::Compose::new(
+                r.base.space,
+                thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: "nobody asked me".into(),
+                    supersedes: None,
+                }),
+            );
+            compose.derivative_policy.webhook = DerivativeValue::Allow;
+            sent.push(carol.send(compose).await.unwrap());
+        }
+        for sent in &sent {
+            r.base.c.wait_accepted(*sent, PATIENCE).await.unwrap();
+        }
+        carol.sent_ref(sent[0]).await.unwrap()
     };
     // A consented message arrives, as signed plaintext with its provenance.
     let sent = r.says("the build is green", |_| {}).await;
