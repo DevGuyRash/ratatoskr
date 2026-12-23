@@ -88,6 +88,9 @@ const MAX_RETRIES: u8 = 16;
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
+/// Marks a request of this device whose answer says something about it that no longer holds, and
+/// whose Welcome may be on its way.
+const OUTDATED: &str = "join-declaration-outdated";
 /// Marks an approval that was taken back before anybody came in by it.
 const WITHDRAWN: &str = "join-approval-withdrawn";
 pub(crate) fn withdrawn(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
@@ -296,6 +299,7 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         &crate::join::request_key(flow.progress.space, flow.progress.request),
     )?;
     ctx.tx.delete(WITHDRAWN, flow.progress.request.as_bytes())?;
+    ctx.tx.delete(OUTDATED, flow.progress.request.as_bytes())?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         &crate::join::request_key(flow.progress.space, flow.progress.request),
@@ -613,7 +617,9 @@ impl Endpoint {
     }
     /// As the requester, give up the requests whose approver was told that this gateway runs
     /// somewhere else than at `placement` (§13.6): what was approved is not what would come in. An
-    /// invitation that was already granted is not taken up.
+    /// invitation that was already granted is not taken up. Where this gateway's answer is out and
+    /// it may be a member already, it leaves in the step that lets it in, so that no member keeps a
+    /// device in its list that never comes.
     pub async fn end_outdated_joins(
         &self,
         placement: rtk_labels::inventory::Placement,
@@ -637,7 +643,11 @@ impl Endpoint {
                     && !joined
                     && !crate::egress::prepared_at(ctx, progress.space, &placement)?
                 {
-                    terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+                    if matches!(flow.phase, Phase::Welcome) {
+                        ctx.tx.put(OUTDATED, progress.request.as_bytes(), &())?;
+                    } else {
+                        terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+                    }
                 }
             }
             Ok(())
@@ -988,6 +998,10 @@ impl Endpoint {
                                 if welcome.invitation.statement.space == space =>
                             {
                                 space::accept_welcome(ctx, welcome)?;
+                                if ctx.tx.exists(OUTDATED, request.as_bytes())? {
+                                    crate::space_management::leave(ctx, space)?;
+                                    return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                                }
                                 return terminal(ctx, &mut flow, JoinStatus::Admitted);
                             }
                             (_, JoinHandoff::Declined) => {
