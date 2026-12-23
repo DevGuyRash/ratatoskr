@@ -166,10 +166,15 @@ fn every_failure_says_what_happened() {
     let mut run = f.launch("signal", f.settings("kill -9 $$"), "briefing");
     assert_eq!(ended(&mut run), RunEnd::Killed);
 
-    // More than a pipe holds, and nobody reads it.
-    let unread = "x".repeat(1 << 20 >> 1);
-    let mut run = f.launch("unread", f.settings("exec <&-; exit 0"), &unread);
-    assert_eq!(ended(&mut run), RunEnd::BriefingUnread);
+    // Nobody reads it, whether or not a pipe can hold it, or only its beginning is read.
+    for (name, script, briefing) in [
+        ("unread-short", "exit 0", "briefing".to_owned()),
+        ("unread-long", "exec <&-; exit 0", "x".repeat(1 << 20 >> 1)),
+        ("unread-rest", "head -c 4 > /dev/null", "x".repeat(100_000)),
+    ] {
+        let mut run = f.launch(name, f.settings(script), &briefing);
+        assert_eq!(ended(&mut run), RunEnd::BriefingUnread, "{name}");
+    }
 
     let mut missing = f.settings("");
     missing.command = vec!["/nonexistent/agent".into()].try_into().unwrap();

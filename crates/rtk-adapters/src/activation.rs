@@ -16,8 +16,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rtk_proto::DispatchableMessage;
@@ -425,6 +425,8 @@ pub trait Confined {
     fn try_wait(&mut self) -> io::Result<Option<Option<i32>>>;
     /// End every process of the confinement.
     fn terminate(&mut self);
+    /// Whether the agent left part of the briefing unread. Asked after it was terminated.
+    fn left_unread(&mut self) -> bool;
 }
 
 /// Start `settings.command` confined, with `briefing` on its standard input. The error names the
@@ -467,6 +469,40 @@ pub fn keep(mut input: impl Read + Send + 'static, confine: Confine) -> Result<(
     Ok(())
 }
 
+/// A briefing on its way to an agent. A pipe takes a whole briefing before anybody reads it, so
+/// that it was written says nothing; what is still in it when the agent has ended does.
+pub struct GivenBriefing<R> {
+    unread: R,
+}
+
+impl<R: Read> GivenBriefing<R> {
+    /// Write `briefing` without waiting for the agent. `unread` is a second hold on the end the
+    /// agent reads from.
+    pub fn write(mut writer: impl Write + Send + 'static, unread: R, briefing: String) -> Self {
+        std::thread::spawn(move || writer.write_all(briefing.as_bytes()));
+        Self { unread }
+    }
+
+    /// Whether the agent, which has ended with every process that could still read, left any of
+    /// it. What it left is read here, so the writer always finishes.
+    pub fn left_unread(mut self) -> bool {
+        let mut left = false;
+        let mut rest = [0; 8192];
+        loop {
+            match self.unread.read(&mut rest) {
+                Ok(0) => return left,
+                Ok(_) => left = true,
+                // The agent shared this end and may have made it non-blocking.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+        }
+    }
+}
+
 /// Wait for the agent to end, its limit, or the order to stop.
 fn supervise<T>(
     limit_ms: u64,
@@ -501,6 +537,7 @@ fn run_confined(plan: &Plan, stop: &AtomicBool, confine: Confine) -> Result<RunE
     let end = supervise(plan.settings.limit_ms, stop, || agent.try_wait());
     agent.terminate();
     Ok(match end? {
+        Ok(Some(0)) if agent.left_unread() => RunEnd::BriefingUnread,
         Ok(Some(0)) => RunEnd::Completed,
         Ok(Some(code)) => RunEnd::Exited(code),
         Ok(None) => RunEnd::Killed,
@@ -510,9 +547,11 @@ fn run_confined(plan: &Plan, stop: &AtomicBool, confine: Confine) -> Result<RunE
 
 fn run_unconfined(plan: &Plan, stop: &AtomicBool) -> Result<RunEnd, AdapterError> {
     let settings = &plan.settings;
+    let (reader, writer) = io::pipe()?;
     let mut command = Command::new(settings.command.program());
     command
         .args(settings.command.args())
+        .stdin(reader.try_clone()?)
         .current_dir(&settings.workspace)
         .env_clear()
         .envs(
@@ -522,7 +561,6 @@ fn run_unconfined(plan: &Plan, stop: &AtomicBool) -> Result<RunEnd, AdapterError
                 .iter()
                 .map(|(name, value)| (name, value)),
         )
-        .stdin(Stdio::piped())
         // What an agent prints can repeat sealed content; it is kept nowhere (§8).
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -540,23 +578,16 @@ fn run_unconfined(plan: &Plan, stop: &AtomicBool) -> Result<RunEnd, AdapterError
         end_group(&mut child);
         return Err(error.into());
     }
-    // An agent that never reads must not block its supervision.
-    let (read, briefing_read) = mpsc::channel();
-    if let Some(mut stdin) = child.stdin.take() {
-        let briefing = plan.briefing.clone();
-        std::thread::spawn(move || {
-            let _ = read.send(stdin.write_all(briefing.as_bytes()).is_ok());
-        });
-    }
+    let briefing = GivenBriefing::write(writer, reader, plan.briefing.clone());
     let end = supervise(settings.limit_ms, stop, || child.try_wait());
     // The run is over for every process it started that stayed in its group.
     end_group(&mut child);
     Ok(match end? {
         Ok(status) if status.success() => {
-            if briefing_read.recv_timeout(GRACE).unwrap_or(false) {
-                RunEnd::Completed
-            } else {
+            if briefing.left_unread() {
                 RunEnd::BriefingUnread
+            } else {
+                RunEnd::Completed
             }
         }
         Ok(status) => status.code().map_or(RunEnd::Killed, RunEnd::Exited),
