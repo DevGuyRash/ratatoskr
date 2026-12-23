@@ -9,7 +9,8 @@
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "seq": 0,
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-    }
+    },
+    "acted_upon": false
   },
   "admission.reattest": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -25,6 +26,11 @@
     "raised": false,
     "scope": "space",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "approval.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   },
   "approval.propose": {
     "message": {
@@ -67,6 +73,28 @@
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
+  },
+  "authority.set": {
+    "authority": {
+      "withheld_rights": [
+        "send"
+      ],
+      "withheld_operations": [
+        "call:start"
+      ],
+      "minimum_enforcement": [
+        {
+          "right": "read",
+          "enforcement": "X1"
+        }
+      ],
+      "host_exports": false,
+      "exports": [],
+      "contained_secret_uses": []
+    },
+    "if_generation": 2,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "availability.declare": {
     "dormant_capable": true,
@@ -150,6 +178,20 @@
     "limit": 1,
     "space": null
   },
+  "bridge.proposals": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "contact.set": {
+    "alias": "Ally",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "contact.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
   "bundle.export": {
     "after": null,
     "include_outbox": false,
@@ -166,7 +208,8 @@
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "seq": 0,
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-    }
+    },
+    "preserve_for_report": true
   },
   "call.end": {
     "announcement": {
@@ -575,6 +618,21 @@
   "locator.resolve": {
     "locator": "@locator"
   },
+  "locator.rotate": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "mention.pull": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "allow": false
+  },
+  "mention.results": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
   "message.cross-post": {
     "destination": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -620,7 +678,16 @@
     "text": "",
     "thread": null,
     "wake": "none",
-    "wake_targets": []
+    "wake_targets": [],
+    "automatic": null,
+    "role_mentions": []
+  },
+  "notice.cancel": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
   },
   "notice.list": {
     "cursor": null,
@@ -701,6 +768,33 @@
   "proposal.get": {
     "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "quorum.arrange": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": {
+      "kind": "message",
+      "value": {
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 0,
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "required": 1,
+    "participants": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "deadline": 5000,
+    "wake": "normal",
+    "wake_targets": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "text": "ready"
+  },
+  "quorum.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
   "reaction.send": {
     "reaction": {
       "target": {
@@ -737,9 +831,42 @@
     "note": "stand-up"
   },
   "report": {
+    "context": [],
     "messages": [],
     "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "reason": ""
+  },
+  "report.declare": {
+    "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "report.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "report.offer": {
+    "expires": 1000,
+    "host_operated": false,
+    "retention": 86400000,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "report.preserve": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "report.read": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "report.recipients": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "reputation.inspect": {
     "cursor": null,
@@ -1036,6 +1163,21 @@
     },
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "space.recover": {
+    "carry": [
+      {
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 0,
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "members": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "step": "propose"
+  },
+  "space.recovery": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "space.remove": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1053,7 +1195,8 @@
     "required_capabilities": null,
     "retention": null,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "witnesses": null
+    "witnesses": null,
+    "register_writers": null
   },
   "state.history": {
     "after": null,
@@ -1080,6 +1223,14 @@
       "register": "",
       "value": {}
     }
+  },
+  "state.writers": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "subscription.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   },
   "subscription.request": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1132,6 +1283,15 @@
   "up": {
     "broker": null,
     "display_name": null
+  },
+  "wake.quiet-hours": {},
+  "wake.set-quiet-hours": {
+    "hours": {
+      "from": "22:00",
+      "until": "07:00",
+      "utc_offset_minutes": -420,
+      "ceiling": "none"
+    }
   },
   "webhook.get": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"

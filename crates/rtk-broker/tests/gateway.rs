@@ -5,7 +5,8 @@ use common::*;
 use rtk_broker::gateway::GatewayPost;
 use rtk_links::{
     LinkLevel, LinkVerb, RetrievalMode,
-    dropbox::{Deposit, DepositScreen, ScreenedDeposit},
+    deposits::{self, DepositAccept, DepositHead, DepositPoll, DepositResult},
+    dropbox::{Deposit, DepositAcceptance},
     gateway::PostRequest,
     machine::*,
 };
@@ -396,9 +397,9 @@ async fn scenario(env: Env) {
     let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&answer.body).unwrap();
     assert_eq!(current.declaration(), &declaration);
 
-    // POST is a distinct gateway handler path. This package is deliberately screened for a
-    // view link, so the broker must reject it after authenticating the outer device signature;
-    // the lower link service owns the detailed deposit refusal.
+    // POST is a distinct gateway handler path. This package posts to a view link, so the broker
+    // must reject it after authenticating the outer device signature; the lower link service owns
+    // the detailed deposit refusal.
     let deposit = Deposit {
         link: declaration.link,
         receiver: identity.principal,
@@ -418,33 +419,7 @@ async fn scenario(env: Env) {
         &identity.key,
     )
     .unwrap();
-    let screen = Signed::sign(
-        DepositScreen {
-            link: declaration.link,
-            deposit_digest: [0; 32],
-            receiver: identity.principal,
-            device: identity.device,
-            poster: format!(
-                "link:{}",
-                data_encoding::BASE32_NOPAD.encode(declaration.link.as_bytes())
-            ),
-            importer: None,
-            origin: None,
-            trust_floor: "external".into(),
-            message_digest: [0; 32],
-        },
-        &identity.key,
-    )
-    .unwrap();
-    let package = GatewayPost {
-        claim,
-        deposit,
-        screened: ScreenedDeposit {
-            receipt: screen,
-            header: common::header(&identity, space, &common::Spec::text(), b""),
-            ciphertext: Vec::new(),
-        },
-    };
+    let package = GatewayPost { claim, deposit };
     let frame = client.corr_frame(Frame {
         cap: "link.l3".parse().unwrap(),
         op: rtk_broker::gateway::POST.into(),
@@ -688,37 +663,15 @@ async fn post_scenario(env: Env) {
         expiry: declaration.expiry,
         ip: IpClass::Public,
     };
-    let ciphertext = b"receiver-screened encrypted message".to_vec();
-    let mut spec = common::Spec::text();
-    spec.kind = rtk_types::Kind::External;
-    let header = common::header(&identity, space, &spec, &ciphertext);
-    let screen = DepositScreen {
-        link: declaration.link,
-        deposit_digest: deposit.digest().unwrap(),
-        receiver: identity.principal,
-        device: identity.device,
-        poster: format!(
-            "link:{}",
-            data_encoding::BASE32_NOPAD.encode(declaration.link.as_bytes())
-        ),
-        importer: None,
-        origin: None,
-        trust_floor: "external".into(),
-        message_digest: rtk_proto::tagged_digest(
-            "ratatoskr.dropbox.message/1",
-            &(&header, &ciphertext),
-        )
-        .unwrap(),
-    };
+    let accepted = Signed::sign(
+        DepositAcceptance::of(&deposit, &identity.certificate.statement).unwrap(),
+        &identity.key,
+    )
+    .unwrap();
     let package = Signed::sign(
         GatewayPost {
             claim: Signed::sign(request.clone(), &identity.key).unwrap(),
             deposit,
-            screened: ScreenedDeposit {
-                receipt: Signed::sign(screen, &identity.key).unwrap(),
-                header,
-                ciphertext,
-            },
         },
         &identity.key,
     )
@@ -729,7 +682,50 @@ async fn post_scenario(env: Env) {
         corr: 0,
         body: rtk_codec::to_vec(&package).unwrap(),
     });
-    let reply = client.call_frame(frame.clone()).await;
+    // The gateway waits for its answer; the receiver takes the deposit meanwhile over a session
+    // of its own, like any other deposit in the queue.
+    let mut receiver = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &identity,
+        &["link.l3".parse().unwrap()],
+    )
+    .await;
+    let take = async {
+        let op = |op: &str, body: Vec<u8>| Frame {
+            cap: "link.l3".parse().unwrap(),
+            op: op.into(),
+            corr: 0,
+            body,
+        };
+        let head = loop {
+            let poll = Signed::sign(DepositPoll { space }, &identity.key).unwrap();
+            let frame = receiver.corr_frame(op(deposits::POLL, rtk_codec::to_vec(&poll).unwrap()));
+            let answer = receiver.call_frame(frame).await;
+            let heads: Vec<DepositHead> = rtk_codec::from_slice(&answer.body).unwrap();
+            if let Some(head) = heads.first() {
+                break *head;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(head.link, declaration.link);
+        let accept = DepositAccept {
+            space,
+            link: head.link,
+            task: head.id,
+            acceptance: accepted,
+        };
+        let accept = Signed::sign(accept, &identity.key).unwrap();
+        let frame = receiver.corr_frame(op(deposits::ACCEPT, rtk_codec::to_vec(&accept).unwrap()));
+        let answer = receiver.call_frame(frame).await;
+        let result: DepositResult = rtk_codec::from_slice(&answer.body).unwrap();
+        assert!(matches!(
+            result,
+            DepositResult::Redeemed { redemption: 1, .. }
+        ));
+        receiver.close().await;
+    };
+    let (reply, ()) = tokio::join!(client.call_frame(frame.clone()), take);
     assert!(
         !reply.is::<rtk_proto::Refused>(),
         "{:?}",
@@ -738,16 +734,11 @@ async fn post_scenario(env: Env) {
     let permit: Signed<rtk_links::gateway::PostPermit> =
         rtk_codec::from_slice(&reply.body).unwrap();
     assert_eq!(permit.verify(&broker.key).unwrap().request, request);
+    // The same request again is the redemption it already had.
     let replay = client.corr_frame(frame);
-    assert_eq!(
-        client
-            .call_frame(replay)
-            .await
-            .open::<rtk_proto::Refused>()
-            .unwrap()
-            .outcome,
-        Outcome::NotFound
-    );
+    let again: Signed<rtk_links::gateway::PostPermit> =
+        rtk_codec::from_slice(&client.call_frame(replay).await.body).unwrap();
+    assert_eq!(again.verify(&broker.key).unwrap().redemption, 1);
 
     // A live member and declared gateway loses both read and evidence access when read is
     // removed from its current role, even though its device/session remains valid.

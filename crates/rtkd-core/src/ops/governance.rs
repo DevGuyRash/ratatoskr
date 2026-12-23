@@ -185,6 +185,20 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .confirm_mention_pull(confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return stands(operation, &endpoint, space).await;
+            }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
             | rtk_sdk::TypedDecision::AirlockAsk(_) =
@@ -207,18 +221,16 @@ pub(super) async fn dispatch(
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
-                let info = endpoint
-                    .endpoint()
-                    .space_info(growth.space)
-                    .await
-                    .map_err(domain)?;
-                return crate::api::completed(
-                    operation,
-                    rtk_api::dto::Committed {
-                        generation: info.policy_generation,
-                        seq: info.cursor,
-                    },
-                );
+                return stands(operation, &endpoint, growth.space).await;
+            }
+            if let Some(answer) =
+                super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
+                    .await?
+            {
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return Ok(answer);
             }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
@@ -310,6 +322,7 @@ pub(super) async fn dispatch(
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
                     grants: view.grants.into_iter().map(grant_view).collect(),
+                    stated: stated(view.rules),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
                             operation,
@@ -320,6 +333,20 @@ pub(super) async fn dispatch(
                     }),
                 },
             )
+        }
+        (OperationId::AuthoritySet, Request::AuthoritySet(input)) => {
+            let queued = endpoint
+                .endpoint()
+                .change_authority(
+                    input.space,
+                    input.principal,
+                    input.if_generation,
+                    move |rules, now| state(rules, input.authority, now),
+                )
+                .await
+                .map_err(domain)?;
+            align_sequencer(&endpoint, input.space, Some(queued)).await;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
             let holder = if input.principal == endpoint.principal() {
@@ -611,10 +638,67 @@ async fn role_write(
     crate::api::reported(operation, Outcome::DurablyQueued, None, None)
 }
 
+/// Make `rules` say what `authority` states. The rest of the snapshot stays.
+fn state(
+    rules: &mut rtk_sdk::AuthorityRules,
+    authority: rtk_api::dto::MemberAuthority,
+    now: rtk_types::Timestamp,
+) {
+    rules.restrictions.denied_rights = authority.withheld_rights.into_iter().collect();
+    rules.restrictions.denied_operations = authority.withheld_operations.into_iter().collect();
+    rules.minimums = rtk_policy::SpaceMinimums::default();
+    for minimum in authority.minimum_enforcement {
+        rules.minimums.require(minimum.right, minimum.enforcement);
+    }
+    rules.host_exports = authority.host_exports;
+    rules.export_grants = authority
+        .exports
+        .into_iter()
+        .map(|export| rtk_sdk::ExportGrant {
+            right: export.right,
+            source_thread: export.thread,
+            destination: export.destination,
+            audience: export.audience.into_iter().collect(),
+            issued_at: now,
+            expiry: export.expiry,
+        })
+        .collect();
+    rules.contained_secret_uses = authority.contained_secret_uses.into_iter().collect();
+}
+
+/// The inverse of [`state`]: what the snapshot says now.
+fn stated(rules: rtk_sdk::AuthorityRules) -> rtk_api::dto::MemberAuthority {
+    rtk_api::dto::MemberAuthority {
+        withheld_rights: rules.restrictions.denied_rights.into_iter().collect(),
+        withheld_operations: rules.restrictions.denied_operations.into_iter().collect(),
+        minimum_enforcement: rules
+            .minimums
+            .requirements()
+            .map(|(right, enforcement)| rtk_api::dto::RightMinimum {
+                right: right.clone(),
+                enforcement,
+            })
+            .collect(),
+        host_exports: rules.host_exports,
+        exports: rules
+            .export_grants
+            .into_iter()
+            .map(|grant| rtk_api::dto::ExportPermission {
+                right: grant.right,
+                thread: grant.source_thread,
+                destination: grant.destination,
+                audience: grant.audience.into_iter().collect(),
+                expiry: grant.expiry,
+            })
+            .collect(),
+        contained_secret_uses: rules.contained_secret_uses.into_iter().collect(),
+    }
+}
+
 /// Bring the rights the sequencer enforces in line with a change of authority once it is
 /// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
 /// do it, the next maintenance round of a member that may does.
-async fn align_sequencer(
+pub(super) async fn align_sequencer(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     queued: Option<rtk_sdk::OutboxId>,
@@ -898,8 +982,32 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        rtk_api::dto::RequestDetail {
+            status: join_view(progress),
+            request: None,
+            result: None,
+        },
     )?))
+}
+
+/// Where a space stands at this endpoint, once a decision that sequences nothing took effect.
+async fn stands(
+    operation: OperationId,
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<Value> {
+    let info = endpoint
+        .endpoint()
+        .space_info(space)
+        .await
+        .map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq: info.cursor,
+        },
+    )
 }
 
 /// The answer reaches the inviter through the exchange the invitation came by.

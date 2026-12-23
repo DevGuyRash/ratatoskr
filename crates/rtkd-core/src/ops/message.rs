@@ -1,6 +1,6 @@
 use super::*;
 use rtk_proto::{Payload, TextPayload};
-use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
+use rtk_sdk::{Compose, HistoryEntry};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -25,6 +25,7 @@ pub(super) async fn dispatch(
                 }),
             );
             compose.reply_to = input.reply_to;
+            compose.automatic = input.automatic;
             compose.quote = input
                 .quote
                 .map(|quote| {
@@ -78,6 +79,19 @@ pub(super) async fn dispatch(
                 }
             }
             compose.mentions = input.mentions;
+            compose
+                .mentions
+                .extend(input.role_mentions.into_iter().map(|mention| {
+                    rtk_proto::Mention {
+                        target: rtk_proto::MentionTarget::Role {
+                            role: mention.role,
+                            // Zero asks the endpoint for the epoch in force when it queues this.
+                            membership_epoch: 0,
+                        },
+                        start: mention.start,
+                        end: mention.end,
+                    }
+                }));
             compose.refs = input
                 .refs
                 .into_iter()
@@ -128,7 +142,41 @@ pub(super) async fn dispatch(
             queued(operation, queued_send, &context).await
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
-            crate::api::completed(operation, read(&endpoint, input.message).await?)
+            let mut view = read(&endpoint, input.message).await?;
+            // Only this operation takes a view. A listing, a search or a locator never does.
+            match view.state {
+                rtk_api::dto::MessageStateView::AwaitingView => {
+                    if endpoint
+                        .endpoint()
+                        .view_shared(input.message)
+                        .await
+                        .map_err(domain)?
+                    {
+                        endpoint
+                            .sequencer()
+                            .await?
+                            .claim_view(input.message)
+                            .await
+                            .map_err(domain)?;
+                    }
+                    view = endpoint
+                        .endpoint()
+                        .take_view(input.message)
+                        .await
+                        .map_err(domain)?;
+                    context
+                        .changes
+                        .send_modify(|value| *value = value.wrapping_add(1));
+                }
+                rtk_api::dto::MessageStateView::ViewConsumedUnconfirmed => {
+                    return Err(Error::refused(
+                        Outcome::ViewConsumedUnconfirmed,
+                        "a view was taken and not acknowledged",
+                    ));
+                }
+                _ => {}
+            }
+            crate::api::completed(operation, view)
         }
         (OperationId::MessageEdit, Request::MessageEdit(input)) => {
             let intent = intent_digest(operation, &input)?;
@@ -182,11 +230,12 @@ pub(super) async fn dispatch(
         }
         (OperationId::Ack, Request::Ack(input)) => {
             entry(&endpoint, input.message).await?;
-            endpoint
-                .endpoint()
-                .acknowledge(input.message)
-                .await
-                .map_err(domain)?;
+            if input.acted_upon {
+                endpoint.endpoint().acted_upon(input.message).await
+            } else {
+                endpoint.endpoint().acknowledge(input.message).await
+            }
+            .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -220,6 +269,25 @@ pub(super) async fn dispatch(
                 &context,
             )
             .await
+        }
+        (OperationId::ApprovalList, Request::ApprovalList(page)) => {
+            super::thread::offset(&page)?;
+            let endpoint = endpoint.endpoint();
+            let spaces = match page.space {
+                Some(space) => vec![space],
+                None => endpoint.spaces().await.map_err(domain)?,
+            };
+            let mut items = Vec::new();
+            for space in spaces {
+                let asks = endpoint.approval_asks(space).await.map_err(domain)?;
+                items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
+                    message: ask.message,
+                    requester: ask.requester,
+                    operation: ask.request.op,
+                    rendered: ask.rendered,
+                }));
+            }
+            crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
             // The request's typed arguments decide what the human is shown; the ask itself may
@@ -273,15 +341,6 @@ pub(super) async fn dispatch(
                 rtk_api::dto::ApprovalRevocationResult { stopped },
             )
         }
-        (OperationId::Report, Request::Report(input)) => {
-            report_endpoint(
-                input,
-                endpoint.endpoint(),
-                endpoint.sequencer().await?,
-                &context.changes,
-            )
-            .await
-        }
         (OperationId::Checkpoint, Request::Checkpoint(input)) => {
             let checkpoint = endpoint
                 .endpoint()
@@ -297,6 +356,16 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
+            if let Some(answer) = super::reports::before_burn(
+                operation,
+                &endpoint,
+                input.message,
+                input.preserve_for_report,
+            )
+            .await?
+            {
+                return Ok(answer);
+            }
             let signed = endpoint
                 .endpoint()
                 .request_burn(input.message)
@@ -323,168 +392,6 @@ pub(super) async fn dispatch(
 const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
 const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Journal and deliver a franked report only to its declared moderator.
-async fn report_endpoint(
-    input: rtk_api::dto::ReportRequest,
-    endpoint: &rtk_sdk::Endpoint,
-    client: Arc<rtk_sdk::BrokerClient>,
-    changes: &tokio::sync::watch::Sender<u64>,
-) -> Result<Value> {
-    match report_impl(input, endpoint, client, changes).await {
-        Err(error) if error.outcome() == Outcome::TargetBurned => Err(Error::refused(
-            Outcome::BurnedBeforeDelivery,
-            "report source burned before delivery",
-        )),
-        other => other,
-    }
-}
-
-async fn report_impl(
-    input: rtk_api::dto::ReportRequest,
-    endpoint: &rtk_sdk::Endpoint,
-    client: Arc<rtk_sdk::BrokerClient>,
-    changes: &tokio::sync::watch::Sender<u64>,
-) -> Result<Value> {
-    let source = *input
-        .messages
-        .first()
-        .ok_or_else(|| Error::malformed("report messages"))?;
-    if input.messages.len() > 64
-        || input
-            .messages
-            .iter()
-            .any(|message| message.space != source.space)
-        || input.reason.len() > 4096
-    {
-        return Err(Error::malformed("report selection"));
-    }
-    let intent = intent_digest(OperationId::Report, &input)?;
-    let info = endpoint.space_info(source.space).await.map_err(domain)?;
-    let mut packets = Vec::new();
-    for message in input.messages {
-        let plan = rtk_sdk::ReportPlan {
-            source: message,
-            preserve: false,
-            audit: None,
-        };
-        let system = endpoint
-            .report_system_to(plan.clone(), input.moderator)
-            .await
-            .map_err(domain)?;
-        let item_intent = rtk_crypto::sha256(
-            &rtk_codec::to_vec(&(intent, message))
-                .map_err(|_| Error::malformed("report intent"))?,
-        );
-        let key = rtk_types::RequestId::from_bytes(
-            item_intent[..16]
-                .try_into()
-                .map_err(|_| Error::malformed("report key"))?,
-        );
-        let capability = endpoint
-            .grant_capability(
-                source.space,
-                endpoint.device_key(),
-                [rtk_policy::Right::new("report").map_err(domain)?].into(),
-                rtk_types::DurationMs::from_mins(10),
-            )
-            .await
-            .map_err(domain)?;
-        let (id, request) = endpoint
-            .request_idempotent(
-                rtk_sdk::RequestSpec {
-                    space: source.space,
-                    thread: info.main_thread,
-                    op: rtk_sdk::REPORT_OPERATION.into(),
-                    args: rtk_codec::to_vec(&plan).map_err(|_| Error::malformed("report plan"))?,
-                    capability,
-                    deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
-                        .saturating_add(rtk_types::DurationMs::from_mins(10)),
-                    parent: None,
-                    audience: rtk_proto::Audience::ThreadSubscribers,
-                    wake: rtk_types::WakeLevel::None,
-                    wake_targets: Default::default(),
-                },
-                key,
-                item_intent,
-            )
-            .await
-            .map_err(domain)?;
-        client
-            .wait_accepted(id, std::time::Duration::from_secs(20))
-            .await
-            .map_err(domain)?;
-        let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
-        if endpoint
-            .owned_claim_generation(source.space, request)
-            .await
-            .map_err(domain)?
-            .is_none()
-        {
-            runner
-                .claim(&client, source.space, request, rtk_types::Generation(1))
-                .await
-                .map_err(domain)?;
-        }
-        match runner
-            .run(&client, source.space, request, &system)
-            .await
-            .map_err(domain)?
-        {
-            rtk_sdk::EffectOutcome::Done { response, .. } => packets.push(
-                rtk_codec::from_slice::<rtk_sdk::EncryptedReport>(&response.body)
-                    .map_err(|_| Error::malformed("report packet"))?,
-            ),
-            rtk_sdk::EffectOutcome::OutcomeUnknown { reason } => {
-                return crate::api::reported(
-                    OperationId::Report,
-                    Outcome::OutcomeUnknown { reason },
-                    None,
-                    None,
-                );
-            }
-            _ => {
-                return crate::api::reported(
-                    OperationId::Report,
-                    Outcome::Failed,
-                    None,
-                    Some("report effect did not complete"),
-                );
-            }
-        }
-    }
-    let key = rtk_types::RequestId::from_bytes(
-        intent[..16]
-            .try_into()
-            .map_err(|_| Error::malformed("report key"))?,
-    );
-    let id = endpoint
-        .send_report_packets(
-            source.space,
-            input.moderator,
-            packets,
-            input.reason,
-            key,
-            intent,
-        )
-        .await
-        .map_err(domain)?;
-    client
-        .wait_accepted(id, std::time::Duration::from_secs(20))
-        .await
-        .map_err(domain)?;
-    let message = endpoint.sent_ref(id).await.map_err(domain)?;
-    changes.send_modify(|value| *value = value.wrapping_add(1));
-    crate::api::completed(
-        OperationId::Report,
-        rtk_api::dto::SendResult {
-            message,
-            requested: rtk_types::WakeLevel::None,
-            granted: rtk_types::WakeLevel::None,
-            wake_outcome: None,
-        },
-    )
-}
 
 /// Open an attachment range only through the SDK's current read and burn gates.
 async fn attachment_read(
@@ -775,9 +682,17 @@ pub(super) async fn queued_changes(
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+            crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
+        }
         Err(error) => Err(domain(error)),
     }
 }
+
+/// What an agent is told when its automatic replies stop (§6.7 rule 6).
+const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
+    (`rtk send --directed`)";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,
@@ -802,22 +717,7 @@ pub(super) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
-    let body = endpoint.body(message).await.map_err(domain)?;
-    let entry = endpoint
-        .history_entry(message)
-        .await
-        .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    view(
-        Shown {
-            message: entry.message,
-            author: entry.sender,
-            thread: entry.thread,
-            kind: entry.kind,
-            at: entry.at,
-        },
-        body,
-    )
+    endpoint.message_view(message).await.map_err(domain)
 }
 
 async fn inbox_page(
@@ -950,144 +850,4 @@ async fn search(
             next_cursor: None,
         },
     )
-}
-
-/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
-/// mode", §17.6). `None` is content this build cannot read.
-pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
-    if rtk_webhooks::ingest::Sender::records(&external.source) {
-        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
-        let statement = sealed.statement();
-        return Some((sealed.body, statement));
-    }
-    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
-    // word.
-    if rtk_links::dropbox::deposited(&external.source) {
-        return Some((
-            external.content.clone(),
-            "left in a drop box by whoever held its link, not by a member".into(),
-        ));
-    }
-    // A bridge seals what someone wrote with the account it came from.
-    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
-        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
-        && let Some(user) = said
-            .pointer("/account/user")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Some((
-            text.as_bytes().to_vec(),
-            format!("asserted by its bridge: {user} on {}", external.source),
-        ));
-    }
-    Some((
-        external.content.clone(),
-        "asserted by the member that brought it in, not by its author".into(),
-    ))
-}
-
-/// The public facts of a message a read shows beside its content.
-pub(super) struct Shown {
-    pub message: rtk_types::MessageRef,
-    pub author: rtk_types::PrincipalId,
-    pub thread: rtk_types::ThreadId,
-    pub kind: rtk_types::Kind,
-    pub at: rtk_types::Timestamp,
-}
-
-pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
-    let SealedBodyView {
-        payload,
-        reply_to,
-        refs,
-        attachments,
-        ..
-    } = body;
-    let mut provenance = None;
-    let (text, secret) = match payload {
-        Payload::Text(text) => (Some(text.text), None),
-        Payload::Notice(notice) => (Some(notice.text), None),
-        Payload::Progress(progress) => (Some(progress.note), None),
-        Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-            let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
-                .map_err(|_| Error::malformed("derived content"))?;
-            (content.text().map_err(domain)?, None)
-        }
-        Payload::External(value) => {
-            let text = outside(&value).and_then(|(content, statement)| {
-                provenance = Some(statement);
-                String::from_utf8(content).ok()
-            });
-            (text, None)
-        }
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::SUMMARY_CONTROL =>
-        {
-            let summary: rtk_sdk::SummaryContent =
-                rtk_codec::from_slice(&body).map_err(|_| Error::malformed("summary"))?;
-            (Some(summary.text), None)
-        }
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::REPUTATION_RESPONSE_CONTROL =>
-        {
-            let (_, response): (
-                rtk_types::MessageRef,
-                rtk_proto::Signed<rtk_sdk::ReputationResponse>,
-            ) = rtk_codec::from_slice(&body)
-                .map_err(|_| Error::malformed("reputation response"))?;
-            (Some(response.statement.text), None)
-        }
-        // A call that starts and a recording of one are told to everyone in the space (§6.14).
-        #[cfg(feature = "calls")]
-        payload if rtk_sdk::calls::announcement(&payload).is_some() => (
-            rtk_sdk::calls::announcement(&payload).map(str::to_owned),
-            None,
-        ),
-        // A device-key rotation is shown as a low-key event (§4.5).
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>
-        {
-            let text = rtk_codec::from_slice::<rtk_sdk::DeviceRotationNotice>(&body)
-                .ok()
-                .map(|notice| {
-                    rtk_identity::rotation_text(&notice.principal.to_string(), &notice.rotation)
-                });
-            (text, None)
-        }
-        Payload::Secret(secret) => (
-            None,
-            Some(
-                rtk_api::dto::Rce::new(&secret.handle)
-                    .map_err(|_| Error::malformed("secret handle"))?,
-            ),
-        ),
-        _ => (None, None),
-    };
-    Ok(rtk_api::dto::MessageView {
-        message: shown.message,
-        author: shown.author,
-        thread: shown.thread,
-        kind: shown.kind,
-        text,
-        provenance,
-        secret,
-        reply_to,
-        refs: refs
-            .iter()
-            .map(|reference| {
-                rtk_api::dto::Rce::new(reference).map_err(|_| Error::malformed("locator"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        attachments: attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                index: index as u32,
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
-        at: shown.at,
-    })
 }

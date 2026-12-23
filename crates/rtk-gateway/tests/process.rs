@@ -420,6 +420,34 @@ async fn scenario(mut env: Env) {
         .unwrap();
     sender_client.wait_accepted(secret, WAIT).await.unwrap();
     let secret = sender.endpoint.sent_ref(secret).await.unwrap();
+    // Work from another member, with arguments a delegate has to be able to read (§6.4).
+    let asked_arguments = serde_json::json!({"path": "src/lib.rs", "depth": 2, "strict": true});
+    let capability = sender
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(10))
+        .await
+        .unwrap();
+    let (asked, asked_request) = sender
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: sender
+                .endpoint
+                .encode_arguments("send", &asked_arguments)
+                .unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    sender_client.wait_accepted(asked, WAIT).await.unwrap();
+    let asked = sender.endpoint.sent_ref(asked).await.unwrap();
     let mut compose = Compose::new(
         space,
         thread,
@@ -1238,6 +1266,21 @@ async fn scenario(mut env: Env) {
                 .any(|message| message["message"] == serde_json::to_value(skipped).unwrap())
         );
     }
+    let work = messages
+        .iter()
+        .find(|message| message["message"] == serde_json::to_value(asked).unwrap())
+        .expect("a delegate finds the request in its inbox");
+    assert_eq!(work["state"], "validated");
+    assert_eq!(work["content"]["kind"], "request");
+    assert_eq!(
+        work["content"]["request"],
+        serde_json::to_value(asked_request).unwrap()
+    );
+    assert_eq!(work["content"]["operation"], "send");
+    assert_eq!(
+        work["content"]["arguments"],
+        serde_json::json!({"form": "unvalidated", "value": asked_arguments})
+    );
     let read = http(
         &network,
         format!("{origin}/v1/operations/message.read"),

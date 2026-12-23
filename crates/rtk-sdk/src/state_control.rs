@@ -42,9 +42,22 @@ fn is_named(name: &str) -> bool {
         crate::andon::ANDON_CONTROL,
         crate::andon::LEGACY_ANDON_CONTROL,
         crate::capability::CONTROL,
+        crate::reporting::CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
+}
+/// Whether the control `name` may change what a member may do in the space, and with it whether a
+/// commit counts.
+pub(crate) fn changes_authority(name: &str) -> bool {
+    [
+        crate::authority::CONTROL,
+        crate::governance::ROLE_CONTROL,
+        crate::governance::GRANT_CONTROL,
+        crate::governance::GRANT_REVOKE_CONTROL,
+        crate::space_management::CONTROL,
+    ]
+    .contains(&name)
 }
 #[cfg(feature = "calls")]
 fn is_call_control(name: &str) -> bool {
@@ -196,6 +209,10 @@ pub(crate) fn apply(
         }
         crate::space_management::CONTROL => {
             crate::space_management::apply(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::reporting::CONTROL => {
+            crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

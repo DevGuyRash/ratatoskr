@@ -502,6 +502,8 @@ where
                 registrant: caller.principal,
                 device,
                 space,
+                operator: None,
+                infrastructure: None,
                 space_handle: id.to_string(),
                 sink_url,
                 sink_generation: Generation(1),

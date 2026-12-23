@@ -84,6 +84,8 @@ pub enum TypedDecision {
     RecoverySetup(RecoverySetupDecision),
     /// A human's first-device enrollment (§4.2, §20.1).
     FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+    /// CER-7a: taking a restored broker's loss as it is (§4.6, §19).
+    AcknowledgeRegression(crate::Regression),
 }
 
 /// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
@@ -140,6 +142,7 @@ impl TypedDecision {
                 CeremonyClass::AcknowledgeContradiction
             }
             TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::AcknowledgeRegression(_) => CeremonyClass::AcknowledgeRecovery,
         }
     }
 }
@@ -412,7 +415,21 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::Reinitialize(recovery) => {
-            text.push_str(&format!("Reinitialize space {} at checkpoint {} (epoch {}). Exclude principal {}. Evidence digest: {}.\nNew policy: {:?}. Participants: {:?}. Historical references: {:?}.\nThe old space stays contradicted. No execution authority or ratchet state carries forward.\n", recovery.plan.source, recovery.plan.checkpoint.statement.position.0, recovery.plan.checkpoint.statement.epoch, recovery.excluded, hex(&recovery.evidence), recovery.plan.template, recovery.plan.survivors, recovery.plan.carry));
+            let plan = &recovery.plan;
+            let agreed = &plan.checkpoint.statement;
+            text.push_str(&format!("Go on from the contradicted space {} in a new space {}, without principal {}, whose own signatures show that it conflicted (evidence {}).\n", plan.source, plan.destination, recovery.excluded, hex(&recovery.evidence)));
+            text.push_str("Members who go on:\n");
+            for member in &plan.survivors {
+                text.push_str(&format!("  {member}\n"));
+            }
+            text.push_str(&format!("They agree on everything up to sequence {} (epoch {}). Nothing after it carries over. Messages that carry over as history:\n", agreed.position.0, agreed.epoch));
+            text.push_str(&render_sources(&plan.carry));
+            if plan.carry.is_empty() {
+                text.push_str("  none\n");
+            }
+            let policy = &plan.template.policy;
+            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its creator joins as an ordinary member.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
@@ -420,6 +437,13 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                  Acknowledge the contradiction?\n",
                 contradiction.space, contradiction.evidence
             ));
+        }
+        TypedDecision::AcknowledgeRegression(lost) => {
+            text.push_str(&match lost.space {
+                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. ", lost.broker, lost.held),
+                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. ", lost.broker, lost.held),
+            });
+            text.push_str("The broker was restored from an older state, or withholds part of its record. Since then this device sent nothing through it and started no work with outside effects.\nWork through this broker again? What the broker lost is not sent again; this device keeps its own copy. If the broker gives a lost position to another message, this device treats that space as contradicted.\n");
         }
         TypedDecision::AcknowledgeEvidenceGap(gap) => {
             text.push_str(&format!(
@@ -558,9 +582,23 @@ pub fn complete(
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     confirmation.verify(&device.current_key())?;
+    if devices.principal() != proposal.principal {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    decided(proposal, confirmed, separation, now)
+}
+
+/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves:
+/// it confirms exactly this proposal, in time, over a channel that `separation` accepts. Whose
+/// device signed it is not among them.
+pub(crate) fn decided(
+    proposal: &Proposal,
+    confirmed: &CeremonyConfirmation,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
     let rendered = render(proposal)?;
-    if devices.principal() != proposal.principal
-        || confirmed.proposal != proposal.id
+    if confirmed.proposal != proposal.id
         || confirmed.class != proposal.class
         || confirmed.rendered != rendered.digest
     {
@@ -586,6 +624,28 @@ pub fn complete(
             Err(SdkError::Outcome(Outcome::SeparationRequired))
         }
     }
+}
+
+/// [`complete`] a proposal of this endpoint's own principal. What the confirming device says of its
+/// channel is checked against where the device stands.
+pub(crate) fn complete_own(
+    ctx: &Ctx<'_>,
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    separation: Separation,
+) -> Result<CeremonyLabel> {
+    let principal = ctx.principal()?;
+    if proposal.principal != principal {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let devices = crate::facts::load(ctx.tx, principal)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let label = complete(proposal, confirmation, &devices, separation, ctx.now)?;
+    if label == CeremonyLabel::Separated {
+        separated_device(ctx, principal, confirmation.statement.device)?;
+    }
+    Ok(label)
 }
 
 /// The scope a request approval covers: exactly the request message (§6.9: a mutable reference
@@ -672,10 +732,10 @@ fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
         .collect()
 }
 
-fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
+pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
     // Extension owners may use this fixed primitive schema. An unknown schema gets no
     // digest-only human confirmation; its owning surface must provide a conforming client.
-    if value.schema == "rtk.scalar.u64/1" {
+    if value.schema == crate::arguments::SCALAR_U64 {
         let amount: u64 = rtk_codec::from_slice(&value.args)?;
         return Ok(format!("Unsigned argument: {amount}\n"));
     }
@@ -695,13 +755,13 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 plan.projection
             ))
         }
-        crate::bridge_approval::OP => Ok(rtk_codec::from_slice::<crate::BridgeAttachment>(
-            &value.args,
-        )?
-        .render(value.approval.space_id)),
-        crate::bridge_approval::EGRESS_OP => {
-            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
-                .render(value.approval.space_id))
+        op @ (crate::bridge_approval::OP | crate::bridge_approval::EGRESS_OP) => {
+            crate::bridge_approval::render_standing(
+                op,
+                &value.args,
+                value.approval.space_id,
+                &value.scope,
+            )
         }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
