@@ -309,7 +309,7 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{Result, SdkError};
+pub use error::{Result, SdkError, Withheld};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{

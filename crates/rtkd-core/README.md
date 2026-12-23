@@ -94,7 +94,7 @@ After the loss:
 1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm, and keep both until the next step says that the recovery is announced. Only then is the old one used up.
 2. On the new machine, run `rtk enroll --recovery-proof <handover>`. It prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`. Where the organization runs its own authority service, that service answers at once and there is nothing to carry.
 
-Whoever admits the new device announces the recovery to all of your devices and spaces before anyone can meet it. A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+Whoever admits the new device announces the recovery to all of your devices and spaces before anyone can meet it. A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then: `rtk dm`, for example, starts no conversation, and says until when. `rtk up` works at once. It releases no recovery code, because the one you wrote down in step 1 counts.
 
 This gives you a machine for your agents again, and no device that decides for you. For that, go on with the next section on the recovered machine, with the new code.
 

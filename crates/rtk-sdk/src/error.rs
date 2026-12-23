@@ -1,7 +1,7 @@
 //! The one error type of the endpoint library. Every variant maps to exactly one typed outcome
 //! (§6.5, P8); diagnostics name the failing rule and never carry content, keys or tokens.
 
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{HasOutcome, Outcome, Timestamp};
 
 /// Why an endpoint operation was refused or did not complete.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +66,30 @@ pub enum SdkError {
     /// client completes (§20.1). Fetch it with [`Endpoint::proposal`](crate::Endpoint::proposal).
     #[error("ceremony-required: {0}")]
     CeremonyRequired(rtk_types::ProposalId),
+    /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
+    #[error("policy-denied: {0}")]
+    Withheld(Withheld),
+}
+
+/// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Withheld {
+    /// The recovery is not in the journal yet, so the time to object has not begun.
+    #[error(
+        "The recovery that brought this device is not announced yet. Until it is, and for 72 hours after that, no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
+    )]
+    Unannounced,
+    /// The time to object is over then.
+    #[error(
+        "This identity was recovered, and the time to object is over at {}. Until then no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend.",
+        .0.rfc3339()
+    )]
+    Until(Timestamp),
+    /// Somebody objected in time.
+    #[error(
+        "Somebody objected to the recovery that brought this device, so it has no high-risk right: it cannot invite or admit anybody, declassify, share a secret or spend."
+    )]
+    Objected,
 }
 
 impl SdkError {
@@ -123,12 +147,20 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
+            SdkError::Withheld(_) => Outcome::PolicyDenied,
         }
     }
 
     fn proposal(&self) -> Option<rtk_types::ProposalId> {
         match self {
             SdkError::CeremonyRequired(proposal) => Some(*proposal),
+            _ => None,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        match self {
+            SdkError::Withheld(why) => Some(why.to_string()),
             _ => None,
         }
     }

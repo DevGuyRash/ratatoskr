@@ -76,6 +76,9 @@ pub(super) async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
+            recovery_note: proposal
+                .is_none()
+                .then(|| crate::recovery::CODE_EXISTS.to_owned()),
             consent: crate::consent::standing(&endpoint).await?,
             classes: context.current_classes().await,
         },

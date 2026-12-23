@@ -176,9 +176,13 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    match error.proposal() {
-        Some(proposal) => Error::Ceremony(proposal),
-        None => Error::refused(error.outcome(), "daemon operation"),
+    match (error.proposal(), error.explanation()) {
+        (Some(proposal), _) => Error::Ceremony(proposal),
+        (None, Some(reason)) => Error::Explained {
+            outcome: error.outcome(),
+            reason,
+        },
+        (None, None) => Error::refused(error.outcome(), "daemon operation"),
     }
 }
 

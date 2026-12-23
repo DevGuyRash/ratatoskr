@@ -3049,6 +3049,9 @@ fn propose_direct(
     peer: PrincipalId,
     note: Option<String>,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
+    // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
+    // the peer has answered.
+    crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
     let invitation = invite_planned(ctx, &planned, peer, note)?;
     ctx.tx

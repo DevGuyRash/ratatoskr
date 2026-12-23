@@ -43,7 +43,7 @@ pub(super) async fn dispatch(
             match prepare_put(input, endpoint, context).await {
                 Ok(value) => Ok(value),
                 Err(error) => {
-                    crate::api::reported(operation, error.outcome(), None, error.context())
+                    crate::api::reported(operation, error.outcome(), None, error.reason())
                 }
             }
         }
@@ -84,7 +84,7 @@ pub(super) async fn dispatch(
                 match Box::pin(crate::secret_use::use_secret(input, context)).await {
                     Ok(value) => Ok(value),
                     Err(error) => {
-                        crate::api::reported(operation, error.outcome(), None, error.context())
+                        crate::api::reported(operation, error.outcome(), None, error.reason())
                     }
                 }
             }
@@ -101,27 +101,27 @@ pub(super) async fn dispatch(
         }
         Request::SecretRevoke(input) => match revoke(input.handle, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         Request::SecretReveal(input) => match reveal(input, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         Request::SecretRelay(input) => match relay::relay(input.relay, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         Request::SecretBackup(input) => match backup(input, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         Request::SecretRestore(input) => match restore(input, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         Request::SecretForward(input) => match forward(input, context).await {
             Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
         // A spend register is written only by the secret's recipient custodians, each reserving
         // the next slot before its own use (§6.13, §7.11 `sequenced`): the custodian signs its
@@ -1682,7 +1682,7 @@ pub(super) async fn ceremony(
                 }
                 _ => None,
             };
-            crate::api::reported(operation, error.outcome(), proposal, error.context()).map(Some)
+            crate::api::reported(operation, error.outcome(), proposal, error.reason()).map(Some)
         }
     }
 }

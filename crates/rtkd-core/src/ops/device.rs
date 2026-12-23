@@ -76,7 +76,7 @@ pub(super) async fn dispatch(
                 operation,
                 rtk_api::dto::EnrollmentResult {
                     pending_device_code: None,
-                    proposal: Some(proposal),
+                    proposal,
                     device: runtime.device(),
                     credential: Some(
                         rtk_api::dto::Rce::new(&identity.credential)
@@ -91,7 +91,9 @@ pub(super) async fn dispatch(
                     recovery_code: None,
                     admission: None,
                     handover: None,
-                    note: None,
+                    note: proposal
+                        .is_none()
+                        .then(|| crate::recovery::CODE_EXISTS.to_owned()),
                 },
             )
         }

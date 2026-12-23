@@ -1765,14 +1765,8 @@ fn shell_response(
     proposal: Option<rtk_types::ProposalId>,
     decided: Result<Value>,
 ) -> Response {
-    let decided = decided.or_else(|error| {
-        reported(
-            operation,
-            error.outcome(),
-            proposal,
-            error.agents().or(error.context()),
-        )
-    });
+    let decided =
+        decided.or_else(|error| reported(operation, error.outcome(), proposal, error.reason()));
     match decided {
         Ok(value) => json_response(value),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -2070,7 +2064,7 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.context())?,
+        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
