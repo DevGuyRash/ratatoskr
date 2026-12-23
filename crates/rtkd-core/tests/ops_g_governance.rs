@@ -1300,10 +1300,10 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
             )
             .status;
             assert!(
-                progress.outcome.is_none(),
+                progress.status.outcome.is_none(),
                 "join validation failed: {progress:?}"
             );
-            if progress.accepted {
+            if progress.status.accepted {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -2103,8 +2103,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
                 request,
             };
             let progress = api::completed(c.call::<ops::RequestGet>(&input).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     };

@@ -136,8 +136,8 @@ impl Pair {
         };
         until("Bob is admitted", || async {
             let progress = completed(self.bob.call::<ops::RequestGet>(&asked).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     }
@@ -379,6 +379,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         witnesses: None,
         kt_max_staleness: None,
         verified_within: Some(VerifiedWithinPolicy::Within(minute)),
+        register_writers: None,
     };
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);
     // The daemons compare by themselves, and what waited for that leaves.
