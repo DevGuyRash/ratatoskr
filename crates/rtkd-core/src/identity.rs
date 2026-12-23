@@ -111,6 +111,8 @@ pub async fn maintain_with(
     let _ = endpoint.request_state_confirmations().await;
     // And every space is compared with its other members on the space's schedule (§7.7).
     let _ = endpoint.exchange_comparisons().await;
+    // Quiet hours chosen while the broker was away (§11.2).
+    let _ = endpoint.publish_quiet_hours(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
         let _ = endpoint.align_broker_rights(client, space).await;

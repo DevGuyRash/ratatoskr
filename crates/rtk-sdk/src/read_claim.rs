@@ -3,38 +3,14 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::{Tx, kind, seq_key};
 use crate::{InboxState, Result, SdkError};
-use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed, Statement};
+pub use rtk_broker::read_claim::{ReadClaimGrant, ReadClaimRequest};
+use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_retention::copy::ReadClaims;
-use rtk_types::{MessageRef, Outcome, PrincipalId};
-use serde::{Deserialize, Serialize};
+use rtk_types::{HasOutcome, MessageRef, Outcome};
 
 const INTENT: &str = "read-intent";
 const GRANT: &str = "read-grant";
 
-/// A signed attempted-dispatch receipt to be committed by the shared claim service. It is
-/// never injected or reported as complete before the service returns a grant.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadClaimRequest {
-    /// Principal whose devices share the counter.
-    pub principal: PrincipalId,
-    /// Recipient device's signed receipt, bound to the exact message.
-    pub receipt: Signed<Receipt>,
-}
-/// The broker's permission for one exact recorded attempt. `prior` is the claimed state
-/// immediately before applying `receipt`; the broker durably applies the receipt first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadClaimGrant {
-    /// Claimed counter before this receipt.
-    pub prior: ReadClaims,
-    /// The exact receipt the broker recorded.
-    pub receipt: Signed<Receipt>,
-}
-impl Statement for ReadClaimGrant {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.read-grant", KeyClass::Broker)
-    }
-}
 pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClaimGrant>> {
     let key = seq_key(message.space, message.seq);
     let grant = ctx.tx.get::<ReadClaimGrant>(GRANT, &key)?;
@@ -63,6 +39,9 @@ pub(crate) fn recover(tx: &Tx<'_>) -> Result<()> {
         }
         for (key, grant) in page {
             let message = grant.prior.target();
+            let mut claims = grant.prior;
+            claims.attempt_lost();
+            tx.put(kind::CLAIM, &key, &claims)?;
             if let Some(mut entry) = crate::dispatch::inbox_entry(tx, message)? {
                 entry.state = InboxState::ViewConsumedUnconfirmed;
                 crate::dispatch::store_entry(tx, &entry)?;
@@ -86,10 +65,21 @@ impl Endpoint {
             }
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
-            let receipt =
-                crate::receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?;
-            ctx.tx
-                .put(INTENT, &seq_key(message.space, message.seq), &receipt)?;
+            // An intent that is still here was never used: its grant, if any, was lost on the
+            // way. Asking with the same receipt returns that grant instead of losing the view.
+            let key = seq_key(message.space, message.seq);
+            let receipt = match ctx.tx.get(INTENT, &key)? {
+                Some(receipt) => receipt,
+                None => {
+                    let receipt = crate::receive::device_receipt(
+                        ctx,
+                        ReceiptKind::DispatchAttempted,
+                        message,
+                    )?;
+                    ctx.tx.put(INTENT, &key, &receipt)?;
+                    receipt
+                }
+            };
             Ok(ReadClaimRequest {
                 principal: ctx.principal()?,
                 receipt,
@@ -141,5 +131,56 @@ impl Endpoint {
             Ok(())
         })
         .await
+    }
+}
+
+impl Endpoint {
+    /// Whether a view of this message still needs the principal-wide claim: another device of
+    /// this principal received it too, and this device holds no unused grant.
+    pub async fn view_shared(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            let key = seq_key(message.space, message.seq);
+            Ok(ctx.tx.exists(kind::CO_DEVICES, &key)? && !ctx.tx.exists(GRANT, &key)?)
+        })
+        .await
+    }
+}
+
+impl crate::BrokerClient {
+    /// Obtain the broker's claim for one view of `message` where this principal's devices share
+    /// the count (§8.4). Nothing is shown yet: the view itself still records its attempt. A
+    /// refusal says every view was taken, so this device's copy burns with them (§8.5).
+    pub async fn claim_view(&self, message: MessageRef) -> Result<()> {
+        if !self.endpoint.view_shared(message).await? {
+            return Ok(());
+        }
+        let request = self.endpoint.request_read_claim(message).await?;
+        let answer = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                rtk_broker::read_claim::READ_CLAIM.into(),
+                request,
+            )
+            .await;
+        match answer {
+            Ok(frame) => {
+                self.endpoint
+                    .apply_read_claim(rtk_codec::from_slice(&frame.body)?)
+                    .await
+            }
+            Err(error) if error.outcome() == Outcome::TargetBurned => {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        ctx.tx
+                            .delete(INTENT, &seq_key(message.space, message.seq))?;
+                        crate::receive::burn_copy(ctx, message.space, message.seq)
+                    })
+                    .await?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 }

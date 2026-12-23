@@ -50,16 +50,15 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
         messages: messages
             .into_iter()
             .map(|held| {
-                super::message::view(
-                    super::message::Shown {
-                        message: held.message,
-                        author: held.sender,
-                        thread: held.thread,
-                        kind: held.kind,
-                        at: held.at,
-                    },
-                    held.body,
-                )
+                sdk.archived_view(rtk_sdk::HistoricalMessage {
+                    message: held.message,
+                    author: held.sender,
+                    thread: held.thread,
+                    kind: held.kind,
+                    at: held.at,
+                    body: held.body,
+                })
+                .map_err(domain)
             })
             .collect::<Result<_>>()?,
     })

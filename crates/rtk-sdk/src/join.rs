@@ -494,7 +494,8 @@ impl crate::BrokerClient {
         };
         let genuine = match (met, kt) {
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), Some(kt)) => {
-                let proof = crate::transparency::principal_lookup(kt, owner).await?;
+                let proof =
+                    crate::transparency::fetch_proof(&kt.network, &kt.broker, owner).await?;
                 endpoint
                     .run(move |ctx| verify_card_by_kt(ctx, &card, false, &proof))
                     .await?
