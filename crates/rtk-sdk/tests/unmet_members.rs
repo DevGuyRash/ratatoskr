@@ -385,3 +385,85 @@ async fn a_lookup_witnessed_again_replaces_the_older_one_of_a_quiet_log() {
     assert!(facts.kt.contains(&again));
     alice.endpoint.admit(offer).await.unwrap();
 }
+
+/// W2 (PRD §15.3) has 300 members in a space. Somebody who never met one of them joins it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "adds 300 members one by one; run with --ignored"]
+async fn a_stranger_joins_300_members() {
+    let world = world().await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice;
+    let mut principals = std::collections::BTreeSet::from([alice.principal]);
+    for seed in 0..299 {
+        let member = Member::enroll(&world.pki, 20_000 + seed, PrincipalKind::Human).await;
+        introduce(alice, &member).await;
+        let invitation = alice.endpoint.invite(space, member.principal).await.unwrap();
+        let offer = match member
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            _ => common::accept_from_airlock(&member, space).await,
+        };
+        alice
+            .endpoint
+            .prepare_introductions(&world.client, None, space, member.principal)
+            .await
+            .unwrap();
+        let pending = alice.endpoint.admit(offer).await.unwrap();
+        world
+            .client
+            .wait_accepted(pending.commit, WAIT)
+            .await
+            .unwrap();
+        principals.insert(member.principal);
+    }
+    let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
+    let client = session(&world, &carol).await;
+    introduce(alice, &carol).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&carol, space).await,
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&world.client, None, space, carol.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let inline = rtk_codec::to_vec(&welcome.introductions).unwrap().len();
+    println!(
+        "Welcome {} bytes, of which cards {inline}, MLS {}, state {}; stored {:?}",
+        rtk_codec::to_vec(&welcome).unwrap().len(),
+        welcome.welcome.len(),
+        welcome.state.len(),
+        welcome.stored,
+    );
+    carol
+        .endpoint
+        .meet_members(&welcome, &client)
+        .await
+        .unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    let joined = carol.endpoint.space_info(space).await.unwrap();
+    assert!(principals.is_subset(&joined.members));
+    assert_eq!(joined.members.len(), 301);
+    says(&carol, &client, space, alice, "hello").await;
+    says(alice, &world.client, space, &carol, "hello, Carol").await;
+    client.stop().await.ok();
+    shutdown(world).await;
+}
