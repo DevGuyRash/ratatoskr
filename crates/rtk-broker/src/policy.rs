@@ -70,10 +70,14 @@ pub mod rights {
     pub const RECONCILE: &str = "reconcile";
     /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
     pub const ROLE_EDIT: &str = "role:edit";
+    /// Create named roles and issue or revoke grants (§12.2, §12.3). What they confer is sealed; the
+    /// broker orders commits after the controls of those who hold them ([`SpacePolicy::may_change_authority`]).
+    pub const ROLE_CREATE: &str = "role:create";
+    pub const GRANT_ISSUE: &str = "grant:issue";
     /// Submit abuse reports (§9.4).
     pub const REPORT: &str = "report";
 
-    /// Every right in this module.
+    /// Every right the broker enforces.
     pub const ALL: [&str; 22] = [
         SEND,
         READ,
@@ -98,6 +102,8 @@ pub mod rights {
         ROLE_EDIT,
         REPORT,
     ];
+    /// Rights the broker is told of and does not enforce.
+    pub const TOLD: [&str; 2] = [ROLE_CREATE, GRANT_ISSUE];
 }
 
 /// Whether the broker enforces `right`, or a part of it, from the header. Every other right is the
@@ -122,6 +128,8 @@ pub struct Departure {
 const OWN: &str = "rights-of:";
 const ASSIGNED: &str = "assigned:";
 const DEFAULTS: &str = "assigned-defaults";
+/// The role of whoever created the space.
+const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +159,10 @@ pub struct SpacePolicy {
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
     pub webhooks: bool,
+    /// The space's own policy says Listed, and the space is Unlisted here only until its card can
+    /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
+    /// for everyone, and becomes readable with the card.
+    pub awaiting_card: bool,
 }
 
 impl SpacePolicy {
@@ -189,8 +201,8 @@ impl SpacePolicy {
         .collect();
         Self {
             generation: Generation(1),
-            roles: BTreeMap::from([("owner".to_owned(), owner), ("member".to_owned(), member)]),
-            assignments: BTreeMap::from([(creator, BTreeSet::from(["owner".to_owned()]))]),
+            roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
+            assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
             default_roles: BTreeSet::from(["member".to_owned()]),
             lock: MembershipLock::None,
             visibility: Discoverability::Private,
@@ -200,6 +212,7 @@ impl SpacePolicy {
             max_hops: 8,
             budgets: BTreeMap::new(),
             webhooks: true,
+            awaiting_card: false,
         }
     }
 
@@ -216,6 +229,22 @@ impl SpacePolicy {
             .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
+    }
+
+    /// Whether a control of `principal` may have changed what members may do. Nobody else's can have,
+    /// whatever its header says. The space's owner issues its members' authority whatever rights it
+    /// keeps itself.
+    pub fn may_change_authority(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        self.roles_of(principal).contains(OWNER)
+            || [
+                rights::ADMIN,
+                rights::ROLE_EDIT,
+                rights::ROLE_CREATE,
+                rights::GRANT_ISSUE,
+            ]
+            .iter()
+            .any(|right| holds(&held, right))
     }
 
     /// The roles `principal` was assigned, by name: what a role-addressed rule is about, however
@@ -306,9 +335,44 @@ impl SpacePolicy {
                 })
     }
 
+    /// Whether this policy differs from `current` in the listing alone: a step into Listed or
+    /// from it to Unlisted, or another card (§13.9). Whoever holds `list` needs no more for it.
+    fn only_lists(&self, current: &SpacePolicy) -> bool {
+        use Discoverability::{Listed, Unlisted};
+        let mut expected = current.clone();
+        expected.generation = self.generation;
+        expected.visibility = self.visibility;
+        expected.card = self.card.clone();
+        *self == expected
+            && (self.visibility == Listed
+                || (current.visibility, self.visibility) == (Listed, Unlisted))
+    }
+
+    /// Whether a message of `kind` is in the clear in this space (§6.2): the one rule by which the
+    /// broker takes a message in, and reads it later.
+    pub fn reads(&self, kind: &rtk_types::Kind) -> bool {
+        self.confidentiality == Confidentiality::Transparent && rtk_proto::travels_clear(kind)
+    }
+
+    /// Whether the space is Listed, or is as soon as its card can carry an admission key.
+    pub fn lists(&self) -> bool {
+        self.visibility == Discoverability::Listed || self.awaiting_card
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
+    }
+
+    /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
+    /// either party of a direct or bridged one, which has no administrator (§6.11).
+    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        match self.lock {
+            MembershipLock::None => holds(&held, rights::ADMIN),
+            MembershipLock::Solo(_) => false,
+            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
+        }
     }
 
     /// Check the policy's own invariants against the space it governs.
@@ -326,6 +390,8 @@ impl SpacePolicy {
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok
+            || (self.awaiting_card
+                && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
             || self.budgets.iter().any(|(name, slice)| {
                 name.is_empty()
@@ -333,7 +399,9 @@ impl SpacePolicy {
                     || slice.concurrency == 0
                     || slice.concurrency > 4096
             })
-            || (locked && self.visibility != Discoverability::Private)
+            || (locked
+                && (self.visibility != Discoverability::Private
+                    || self.confidentiality != Confidentiality::Sealed))
             || self.max_hops == 0
             || self
                 .assignments
@@ -348,8 +416,9 @@ impl SpacePolicy {
     }
 
     /// Whether this policy may replace `current` when submitted by `principal`: the next
-    /// generation, the administrator right for any change, `list` for every step into or out of
-    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11).
+    /// generation, the administrator right for any change but a listing alone, `list` for every
+    /// step into or out of Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11)
+    /// and confidentiality.
     pub fn check_change(
         &self,
         current: &SpacePolicy,
@@ -360,13 +429,15 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_of(principal);
-        if self.lock != current.lock {
+        // Whether the space is transparent is fixed with its MLS group (§6.2).
+        if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
         let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
-        if !holds(&held, rights::ADMIN) && !realigns {
+        let lists = holds(&held, rights::LIST) && self.only_lists(current);
+        if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();
@@ -387,8 +458,9 @@ impl SpacePolicy {
         {
             return Err(BrokerError::refused(Outcome::BudgetDenied));
         }
-        let listing_step = (self.visibility == Discoverability::Listed)
-            != (current.visibility == Discoverability::Listed);
+        let listing_step = self.lists() != current.lists()
+            || (self.visibility == Discoverability::Listed)
+                != (current.visibility == Discoverability::Listed);
         let relisting = self.visibility == Discoverability::Listed && self.card != current.card;
         if (listing_step || relisting) && !holds(&held, rights::LIST) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

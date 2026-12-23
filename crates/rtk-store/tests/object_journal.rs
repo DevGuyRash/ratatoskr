@@ -10,7 +10,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[path = "common/object_server.rs"]
 mod server;
-use server::{fake_s3, sign};
+use server::fake_s3;
 
 #[path = "common/dedup_lookup.rs"]
 mod lookup;
@@ -22,9 +22,7 @@ async fn fresh_append_and_orphan_retry_cost_are_independent_of_journal_length() 
     let mut costs = Vec::new();
     for entries in lookup::LENGTHS {
         let (endpoint, state, task, client) = fake_s3().await;
-        let journal = ObjectJournalStore::new(client, &endpoint, sign)
-            .await
-            .unwrap();
+        let journal = ObjectJournalStore::new(&endpoint, client).await.unwrap();
         let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
         lookup::seed(&primary, &journal, entries).await;
         state.requests.store(0, SeqCst);
@@ -71,13 +69,37 @@ async fn fresh_append_and_orphan_retry_cost_are_independent_of_journal_length() 
     assert_eq!(costs[0], costs[1]);
 }
 
+/// Every start inspects each journal from its first entry, a page at a time.
+#[tokio::test]
+async fn an_inspection_reads_each_entry_a_bounded_number_of_times() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    const ENTRIES: u64 = 1_000;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new(&endpoint, client.clone())
+        .await
+        .unwrap();
+    let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+    lookup::seed(&primary, &journal, ENTRIES).await;
+    let head = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(head.position, ENTRIES);
+    // A restarted process knows nothing of what the last one read.
+    let restarted = ObjectJournalStore::new(&endpoint, client).await.unwrap();
+    state.requests.store(0, SeqCst);
+    let health = rtk_store::inspect_journal(&restarted, Scope::Deployment, ENTRIES, None).await;
+    assert!(health.complete(), "{:?}", health.failures());
+    assert_eq!(health.head(), Some(head));
+    let requests = state.requests.load(SeqCst) as u64;
+    assert!(requests <= 2 * ENTRIES + 32, "{requests} requests");
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn local_head_put_without_an_etag_is_acknowledged_and_read_back() {
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;
-    let journal = ObjectJournalStore::new(client, &endpoint, sign)
-        .await
-        .unwrap();
+    let journal = ObjectJournalStore::new(&endpoint, client).await.unwrap();
     state
         .omit_head_put_tag
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -124,7 +146,7 @@ async fn local_head_put_without_an_etag_is_acknowledged_and_read_back() {
 async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     let _serial = SERIAL.lock().await;
     let (endpoint, _state, task, client) = fake_s3().await;
-    let journal = ObjectJournalStore::new(client.clone(), &endpoint, sign)
+    let journal = ObjectJournalStore::new(&endpoint, client.clone())
         .await
         .unwrap();
     let scope = Scope::Space(SpaceId::from_bytes([9; 16]));
@@ -203,7 +225,7 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     assert_eq!(journal.scopes().await.unwrap(), vec![scope]);
     assert_eq!(journal.qualification(), rtk_store::Qualification::LocalOnly);
     assert!(
-        ObjectJournalStore::new(client.clone(), "http://localhost", sign)
+        ObjectJournalStore::new("http://localhost", client.clone())
             .await
             .is_err()
     );
@@ -232,10 +254,10 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
         2
     );
     cas::conformance(journal).await;
-    let authority = ObjectJournalStore::new(client.clone(), &format!("{endpoint}/authority"), sign)
+    let authority = ObjectJournalStore::new(&format!("{endpoint}/authority"), client.clone())
         .await
         .unwrap();
-    let evidence = ObjectJournalStore::new(client, &format!("{endpoint}/evidence"), sign)
+    let evidence = ObjectJournalStore::new(&format!("{endpoint}/evidence"), client)
         .await
         .unwrap();
     journals::protocol(
@@ -252,7 +274,7 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
         .ignore_cas
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        matches!(ObjectJournalStore::new(client,&endpoint,sign).await,Err(StoreError::Invalid(reason)) if reason.contains("conditional head writes"))
+        matches!(ObjectJournalStore::new(&endpoint, client).await,Err(StoreError::Invalid(reason)) if reason.contains("conditional head writes"))
     );
     task.abort();
     let _ = task.await;
@@ -261,7 +283,7 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
         .ignore_absence
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        matches!(ObjectJournalStore::new(client,&endpoint,sign).await,Err(StoreError::Invalid(reason)) if reason.contains("put-if-absent"))
+        matches!(ObjectJournalStore::new(&endpoint, client).await,Err(StoreError::Invalid(reason)) if reason.contains("put-if-absent"))
     );
     task.abort();
     let _ = task.await;
@@ -293,9 +315,8 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
         }
         assert!(
             ObjectJournalStore::new_independent(
-                client.clone(),
                 &endpoint,
-                sign,
+                client.clone(),
                 evidence,
                 std::sync::Arc::new(rtk_env::SystemClock)
             )
@@ -309,9 +330,8 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
         ObjectJournalStore::new_independent(
-            client.clone(),
             &endpoint,
-            sign,
+            client.clone(),
             server::deployment(),
             std::sync::Arc::new(rtk_env::SystemClock)
         )
@@ -322,9 +342,8 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
         .ignore_retention
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let journal = ObjectJournalStore::new_independent(
-        client.clone(),
         &endpoint,
-        sign,
+        client.clone(),
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )
@@ -341,9 +360,8 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
     let restored = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
     qualified::restore(&primary, &restored, &journal).await;
     let reopened = ObjectJournalStore::new_independent(
-        client,
         &endpoint,
-        sign,
+        client,
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )
@@ -359,49 +377,49 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 #[path = "common/qualified_journal.rs"]
 mod qualified;
 
+/// A lost answer does not leave the caller guessing: the store is asked, and a write that has not
+/// landed by then can never land.
 #[tokio::test]
-async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
+    use std::sync::atomic::Ordering::SeqCst;
     let _serial = SERIAL.lock().await;
-    use rtk_types::HasOutcome;
     let (endpoint, state, task, client) = fake_s3().await;
-    let journal = ObjectJournalStore::new(client, &endpoint, sign)
-        .await
-        .unwrap();
+    let journal = ObjectJournalStore::new(&endpoint, client).await.unwrap();
+    let scope = Scope::Deployment;
     let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
     journal
-        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .advance_generation(scope, lease.generation, lease.holder)
         .await
         .unwrap();
-    state
-        .lose_head_ack
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let error = journal
-        .append_cas(
-            Scope::Deployment,
-            1,
-            lease,
-            EntryHash::GENESIS,
-            DedupKey([1; 32]),
-            vec![1],
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.outcome().to_string(), "outcome-unknown");
-    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    // The write landed and only its answer was lost.
+    state.lose_head_ack.store(true, SeqCst);
+    let append = |position, prev, key: u8| {
+        journal.append_cas(scope, position, lease, prev, DedupKey([key; 32]), vec![key])
+    };
+    let AppendOutcome::Committed(head) = append(1, EntryHash::GENESIS, 1).await.unwrap() else {
+        panic!("a landed write is committed");
+    };
+    assert_eq!(journal.head(scope).await.unwrap(), head);
     assert!(matches!(
-        journal
-            .append_cas(
-                Scope::Deployment,
-                1,
-                lease,
-                EntryHash::GENESIS,
-                DedupKey([1; 32]),
-                vec![1]
-            )
-            .await
-            .unwrap(),
+        append(1, EntryHash::GENESIS, 1).await.unwrap(),
         AppendOutcome::Deduplicated(_)
     ));
+    // The write is still on its way when its connection is lost.
+    state.delay_head_write.store(true, SeqCst);
+    assert!(matches!(
+        append(2, head.hash, 2).await,
+        Err(StoreError::Unavailable)
+    ));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        journal.head(scope).await.unwrap(),
+        head,
+        "what was reported as not committed stays so"
+    );
+    let AppendOutcome::Committed(head) = append(2, head.hash, 2).await.unwrap() else {
+        panic!("the retry commits");
+    };
+    assert_eq!(head.position, 2);
     task.abort();
     let _ = task.await;
 }
@@ -415,7 +433,7 @@ proptest::proptest! {
             let _serial=SERIAL.lock().await;
             let (endpoint,state,task,client)=fake_s3().await;
             *state.retention_override.lock().unwrap()=Some(value);
-            let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment(), std::sync::Arc::new(rtk_env::SystemClock)).await;
+            let result=ObjectJournalStore::new_independent(&endpoint, client,server::deployment(), std::sync::Arc::new(rtk_env::SystemClock)).await;
             task.abort();let _=task.await;
             proptest::prop_assert!(result.is_err());
             Ok(())
@@ -430,15 +448,10 @@ async fn qualified_object_retention_uses_the_injected_clock() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
         1_700_000_000_000,
     )));
-    let journal = ObjectJournalStore::new_independent(
-        client,
-        &endpoint,
-        sign,
-        server::deployment(),
-        clock.clone(),
-    )
-    .await
-    .unwrap();
+    let journal =
+        ObjectJournalStore::new_independent(&endpoint, client, server::deployment(), clock.clone())
+            .await
+            .unwrap();
     let first = state.retention_dates();
     assert!(first.iter().any(|date| date == "2023-12-21T22:13:21Z"));
     clock.advance(DurationMs::from_millis(86_400_000));
@@ -474,9 +487,8 @@ async fn qualified_head_survives_server_clock_skew_and_delayed_puts() {
         .head_write_delay_seconds
         .store(5, std::sync::atomic::Ordering::SeqCst);
     let journal = ObjectJournalStore::new_independent(
-        client.clone(),
         &endpoint,
-        sign,
+        client.clone(),
         server::deployment(),
         clock.clone(),
     )
@@ -516,7 +528,7 @@ async fn qualified_head_survives_server_clock_skew_and_delayed_puts() {
     // A different client opens the same journal later, without the writer's clock state.
     clock.advance(DurationMs::from_millis(86_400_000));
     let reopened =
-        ObjectJournalStore::new_independent(client, &endpoint, sign, server::deployment(), clock)
+        ObjectJournalStore::new_independent(&endpoint, client, server::deployment(), clock)
             .await
             .unwrap();
     assert_eq!(reopened.head(Scope::Deployment).await.unwrap(), first);
@@ -555,9 +567,8 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new_independent(
-        client,
         &endpoint,
-        sign,
+        client,
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )
@@ -653,9 +664,8 @@ async fn qualified_object_write_rejects_a_same_etag_successor_version() {
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new_independent(
-        client,
         &endpoint,
-        sign,
+        client,
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )
@@ -686,15 +696,10 @@ async fn qualified_retries_check_the_head_lock_at_its_original_write_time() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
         1_700_000_000_000,
     )));
-    let journal = ObjectJournalStore::new_independent(
-        client,
-        &endpoint,
-        sign,
-        server::deployment(),
-        clock.clone(),
-    )
-    .await
-    .unwrap();
+    let journal =
+        ObjectJournalStore::new_independent(&endpoint, client, server::deployment(), clock.clone())
+            .await
+            .unwrap();
     let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([7; 32]));
     let scope = Scope::Deployment;
     let key = DedupKey([7; 32]);

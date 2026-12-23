@@ -94,13 +94,13 @@ pub(crate) fn rejoining(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
     Ok(!awaited(ctx)?.is_empty())
 }
 
-/// Whether this endpoint reads `record`'s authority feeds: a space it is an active member of, or
+/// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
 /// one it can no longer rejoin but whose burns it still owes its own copies.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.state == SpaceState::Active || stranded(ctx, record)?)
+    Ok(record.is_followed() || stranded(ctx, record)?)
 }
 
 /// The spaces whose execution evidence a resynchronization needs: all this device still belongs
@@ -134,7 +134,7 @@ pub(crate) fn startup(
         return Ok(StartupState::NotEnrolled);
     };
     let key_status = match facts::load(tx, identity.certificate.statement.principal)? {
-        Some(facts) => match facts.device_set_with_trust(now, trust) {
+        Some(facts) => match facts.device_set_with_trust(tx, now, trust) {
             Ok(set)
                 if set
                     .device(local.device)
@@ -416,7 +416,7 @@ impl Endpoint {
             let signer = keys.mls();
             let cert = identity.certificate.statement.clone();
             let (key_package, reference) = with_mls(ctx, |p, v| {
-                let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+                let kp = KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?;
                 Ok((kp.encode()?, kp.reference()))
             })?;
             let consent = rtk_identity::sign_join_consent(
@@ -425,6 +425,7 @@ impl Endpoint {
                     key_package_ref: reference,
                     inviter_principal: readmitter,
                     expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 ctx.inner.keys().signing(),
             )?;
@@ -778,6 +779,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
+        self.meet_members(&welcome, client).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }
@@ -876,6 +878,14 @@ impl Endpoint {
                 }
                 ReadmitPhase::Commit => {
                     let (at, mut value) = (key.clone(), readmission.clone());
+                    // The device knew the members once, so one that cannot be introduced now is
+                    // no reason to leave it out.
+                    if let Err(error) = self
+                        .prepare_introductions(client, None, space, value.requester)
+                        .await
+                    {
+                        tracing::debug!(%space, outcome = %error.outcome(), "members not introduced to a returning device");
+                    }
                     let step = self
                         .run_changed(move |ctx| {
                             let pending = space::readmit(ctx, value.rejoin.clone())?;

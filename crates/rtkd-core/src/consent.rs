@@ -1,26 +1,34 @@
 //! The consent an installation's agents start with and keep (PRD §12.9, §25 F3).
 //!
 //! `rtk up` and enrollment put the reference manifest in force for the agent's own org, and the
-//! operator's lists come from the `[consent]` section of the daemon configuration. Where this
-//! installation holds the agent's controller key it signs that first version, and issues its
-//! allowances again while the review is current. That is a one-person org reviewing its own
-//! version, and on such a host (CC-3) nothing keeps an agent of the same account from the key:
-//! what the CLI shows says both. An agent whose controllers are elsewhere starts from the same
-//! rules unsigned, and its org signs whatever comes after.
+//! operator's lists come from the `[consent]` section of the daemon configuration. F3 has the
+//! org's security owner approve each version in a ceremony, and lets a one-person org review
+//! itself. So only the installation that founded the org signs that first version, and says that
+//! it is self-reviewed: on such a host (CC-3) nothing keeps an agent of the same account from the
+//! key. Everywhere else the reference starts unsigned, introductions wait in the airlock, and the
+//! person who controls the agent signs a version with `rtk consent review`. A signed version's
+//! allowances are issued again while its review is current.
 
 use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
 use crate::{Error, Result, config::ConsentConfig};
 use rtk_proto::{
-    ConsentManifest, ControllerStatement, ControllerStatementBody, PrincipalKind,
-    SignedControllerStatement,
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentScope, ConsentSubject,
+    ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
 };
 use rtk_sdk::ConsentUnderReview;
-use rtk_types::{DurationMs, Outcome, Timestamp};
+use rtk_types::{Outcome, PrincipalId, Timestamp};
 
-/// Put `config` and the consent manifest that is due in force at `runtime`. A principal other
-/// than an agent decides each request itself, by the defaults of §12.9.
-pub async fn apply(runtime: &EndpointRuntime, config: &ConsentConfig) -> Result<()> {
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// Put `config` and the consent manifest that is due in force at `runtime`, an agent of the
+/// installation of `founder` (or that endpoint itself). A principal other than an agent decides
+/// each request itself, by the defaults of §12.9.
+pub async fn apply(
+    runtime: &EndpointRuntime,
+    founder: &EndpointRuntime,
+    config: &ConsentConfig,
+) -> Result<()> {
     let endpoint = runtime.endpoint();
     let Ok(identity) = endpoint.identity().await else {
         return Ok(());
@@ -36,20 +44,80 @@ pub async fn apply(runtime: &EndpointRuntime, config: &ConsentConfig) -> Result<
     if endpoint.agent_policy().await.map_err(domain)?.as_ref() != Some(&policy) {
         endpoint.set_agent_policy(policy).await.map_err(domain)?;
     }
-    renew(runtime).await
-}
-
-/// Issue the manifest version that is due, if any.
-pub async fn renew(runtime: &EndpointRuntime) -> Result<()> {
-    let endpoint = runtime.endpoint();
+    // What changed since the last round may decide what waits.
+    endpoint.reconsider_airlock().await.map_err(domain)?;
     let Some(manifest) = endpoint.consent_to_issue().await.map_err(domain)? else {
         return Ok(());
     };
+    let first = manifest.base_version.is_none();
+    if first && !crate::identity::founded_org(founder, credential.org).await? {
+        return endpoint.install_reference_consent().await.map_err(domain);
+    }
     match sign(runtime, manifest).await? {
         Some(statement) => endpoint.issue_consent(statement).await,
-        None => endpoint.install_reference_consent().await,
+        None if first => endpoint.install_reference_consent().await,
+        // The controllers moved to another device, which renews with a review of its own.
+        None => Ok(()),
     }
     .map_err(domain)
+}
+
+/// What `rtk up` says about the consent in force at `runtime` (F3).
+pub(crate) async fn standing(runtime: &EndpointRuntime) -> Result<rtk_api::dto::ConsentStanding> {
+    use rtk_api::dto::{ConsentReviewState as State, ConsentStanding};
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
+    let review = endpoint.consent_review().await.map_err(domain)?;
+    let (state, explanation) = match &review {
+        _ if identity.credential.statement.kind != PrincipalKind::Agent => (
+            State::AskedEachTime,
+            "You are asked about every introduction and invitation: see `rtk airlock list`.",
+        ),
+        None if !contact_allowed(runtime).await? => (
+            State::Unreviewed,
+            "Nobody has reviewed what this agent accepts, and that ended: it declines everybody who introduces themselves. The person who controls it reviews that with `rtk consent review`.",
+        ),
+        None => (
+            State::Unreviewed,
+            "Nobody has reviewed what this agent accepts: introductions wait in `rtk airlock list` until the person who controls it approves with `rtk consent review`. Without that, it declines them 30 days after it was enrolled.",
+        ),
+        Some(review) if review.due() < endpoint.now() => (
+            State::Lapsed,
+            "The last review is over 90 days old: what this agent accepts ends without renewal. Review it with `rtk consent review`.",
+        ),
+        Some(_) if !holds_controller(runtime).await? => (
+            State::Reviewed,
+            "The person who controls this agent signed what it accepts. `rtk consent review` shows it.",
+        ),
+        Some(_) => (
+            State::SelfReviewed,
+            "This installation reviewed its own version, with a key on this machine. Any program of your account can use that key, so this protects against others and not against your own agents. `rtk consent review` shows what is in force.",
+        ),
+    };
+    Ok(ConsentStanding {
+        state,
+        due: review.as_ref().map(rtk_sdk::ConsentReview::due),
+        explanation: explanation.into(),
+    })
+}
+
+/// Whether a live rule of the manifest in force still allows introductions.
+async fn contact_allowed(runtime: &EndpointRuntime) -> Result<bool> {
+    let endpoint = runtime.endpoint();
+    let held = endpoint.consent_manifest(runtime.principal()).await;
+    let now = endpoint.now();
+    Ok(held.map_err(domain)?.is_some_and(|held| {
+        held.statement.rules.iter().any(|rule| {
+            rule.action() == ConsentAction::Contact
+                && rule.decision() == ConsentDecision::Allow
+                && rule.expiry().is_none_or(|end| end >= now)
+        })
+    }))
+}
+
+async fn holds_controller(runtime: &EndpointRuntime) -> Result<bool> {
+    let set = runtime.endpoint().controller_set().await.map_err(domain)?;
+    Ok(runtime.controller_for(&set)?.is_some())
 }
 
 /// `manifest` signed with the controller key this installation holds, if it holds one.
@@ -72,6 +140,76 @@ async fn sign(
         .map_err(domain)
 }
 
+/// What the installation's owner asks about the consent of a principal of it, in a shell.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// The agent's name; without one, the installation's own principal.
+    pub agent: Option<String>,
+    pub step: Step,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Step {
+    /// Show the version in force, or approve it with the code it was shown with.
+    Review { code: Option<String> },
+    /// Refuse a principal from now on.
+    Block { principal: PrincipalId },
+}
+
+/// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
+/// this device (§12.9, `consent:narrow`). Only denials are added, so this needs no controller and no manifest
+/// in force: without one, the defaults go on deciding everything else.
+pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let me = runtime.principal();
+    if other == me {
+        return Err(Error::malformed("a principal does not block itself"));
+    }
+    let held = endpoint.consent_manifest(me).await.map_err(domain)?;
+    let mut next = held.map_or_else(
+        || ConsentManifest {
+            principal: me,
+            version: 0,
+            base_version: None,
+            rules: Vec::new(),
+            issued_at: endpoint.now(),
+        },
+        |held| held.statement,
+    );
+    for action in [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Secrets,
+        ConsentAction::Wake,
+        ConsentAction::Mention,
+        ConsentAction::ReplyNotification,
+    ] {
+        let deny = rtk_proto::ConsentRule::new(
+            ConsentSubject::Principal(other),
+            action,
+            ConsentDecision::Deny,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .map_err(domain)?;
+        if !next.rules.contains(&deny) {
+            next.rules.push(deny);
+        }
+    }
+    next.base_version = Some(next.version);
+    next.version = next.version.saturating_add(1);
+    next.issued_at = endpoint.now();
+    // What it already sent burns with this: it has nothing to wait for any more.
+    endpoint.narrow_consent(next).await.map_err(domain)
+}
+
 /// `rtk consent review`: what is in force for this agent and what its operator still has to
 /// decide, with the code that approves exactly this for another 90 days. With that code it is
 /// approved, also after everything has lapsed. It is made in a shell of this machine with a key
@@ -79,7 +217,7 @@ async fn sign(
 pub(crate) async fn review(
     runtime: &EndpointRuntime,
     code: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Option<(rtk_types::ProposalId, String)>> {
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
     if identity.credential.statement.kind != PrincipalKind::Agent {
@@ -96,8 +234,18 @@ pub(crate) async fn review(
     .map_err(domain)?;
     let expected = crate::ceremony::short_code(&digest);
     let Some(code) = code else {
-        return Ok(Some(render(&shown, endpoint.now(), &expected)));
+        let events = endpoint.identity_events(runtime.principal()).await;
+        let events = events.map_err(domain)?;
+        let text = render(&shown, &events, endpoint.now(), &expected);
+        return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
     };
+    // The agent whose consent it is holds the same credential there (§17.5).
+    if runtime.is_installed() {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install the next version is signed on the person's own device: `rtkd device sign` there, then `rtk consent replace`",
+        ));
+    }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(Error::denied("the code does not belong to this version"));
     }
@@ -118,21 +266,43 @@ pub(crate) async fn review(
     Ok(None)
 }
 
-fn render(shown: &ConsentUnderReview, now: Timestamp, code: &str) -> String {
+fn render(
+    shown: &ConsentUnderReview,
+    events: &rtk_identity::IdentityState,
+    now: Timestamp,
+    code: &str,
+) -> String {
     use std::fmt::Write;
+    let signed = shown.review.is_some();
     let rule = |text: &mut String, rule: &rtk_proto::ConsentRule| {
+        let mut limits = String::new();
+        if let Some(ceiling) = rule.ceiling() {
+            let _ = write!(limits, ", at most {ceiling:?}");
+        }
+        if let Some(bridge) = rule.bridge() {
+            let _ = write!(limits, ", through the bridge {bridge:?}");
+        }
+        if let Some(derivative) = rule.derivative() {
+            let _ = write!(limits, ", derivatives {derivative:?}");
+        }
+        if !signed
+            && rule.action() == ConsentAction::Contact
+            && rule.decision() == ConsentDecision::Allow
+        {
+            limits.push_str(", but introductions wait until you approve this version");
+        }
         let named = rtk_policy::RuleRef::from_rule(rule);
         let end = match rule.expiry() {
             Some(end) if end < now => ", lapsed".to_owned(),
             Some(end) => format!(
                 ", {} days left",
-                end.saturating_since(now).as_millis() / DurationMs::from_days(1).as_millis()
+                end.saturating_since(now).as_millis() / DAY
             ),
             None => String::new(),
         };
         let _ = writeln!(
             text,
-            "  {:?} {:?} by {} ({}){end}",
+            "  {:?} {:?} by {} ({}){limits}{end}",
             rule.decision(),
             named.action,
             named.subject,
@@ -193,8 +363,8 @@ fn render(shown: &ConsentUnderReview, now: Timestamp, code: &str) -> String {
     }
     text.push_str(&match &shown.review {
         Some(review) if review.due() >= now => format!(
-            "The allowances renew themselves for another {} days.\n",
-            review.due().saturating_since(now).as_millis() / DurationMs::from_days(1).as_millis()
+            "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer. A bridge opt-in does not renew.\n",
+            review.due().saturating_since(now).as_millis() / DAY
         ),
         Some(_) => {
             "The last review is over 90 days old: the allowances no longer renew themselves.\n"
@@ -203,9 +373,40 @@ fn render(shown: &ConsentUnderReview, now: Timestamp, code: &str) -> String {
         None => "No controller has signed this version: its allowances end without renewal.\n"
             .to_owned(),
     });
+    for record in events.pending() {
+        let rtk_identity::StatementState::Pending(change) = &record.state else {
+            continue;
+        };
+        let days = change
+            .window_ends
+            .saturating_since(now)
+            .as_millis()
+            .div_ceil(DAY);
+        let (what, rules) = match &record.statement.statement.body {
+            ControllerStatementBody::ConsentLoosen(next)
+            | ControllerStatementBody::ConsentReplace(next) => {
+                ("these rules replace the ones above", next.rules.as_slice())
+            }
+            ControllerStatementBody::BridgeOptIn { .. } => ("a bridge opt-in is added", &[][..]),
+            ControllerStatementBody::ControllerChange { .. } => {
+                ("the controller keys of this principal change", &[][..])
+            }
+            _ => (
+                "another signed change of this principal takes effect",
+                &[][..],
+            ),
+        };
+        let _ = writeln!(
+            text,
+            "Signed already, and in force within {days} days unless vetoed: {what}."
+        );
+        for waiting in rules {
+            rule(&mut text, waiting);
+        }
+    }
     let _ = write!(
         text,
-        "Approving keeps these rules for another 90 days. It is your own review of your own version, made on a machine your agents share.\nCode: {code}"
+        "Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more. It is your own review of your own version, made on a machine your agents share.\nCode: {code}"
     );
     text
 }

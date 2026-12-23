@@ -42,6 +42,33 @@ Native composed quotes use the same SDK checks as `Endpoint::reply`: the excerpt
 
 `rtkd compact-tombstones --state-dir <endpoint-state> --space <space> --checkpoints <checkpoints.rce>` invokes the existing all-member covering-checkpoint verifier and atomically saves the proof with compact endpoint tombstones. Missing member signatures, a different epoch or mismatching sender chains leave the full tombstones intact. Authority-journal evidence is retained for restoration. The saved covering checkpoint also preserves chain state for still-live messages, so a later range can be compacted without reconstructing removed headers. Historical tombstone verification inputs and acceptance metadata survive the removal of content.
 
+## Burns that wait for an event
+
+The sequencer reads signed headers and receipts, never a body, so each event burn (§8.4) rests on something it can see and every member can check (§8.6). The evidence is in the space's log before the burn.
+
+| Trigger | What fires it | What authorizes the tombstone | How a member checks it |
+|---|---|---|---|
+| `on-space-close` | A control message whose header claims `CloseSpace`, from an administrator, or from a party of a locked space, which has no administrator (§6.11) | The digest of that header | It applied the same statement itself |
+| `after-ack` | A signed acknowledgment from every device that was a member when the message was sequenced, still is one, is in its audience and is not its sender's | The digests of those receipts, which the log publishes first (`Notice::Acknowledged`) | It works out the recipients from its own roster. Evidence that leaves one out contradicts the space |
+| `on-operational-close` | The first `Complete`, `Cancel` or `DeadLetter` that a header claims for the request | The digest of that header | `RequestTimeline`, from its own log |
+| `on-dispute-close` | The end of the dispute window after acceptance or lapse, or the resolution of a dispute | The digests of the statements that lead there, and the end of the window | `RequestTimeline`, from its own log |
+
+A member decides what it still shows by the same events, without waiting for the tombstone. For a request it uses the request's own lifecycle, which knows more than the headers say: a named acceptance authority, or an operator's force-close. Where the sequencer cannot see such a statement, members burn their copies and the broker's ciphertext stays until the ceiling.
+
+With `hide-until-floor`, a trigger that fires inside the floor hides the message everywhere at once, and the broker deletes it when the floor passes (§8.3).
+
+## Closing a space
+
+A closed space takes nothing new. The broker refuses messages, admissions, policy changes, join requests, registrations and new effect attempts. Links to the space stop serving, a call in it ends, its secrets are not used, and bridges, webhooks and agents act only in open spaces. A note-to-self space is not closed. Its members stay on the roster. They can read, search, export, report and burn what they hold, under the retention policy that was in force, and record the outcome of an effect that was under way. The one commit a closed space still takes is one that adds nobody, because it erases the keys of what burned (§8.1). Nothing reopens a closed space.
+
+## Sharing history with a newcomer
+
+A re-shared message (§7.3) carries the author's signed header, the sequencer's annotation and the exact body the header commits to, so the newcomer checks the author's words against the author's own commitment. It is addressed to the newcomers only and burns with the original. When the original burns, every member drops its copy; the broker's ciphertext of the copy stays until the copy's own deadline.
+
+## Size padding
+
+Every sealed message and attachment is padded to the space's size buckets (§5), or to 256, 1024, 4096, 16384 and 65536 bytes in a space that chose none. Anything larger is padded to a multiple of the largest bucket.
+
 ## Integration boundaries
 
-The broker-equivocation handoff to an actual successor remains the explicitly deferred sequencer-succession lane (§7.7, §18.4). Native acknowledgment/request/dispute/space-close burn producers, broker-side tombstone compaction, per-attachment overrides and complete link/webhook/bridge export assembly still need their remaining production integration; the existing pure verifiers do not establish those paths by themselves. Operator-statement inclusion also remains optional at broker startup, and protected identity lifecycle owners must call `Endpoint::expect_kt_entry` after an authorized self change. Historical envelope provenance is needed to distinguish a message override from the former space default when a later policy extends the ceiling; the native hold regression currently covers a raised floor that crosses the earlier ceiling. The implementation report records these boundaries as partial, rather than as a PRD refusal or as completed behavior.
+The broker-equivocation handoff to an actual successor remains the explicitly deferred sequencer-succession lane (§7.7, §18.4). Broker-side tombstone compaction, per-attachment overrides and complete link/webhook/bridge export assembly still need their remaining production integration; the existing pure verifiers do not establish those paths by themselves. Operator-statement inclusion also remains optional at broker startup, and protected identity lifecycle owners must call `Endpoint::expect_kt_entry` after an authorized self change. Historical envelope provenance is needed to distinguish a message override from the former space default when a later policy extends the ceiling; the native hold regression currently covers a raised floor that crosses the earlier ceiling. The implementation report records these boundaries as partial, rather than as a PRD refusal or as completed behavior.

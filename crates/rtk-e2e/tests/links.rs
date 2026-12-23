@@ -285,6 +285,8 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
@@ -360,6 +362,237 @@ async fn search(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> Vec<
     .unwrap_or_else(|_| panic!("no message matches {query:?}"))
 }
 
+/// A secret drop box of the fixture's daemon, and what a depositor needs to post to it.
+#[cfg(target_os = "linux")]
+struct SecretBox {
+    url: String,
+    link: rtk_types::LinkId,
+    network: Network,
+    /// The device whose signature the box carries.
+    creator: rtk_identity::DeviceCertificate,
+    /// A device the receiver can authenticate. It seals to the box's custodian key, so nothing
+    /// between the two can read the value.
+    depositor: rtk_identity::DeviceCertificate,
+}
+
+#[cfg(target_os = "linux")]
+impl SecretBox {
+    /// What `rtk link create` answers.
+    async fn request(fixture: &secret::Fixture, uses: u32) -> serde_json::Value {
+        let metadata: SecretMetadataInput =
+            serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
+        let request = LinkCreateRequest {
+            passphrase_transfer: None,
+            uses: Some(uses),
+            shortener: None,
+            space: fixture.up.solo.space,
+            level: rtk_types::LinkLevel::L1,
+            verb: rtk_policy::LinkVerb::Post,
+            mode: rtk_policy::RetrievalMode::Repeatable,
+            messages: vec![],
+            expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_hours(2)),
+            rights: vec![],
+            gateway: None,
+            approval: None,
+            gateway_endpoint: None,
+            secret_intake: Some(Box::new(metadata)),
+            join: None,
+            enroll: None,
+        };
+        let args = serde_json::to_string(&request).unwrap();
+        fixture
+            .daemon
+            .cli(&["link", "create", "--args", &args], None)
+            .await
+            .1
+    }
+
+    async fn create(fixture: &secret::Fixture, uses: u32) -> Self {
+        let created = Self::request(fixture, uses).await;
+        assert_eq!(created["reply"]["status"], "completed", "{created}");
+        let url = created["reply"]["result"]["share_url"].as_str().unwrap();
+        let link = serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
+        let devices = PrincipalPageRequest {
+            principal: fixture.up.principal,
+            cursor: None,
+            limit: 64,
+        };
+        let devices = completed(fixture.daemon.call::<ops::DeviceList>(&devices).await);
+        let device = |id| {
+            devices
+                .items
+                .iter()
+                .map(|view| view.certificate.decode().unwrap().statement)
+                .find(|certificate| certificate.device == id)
+                .unwrap()
+        };
+        let origin = OpenUrl::parse(url).unwrap().fragment.origin().clone();
+        Self {
+            url: url.to_owned(),
+            link,
+            network: holder_trusting(fixture.env.ca.cert_der().to_vec(), origin.as_str()),
+            creator: device(fixture.importing),
+            depositor: device(fixture.confirming),
+        }
+    }
+
+    async fn post(&self, fixture: &secret::Fixture, value: &[u8]) -> Result<u16, Outcome> {
+        let seal = |descriptor: &rtk_links::dropbox::OpenedDropBox| {
+            let recipient: age::x25519::Recipient =
+                descriptor.receiver.age_recipient.parse().unwrap();
+            let deposit = rtk_links::dropbox::Deposit {
+                link: self.link,
+                receiver: descriptor.receiver.principal,
+                depositor: Some(self.depositor.principal),
+                secret: true,
+                ciphertext: age::encrypt(&recipient, value).unwrap(),
+            };
+            let authorization = deposit
+                .authorize(&self.depositor, &fixture.keys.confirming_device)
+                .unwrap();
+            rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+                deposit,
+                authorization,
+                introduction: Default::default(),
+            })
+            .unwrap()
+        };
+        post_to_box(&self.network, &self.creator, &self.url, self.link, seal).await
+    }
+
+    /// Post, and hang up before the daemon can have taken it.
+    async fn post_and_leave(&self, fixture: &secret::Fixture, value: &[u8]) {
+        let post = self.post(fixture, value);
+        if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(1), post).await {
+            assert_eq!(status, Ok(200), "{}", diagnostics_of(&fixture.daemon));
+        }
+    }
+}
+
+/// Wait until the room was told of `count` secrets that its receiver's custodian holds.
+#[cfg(target_os = "linux")]
+async fn notices(fixture: &secret::Fixture, count: usize) -> Vec<MessageView> {
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let found = search(&fixture.daemon, fixture.up.solo.space, "custodian").await;
+            if found.len() >= count {
+                break found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let diagnostics = diagnostics_of(&fixture.daemon);
+        panic!("the custodian holds {count} deposits: {diagnostics}")
+    })
+}
+
+/// How many secrets this daemon keeps its creator's authority over.
+#[cfg(target_os = "linux")]
+fn records(fixture: &secret::Fixture) -> usize {
+    std::fs::read_dir(fixture.daemon.state.path().join("secret-policies"))
+        .map(|records| records.count())
+        .unwrap_or(0)
+}
+
+/// Make every record look as if its deposit had waited for more than a week: the proposal to
+/// activate it was made, and expired, that much earlier.
+#[cfg(target_os = "linux")]
+fn age_proposals(fixture: &secret::Fixture) {
+    const FIELD: &[u8] = b"\x06expiry";
+    let earlier = rtk_types::DurationMs::from_days(8).as_millis();
+    let records = fixture.daemon.state.path().join("secret-policies");
+    for record in std::fs::read_dir(records).unwrap() {
+        let path = record.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let (mut aged, mut rest, mut changed) = (Vec::new(), bytes.as_slice(), 0);
+        while let Some(at) = rest.windows(FIELD.len()).position(|bytes| bytes == FIELD) {
+            let (before, after) = rest.split_at(at + FIELD.len());
+            aged.extend_from_slice(before);
+            rest = after;
+            let expiry = rtk_codec::read_uvarint(&mut rest).unwrap();
+            rtk_codec::write_uvarint(&mut aged, expiry - earlier);
+            changed += 1;
+        }
+        aged.extend_from_slice(rest);
+        assert_eq!(changed, 1, "one proposal in {}", path.display());
+        let replacement = path.with_extension("aged");
+        std::fs::write(&replacement, aged).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+    }
+}
+
+/// The proposal that a notice of a held deposit names.
+#[cfg(target_os = "linux")]
+async fn proposed(fixture: &secret::Fixture, notice: &MessageView) -> rtk_proto::Proposal {
+    let text = notice.text.as_deref().unwrap();
+    let proposal = text
+        .split(|c: char| c.is_whitespace())
+        .find(|word| word.starts_with("proposal:"))
+        .expect("the notice ends with the activation it needs")
+        .parse()
+        .unwrap();
+    let request = ProposalRequest { proposal };
+    completed(fixture.daemon.call::<ops::ProposalGet>(&request).await)
+        .proposal
+        .decode()
+        .unwrap()
+}
+
+/// A custodian that cannot write says nothing about what waits for it: every deposit is still
+/// there once it can, however long that took, and one whose box ended meanwhile leaves nothing
+/// behind.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
+    use rtk_testkit::canary::Canary;
+    build_binaries().await;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    // Strangers may use up a part of what this custodian imports at all, and no more.
+    let greedy = SecretBox::request(&fixture, 6).await;
+    let refused = greedy["reply"]["outcome"].as_str().unwrap();
+    assert!(refused.starts_with("bound-violated"), "{greedy}");
+    let boxed = SecretBox::create(&fixture, 2).await;
+    let ended = SecretBox::create(&fixture, 3).await;
+    fixture
+        .restart(Some("custodian.commit.after_v_authorization=error"))
+        .await;
+    for value in [b"the first of two".as_slice(), b"the second of two"] {
+        boxed.post_and_leave(&fixture, value).await;
+    }
+    ended.post_and_leave(&fixture, b"for a box that ends").await;
+    // Time for several passes of the daemon over them.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    assert_eq!(records(&fixture), 3, "{}", diagnostics_of(&fixture.daemon));
+    let args = format!(r#"{{"link":"{}"}}"#, ended.link);
+    let (status, revoked) = fixture
+        .daemon
+        .cli(&["link", "revoke", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{revoked}");
+    age_proposals(&fixture);
+    fixture.restart(None).await;
+    for notice in notices(&fixture, 2).await {
+        let proposal = proposed(&fixture, &notice).await;
+        let confirmation = fixture.confirm(&proposal).await;
+        completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    }
+    tokio::time::timeout(support::WAIT, async {
+        while records(&fixture) != 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the ended box's deposit is gone"));
+    // Nor is what the daemon kept to receive for it.
+    let intakes = fixture.daemon.state.path().join("drop-boxes");
+    assert!(!intakes.join(format!("{}.json", ended.link)).exists());
+    fixture.stop().await;
+}
+
 /// §13.5, §7.11: a stranger's sealed secret goes to the receiver's custodian, never into the
 /// daemon's messages, and is usable only after the creator activates it.
 #[cfg(target_os = "linux")]
@@ -370,121 +603,24 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     let space = fixture.up.solo.space;
-    let principal = fixture.up.principal;
-    let metadata: SecretMetadataInput =
-        serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
-    let request = LinkCreateRequest {
-        passphrase_transfer: None,
-        uses: Some(2),
-        shortener: None,
-        space,
-        level: rtk_types::LinkLevel::L1,
-        verb: rtk_policy::LinkVerb::Post,
-        mode: rtk_policy::RetrievalMode::Repeatable,
-        messages: vec![],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(rtk_types::DurationMs::from_hours(2)),
-        rights: vec![],
-        gateway: None,
-        approval: None,
-        gateway_endpoint: None,
-        secret_intake: Some(Box::new(metadata)),
-    };
-    let args = serde_json::to_string(&request).unwrap();
-    let (status, created) = fixture
-        .daemon
-        .cli(&["link", "create", "--args", &args], None)
-        .await;
-    assert!(status.success(), "{created}");
-    let url = created["reply"]["result"]["share_url"].as_str().unwrap();
-    let link: rtk_types::LinkId =
-        serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
-
-    let certificates: Vec<rtk_identity::DeviceCertificate> = completed(
-        fixture
-            .daemon
-            .call::<ops::DeviceList>(&PrincipalPageRequest {
-                principal,
-                cursor: None,
-                limit: 64,
-            })
-            .await,
-    )
-    .items
-    .into_iter()
-    .map(|view| view.certificate.decode().unwrap().statement)
-    .collect();
-    let device = |id| {
-        certificates
-            .iter()
-            .find(|certificate| certificate.device == id)
-            .unwrap()
-    };
-    // The depositor is a device the receiver can authenticate; it seals the value to the box's
-    // custodian key, so nothing between the two can read it.
-    let depositor = device(fixture.confirming);
-    let origin = OpenUrl::parse(url)
-        .unwrap()
-        .fragment
-        .origin()
-        .as_str()
-        .to_owned();
-    let network = holder_trusting(fixture.env.ca.cert_der().to_vec(), &origin);
-    let key = &fixture.keys.confirming_device;
-    let post = |value: Vec<u8>| {
-        let seal = move |descriptor: &rtk_links::dropbox::OpenedDropBox| {
-            let recipient: age::x25519::Recipient =
-                descriptor.receiver.age_recipient.parse().unwrap();
-            let deposit = rtk_links::dropbox::Deposit {
-                link,
-                receiver: descriptor.receiver.principal,
-                depositor: Some(principal),
-                secret: true,
-                ciphertext: age::encrypt(&recipient, &value).unwrap(),
-            };
-            let authorization = deposit.authorize(depositor, key).unwrap();
-            rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
-                deposit,
-                authorization,
-                introduction: Default::default(),
-            })
-            .unwrap()
-        };
-        post_to_box(&network, device(fixture.importing), url, link, seal)
-    };
-    let diagnostics =
-        || String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr()).into_owned();
+    let boxed = SecretBox::create(&fixture, 2).await;
     assert_eq!(
-        post(canary.value().to_vec()).await,
+        boxed.post(&fixture, canary.value()).await,
         Ok(200),
         "{}",
-        diagnostics()
+        diagnostics_of(&fixture.daemon)
     );
 
     // The room learns that a value is held and which proposal activates it, never the value.
-    let notices = search(&fixture.daemon, space, "custodian").await;
-    let text = notices[0].text.clone().unwrap();
+    let notice = notices(&fixture, 1).await.remove(0);
+    let text = notice.text.as_deref().unwrap();
     assert!(
         !text
             .as_bytes()
             .windows(canary.value().len())
             .any(|w| w == canary.value())
     );
-    let proposal: rtk_types::ProposalId = text
-        .split(|c: char| c.is_whitespace())
-        .find(|word| word.starts_with("proposal:"))
-        .expect("the notice ends with the activation it needs")
-        .parse()
-        .unwrap();
-    let proposal = completed(
-        fixture
-            .daemon
-            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
-            .await,
-    )
-    .proposal
-    .decode()
-    .unwrap();
+    let proposal = proposed(&fixture, &notice).await;
     let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     let handle = policy.handle;
     let confirmation = fixture.confirm(&proposal).await;
@@ -526,16 +662,10 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
 
     // A poster that hangs up before the daemon took its deposit leaves it to the receiver, and
     // keeps nothing of the creator's waiting.
-    let records = || {
-        let records = fixture.daemon.state.path().join("secret-policies");
-        std::fs::read_dir(records).unwrap().count()
-    };
-    let before = records();
-    let left = b"left behind by a poster that hung up".to_vec();
-    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(500), post(left)).await;
-    if let Ok(status) = gave_up {
-        assert_eq!(status, Ok(200), "{}", diagnostics());
-    }
+    let before = records(&fixture);
+    boxed
+        .post_and_leave(&fixture, b"left behind by a poster that hung up")
+        .await;
     let sent = MessageSendRequest {
         automatic: None,
         role_mentions: Vec::new(),
@@ -563,18 +693,11 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         started.elapsed()
     );
     // It is redeemed and announced with nobody there to be told.
-    tokio::time::timeout(support::WAIT, async {
-        while search(&fixture.daemon, space, "custodian").await.len() < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the deposit left behind is taken: {}", diagnostics()));
-    assert_eq!(records(), before + 1);
-    // The box's two uses are gone, and with them what the daemon kept to receive for it.
-    let late = post(b"one too many".to_vec()).await;
+    notices(&fixture, 2).await;
+    assert_eq!(records(&fixture), before + 1);
+    // The box's two uses are gone.
+    let late = boxed.post(&fixture, b"one too many").await;
     assert!(matches!(late, Err(Outcome::NotFound) | Ok(404)), "{late:?}");
-    assert_eq!(records(), before + 1);
     fixture.stop().await;
 }
 

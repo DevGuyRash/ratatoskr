@@ -61,8 +61,8 @@ on_both! {
     sender_resume_checks_the_position_and_journal_hash => sender_resume;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
-    secret_revocations_require_explicit_entitlement => secret_entitlement;
-    secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
+    secret_revocations_are_journaled_for_members_of_the_space_alone => secret_entitlement;
+    a_secrets_revocation_stays_at_the_broker_of_its_space => secret_stays_home;
 }
 
 /// PRD §18.6: replay completion, rather than elapsed storage time, gates peer readiness.
@@ -116,224 +116,108 @@ mod revocations_cross_a_saturated_link_ahead_of_queued_traffic {
     }
 }
 
-struct SecretAuthority {
-    principal: rtk_types::PrincipalId,
-    space: SpaceId,
-    handle: rtk_types::SecretHandleId,
-    ready: std::sync::atomic::AtomicBool,
-    checked: tokio::sync::Notify,
-}
-
-impl rtk_broker::SecretRevocations for SecretAuthority {
-    fn authorize(
-        &self,
-        principal: rtk_types::PrincipalId,
-        space: SpaceId,
-        handle: rtk_types::SecretHandleId,
-    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
-        Box::pin(async move {
-            self.checked.notify_one();
-            if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(rtk_broker::BrokerError::refused(Outcome::PolicyInputStale));
-            }
-            if (principal, space, handle) != (self.principal, self.space, self.handle) {
-                return Err(rtk_broker::BrokerError::refused(Outcome::PolicyDenied));
-            }
-            Ok(())
-        })
-    }
-}
-
+/// §7.11: a member has a secret's revocation journaled in its space, by the broker as every
+/// deployment runs it; nobody outside the space has one journaled there.
 async fn secret_entitlement(env: Env) {
     let broker = env.start(Start::default()).await;
-    let owner = env.org.identity();
+    let (owner, stranger) = (env.org.identity(), env.org.identity());
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut outside = Client::connect(broker.addr, &env.ca, &stranger).await;
     let target = RevocationTarget::Secret {
         space: create_space(&mut client).await,
         handle: rtk_types::SecretHandleId::from_bytes(random16()),
     };
-    let reply = client
-        .call(&RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: target.clone(),
-            compromised_since: None,
-            requested_at: now(),
-        })
-        .await;
-    assert_eq!(refused(&reply), Outcome::PolicyDenied);
-    assert!(!broker.running.authority().revoked(target).await.unwrap());
-    client.close().await;
-    broker.stop().await;
-}
-
-async fn secret_propagation(env: Env) {
-    let ca = PeerCa::new();
-    let other_org = Org::new(false);
-    let owner = other_org.identity();
-    let stranger = other_org.identity();
-    let space = SpaceId::from_bytes(random16());
-    let handle = rtk_types::SecretHandleId::from_bytes(random16());
-    let authority = |ready| {
-        std::sync::Arc::new(SecretAuthority {
-            principal: owner.principal,
-            space,
-            handle,
-            ready: std::sync::atomic::AtomicBool::new(ready),
-            checked: tokio::sync::Notify::new(),
-        })
-    };
-    let receiver_authority = authority(false);
-    let owner_authority = authority(true);
-    let receiver_options = Start {
-        secret_revocations: Some(receiver_authority.clone()),
-        ..Pair::options(&env, &other_org)
-    };
-    let owner_options = Start {
-        secret_revocations: Some(owner_authority),
-        ..Pair::options(&env, &other_org)
-    };
-    let mut receiver_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
-    let mut owner_site = Site::other(&env, &ca, "b.peers.test", other_org.id, "b.example").await;
-    let receiver = receiver_site
-        .start(
-            &env,
-            vec![owner_site.as_peer(&ca)],
-            receiver_options.clone(),
-        )
-        .await;
-    let source = owner_site
-        .start(
-            &env,
-            vec![receiver_site.as_peer(&ca)],
-            owner_options.clone(),
-        )
-        .await;
-    wait_peered(&receiver, owner_site.id()).await;
-    wait_peered(&source, receiver_site.id()).await;
-    let mut client = Client::connect(source.addr, &env.ca, &owner).await;
-    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
-        &client
-            .call(&rtk_broker::wire::SpaceCreate {
-                space,
-                epoch: 0,
-                policy: rtk_broker::SpacePolicy::new_private(owner.principal),
-            })
-            .await,
-    )
-    .unwrap();
-    let submit = RevokeSubmit {
+    let request = || RevokeSubmit {
         id: RevocationId::from_bytes(random16()),
-        target: RevocationTarget::Secret { space, handle },
+        target: target.clone(),
         compromised_since: None,
         requested_at: now(),
     };
-    let mut outsider = Client::connect(source.addr, &env.ca, &stranger).await;
-    assert_eq!(
-        refused(&outsider.call(&submit).await),
-        Outcome::PolicyDenied
-    );
-    outsider.close().await;
-    let wrong = RevokeSubmit {
-        target: RevocationTarget::Secret {
-            space,
-            handle: rtk_types::SecretHandleId::from_bytes(random16()),
-        },
-        ..submit.clone()
-    };
-    assert_eq!(refused(&client.call(&wrong).await), Outcome::PolicyDenied);
-    let wrong_space = RevokeSubmit {
-        target: RevocationTarget::Secret {
-            space: create_space(&mut client).await,
-            handle,
-        },
-        ..submit.clone()
-    };
-    assert_eq!(
-        refused(&client.call(&wrong_space).await),
-        Outcome::PolicyDenied
-    );
-    let ack: AuthorityAck = open_or_refusal(&client.call(&submit).await).unwrap();
-    let retry: AuthorityAck = open_or_refusal(&client.call(&submit).await).unwrap();
-    assert!(retry.deduplicated);
-    assert_eq!(retry.position, ack.position);
-    tokio::time::timeout(WAIT, receiver_authority.checked.notified())
-        .await
-        .expect("the receiver checks secret entitlement before applying the event");
+    let reply = outside.call(&request()).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
     assert!(
-        source
+        !broker
             .running
             .authority()
-            .revoked(submit.target.clone())
+            .revoked(target.clone())
             .await
             .unwrap()
     );
-    assert!(
-        !receiver
-            .running
-            .authority()
-            .revoked(submit.target.clone())
-            .await
-            .unwrap()
-    );
-    tokio::time::timeout(WAIT, async {
-        while receiver.running.peered(owner_site.id()) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("an unapplicable revocation resets the link for replay");
-    receiver_authority
-        .ready
-        .store(true, std::sync::atomic::Ordering::Release);
-    wait_peered(&receiver, owner_site.id()).await;
-    wait_peered(&source, receiver_site.id()).await;
-    assert!(
-        receiver
-            .running
-            .authority()
-            .revoked(submit.target.clone())
-            .await
-            .unwrap()
-    );
-    assert!(
-        !receiver
-            .running
-            .authority()
-            .revoked(wrong.target.clone())
-            .await
-            .unwrap()
-    );
+    let reply = client.call(&request()).await;
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&reply).unwrap();
+    assert!(broker.running.authority().revoked(target).await.unwrap());
     client.close().await;
-    source.stop().await;
-    receiver.stop().await;
-    owner_site.stores.primary = Stores::named(&env, "secret-restored-primary").await.primary;
-    receiver_site.stores = Stores::named(&env, "secret-new-peer").await;
-    let receiver = receiver_site
-        .start(&env, vec![owner_site.as_peer(&ca)], receiver_options)
+    outside.close().await;
+    broker.stop().await;
+}
+
+/// §7.11, §18.6: a secret's revocation is for the members of its space, who read it from the
+/// broker that sequences it. It crosses to no peer, neither when it is journaled nor when a link
+/// comes back, and the link goes on carrying what does cross.
+async fn secret_stays_home(env: Env) {
+    let mut pair = Pair::new(&env).await;
+    let owner = pair.b_org.identity();
+    let mut client = Client::connect(pair.b.addr, &env.ca, &owner).await;
+    let secret = RevocationTarget::Secret {
+        space: create_space(&mut client).await,
+        handle: rtk_types::SecretHandleId::from_bytes(random16()),
+    };
+    let revoke = |target| RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target,
+        compromised_since: None,
+        requested_at: now(),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&revoke(secret.clone())).await).unwrap();
+    // What follows it on the same link arrives, so the link stood.
+    let binding = |byte| RevocationTarget::ExternalBinding {
+        principal: owner.principal,
+        key: rtk_proto::ControllerKeyId::from_bytes([byte; 32]),
+    };
+    let arrives = async |pair: &Pair, target: RevocationTarget| {
+        tokio::time::timeout(WAIT, async {
+            while !pair
+                .a
+                .running
+                .authority()
+                .revoked(target.clone())
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a later revocation crosses the link");
+        assert!(
+            !pair
+                .a
+                .running
+                .authority()
+                .revoked(secret.clone())
+                .await
+                .unwrap(),
+            "the secret's revocation stays where its space is"
+        );
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&revoke(binding(1))).await).unwrap();
+    arrives(&pair, binding(1)).await;
+    client.close().await;
+    // A link that starts again replays the journal without it.
+    pair.a.stop().await;
+    pair.a = pair
+        .a_site
+        .start(
+            &env,
+            vec![pair.b_site.as_peer(&pair.ca)],
+            Pair::options(&env, &pair.b_org),
+        )
         .await;
-    let source = owner_site
-        .start(&env, vec![receiver_site.as_peer(&ca)], owner_options)
-        .await;
-    wait_peered(&receiver, owner_site.id()).await;
-    wait_peered(&source, receiver_site.id()).await;
-    assert!(
-        receiver
-            .running
-            .authority()
-            .revoked(submit.target)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !receiver
-            .running
-            .authority()
-            .revoked(wrong.target)
-            .await
-            .unwrap()
-    );
-    receiver.stop().await;
-    source.stop().await;
+    let mut client = Client::connect(pair.b.addr, &env.ca, &owner).await;
+    open_or_refusal::<AuthorityAck>(&client.call(&revoke(binding(2))).await).unwrap();
+    arrives(&pair, binding(2)).await;
+    client.close().await;
+    pair.stop().await;
 }
 
 async fn external_binding(env: Env) {
@@ -1097,6 +981,7 @@ fn forwarded(
             certificate: origin.certificate.clone(),
             credential: origin.credential.clone(),
             probationary: false,
+            authorities: Vec::new(),
         }),
         frame,
     }
@@ -1354,33 +1239,6 @@ fn through(alice: &Identity, space: SpaceId, org: Option<OrgId>) -> IdentityLogR
     }
 }
 
-fn permitted_commit(
-    owner: &Identity,
-    invitee: &Identity,
-    space: SpaceId,
-    epoch: u64,
-    sequencer: BrokerId,
-) -> rtk_broker::wire::MembershipCommit {
-    let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
-    let consent = commit.consents[0].clone();
-    commit.permissions.push(
-        Signed::sign(
-            rtk_broker::identity_admission::JournalPermission {
-                principal: invitee.principal,
-                org: invitee.credential.statement.org,
-                device: invitee.device,
-                space,
-                sequencer,
-                expires: consent.statement.expiry,
-                consent: Some(consent),
-            },
-            &invitee.key,
-        )
-        .unwrap(),
-    );
-    commit
-}
-
 /// A member homed at a peer reads another principal's identity journal through a space they
 /// share, whichever of their brokers sequences it (§4.6, §12.9, §18.1, §18.2): the read goes to
 /// the space's sequencer over the federation link, as every request for the space does, and the
@@ -1463,14 +1321,17 @@ async fn member_journal_reads(env: Env) {
     // upgrade again instead of inheriting the ended membership's receipt.
     let other = env.org.device_of(alice_id.principal);
     add_members(&mut bob, at_b, 1, &[&other]).await;
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(
-            alice_id.principal,
-            &alice_id.credential,
-            &[&alice_id.certificate, &other.certificate],
-        ),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(
+                alice_id.principal,
+                &alice_id.credential,
+                &[&alice_id.certificate, &other.certificate],
+            ),
+        )
+        .await;
     let mut other_client = Client::connect(pair.a.addr, &env.ca, &other).await;
     upgrade_journal(&mut other_client, &other, at_b, pair.b_site.id()).await;
     other_client.close().await;
@@ -1793,10 +1654,13 @@ async fn member_reads_before_first_use(env: Env) {
     assert_eq!(read, own);
     read.entries[0].receipt.verify(&a_key).unwrap();
 
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(alice_id.principal, &alice_id.credential, &[]),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(alice_id.principal, &alice_id.credential, &[]),
+        )
+        .await;
     let retained: IdentityLog =
         open_or_refusal(&bob.call(&through(&alice_id, space, org)).await).unwrap();
     assert_eq!(
@@ -2044,10 +1908,13 @@ async fn journal_access_after_rotation(env: Env) {
         certificate: certificate.clone(),
     }));
     open_or_refusal::<SendAccepted>(&alice.call(&rotated).await).unwrap();
-    pair.a.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice_id.principal),
-        kt_entry_of(alice_id.principal, &alice_id.credential, &[&certificate]),
-    );
+    pair.a
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice_id.principal),
+            kt_entry_of(alice_id.principal, &alice_id.credential, &[&certificate]),
+        )
+        .await;
     alice.close().await;
     let read = open_or_refusal::<IdentityLog>(
         &bob.call(&through(&alice_id, space, Some(env.org.id))).await,
@@ -2309,10 +2176,13 @@ async fn handle_resolution(env: Env) {
             kt_position: 0,
             forward_until: None,
         }));
-    pair.b.running.kt_append(
-        rtk_kt::LookupIdentifier::Handle("bob@b.example".into()),
-        entry,
-    );
+    pair.b
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Handle("bob@b.example".into()),
+            entry,
+        )
+        .await;
     let https = Https::new(pair.a.addr, &env.ca);
     let lookup = |identifier: rtk_kt::LookupIdentifier| {
         let https = &https;

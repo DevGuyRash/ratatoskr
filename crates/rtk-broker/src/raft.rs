@@ -73,6 +73,10 @@ pub(crate) struct LeaseRequest {
 }
 pub(crate) type LeaseReply = Result<rtk_store::SequencerLease, Outcome>;
 pub(crate) const MAX_BATCH: usize = 512;
+/// The most log entries one append carries. A member that was away catches up in appends of this
+/// many, not one entry per round trip and durable write: until it has caught up, a cluster of
+/// three with another member down can grant no lease.
+pub(crate) const MAX_APPEND_ENTRIES: usize = 64;
 type BatchReply = Result<Vec<LeaseReply>, Outcome>;
 
 openraft::declare_raft_types!(
@@ -130,7 +134,7 @@ impl Rpc {
                 vote_bounded(request.vote)
                     && log_bounded(request.prev_log_id)
                     && log_bounded(request.leader_commit)
-                    && request.entries.len() <= 64
+                    && request.entries.len() <= MAX_APPEND_ENTRIES
                     && request.entries.iter().all(|entry| {
                         let valid = log_bounded(Some(entry.log_id))
                             && entry.log_id.index == next
@@ -221,8 +225,12 @@ impl Coordinator {
             heartbeat_interval: interval,
             election_timeout_min: interval * 3,
             election_timeout_max: interval * 5,
-            max_payload_entries: 1,
+            // Storage::limited_get_log_entries bounds what these entries may carry together.
+            max_payload_entries: MAX_APPEND_ENTRIES as u64,
             snapshot_max_chunk_size: 32 * 1024,
+            // The library's 200 ms is less than one durable write on a busy disk, or one round
+            // trip on a slow link, and a chunk that never arrives in time is sent forever.
+            install_snapshot_timeout: ttl.as_millis() / 3,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(128),
             max_in_snapshot_log_to_keep: 64,
             ..Default::default()

@@ -198,6 +198,10 @@ pub struct Origin {
     pub credential: Signed<PrincipalCredential>,
     /// Enrollment restrictions authenticated by the home broker, preserved by relays.
     pub probationary: bool,
+    /// The org's identity-authority certificates as the home broker holds them, which may renew
+    /// those the peer pinned (§4.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
 }
 
 /// What travels on a link.
@@ -887,6 +891,7 @@ impl Federation {
         session: &Session,
         frame: Frame,
         probationary: bool,
+        authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
     ) -> BrokerResult<Vec<Frame>> {
         self.require_trust(peer)?;
         let device = session.caller.device;
@@ -906,6 +911,7 @@ impl Federation {
             certificate: session.caller.certificate.clone(),
             credential: session.caller.credential.clone(),
             probationary,
+            authorities,
         });
         self.forwarded
             .lock()
@@ -2293,8 +2299,11 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 let kt = shared.kt.clone();
-                let result =
-                    crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+                let result = crate::space::run_compute(&shared, move || {
+                    kt.require_complete()?;
+                    kt.lookup(identifier.clone())
+                })
+                .await;
                 let response = match result {
                     Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
                     _ => None,
@@ -2456,6 +2465,9 @@ where
     }
     if !federation.speaks_for(peer, origin.credential.statement.org) {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    for authority in &origin.authorities {
+        shared.renew_authority(authority.clone()).await?;
     }
     let session = federation
         .sessions

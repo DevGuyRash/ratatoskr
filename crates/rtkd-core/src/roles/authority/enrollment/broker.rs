@@ -1,11 +1,11 @@
 //! Supervised native broker and its bounded authority channel (§4.2, §17.5).
-use super::{AuthorityResponse, BROKER, STANDING, Secret, protocol};
+use super::{AuthorityResponse, BROKER, LISTING, STANDING, Secret, protocol};
 use crate::{Error, Result as DaemonResult};
-use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Pending};
+use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Listing, Pending};
 use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
-/// The parent only relays the broker's two private message types. It never
+/// The parent only relays the broker's three private message types. It never
 /// accepts an authority operation chosen by a network client.
 pub(crate) async fn relay(
     authority: &crate::supervisor::RoleHandle,
@@ -13,7 +13,7 @@ pub(crate) async fn relay(
 ) -> DaemonResult<()> {
     loop {
         let request = channel.recv_secret(8192 + 33).await?;
-        if !matches!(request.first(), Some(&BROKER | &STANDING)) {
+        if !matches!(request.first(), Some(&BROKER | &STANDING | &LISTING)) {
             return Err(Error::malformed("broker request"));
         }
         let reply = match authority.call_private(request).await {
@@ -29,12 +29,18 @@ struct Call {
     response: tokio::sync::oneshot::Sender<Secret>,
 }
 
-struct DeviceCodeService(tokio::sync::mpsc::Sender<Call>);
+struct DeviceCodeService {
+    queue: tokio::sync::mpsc::Sender<Call>,
+    /// Anybody can make the broker ask for a listing. The questions about devices that are
+    /// connected wait in the same queue, so only this many listings are in it at once.
+    listings: tokio::sync::Semaphore,
+}
+const LISTINGS: usize = 2;
 
 impl DeviceCodeService {
     async fn call(&self, body: Secret) -> BrokerResult<Secret> {
         let (response, received) = tokio::sync::oneshot::channel();
-        self.0
+        self.queue
             .try_send(Call { body, response })
             .map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => BrokerError::Overloaded {
@@ -60,7 +66,10 @@ pub async fn enrollment_broker(mut context: crate::supervisor::RoleContext) -> D
     let broker = rtk_broker::launch_with_enrollment(
         &config,
         false,
-        Some(std::sync::Arc::new(DeviceCodeService(send))),
+        Some(std::sync::Arc::new(DeviceCodeService {
+            queue: send,
+            listings: tokio::sync::Semaphore::new(LISTINGS),
+        })),
     )
     .await
     .map_err(super::super::domain)?;
@@ -106,6 +115,41 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             }
         })
     }
+    fn listing(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Pending<'_, BrokerResult<Option<Listing>>> {
+        Box::pin(async move {
+            let _turn = self
+                .listings
+                .try_acquire()
+                .map_err(|_| BrokerError::Overloaded {
+                    retry_after: rtk_types::DurationMs::from_secs(1),
+                })?;
+            let mut request = Zeroizing::new(vec![LISTING]);
+            request.extend(rtk_codec::to_vec(&(principal, device))?);
+            let body = self.call(request).await?;
+            match protocol::decode_reply(&body) {
+                Ok((
+                    AuthorityResponse::Listing {
+                        authority,
+                        entry,
+                        recoveries,
+                    },
+                    None,
+                )) => Ok(Some(Listing {
+                    authority: *authority,
+                    device,
+                    entry: *entry,
+                    recoveries,
+                })),
+                Err(e) if matches!(e.outcome, Outcome::NotAdmitted | Outcome::NotFound) => Ok(None),
+                Err(e) => Err(BrokerError::from_outcome(&e)),
+                _ => Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        })
+    }
     fn exchange(
         &self,
         address: std::net::IpAddr,
@@ -128,16 +172,103 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                             result,
                             authority,
                             proof,
+                            recoveries,
                         }),
                         None,
-                    ) => Some((
-                        *authority,
-                        result.certificate.statement.device,
-                        proof.lookup.entry,
-                    )),
+                    ) => Some(Listing {
+                        authority: *authority,
+                        device: result.certificate.statement.device,
+                        entry: proof.lookup.entry,
+                        recoveries,
+                    }),
+                    (
+                        protocol::Reply::Completed(AuthorityResponse::MemberDeclared {
+                            posture,
+                            entry,
+                            recoveries,
+                        }),
+                        None,
+                    ) => posture.statement.issued.map(|issued| Listing {
+                        authority: issued.authority,
+                        device: posture.statement.device,
+                        entry: *entry,
+                        recoveries,
+                    }),
+                    // Journaled and listed before the device has the answer (§4.6).
+                    (
+                        protocol::Reply::Completed(AuthorityResponse::Recovered {
+                            approval,
+                            authority,
+                            entry,
+                            recoveries,
+                        }),
+                        None,
+                    ) => Some(Listing {
+                        authority: *authority,
+                        device: approval.certificate.statement.device,
+                        entry: *entry,
+                        recoveries,
+                    }),
+                    (
+                        protocol::Reply::Completed(AuthorityResponse::Certified {
+                            renewal,
+                            device,
+                            entry,
+                            recoveries,
+                        }),
+                        None,
+                    ) => Some(Listing {
+                        authority: renewal.authority,
+                        device,
+                        entry: *entry,
+                        recoveries,
+                    }),
                     _ => None,
                 };
             Ok(DeviceCodeReply { body, admission })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_broker::DeviceCodeService as _;
+
+    /// Listings that anybody can cause leave room for the questions about who is connected.
+    #[tokio::test]
+    async fn listings_do_not_fill_the_queue() {
+        let (send, mut queue) = tokio::sync::mpsc::channel(8);
+        let service = std::sync::Arc::new(DeviceCodeService {
+            queue: send,
+            listings: tokio::sync::Semaphore::new(LISTINGS),
+        });
+        let device = rtk_types::DeviceId::from_bytes([1; 16]);
+        let principal = PrincipalId::from_bytes([2; 16]);
+        let asked: Vec<_> = (0..LISTINGS)
+            .map(|_| {
+                let service = service.clone();
+                tokio::spawn(async move { service.listing(principal, device).await.is_ok() })
+            })
+            .collect();
+        let mut waiting = Vec::new();
+        for _ in 0..LISTINGS {
+            waiting.push(queue.recv().await.unwrap());
+        }
+        assert!(matches!(
+            service.listing(principal, device).await,
+            Err(BrokerError::Overloaded { .. })
+        ));
+        let standing = tokio::spawn({
+            let service = service.clone();
+            async move { service.active(principal, device).await }
+        });
+        let question = queue.recv().await.unwrap();
+        assert_eq!(question.body.first(), Some(&STANDING));
+        drop((question, waiting));
+        assert!(standing.await.unwrap().is_err());
+        for listing in asked {
+            assert!(!listing.await.unwrap());
+        }
     }
 }

@@ -64,6 +64,9 @@ pub mod classes {
 
     /// The sender-signed public header (§6.3).
     pub const HEADER: StatementClass = StatementClass::new("ratatoskr.header", KeyClass::Device);
+    /// What frames a message in a transparent space (§6.2).
+    pub const CLEAR_FRAME: StatementClass =
+        StatementClass::new("ratatoskr.clear-frame", KeyClass::Device);
     /// Broker delivery annotations (§6.3).
     pub const DELIVERY_ANNOTATION: StatementClass =
         StatementClass::new("ratatoskr.delivery-annotation", KeyClass::Broker);
@@ -140,6 +143,9 @@ pub mod classes {
     /// cell's ephemeral key.
     pub const SECRET_USE: StatementClass =
         StatementClass::new("ratatoskr.secret-use", KeyClass::Session);
+    /// Whose the policy issuer of a secret is (§7.11), signed by its creator's device.
+    pub const SECRET_AUTHORITY: StatementClass =
+        StatementClass::new("ratatoskr.secret-authority", KeyClass::Device);
     /// `consent:narrow` signed by a device key (§12.9).
     pub const CONSENT_NARROW: StatementClass =
         StatementClass::new("ratatoskr.consent.narrow", KeyClass::Device);
@@ -191,6 +197,7 @@ pub mod classes {
     /// Every class above.
     pub const ALL: &[StatementClass] = &[
         HEADER,
+        CLEAR_FRAME,
         DELIVERY_ANNOTATION,
         RECEIPT_BROKER,
         RECEIPT_DEVICE,
@@ -214,6 +221,7 @@ pub mod classes {
         FRAME_BATCH,
         HTTP_REQUEST,
         SECRET_USE,
+        SECRET_AUTHORITY,
         CONSENT_NARROW,
         CONTROLLER_CONSENT_NARROW,
         CONTROLLER_CONSENT_LOOSEN,

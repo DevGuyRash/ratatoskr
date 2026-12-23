@@ -515,6 +515,14 @@ pub async fn admit(
     client: &rtk_sdk::BrokerClient,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
+    let (space, bridge) = (
+        offer.invitation.statement.space,
+        offer.certificate.statement.principal,
+    );
+    endpoint
+        .prepare_introductions(client, None, space, bridge)
+        .await
+        .map_err(mapped)?;
     let pending = endpoint.admit(offer).await.map_err(mapped)?;
     endpoint
         .bind_native_admission(pending)

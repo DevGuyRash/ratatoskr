@@ -733,10 +733,36 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
         value.len(),
         device_env.now(),
     );
-    let payload = sealed(
+    // Nothing leaves the device before its creator confirms it.
+    let answer = device_custodian
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    assert!(matches!(answer, IngestAnswer::PendingActivation { .. }));
+    let confirming = device_key();
+    let activate = async |confirmation| {
         device_custodian
-            .put(&creator.context(), request, Zeroizing::new(value))
-            .await,
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &confirming.verifying_key(),
+                &[],
+            )
+            .await
+    };
+    let another = rtk_types::SecretHandleId::from_bytes(random16());
+    assert!(matches!(
+        activate(creator.confirm(&confirming, another, policy.generation, device_env.now())).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    ));
+    let payload = sealed(
+        activate(creator.confirm(
+            &confirming,
+            policy.handle,
+            policy.generation,
+            device_env.now(),
+        ))
+        .await,
     );
     assert_eq!(payload.envelopes[0].custodian_key, target);
 
@@ -814,7 +840,7 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
         .unwrap();
     assert_eq!(body.build_digest, [7; 32]);
     assert_eq!(body.custodian_key, custodian.identity().custodian_key);
-    assert_eq!(body.earned, CustodianClass::Sc1);
+    assert_eq!(body.earned_once_published, CustodianClass::Sc1);
     assert!(!body.attested);
     assert_eq!(body.attested_until, None);
     assert_eq!(
@@ -841,6 +867,13 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
         rtk_secrets::custody::ClassBasis::Declared
     );
     assert_eq!(custodian.statement().unwrap(), statement);
+
+    // Until its statement is published, a custodian works at SC-3 whatever it states (§25 F2).
+    custodian.establish_conformance(false);
+    assert_eq!(custodian.custody().class, CustodianClass::Sc3);
+    assert_eq!(custodian.statement().unwrap(), statement);
+    custodian.establish_conformance(true);
+    assert_eq!(custodian.custody().class, CustodianClass::Sc1);
     drop(custodian);
     let custodian = env.open().await;
     assert_eq!(custodian.statement().unwrap(), statement);
@@ -850,7 +883,7 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
             .conformance_statement(&input)
             .unwrap()
             .statement
-            .earned,
+            .earned_once_published,
         CustodianClass::Sc2
     );
 }
@@ -1284,6 +1317,20 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
             grants,
         )
     };
+    // Whose key the confirming device's is, only the endpoint says: a custodian apart from it
+    // reveals nothing on that word, however well the call fits together.
+    assert_eq!(
+        custodian
+            .reveal(call(
+                Some(facts.clone()),
+                digest(std::slice::from_ref(&grant))
+            ))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CapabilityAbsent
+    );
+    custodian.vouch_for_recipients();
     // A confirmation of a reveal to another key, or without the controller's grant, opens
     // nothing.
     let other = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();

@@ -31,6 +31,12 @@ pub struct JoinRequestView {
     pub untrusted_note: String,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
+    /// Somebody approved it, and nobody came in by it yet: `join.approve` with `approve` false
+    /// takes that back, on the device that approved, until the requester's answer is being
+    /// carried out.
+    pub approved: bool,
+    /// Whose device approved it.
+    pub approved_by: Option<JoinApprover>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +58,30 @@ pub struct DeclaredDestination {
     pub host_operated: bool,
     pub operator: Option<String>,
     pub infrastructure: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JoinApprover {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+}
+
+/// A principal was removed from a space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Removal {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// Secrets that principal shared in the space, as far as this device holds their messages.
+    /// They ended for everybody: nobody else can revoke them (PRD §7.11).
+    pub ended_secrets: u32,
+    /// The space's admission rule covers the principal, so it can come straight back: what to do
+    /// against that. Nothing else lets it in without a new decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns_by_rule: Option<String>,
 }
 
 /// Name one join request.
@@ -85,7 +115,8 @@ pub struct AutoAdmitRule {
     #[serde(default)]
     #[schemars(with = "Option<Via<OperatingParty>>")]
     pub agent_operator: Option<OperatingParty>,
-    /// The orgs whose principals are admitted; empty admits anyone.
+    /// The orgs whose principals are admitted; empty admits anyone. A member that was removed
+    /// comes under it like everybody else.
     pub orgs: Vec<AcceptedOrg>,
 }
 

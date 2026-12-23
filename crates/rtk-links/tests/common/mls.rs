@@ -194,6 +194,7 @@ impl Device {
                 key_package_ref: kp.reference(),
                 inviter_principal: inviter,
                 expiry: w.now.saturating_add(DurationMs::from_hours(1)),
+                redemption: None,
             })
             .unwrap();
         VerifiedJoinConsent::verify(signed, kp, space, inviter, &w.validation()).unwrap()

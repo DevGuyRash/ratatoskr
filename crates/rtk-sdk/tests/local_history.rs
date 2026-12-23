@@ -102,8 +102,7 @@ where
         .endpoint
         .report_defect(
             space,
-            thread,
-            alice.principal,
+            Some(thread),
             rtk_proto::DefectReport {
                 target: "engine".into(),
                 steps: vec!["start it".into()],
@@ -112,6 +111,9 @@ where
                 severity: rtk_proto::Severity::High,
                 fingerprint: "stall-1".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();
@@ -210,4 +212,55 @@ async fn local_search_and_reputation_on_postgresql() {
         return;
     };
     history(&pki, &clock, &broker).await;
+}
+
+/// There is one setting for quiet hours (§11.2). Members see it only where the principal chose to
+/// show it, and what they see follows it at the pace of a declaration (§13.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_hours_are_shown_by_choice_and_follow_the_setting() {
+    let clock = clock();
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 4603, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let hours = |from_minute| rtk_types::QuietHours {
+        from_minute,
+        until_minute: 7 * 60,
+        utc_offset_minutes: 60,
+        ceiling: rtk_types::WakeLevel::None,
+    };
+    endpoint
+        .set_quiet_hours(Some(hours(22 * 60)))
+        .await
+        .unwrap();
+    let silent = endpoint.declare_availability(true, false).await.unwrap();
+    assert_eq!(
+        silent.quiet_hours, None,
+        "setting them shows them to nobody"
+    );
+    clock.advance(DurationMs::from_hours(1));
+    let shown = endpoint.declare_availability(true, true).await.unwrap();
+    let at = |from, until| Some(rtk_sdk::QuietHoursShown { from, until });
+    assert_eq!(shown.quiet_hours, at(21, 6));
+
+    // Within the hour a new setting holds, but what members see waits.
+    endpoint
+        .set_quiet_hours(Some(hours(20 * 60)))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint.quiet_hours().await.unwrap().hours,
+        Some(hours(20 * 60))
+    );
+    endpoint.refresh_availability().await.unwrap();
+    clock.advance(DurationMs::from_hours(1));
+    let due = clock.now();
+    endpoint.refresh_availability().await.unwrap();
+    clock.advance(DurationMs::from_mins(1));
+    let current = endpoint.declare_availability(true, true).await.unwrap();
+    assert_eq!(current.quiet_hours, at(19, 6));
+    assert_eq!(
+        (current.version, current.declared_at),
+        (shown.version + 1, due),
+        "the refresh declared it, once"
+    );
 }

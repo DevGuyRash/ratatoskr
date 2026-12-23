@@ -156,6 +156,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -166,6 +167,8 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .service(
         rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
@@ -192,6 +195,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
 
     let port = broker.local_addr().port();
@@ -251,15 +255,6 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         client.synchronize_endpoint().await.unwrap(),
         rtk_sdk::StartupState::Normal
     );
-    #[cfg(feature = "gateway")]
-    {
-        client.register_gateway_state().await.unwrap();
-        assert_eq!(
-            client.synchronize_gateway().await.unwrap(),
-            rtk_sdk::StartupState::Normal
-        );
-    }
-
     let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
     let reply = client
         .domain_request(cap, "test.domain".into(), Probe(73))
@@ -270,6 +265,30 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         signed.verify(&alice.endpoint.device_key()).unwrap(),
         &Probe(73)
     );
+    // Callers waiting on the outbox ask the session to send again and again. However many ask,
+    // a request that needs an answer still gets its place.
+    let asking = async {
+        loop {
+            client.flush();
+            tokio::task::yield_now().await;
+        }
+    };
+    let requests = async {
+        for value in 0..8 {
+            client
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                    "test.domain".into(),
+                    Probe(value),
+                )
+                .await
+                .expect("a request is not refused for the outbox's sake");
+        }
+    };
+    tokio::select! {
+        () = asking => unreachable!(),
+        () = requests => {}
+    }
     let error = client
         .domain_request(
             rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),

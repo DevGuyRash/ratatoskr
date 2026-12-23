@@ -973,6 +973,7 @@ pub fn join_consent() -> JoinConsent {
         key_package_ref: KeyPackageRef([48; 32]),
         inviter_principal: other_principal(),
         expiry: at(600_000),
+        redemption: None,
     }
 }
 
@@ -1029,6 +1030,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
         )
         .unwrap(),
         credential: Signed::sign(principal_credential(keys), &keys.authority).unwrap(),
+        authority: None,
     };
     Handshake {
         hello,

@@ -23,14 +23,17 @@ rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-ipc.workspace = true
+rtk-kt.workspace = true
 rtk-broker = { workspace = true, optional = true }
+data-encoding.workspace = true
 tokio.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "opaque", "openpgp", "cell-hypervisor", "remote-custodian", "calls"]
+default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "opaque", "openpgp", "cell-hypervisor", "remote-custodian", "calls", "lan"]
 calls = ["rtkd-core/calls"]
 openpgp = ["rtkd-core/openpgp"]
 opaque = ["rtkd-core/opaque"]
@@ -64,7 +67,6 @@ nix.workspace = true
 memchr.workspace = true
 rtk-testkit.workspace = true
 rtk-net.workspace = true
-rtk-kt.workspace = true
 toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 rtk-crypto.workspace = true

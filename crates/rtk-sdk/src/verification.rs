@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
 const PEER: &str = "peer-checkpoint";
+/// How many of each device's claims are kept to compare its next one with.
+const CLAIMS: usize = 16;
 const VIEW: &str = "verification-view";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
 /// KT checkpoints this device accepted, or proved a prefix of one it accepted, by tree size.
@@ -261,6 +263,48 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
             .kt_max_staleness,
     )?)
 }
+/// Two claims of one device that cannot both be true, where that is what contradicted `space`.
+pub(crate) fn conflicting(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<(ComparisonArtifacts, ComparisonArtifacts)>> {
+    Ok(tx
+        .get::<Compared>(VIEW, space.as_bytes())?
+        .filter(|pair| pair.left_device.device == pair.right_device.device)
+        .map(|pair| (pair.left, pair.right)))
+}
+/// Whose claims `left` and `right` are, if one member of `space` signed both and they cannot both
+/// be true.
+pub(crate) fn convicts(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (left, right): &(ComparisonArtifacts, ComparisonArtifacts),
+) -> Result<Option<PrincipalId>> {
+    let claim = &left.checkpoint.statement;
+    let Some(signer) = crate::space::roster(ctx, space)?
+        .into_iter()
+        .find(|member| member.device == claim.signer)
+    else {
+        return Ok(None);
+    };
+    if claim.space != space || right.checkpoint.statement.signer != claim.signer {
+        return Ok(None);
+    }
+    let pair = Compared {
+        at: ctx.now,
+        left: left.clone(),
+        right: right.clone(),
+        left_device: signer.clone(),
+        right_device: signer,
+    };
+    Ok(match compare(ctx, &pair, ctx.now)? {
+        VerificationState::Contradicted { evidence } => match evidence.attributed_party() {
+            Some(rtk_kt::Attribution::Device { principal, .. }) => Some(principal),
+            _ => None,
+        },
+        _ => None,
+    })
+}
 pub(crate) fn state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     let compared = compared_state(ctx, space)?;
     // A comparison agrees on epochs, chains and KT. What a newcomer was told of the space's own
@@ -319,13 +363,16 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
 }
 /// What this device held after everything up to `position`, whatever it applied since: the state
-/// members who go on without another compare (§7.7). `None` when it no longer knows, or was not
-/// there.
+/// members who go on without another compare (§7.7). At the position a member was found at fault it
+/// is the state kept then. `None` when it no longer knows, or was not there.
 pub(crate) fn held_at(
     ctx: &Ctx<'_>,
     space: SpaceId,
     position: Seq,
 ) -> Result<Option<Signed<Checkpoint>>> {
+    if let Some(state) = crate::contradiction::kept(ctx.tx, space, position)? {
+        return Ok(Some(Signed::sign(state, ctx.inner.keys().signing())?));
+    }
     // The broker sequences an item only in the epoch it is framed in, so the next one names the
     // epoch this position ended in. After the last one it is the epoch this device is in.
     let cursor = crate::space::load(ctx.tx, space)?.cursor;
@@ -432,6 +479,7 @@ pub(crate) fn receive(
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
+        && !asked_too_soon(ctx, space, device, at)?
         && answers(ctx, space, seq, sender, round)?
     {
         send(ctx, space, None)?;
@@ -439,8 +487,46 @@ pub(crate) fn receive(
     Ok(())
 }
 
+/// Whether `result` is a contradiction that stands whoever brought it: two statements the
+/// sequencer signed for one position, or two heads the transparency log signed that cannot both
+/// be. A mismatch of what members say they hold is the word of one against another.
+fn proves_itself(result: &VerificationState) -> bool {
+    use rtk_kt::ContradictionKind;
+    matches!(
+        result,
+        VerificationState::Contradicted { evidence } if matches!(
+            evidence.kind(),
+            ContradictionKind::BrokerSequence | ContradictionKind::KtInconsistency
+        )
+    )
+}
+
+/// Keep `claim` after the `earlier` ones under `prefix`, in the order they came. The oldest go.
+fn keep_claim(
+    tx: &Tx<'_>,
+    prefix: &[u8],
+    earlier: &[(Vec<u8>, ComparisonArtifacts)],
+    claim: &ComparisonArtifacts,
+) -> Result<()> {
+    let last = earlier.last().and_then(|(at, _)| at.get(prefix.len()..));
+    let next = match last {
+        Some(number) if !number.is_empty() => {
+            let number: [u8; 8] = crate::store::exact(number, "peer checkpoint key")?;
+            u64::from_be_bytes(number).saturating_add(1)
+        }
+        _ => 0,
+    };
+    tx.put(PEER, &[prefix, &next.to_be_bytes()].concat(), claim)?;
+    for (at, _) in earlier.iter().rev().skip(CLAIMS - 1) {
+        tx.delete(PEER, at)?;
+    }
+    Ok(())
+}
+
 /// Judge a peer's view that was made at `at`. Without an authenticated time, as from a backup, it
-/// can only contradict: that it agrees says nothing of now.
+/// can only contradict: that it agrees says nothing of now. A guest's own word settles nothing and
+/// halts nothing: a link without approval lets anybody in who found its URL (§13.5). What it brings
+/// counts where it proves itself.
 pub(crate) fn observe(
     ctx: &mut Ctx<'_>,
     remote: ComparisonArtifacts,
@@ -450,7 +536,13 @@ pub(crate) fn observe(
     let previous = state(ctx, space)?;
     let device = remote.checkpoint.statement.signer;
     // A device's agreement with itself says nothing.
-    if matches!(previous, VerificationState::Contradicted { .. }) || device == ctx.inner.device {
+    if device == ctx.inner.device {
+        return Ok(previous);
+    }
+    // Evidence that names nobody gives way to evidence that names somebody, and to no other.
+    if let VerificationState::Contradicted { evidence } = &previous
+        && evidence.attributed_party().is_some()
+    {
         return Ok(previous);
     }
     let roster = crate::space::roster(ctx, space)?;
@@ -460,27 +552,47 @@ pub(crate) fn observe(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .clone();
     remote.checkpoint.verify(&certificate.device_key)?;
+    let guest = crate::space::load(ctx.tx, space)?
+        .policy
+        .is_guest(certificate.principal);
     // Compare two claims from the same signer first: this can attribute equivocation, unlike
-    // a mere mismatch between independent peers.
-    let repeated = ctx
-        .tx
-        .get::<ComparisonArtifacts>(PEER, &key(space, device))?
-        .map(|left| Compared {
+    // a mere mismatch between independent peers. An earlier claim counts as well as the last one,
+    // or a true statement between two false ones would hide them.
+    let own_claims = key(space, device);
+    let earlier = ctx.tx.scan::<ComparisonArtifacts>(PEER, &own_claims)?;
+    let mut repeated = None;
+    for (_, left) in earlier.iter().rev() {
+        let pair = Compared {
             at: ctx.now,
-            left,
+            left: left.clone(),
             right: remote.clone(),
             left_device: certificate.clone(),
             right_device: certificate.clone(),
-        });
-    ctx.tx.put(PEER, &key(space, device), &remote)?;
-    if let Some(pair) = repeated
-        && let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
-    {
+        };
+        if let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
+            && (!guest || proves_itself(&result))
+        {
+            repeated = Some((pair, result));
+            break;
+        }
+    }
+    // One that waited to be judged comes again.
+    if !earlier.iter().any(|(_, claim)| *claim == remote) {
+        keep_claim(ctx.tx, &own_claims, &earlier, &remote)?;
+    }
+    if let Some((pair, result)) = repeated {
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
+        crate::contradiction::mark(ctx, space, true)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         return Ok(result);
     }
+    if matches!(previous, VerificationState::Contradicted { .. }) {
+        return Ok(previous);
+    }
     let Some(left) = own_against(ctx, &remote)? else {
+        if guest {
+            return state(ctx, space);
+        }
         // Perhaps once this device learns more of the KT log.
         ctx.tx.put(UNJUDGED, space.as_bytes(), &(remote, at))?;
         return state(ctx, space);
@@ -494,12 +606,14 @@ pub(crate) fn observe(
         right_device: certificate,
     };
     let result = compare(ctx, &pair, ctx.now)?;
-    if at.is_none() && !matches!(result, VerificationState::Contradicted { .. }) {
+    let contradicts = matches!(result, VerificationState::Contradicted { .. });
+    if guest && !proves_itself(&result) || at.is_none() && !contradicts {
         return state(ctx, space);
     }
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
     match result {
         VerificationState::Contradicted { .. } => {
+            crate::contradiction::concerns(ctx, space, pair.right_device.principal)?;
             crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         }
         VerificationState::Verified { .. } => {
@@ -522,6 +636,20 @@ pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
         crate::receive::verdict(observe(ctx, view, at))?.ok();
     }
     Ok(())
+}
+
+/// When each member device last asked for a comparison, by space and device.
+const ASKED: &str = "comparison-asked";
+/// Whether `device` asks again much sooner than an honest one does, since its last question that
+/// counted. It names the round itself, so without this one member could keep everybody answering.
+fn asked_too_soon(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, at: Timestamp) -> Result<bool> {
+    let key = key(space, device);
+    let last: Option<Timestamp> = ctx.tx.get(ASKED, &key)?;
+    if last.is_some_and(|last| at.saturating_since(last).as_millis() < GAP.as_millis() / 2) {
+        return Ok(true);
+    }
+    ctx.tx.put(ASKED, &key, &at)?;
+    Ok(false)
 }
 
 /// Whether this device is among those that answer the question sequenced at `seq`: the principals

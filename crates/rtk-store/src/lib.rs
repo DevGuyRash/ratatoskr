@@ -31,10 +31,12 @@ pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
-pub use object_journal::ObjectJournalStore;
+pub use object_journal::{MAX_OBJECT_BYTES, ObjectJournalStore};
 #[cfg(feature = "object-journal")]
 pub use object_qualification::{ObjectJournalDeployment, StoreResources};
-pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter};
+pub use primary_sqlite::{
+    SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
+};
 pub use restore::{
     EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
     evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
@@ -268,6 +270,13 @@ pub trait PrimaryStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
         async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
     }
+
+    /// Reads what a recipient acknowledged last, without the space's writer session.
+    fn read_cursor(
+        &self,
+        space: SpaceId,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
 
     /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.

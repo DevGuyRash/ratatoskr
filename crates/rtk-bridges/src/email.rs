@@ -417,6 +417,8 @@ pub struct BoundEncryptionKey {
 impl BoundEncryptionKey {
     /// The caller supplies the fingerprint from the principal's verified external-key binding.
     /// The certificate must contain a valid encryption subkey binding, never an arbitrary key.
+    /// A subkey whose algorithm `rtk-crypto` does not encrypt to is `policy-denied`; this is the
+    /// only way to make the key [`protect`] takes, so nothing encrypts to one.
     pub fn parse(
         armored: &str,
         fingerprint: &[u8],
@@ -452,6 +454,9 @@ impl BoundEncryptionKey {
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        rtk_crypto::OpenPgpCert::from_armored(armored)
+            .and_then(|cert| cert.check_encryption_algorithm(fingerprint))
+            .map_err(crate::error::mapped)?;
         Ok(Self {
             key: sub.key,
             principal,

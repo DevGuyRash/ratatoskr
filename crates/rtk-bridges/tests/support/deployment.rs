@@ -73,6 +73,7 @@ impl Deployment {
                 transparency_report_cadence: "test fixture only".into(),
                 roles: Vec::new(),
                 inclusion: None,
+                moderators: Vec::new(),
             }),
             Arc::new(ProviderPush::new(None, None)),
             dir.path().join("state"),
@@ -83,6 +84,8 @@ impl Deployment {
             authorities: vec![pki.authority_cert.clone()],
             namespace: None,
             probationary: false,
+            generation: 0,
+            signers: None,
         }])
         .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
         .start()
@@ -120,6 +123,7 @@ impl Deployment {
                 },
                 self.pki.now(),
             )
+            .await
             .unwrap();
     }
     pub fn connector(&self) -> WssConnector {

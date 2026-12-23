@@ -329,6 +329,21 @@ impl CapabilityToken {
         Ok(self.parse(root)?.revocation_identifiers())
     }
 
+    /// Who issued this token and for which audience, after signature verification, whatever its
+    /// age. It says what the root signed and is no authority: every action still takes
+    /// [`verify_capability`].
+    pub fn signed_for(&self, root: CapabilityRoot) -> Result<(String, String), PolicyError> {
+        let biscuit = self.parse(root)?;
+        let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        Ok((
+            one_authority_string(&mut authorizer, "issuer($x)")?,
+            one_authority_string(&mut authorizer, "audience($x)")?,
+        ))
+    }
+
     /// Attenuate with a proof from the current holder and bind the child to an existing public
     /// session key. The caller must possess the current holder's private key; a public key or a
     /// delegate seed is never accepted as proof. Delegation is non-exclusive: proven ancestors
@@ -538,11 +553,7 @@ pub fn verify_capability(
     let holders = token_holders(&mut authorizer, biscuit.block_count())?;
     let parsed = token_claims_with_holders(&mut authorizer, &holders)?;
     let claims = parsed.claims;
-    if matches!(
-        claims.bearer_class,
-        Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
-    {
+    if !within_bearer_ceiling(registry, claims.bearer_class, &claims.rights) {
         return Err(PolicyError::PolicyDenied);
     }
     if claims.audience != audience {
@@ -604,11 +615,7 @@ fn validate_claims(
     {
         return Err(PolicyError::InvalidToken);
     }
-    if matches!(
-        claims.bearer_class,
-        Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
-    {
+    if !within_bearer_ceiling(registry, claims.bearer_class, &claims.rights) {
         return Err(PolicyError::PolicyDenied);
     }
     claims
@@ -930,6 +937,20 @@ fn intersect_right_groups(groups: &[BTreeSet<Right>]) -> Result<BTreeSet<Right>,
         effective = intersection;
     }
     Ok(effective)
+}
+
+/// Whether a token of this class may carry `rights` at all (§13.5, §17.4). The issuer and every
+/// checker apply it, because a remote issuer can skip ours.
+fn within_bearer_ceiling(
+    registry: &OperationRegistry,
+    class: Option<BearerClass>,
+    rights: &BTreeSet<Right>,
+) -> bool {
+    match class {
+        None => true,
+        Some(BearerClass::Link) => crate::links::link_grants_allowed(registry, rights),
+        Some(BearerClass::Gateway) => crate::links::gateway_bearer_allowed(registry, rights),
+    }
 }
 
 fn token_holders(
