@@ -143,7 +143,7 @@ Behavior first, through the interfaces users and callers use.
 3. **`rtk-harness`**: seeds in parallel over the pure machines; canonical scenario as a model run (`rehearsed`); trace checking of real-runtime traces.
 4. **Unit tests** only for pure functions with many edge cases (bounds, encodings, derivations, combination rules — one test per rule ID).
 5. **Property tests** for every untrusted-input parser.
-6. **PostgreSQL is required**: tests fail when PostgreSQL binaries are missing unless `RTK_ALLOW_SKIP_PG=1` is set, in which case the evidence manifest records the backend as `unproven in this build`.
+6. **PostgreSQL is required**: tests fail when PostgreSQL binaries are missing unless `RTK_ALLOW_SKIP_PG=1` is set, in which case the evidence manifest records the backend as `unproven in this build`. The Linux system install's proof (`rtk-e2e` `system_install`) likewise fails without KVM, QEMU and a readable kernel image unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 7. **Live model tests** (opt-in, `RTK_LIVE_MODELS=1`): real Claude and GPT agents drive Ratatoskr through the CLI and MCP surfaces.
 
 ## 8. Conventions
