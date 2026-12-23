@@ -94,7 +94,7 @@ pub struct JoinRequestInfo {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JoinHandoff {
-    /// The invitation, and who the requester has to know to judge it.
+    /// The invitation, and who signed it.
     Invitation(Signed<Invitation>, Vec<crate::IdentityCard>),
     Offer(JoinOffer),
     Welcome(Welcome),
@@ -239,11 +239,7 @@ impl Endpoint {
                 pending.requester,
                 pending.intent,
             )?;
-            let cards = crate::identity_card::for_invitation(
-                ctx,
-                &invitation.statement,
-                crate::identity_card::HANDOFF,
-            )?;
+            let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })
         .await
@@ -347,10 +343,6 @@ pub(crate) fn receive_join_notice(
         || sealed_request.sealed.requester != requester
     {
         return Err(Outcome::Malformed.into());
-    }
-    let facts = crate::facts::load(ctx.tx, requester)?.ok_or(Outcome::PolicyInputStale)?;
-    if facts.entry(sealed_request.sealed.device).is_none() {
-        return Err(Outcome::PolicyInputStale.into());
     }
     open_and_store_join_request(ctx, sealed_request)
 }

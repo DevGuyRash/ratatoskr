@@ -102,7 +102,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_source().await))
+            }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),

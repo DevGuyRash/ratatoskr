@@ -2,12 +2,11 @@
 //! The database owns progress;
 //! a service owns polling and supplies its current broker session.
 use crate::endpoint::Ctx;
-use crate::identity_card::HANDOFF;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
@@ -60,21 +59,9 @@ enum Phase {
 struct Flow {
     progress: JoinProgress,
     phase: Phase,
-    /// Whom this side introduced to the newcomer already.
-    introduced: BTreeSet<PrincipalId>,
 }
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
-}
-/// The handoff of an invitation, and whom it introduces to the newcomer.
-fn invitation_payload(
-    ctx: &mut Ctx<'_>,
-    invitation: rtk_proto::Signed<crate::Invitation>,
-) -> Result<(Vec<u8>, BTreeSet<PrincipalId>)> {
-    let cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
-    let introduced = cards.iter().map(crate::IdentityCard::principal).collect();
-    let payload = rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?;
-    Ok((payload, introduced))
 }
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
@@ -165,7 +152,6 @@ impl Endpoint {
                     status: JoinStatus::Pending,
                 },
                 phase: Phase::Submit(bytes),
-                introduced: BTreeSet::new(),
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -183,13 +169,14 @@ impl Endpoint {
                     _ => Err(Outcome::NotAdmitted.into()),
                 };
             }
-            let mut introduced = BTreeSet::new();
             let (payload, next) = if approve {
                 let invitation =
                     space::invite_requested(ctx, pending.space, pending.requester, pending.intent)?;
-                let (payload, cards) = invitation_payload(ctx, invitation)?;
-                introduced = cards;
-                (payload, AfterSend::Offer)
+                let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
+                (
+                    rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?,
+                    AfterSend::Offer,
+                )
             } else {
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
@@ -212,7 +199,6 @@ impl Endpoint {
                         payload,
                         next,
                     },
-                    introduced,
                 },
             )
         })
@@ -235,6 +221,23 @@ impl Endpoint {
     /// Advance the pending exchanges once. It is safe to call after reopening the endpoint or
     /// reconnecting its broker session; no phase depends on a process-local flag.
     pub async fn drive_pending_joins(&self, client: &BrokerClient) -> Result<()> {
+        self.drive_joins(client, None).await
+    }
+    /// [`drive_pending_joins`](Self::drive_pending_joins), reading from `kt` what the log has to
+    /// show of whoever joins and of whom it joins (§4.3).
+    pub async fn drive_joins(
+        &self,
+        client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
+    ) -> Result<()> {
+        if let Some(kt) = kt
+            && let Err(error) = self.refresh_own_lookup(kt).await
+        {
+            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+        }
+        if let Err(error) = self.discard_introductions(client).await {
+            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
+        }
         let flows = self
             .run(|ctx| {
                 Ok(ctx
@@ -252,7 +255,7 @@ impl Endpoint {
                 Phase::Offer { requester } | Phase::Commit { requester, .. } => Some(*requester),
                 _ => None,
             };
-            let result = self.advance_join(client, flow).await;
+            let result = self.advance_join(client, kt, flow).await;
             if let Err(error) = result {
                 let outcome = error.outcome();
                 if waits_for_retry(&error) {
@@ -286,7 +289,12 @@ impl Endpoint {
         }
         Ok(())
     }
-    async fn advance_join(&self, client: &BrokerClient, mut flow: Flow) -> Result<()> {
+    async fn advance_join(
+        &self,
+        client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
+        mut flow: Flow,
+    ) -> Result<()> {
         if flow.progress.expires <= self.now() {
             return self
                 .run_changed(move |ctx| terminal(ctx, &mut flow, JoinStatus::NotAdmitted))
@@ -356,12 +364,26 @@ impl Endpoint {
                 else {
                     return Ok(());
                 };
+                if bytes == DECLINED {
+                    return self
+                        .run_changed(move |ctx| terminal(ctx, &mut flow, JoinStatus::NotAdmitted))
+                        .await;
+                }
+                let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
+                match (&flow.phase, &handoff) {
+                    (Phase::Offer { requester }, JoinHandoff::Offer(_)) => {
+                        self.prepare_introductions(client, kt, space, *requester)
+                            .await?;
+                    }
+                    (Phase::Welcome, JoinHandoff::Welcome(welcome))
+                        if welcome.invitation.statement.space == space =>
+                    {
+                        self.meet_members(welcome, client).await?;
+                    }
+                    _ => {}
+                }
                 return self
                     .run_changed(move |ctx| {
-                        if bytes == DECLINED {
-                            return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
-                        }
-                        let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                         match (&flow.phase, handoff) {
                             (Phase::Invitation, JoinHandoff::Invitation(invitation, cards))
                                 if invitation.statement.space == space
@@ -423,16 +445,7 @@ impl Endpoint {
                 {
                     return Err(outcome.into());
                 }
-                let mut welcome = self.welcome(pending).await?;
-                if !flow.introduced.is_empty() {
-                    let introduced = flow.introduced.clone();
-                    welcome = self
-                        .run(move |ctx| {
-                            space::introduce(ctx, &mut welcome, &introduced, HANDOFF)?;
-                            Ok(welcome)
-                        })
-                        .await?;
-                }
+                let welcome = self.welcome(pending).await?;
                 flow.phase = Phase::Send {
                     recipient: requester,
                     payload: rtk_codec::to_vec(&JoinHandoff::Welcome(welcome))?,
@@ -517,12 +530,14 @@ pub struct JoinDriver {
     tasks: JoinSet<()>,
 }
 impl JoinDriver {
-    /// Reacquire the service's current client on every tick. An unavailable session pauses
-    /// polling; replacing a session does not strand the endpoint's durable exchanges.
+    /// Reacquire the service's current client, and where it reads KT, on every tick. An
+    /// unavailable session pauses polling; replacing a session does not strand the endpoint's
+    /// durable exchanges.
     pub fn start<F, Fut>(endpoint: Endpoint, mut client: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Option<Arc<BrokerClient>>> + Send,
+        Fut: std::future::Future<Output = Option<(Arc<BrokerClient>, Option<crate::KtSource>)>>
+            + Send,
     {
         let (stop, mut receiver) = watch::channel(false);
         let mut tasks = JoinSet::new();
@@ -537,7 +552,7 @@ impl JoinDriver {
                             _ = receiver.changed() => break,
                             result = async {
                                 match client().await {
-                                    Some(client) => endpoint.drive_pending_joins(&client).await,
+                                    Some((client, kt)) => endpoint.drive_joins(&client, kt.as_ref()).await,
                                     None => Ok(()),
                                 }
                             } => if let Err(error) = result {

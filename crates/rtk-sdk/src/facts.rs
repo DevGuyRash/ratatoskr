@@ -53,6 +53,38 @@ pub struct KtProof {
     pub lookup: rtk_kt::LookupResponse,
 }
 
+impl KtProof {
+    /// Whether this is the lookup of a principal itself. A handle's (§13.9) is held beside it and
+    /// is no evidence of a device.
+    pub(crate) fn of_principal(&self) -> bool {
+        matches!(
+            self.lookup.identifier,
+            rtk_kt::LookupIdentifier::Principal(_)
+        )
+    }
+
+    /// When the pinned witnesses last cosigned this proof, if that is recent enough for any space.
+    fn witnessed_at(&self, trust: &KtTrust, now: Timestamp) -> Option<Timestamp> {
+        let freshness = rtk_kt::evaluate_freshness(
+            &self.checkpoint,
+            None,
+            &[],
+            &trust.witnesses,
+            now,
+            LONGEST_STALENESS,
+            &trust.origin,
+            &trust.log_key,
+        )
+        .ok()?;
+        let until = freshness.require_fresh(now).ok()?.expires_at();
+        Some(Timestamp::from_millis(
+            until
+                .as_millis()
+                .saturating_sub(LONGEST_STALENESS.as_millis()),
+        ))
+    }
+}
+
 /// A device-set removal in its authenticated position relative to certificate admissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRemoval {
@@ -171,6 +203,13 @@ impl PrincipalFacts {
     }
 
     pub(crate) fn sponsored_admission(&self) -> Option<&Signed<rtk_proto::SponsoredAdmission>> {
+        self.sponsoring_lookup()?.lookup.entry.sponsored_admission()
+    }
+
+    /// The newest lookup that shows how a device of another principal admitted the first one. The
+    /// chain replays only with it, and the log's newest entry no longer has it once that first
+    /// device is removed or its key rotated.
+    fn sponsoring_lookup(&self) -> Option<&KtProof> {
         let first = self.chain.first()?;
         self.kt
             .iter()
@@ -181,8 +220,99 @@ impl PrincipalFacts {
                         .entry
                         .devices
                         .contains(&first.certificate.statement)
+                    && proof.lookup.entry.sponsored_admission().is_some()
             })
-            .find_map(|proof| proof.lookup.entry.sponsored_admission())
+            .max_by_key(|proof| proof.lookup.head.size)
+    }
+
+    /// The principal's newest lookup of itself.
+    pub(crate) fn newest_lookup(&self) -> Option<&KtProof> {
+        self.kt
+            .iter()
+            .filter(|proof| proof.of_principal())
+            .max_by_key(|proof| proof.lookup.head.size)
+    }
+
+    /// These facts as a stranger needs them: with the principal's devices as the log shows them
+    /// now, and not every older lookup that showed them.
+    pub(crate) fn for_stranger(mut self) -> Self {
+        let mut kt: Vec<KtProof> = self.newest_lookup().cloned().into_iter().collect();
+        if let Some(sponsoring) = self.sponsoring_lookup()
+            && !kt.contains(sponsoring)
+        {
+            kt.push(sponsoring.clone());
+        }
+        self.kt = kt;
+        self
+    }
+
+    /// Whether the newest lookup shows every active device but those in `held`. A chain proves its
+    /// devices to whoever knows one of them; its first certificate vouches for itself, and a stolen
+    /// device can certify another. The log is what the principal itself watches (§7.6).
+    pub(crate) fn in_log(
+        &self,
+        held: Option<&Self>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let current = |facts: &Self| -> Result<Vec<DeviceCertificate>> {
+            let set = facts.device_set_with_trust(now, trust)?;
+            Ok(set
+                .active_devices()
+                .filter_map(|device| set.device(device))
+                .map(rtk_identity::Device::current_certificate)
+                .collect())
+        };
+        let known = held.map(current).transpose()?.unwrap_or_default();
+        let newest = held
+            .into_iter()
+            .chain([self])
+            .filter_map(Self::newest_lookup)
+            .max_by_key(|proof| proof.lookup.head.size);
+        Ok(current(self)?.iter().all(|certificate| {
+            known.contains(certificate)
+                || newest.is_some_and(|proof| proof.lookup.entry.devices.contains(certificate))
+        }))
+    }
+
+    /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
+    /// active device: what a daemon keeps true of its own principal and of whoever it admits.
+    pub(crate) fn log_current(&self, now: Timestamp, trust: &TrustAnchors) -> Result<bool> {
+        let half = rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2;
+        Ok(self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
+            .is_some_and(|at| now.saturating_since(at).as_millis() <= half)
+            && self.in_log(None, now, trust)?)
+    }
+
+    /// What a card adds to what is held of its principal: of two histories, one of which extends
+    /// the other, the longer one, with the credential issued last and the lookups of the card. Two
+    /// histories that part are left for [`record`] to refuse.
+    pub(crate) fn joined(self, held: &Self) -> Self {
+        let latest = if self.credential.statement.issued_at > held.credential.statement.issued_at {
+            &self
+        } else {
+            held
+        };
+        let (credential, authority) = (latest.credential.clone(), latest.authority.clone());
+        let longer = if held.chain.starts_with(&self.chain)
+            && held.removals.starts_with(&self.removals)
+            && held.rotations.starts_with(&self.rotations)
+            && held.recovery_changes.starts_with(&self.recovery_changes)
+        {
+            Self {
+                kt: self.kt,
+                ..held.clone()
+            }
+        } else {
+            self
+        };
+        Self {
+            credential,
+            authority,
+            ..longer
+        }
     }
 
     /// Rebuild the authenticated device set, verifying every signature in the chain.
@@ -369,13 +499,14 @@ impl PrincipalFacts {
             .find(|entry| entry.certificate.statement.device == device)
     }
 
-    /// The newest KT evidence for `device`, as it stands after its key rotations (§4.5).
+    /// The newest KT evidence for `device`, as it stands after its key rotations (§4.5), judged
+    /// fresh at `at`.
     pub(crate) fn kt_evidence(
         &self,
         device: DeviceId,
         trust: &KtTrust,
         org_trust: &TrustAnchors,
-        now: Timestamp,
+        (now, at): (Timestamp, Timestamp),
         max_age: rtk_types::DurationMs,
     ) -> Result<KtAdmissionEvidence> {
         self.entry(device)
@@ -389,10 +520,8 @@ impl PrincipalFacts {
             .kt
             .iter()
             .filter(|p| {
-                // Admission rests on the principal's own lookup. A handle's lookup (§13.9) is
-                // held beside it and is no evidence of a device.
-                matches!(p.lookup.identifier, rtk_kt::LookupIdentifier::Principal(_))
-                    && p.lookup.entry.devices.contains(certificate)
+                // Admission rests on the principal's own lookup.
+                p.of_principal() && p.lookup.entry.devices.contains(certificate)
             })
             .max_by_key(|p| p.lookup.head.size)
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -401,7 +530,7 @@ impl PrincipalFacts {
             None,
             &[],
             &trust.witnesses,
-            now,
+            at,
             max_age,
             &trust.origin,
             &trust.log_key,
@@ -411,9 +540,9 @@ impl PrincipalFacts {
             &proof.lookup,
             trust.vrf,
             certificate,
-            now,
+            at,
         )?;
-        let head = freshness.require_fresh(now)?;
+        let head = freshness.require_fresh(at)?;
         Ok(KtAdmissionEvidence {
             device,
             device_key: certificate.device_key,
@@ -511,10 +640,12 @@ pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<Princip
     tx.get(kind::PEER, principal.as_bytes())
 }
 
-/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 /// How many principal lookups the facts of one principal keep (the newest by head).
-const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
+const PRINCIPAL_LOOKUPS_KEPT: usize = 8;
+/// The longest `kt-max-staleness` a space may set (§3.9).
+const LONGEST_STALENESS: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
+/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
@@ -612,27 +743,40 @@ pub(crate) fn record(
             }
         }
     }
+    // One state of the log shows one entry, so only the proof of it that stays fresh longest is
+    // kept: a log nobody writes to is witnessed again and again at the same size.
+    let mut kept: Vec<KtProof> = Vec::new();
+    for proof in std::mem::take(&mut facts.kt) {
+        match kept.iter_mut().find(|held| {
+            held.lookup.identifier == proof.lookup.identifier
+                && held.lookup.head == proof.lookup.head
+        }) {
+            Some(held)
+                if held.checkpoint == proof.checkpoint
+                    || held.witnessed_at(&trust.kt, now) >= proof.witnessed_at(&trust.kt, now) => {}
+            Some(held) => *held = proof,
+            None => kept.push(proof),
+        }
+    }
+    facts.kt = kept;
     // A principal lookup is evidence at its head, and readers take the newest one that shows
     // what they need. Only the newest are kept, so refreshing a peer's lookup whenever the
-    // held one goes stale never fills the record.
-    let principal_lookup = |proof: &KtProof| {
-        matches!(
-            proof.lookup.identifier,
-            rtk_kt::LookupIdentifier::Principal(_)
-        )
-    };
+    // held one goes stale never fills the record; the one its first device rests on stays.
     let mut heads: Vec<u64> = facts
         .kt
         .iter()
-        .filter(|proof| principal_lookup(proof))
+        .filter(|proof| proof.of_principal())
         .map(|proof| proof.lookup.head.size)
         .collect();
     if heads.len() > PRINCIPAL_LOOKUPS_KEPT {
         heads.sort_unstable_by(|a, b| b.cmp(a));
         let oldest_kept = heads[PRINCIPAL_LOOKUPS_KEPT - 1];
-        facts
-            .kt
-            .retain(|proof| !principal_lookup(proof) || proof.lookup.head.size >= oldest_kept);
+        let sponsoring = facts.sponsoring_lookup().cloned();
+        facts.kt.retain(|proof| {
+            !proof.of_principal()
+                || proof.lookup.head.size >= oldest_kept
+                || Some(proof) == sponsoring.as_ref()
+        });
     }
     if facts.kt.len() > 4096 {
         return Err(SdkError::Outcome(Outcome::Malformed));
