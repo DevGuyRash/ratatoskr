@@ -44,25 +44,38 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 pub enum TrustRoots {
     Public,
     Private(Vec<CertificateDer<'static>>),
+    /// The public roots and these, for a client that reaches peers of both kinds.
+    PublicAnd(Vec<CertificateDer<'static>>),
 }
 impl TrustRoots {
     fn store(&self) -> Result<RootCertStore> {
         let mut store = RootCertStore::empty();
-        match self {
-            Self::Public => store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-            Self::Private(roots) => {
-                if roots.is_empty() || roots.len() > 128 {
-                    return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
-                }
-                for root in roots {
-                    store
-                        .add(root.clone())
-                        .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
-                }
+        if matches!(self, Self::Public | Self::PublicAnd(_)) {
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        if let Self::Private(roots) | Self::PublicAnd(roots) = self {
+            if roots.is_empty() || roots.len() > 128 {
+                return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
+            }
+            for root in roots {
+                store
+                    .add(root.clone())
+                    .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
             }
         }
         Ok(store)
     }
+}
+
+/// When a certificate stops being valid.
+pub fn certificate_expiry(der: &[u8]) -> Result<rtk_types::Timestamp> {
+    let malformed = || Error::new(ErrorKind::InvalidTlsConfiguration);
+    let (_, certificate) = X509Certificate::from_der(der).map_err(|_| malformed())?;
+    let seconds =
+        u64::try_from(certificate.validity().not_after.timestamp()).map_err(|_| malformed())?;
+    Ok(rtk_types::Timestamp::from_millis(
+        seconds.saturating_mul(1000),
+    ))
 }
 
 /// SHA-256 over the DER SubjectPublicKeyInfo, not over the whole certificate.

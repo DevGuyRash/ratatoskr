@@ -335,6 +335,7 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                     expiry: pki
                         .now()
                         .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 &key,
             )
@@ -387,18 +388,6 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                 bob.endpoint.process_delivery(delivery).await.unwrap();
             }
         }
-        let pending = alice.endpoint.admit(*offer).await.unwrap();
-        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
-        for delivery in broker.log(space).await.into_iter().filter(|d| {
-            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
-        }) {
-            bob.endpoint.process_delivery(delivery).await.unwrap();
-        }
-        assert_eq!(
-            bob.endpoint.space_info(space).await.unwrap().epoch,
-            before.epoch,
-            "Add waits for Carol's facts"
-        );
         if !same_space {
             for delivery in broker.log(attack_space).await.into_iter().filter(|d| {
                 d.annotation.statement.seq > attack_before
@@ -407,10 +396,14 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                 bob.endpoint.process_delivery(delivery).await.unwrap();
             }
         }
-        bob.endpoint
-            .record_principal(carol.facts.clone())
-            .await
-            .unwrap();
+        let pending = alice.endpoint.admit(*offer).await.unwrap();
+        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        for delivery in broker.log(space).await.into_iter().filter(|d| {
+            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
+        }) {
+            bob.endpoint.process_delivery(delivery).await.unwrap();
+        }
+        // Bob never met Carol, and learned from the Add's own admission data who that is.
         let after = bob.endpoint.space_info(space).await.unwrap();
         assert_eq!(after.state, SpaceState::Active);
         assert_eq!(after.epoch, before.epoch + 1);
@@ -495,7 +488,66 @@ async fn an_invite_holder_cannot_remove_a_peer_without_that_peers_rejoin_consent
         SpaceState::Contradicted,
         "the unauthorized MLS commit is refused before merging"
     );
+    // The commit is signed by the member that made it: the others can go on without it, from
+    // the last position before it (§7.7).
+    assert_eq!(
+        alice.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize {
+            member: raw.principal,
+            checkpoint: rtk_types::Seq(accepted.annotation.statement.seq.0 - 1),
+        }
+    );
     assert_eq!(after.epoch, info.epoch);
     assert!(after.devices.contains(&alice.device));
+    a.close().await;
+}
+
+/// PRD §7.7: the evidence identifies who conflicted. A host that damages what a member needs to
+/// judge an honest commit stops that member, and cannot make it blame the committer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_refused_for_what_the_host_damaged_names_nobody() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7591, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7592, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 7593, PrincipalKind::Human).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let before = bob.endpoint.space_info(space).await.unwrap();
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("offer")
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    let commit = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    for mut delivery in broker.log(space).await.into_iter().filter(|d| {
+        d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit
+    }) {
+        // The broker's signature does not cover the ciphertext.
+        if delivery.header.statement.op_class != OpClass::Membership {
+            *delivery.mls.last_mut().unwrap() ^= 1;
+        }
+        bob.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    let after = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.state, SpaceState::Contradicted);
+    assert_eq!(after.epoch, before.epoch);
+    let trouble = bob.endpoint.trouble(space).await.unwrap();
+    let (fork, _) = trouble.contradiction.unwrap();
+    assert_eq!(fork.response, None, "{}", fork.kind);
     a.close().await;
 }

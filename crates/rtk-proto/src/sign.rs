@@ -64,6 +64,9 @@ pub mod classes {
 
     /// The sender-signed public header (§6.3).
     pub const HEADER: StatementClass = StatementClass::new("ratatoskr.header", KeyClass::Device);
+    /// What frames a message in a transparent space (§6.2).
+    pub const CLEAR_FRAME: StatementClass =
+        StatementClass::new("ratatoskr.clear-frame", KeyClass::Device);
     /// Broker delivery annotations (§6.3).
     pub const DELIVERY_ANNOTATION: StatementClass =
         StatementClass::new("ratatoskr.delivery-annotation", KeyClass::Broker);
@@ -194,6 +197,7 @@ pub mod classes {
     /// Every class above.
     pub const ALL: &[StatementClass] = &[
         HEADER,
+        CLEAR_FRAME,
         DELIVERY_ANNOTATION,
         RECEIPT_BROKER,
         RECEIPT_DEVICE,

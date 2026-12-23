@@ -243,6 +243,61 @@ pub async fn answer(
     Ok((answer, code))
 }
 
+/// Whether this daemon is an installed service, whose first second device only root admits.
+fn root_admits(runtime: &EndpointRuntime) -> bool {
+    #[cfg(target_os = "linux")]
+    let installed = runtime.installed_custodian().is_some();
+    #[cfg(not(target_os = "linux"))]
+    let installed = {
+        let _ = runtime;
+        false
+    };
+    installed
+}
+
+/// As root, admit the first device of the installed `service` (§17.5): the answer that device
+/// printed comes on the input, and what to carry back is printed. This executable is root's own,
+/// where `rtk` may lie in a directory the agents write to.
+#[cfg(target_os = "linux")]
+pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    use rtk_api::{dto::EnrollLink, ops::Enroll};
+    if !nix::unistd::geteuid().is_root() {
+        return Err(Error::denied(
+            "only root admits a system install's first device",
+        ));
+    }
+    let answer = read().await?;
+    let access = crate::service::Access::load(service)?;
+    let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
+    client.set_token(rtk_ipc::BearerToken::from_authorization(
+        access.authorization,
+    )?);
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(EnrollLink::AdmitDevice { answer, code }),
+    };
+    let response = client
+        .call::<Enroll>(&request, std::time::Duration::from_secs(120))
+        .await
+        .map_err(|_| Error::refused(Outcome::TargetUnavailable, "the installed service"))?;
+    match response.reply {
+        rtk_api::dto::Reply::Completed { result } => {
+            print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
+        }
+        rtk_api::dto::Reply::Reported {
+            outcome, reason, ..
+        } => {
+            if let Some(reason) = reason {
+                eprintln!("rtkd: {reason}");
+            }
+            Err(Error::refused(outcome, "second device admission"))
+        }
+    }
+}
+
 /// How the admission of a second device left the principal's controllers.
 pub(crate) struct Admitted {
     /// The [`Handover`] to carry back.
@@ -264,6 +319,18 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         ));
     }
     let endpoint = runtime.endpoint();
+    // Nothing but this machine's word says who holds the first device. On a system install the
+    // operator's credential is their agents' too, so the word has to be root's (§17.5, §20.1): an
+    // agent that linked its own would decide everything from then on.
+    if root_admits(runtime)
+        && !endpoint.had_separate_device().await.map_err(domain)?
+        && !crate::api::by_administrator()
+    {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "the first device of a system install is admitted by root: `sudo /opt/ratatoskr/rtkd device admit --service NAME --code CODE`, with the answer on its input",
+        ));
+    }
     let client = runtime.sequencer().await?;
     // The keys held here are stated before they are replaced, so they never count as separated.
     crate::identity::state_custody(runtime, &client).await?;
@@ -391,7 +458,11 @@ async fn change_controllers(
         }
     }
     drop_replaced(runtime).await?;
-    Ok("The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".into())
+    let mut note = "The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".to_owned();
+    if !root_admits(runtime) {
+        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes the first device from root alone.");
+    }
+    Ok(note)
 }
 
 /// Destroy the controller keys held here that are in the set no more.
@@ -462,27 +533,44 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         .await?;
     let body: ControllerStatementBody =
         serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?;
+    // These name what they are about by an ID alone, and this device has nothing to show for it.
+    let elsewhere = match &body {
+        ControllerStatementBody::AskAnswer { .. } => {
+            Some("answer a request on its own proposal, with `rtkd device confirm`")
+        }
+        ControllerStatementBody::Veto { .. } => {
+            Some("any device of the principal vetoes a change: use `rtk controller object`")
+        }
+        ControllerStatementBody::Reveal { .. } => {
+            Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
+        }
+        _ => None,
+    };
+    if let Some(elsewhere) = elsewhere {
+        return Err(Error::refused(Outcome::CapabilityAbsent, elsewhere));
+    }
     let endpoint = runtime.endpoint();
     let statement = ControllerStatement {
         principal: runtime.principal(),
         body,
         signed_at: endpoint.now(),
     };
-    let shown = serde_json::to_string_pretty(&statement)
-        .map_err(|_| Error::malformed("controller statement"))?;
+    let shown = rtk_policy::render_statement(&statement).map_err(domain)?;
     let digest = data_encoding::HEXLOWER.encode(
         &rtk_proto::tagged_digest("ratatoskr.daemon.controller-statement", &statement)
             .map_err(domain)?,
     );
-    print(&serde_json::json!({
-        "rendered": format!("Sign as the controllers of principal {}:\n{shown}", runtime.principal()),
-        "digest": digest,
-        "device": runtime.device(),
-    }))?;
     input
         .confirmed_by_human(
-            &digest,
             tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+            |code| {
+                print(&serde_json::json!({
+                    "rendered": shown,
+                    "digest": digest,
+                    "code": code,
+                    "device": runtime.device(),
+                }))
+            },
         )
         .await?;
     let keys = held(&runtime)?;
@@ -498,7 +586,8 @@ async fn read() -> Result<String> {
     let bytes = DeviceInput::stdin()
         .text(MAX_TEXT, "text carried from the other device")
         .await?;
-    String::from_utf8(bytes).map_err(|_| Error::malformed("text carried from the other device"))
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| Error::malformed("text carried from the other device"))
 }
 
 fn print(value: &serde_json::Value) -> Result<()> {

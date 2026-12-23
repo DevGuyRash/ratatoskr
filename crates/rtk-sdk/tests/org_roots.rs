@@ -6,11 +6,12 @@ mod common;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::{
-    IdentityAuthorityKeyCertificate, RootCompromiseStatement, SignedOrgRootRotation,
+    IdentityAuthorityKeyCertificate, OrgRootRotation, OrgRootStatement, RootCompromiseStatement,
+    SignedOrgRootRotation,
 };
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{PrincipalKind, Signed};
-use rtk_sdk::{BrokerClient, JoinDecision, OrgRootStatement, SpaceKind};
+use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind};
 use rtk_types::{DurationMs, HasOutcome, Outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27,6 +28,22 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    // What the authority key signed and this endpoint did not issue itself is told apart (§18.6).
+    let known = alice
+        .endpoint
+        .issued_credentials(pki.authority.verifying_key())
+        .await
+        .unwrap();
+    let principals = |held: &[rtk_sdk::IssuedCredential]| -> std::collections::BTreeSet<_> {
+        held.iter()
+            .map(|held| held.credential.principal_id)
+            .collect()
+    };
+    assert_eq!(principals(&known.issued), [alice.principal].into());
+    assert_eq!(
+        principals(&known.strangers),
+        [bob.principal, carol.principal].into()
+    );
     let space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
@@ -38,16 +55,6 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     // online key under the new root.
     let now = pki.now();
     let new_root = SigningKey::generate(&mut SeededRng::from_u64(9310), KeyClass::OrgRoot);
-    let rotation = SignedOrgRootRotation::sign(
-        pki.org,
-        &pki.root,
-        new_root.verifying_key(),
-        &[&pki.authority],
-        1,
-        1,
-        now,
-    )
-    .unwrap();
     let recertified = IdentityAuthorityKeyCertificate::sign(
         pki.org,
         pki.authority.verifying_key(),
@@ -56,20 +63,25 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
         &new_root,
     )
     .unwrap();
-    let statement = OrgRootStatement::Rotation {
-        rotation: rotation.clone(),
-        signers: vec![pki.authority_cert.clone()],
-        authorities: vec![recertified],
-    };
-    // Without the org's signer it does not verify.
-    let unsigned = OrgRootStatement::Rotation {
-        rotation: SignedOrgRootRotation {
-            signer_signatures: Vec::new(),
-            ..rotation
+    let mut rotation = SignedOrgRootRotation::sign(
+        OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: new_root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+            authorities: vec![recertified],
         },
-        signers: Vec::new(),
-        authorities: Vec::new(),
-    };
+        &pki.root,
+        &new_root,
+    )
+    .unwrap();
+    let unsigned = rotation.clone();
+    rotation.add_signer(&pki.authority).unwrap();
+    let statement = OrgRootStatement::Rotation { rotation };
+    // Without the org's signer it does not verify.
+    let unsigned = OrgRootStatement::Rotation { rotation: unsigned };
     assert!(alice.endpoint.relay_org_root(unsigned).await.is_err());
     assert!(
         alice
@@ -135,4 +147,104 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
         alice.endpoint.admit(*offer).await.unwrap_err().outcome(),
         Outcome::PolicyInputStale
     );
+}
+
+/// §18.6: a root and its authority key were stolen, so both were replaced and pinned by hand. The
+/// space two members shared goes on once both pinned them, and then admits somebody new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
+    let mut pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 9321, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 9322, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+
+    let mut rng = SeededRng::from_u64(9320);
+    pki.root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    pki.authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    pki.authority_cert = IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        pki.authority_cert.issued_at,
+        pki.now().saturating_add(DurationMs::from_days(30)),
+        &pki.root,
+    )
+    .unwrap();
+    let again: Vec<_> = [&alice, &bob]
+        .map(|member| {
+            Signed::sign(member.facts.credential.statement.clone(), &pki.authority).unwrap()
+        })
+        .into();
+    for member in [&mut alice, &mut bob] {
+        // Under the new root nothing the old authority signed counts until it is signed again.
+        member.reopen(&pki).await;
+        for _ in 0..2 {
+            member
+                .endpoint
+                .take_on_reissued(pki.authority_cert.clone(), again.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            member.endpoint.identity().await.unwrap().authority,
+            pki.authority_cert
+        );
+        pki.install_posture(&member.endpoint).await;
+        member.facts = member
+            .endpoint
+            .identity_facts(member.principal)
+            .await
+            .unwrap();
+    }
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let hears = async |from: &Member, to: &Member, words: &'static str| {
+        common::confirm_growth(from, space).await;
+        let thread = from.endpoint.space_info(space).await.unwrap().main_thread;
+        from.endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: words.into(),
+                    supersedes: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        eventually(&to.endpoint, || async {
+            !to.endpoint
+                .search(space, words.into(), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+    };
+    hears(&alice, &bob, "still here").await;
+    hears(&bob, &alice, "so am I").await;
+
+    let carol = Member::enroll(&pki, 9323, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+    hears(&carol, &bob, "hello from a newcomer").await;
+    hears(&bob, &carol, "welcome").await;
 }

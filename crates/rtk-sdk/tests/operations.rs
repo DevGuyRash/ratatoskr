@@ -4,6 +4,26 @@
 
 mod common;
 
+/// A reply its sender says is automatic (§6.7 rule 6).
+async fn auto_reply(
+    endpoint: &rtk_sdk::Endpoint,
+    target: MessageRef,
+    thread: ThreadId,
+    text: &str,
+) -> rtk_sdk::Result<rtk_sdk::OutboxId> {
+    let mut compose = Compose::new(
+        target.space,
+        thread,
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+    );
+    compose.reply_to = Some(target);
+    compose.automatic = Some(true);
+    endpoint.send(compose).await
+}
+
 async fn truncated_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
@@ -40,7 +60,6 @@ where
             }),
         );
         compose.reply_to = target;
-        compose.reply_depth = 0; // Untrusted sender claims zero for every link.
         let id = alice.endpoint.send(compose).await.unwrap();
         a.wait_accepted(id, WAIT).await.unwrap();
         let message = alice.endpoint.sent_ref(id).await.unwrap();
@@ -69,8 +88,7 @@ where
         target = Some(message);
     }
     assert!(
-        bob.endpoint
-            .auto_reply(target.unwrap(), thread, "do not loop".into())
+        auto_reply(&bob.endpoint, target.unwrap(), thread, "do not loop")
             .await
             .is_err(),
         "an unverified exact depth must not bypass the known lower bound"
@@ -244,11 +262,12 @@ use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
-    ApprovalDecision, ApprovalScope, Audience, DefectReport, PrincipalKind, ReactionToken, Severity,
+    ApprovalDecision, ApprovalScope, Audience, DefectReport, Payload, PrincipalKind, ReactionToken,
+    Severity, TextPayload,
 };
 use rtk_sdk::{
-    ApprovalRequest, BrokerClient, Erasure, LocatorResolution, MentionResult, OutboxId, Quoted,
-    ReplyMeta, ReplyState, RequestSpec, SpaceKind,
+    ApprovalRequest, BrokerClient, Compose, Erasure, LocatorResolution, MentionResult, OutboxId,
+    Quoted, ReplyMeta, ReplyState, RequestSpec, SpaceKind,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
@@ -271,11 +290,19 @@ impl Pair {
         Self::with_clock(Arc::new(SystemClock), seed, None).await
     }
 
+    async fn agents(seed: u64) -> Pair {
+        Self::of(PrincipalKind::Agent, Arc::new(SystemClock), seed, None).await
+    }
+
     async fn with_clock(clock: Arc<dyn Clock>, seed: u64, team: Option<()>) -> Pair {
+        Self::of(PrincipalKind::Human, clock, seed, team).await
+    }
+
+    async fn of(kind: PrincipalKind, clock: Arc<dyn Clock>, seed: u64, team: Option<()>) -> Pair {
         let pki = Pki::new(clock);
         let broker = pki.sqlite_broker();
-        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        let alice = Member::enroll(&pki, seed, kind).await;
+        let bob = Member::enroll(&pki, seed + 1, kind).await;
         introduce(&alice, &bob).await;
         let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
         let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -781,24 +808,18 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
         })
         .await
         .unwrap();
-    carol
-        .endpoint
-        .auto_reply(reply, p.thread, "first automatic reply".into())
+    auto_reply(&carol.endpoint, reply, p.thread, "first automatic reply")
         .await
         .unwrap();
     assert_eq!(
-        carol
-            .endpoint
-            .auto_reply(reply, p.thread, "over budget".into())
+        auto_reply(&carol.endpoint, reply, p.thread, "over budget")
             .await
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
     );
     clock.advance(DurationMs::from_secs(10));
-    carol
-        .endpoint
-        .auto_reply(reply, p.thread, "new window".into())
+    auto_reply(&carol.endpoint, reply, p.thread, "new window")
         .await
         .unwrap();
     c.close().await;
@@ -1315,8 +1336,7 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .endpoint
         .report_defect(
             p.space,
-            p.thread,
-            p.alice.principal,
+            Some(p.thread),
             DefectReport {
                 target: "build".into(),
                 steps: vec!["run it".into()],
@@ -1325,6 +1345,9 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
                 severity: Severity::High,
                 fingerprint: "E0001".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();
@@ -1393,18 +1416,13 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         } else {
             (&p.alice, &p.bob)
         };
-        let id = from
-            .endpoint
-            .auto_reply(target, p.thread, format!("pong {depth}"))
+        let id = auto_reply(&from.endpoint, target, p.thread, &format!("pong {depth}"))
             .await
             .unwrap();
         target = p.delivered(from, id, to).await;
     }
     // At chain depth 2 the next automatic reply waits for the controller.
-    let refused = p
-        .alice
-        .endpoint
-        .auto_reply(target, p.thread, "pong 3".into())
+    let refused = auto_reply(&p.alice.endpoint, target, p.thread, "pong 3")
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
@@ -1414,5 +1432,67 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .reply(target, p.thread, "enough".into(), None)
         .await
         .unwrap();
+    p.close().await;
+}
+
+/// Two agents that answer each other stop without either saying that its replies are automatic
+/// (§6.7 rule 6): the chain's depth decides. An edit keeps its place in the chain, so editing a
+/// reply before it is answered buys no further turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_that_answer_each_other_stop_and_people_do_not() {
+    let p = Pair::agents(217).await;
+    let mut target = p.text(&p.alice, &p.bob, "ping").await;
+    let mut sent = 0;
+    let refused = loop {
+        let (from, to) = if sent % 2 == 0 {
+            (&p.bob, &p.alice)
+        } else {
+            (&p.alice, &p.bob)
+        };
+        match from
+            .endpoint
+            .reply(target, p.thread, format!("pong {sent}"), None)
+            .await
+        {
+            Ok(id) => target = p.delivered(from, id, to).await,
+            Err(error) => break error,
+        }
+        if sent % 3 == 2 {
+            let id = from
+                .endpoint
+                .edit(target, p.thread, format!("pong {sent}, corrected"))
+                .await
+                .unwrap();
+            target = p.delivered(from, id, to).await;
+        }
+        sent += 1;
+        assert!(sent <= 8, "the agents never stop");
+    };
+    assert_eq!(sent, 8);
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // The agent whose turn it is may still send what a person asked for.
+    let mut compose = Compose::new(
+        p.space,
+        p.thread,
+        Payload::Text(TextPayload {
+            text: "my controller says stop".into(),
+            supersedes: None,
+        }),
+    );
+    compose.reply_to = Some(target);
+    compose.automatic = Some(false);
+    let id = p.bob.endpoint.send(compose).await.unwrap();
+    let last = p.delivered(&p.bob, id, &p.alice).await;
+    assert_eq!(
+        p.alice
+            .endpoint
+            .body(last)
+            .await
+            .unwrap()
+            .reply_meta
+            .unwrap()
+            .depth,
+        9
+    );
     p.close().await;
 }

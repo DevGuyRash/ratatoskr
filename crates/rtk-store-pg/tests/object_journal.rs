@@ -22,9 +22,8 @@ async fn qualified_object_journal_restores_a_real_postgres_primary() {
             .unwrap();
     let (endpoint, _state, task, client) = server::fake_s3().await;
     let journal = rtk_store::ObjectJournalStore::new_independent(
-        client,
         &endpoint,
-        server::sign,
+        client,
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )

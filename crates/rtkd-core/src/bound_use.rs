@@ -57,9 +57,26 @@ pub(crate) struct BoundUses {
     cell: tokio::sync::Mutex<Option<Cell>>,
     /// Handles the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
+    /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
+    #[cfg(feature = "notify")]
+    granted: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
 }
 
 impl BoundUses {
+    #[cfg(feature = "notify")]
+    pub(crate) fn recorded(&self, use_: &(SecretHandleId, String)) -> bool {
+        self.granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(use_)
+    }
+    #[cfg(feature = "notify")]
+    pub(crate) fn record(&self, use_: (SecretHandleId, String)) {
+        self.granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(use_);
+    }
     /// The custodian holds the credential an activation made. Activation leaves the secret
     /// message with this endpoint, and a custodian answers a use only for a handle it was handed
     /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing

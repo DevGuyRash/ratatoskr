@@ -19,7 +19,7 @@ const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 pub const NEW_DEVICE_HINT: &str = "this workspace identity is bound to another machine; enroll this workspace as a new device with `rtk enroll --new-device`";
 
 /// What a workspace says when the daemon `rtk` would use is not the device it refers to.
-pub const OTHER_DEVICE_HINT: &str = "this workspace identity refers to another device than this daemon's; run `rtk` with that device's state directory";
+pub const OTHER_DEVICE_HINT: &str = "this directory belongs to another agent than the one this command would act as: run `rtk` in that agent's own directory, or name the agent or state directory this one belongs to";
 
 fn location(directory: &Path) -> PathBuf {
     directory.join(".ratatoskr").join("identity")

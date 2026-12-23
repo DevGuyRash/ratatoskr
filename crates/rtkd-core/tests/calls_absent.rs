@@ -44,6 +44,7 @@ async fn a_build_without_the_call_component_is_capability_absent() {
         state_dir: directory.path().to_owned(),
         embedded_broker: false,
         gateway: Default::default(),
+        delegates: Default::default(),
         join_driver: Default::default(),
         changes,
         tokens: rtk_ipc::TokenRegistry::new(),

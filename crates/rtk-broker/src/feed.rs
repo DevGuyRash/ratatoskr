@@ -8,7 +8,7 @@
 use rtk_types::SpaceId;
 use serde_json::json;
 
-use crate::space::Feed;
+use crate::posts::Feed;
 
 /// Text made safe for XML 1.0 character data: markup escaped, and characters XML cannot carry
 /// (controls other than tab, newline and carriage return) dropped.
@@ -60,21 +60,21 @@ pub(crate) fn atom(space: SpaceId, feed: &Feed) -> String {
     let updated = feed
         .posts
         .first()
-        .map_or(rtk_types::Timestamp::UNIX_EPOCH, |(_, at, _, _)| *at);
+        .map_or(rtk_types::Timestamp::UNIX_EPOCH, |post| post.at);
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>{}</title>\n<subtitle>{}</subtitle>\n<id>{urn}</id>\n<updated>{}</updated>\n",
         xml(&name),
         xml(&description),
         updated.rfc3339()
     );
-    for (seq, at, header, text) in &feed.posts {
+    for post in &feed.posts {
         out.push_str(&format!(
             "<entry>\n<title>{}</title>\n<id>{urn}:{}</id>\n<updated>{}</updated>\n<author><name>{}</name></author>\n<content type=\"text\">{}</content>\n</entry>\n",
-            xml(&title(text)),
-            seq.0,
-            at.rfc3339(),
-            xml(&header.statement.sender_device.to_string()),
-            xml(text)
+            xml(&title(&post.text)),
+            post.seq.0,
+            post.at.rfc3339(),
+            xml(&post.header.statement.sender_device.to_string()),
+            xml(&post.text)
         ));
     }
     out.push_str("</feed>\n");
@@ -88,13 +88,14 @@ pub(crate) fn json_feed(space: SpaceId, feed: &Feed) -> Vec<u8> {
     let items: Vec<_> = feed
         .posts
         .iter()
-        .map(|(seq, at, header, text)| {
+        .map(|post| {
             json!({
-                "id": format!("{urn}:{}", seq.0),
-                "title": title(text),
-                "content_text": text,
-                "date_published": at.rfc3339(),
-                "authors": [{ "name": header.statement.sender_device.to_string() }],
+                "id": format!("{urn}:{}", post.seq.0),
+                "title": title(&post.text),
+                "content_text": post.text,
+                "date_published": post.at.rfc3339(),
+                "authors": [{ "name": post.header.statement.sender_device.to_string() }],
+                "_ratatoskr": { "reactions": post.reactions },
             })
         })
         .collect();

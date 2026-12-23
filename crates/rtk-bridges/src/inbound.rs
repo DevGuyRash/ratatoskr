@@ -7,13 +7,14 @@
 //! hands it to the SDK as data. A source's cursor moves past an event only once the SDK holds
 //! its receipt, so a crash replays an event into the same receipt, never into a second message.
 use crate::bridge::{Bridge, transient};
+use crate::dialogue::Dialogue;
 use crate::error::mapped;
 use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
 use crate::{Error, Result};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future};
 
 /// What a source hands over.
 pub enum Inbound {
@@ -67,6 +68,14 @@ enum Proposer {
     /// The member whose own signature carried it.
     #[cfg_attr(not(feature = "email"), allow(dead_code))]
     Member(rtk_types::PrincipalId),
+}
+/// What became of the operation one platform event typed.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Asked {
+    /// The proposal as it is said to the space, which may or may not have heard it yet.
+    Kept(Dialogue),
+    /// It was said, or there was nobody to ask.
+    Said,
 }
 /// Certificates of bound signing keys one attachment keeps.
 #[cfg(any(feature = "openpgp", feature = "smime"))]
@@ -190,8 +199,8 @@ impl<T> Bridge<T> {
             .wait_accepted(outbox, crate::bridge::WAIT)
             .await
             .map_err(mapped)?;
-        // A typed operation is prose in the space; it becomes a proposal only for a linked
-        // principal, who confirms it on an enrolled device (PRD §17.6).
+        // A typed operation is prose in the space; it becomes a proposal, which whoever may decide
+        // it confirms on an enrolled device (PRD §17.6).
         if let Some((event_id, operation, proposer)) = typed {
             self.propose_operation(registration, &event_id, operation, proposer)
                 .await?;
@@ -231,52 +240,86 @@ impl<T> Bridge<T> {
         proposer: Proposer,
     ) -> Result<()> {
         let config = registration.config();
-        let marker = crate::store::key("operation-proposed", &(config.id, event_id))?;
-        if self
-            .store
-            .get::<bool>(marker.clone())
-            .await?
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        // An account with no link has no principal to confirm for it: the operation lapses.
-        let principal = match proposer {
-            Proposer::Account(account) => self
-                .identities()
-                .linked(&account)
-                .await?
-                .map(|link| link.principal),
-            Proposer::Member(principal) => Some(principal),
+        // Kept before it is said, and said again as it was kept: a bridge that stopped in between
+        // asks for the same proposal, which is confirmed and runs once.
+        let marker = crate::store::key("operation-asked", &(config.id, event_id))?;
+        let ask = match self.store.get::<Asked>(marker.clone()).await? {
+            Some(Asked::Said) => return Ok(()),
+            Some(Asked::Kept(ask)) => Some(ask),
+            None => {
+                let ask = self.operation_ask(config, operation, proposer).await?;
+                if let Some(ask) = &ask {
+                    self.store
+                        .put(marker.clone(), Asked::Kept(ask.clone()))
+                        .await?;
+                }
+                ask
+            }
         };
-        if let Some(principal) = principal {
-            let proposal = self
-                .identities()
-                .propose_operation(
-                    Some(principal),
-                    operation,
-                    self.clock.now(),
-                    &mut rtk_crypto::OsRng,
-                )
-                .await?;
-            crate::dialogue::send(
-                &self.endpoint,
-                &self.client,
-                config.space,
-                &crate::dialogue::Dialogue::OperationProposal {
-                    registration: config.id,
-                    proposal,
-                },
+        if let Some(ask) = ask {
+            crate::dialogue::send(&self.endpoint, &self.client, config.space, &ask).await?;
+            crate::bridge::boundary("bridge.operation.said")?;
+        }
+        self.store.put(marker, Asked::Said).await
+    }
+
+    /// Whom to ask for `operation`, and what; nothing where nobody may decide it.
+    async fn operation_ask(
+        &self,
+        config: &crate::registration::Config,
+        operation: crate::identity::Operation,
+        proposer: Proposer,
+    ) -> Result<Option<Dialogue>> {
+        // Whoever can confirm it for themselves does. An account linked to nobody, or to someone
+        // with no enrolled device, cannot: the approvers the space's policy names are asked
+        // instead (PRD §17.6, §6.9), and where it names none the operation lapses.
+        let mut approvers = BTreeSet::new();
+        let mut asked_by = None;
+        let principal = match proposer {
+            Proposer::Member(principal) => Some(principal),
+            Proposer::Account(account) => {
+                let link = self.identities().linked(&account).await?;
+                match link {
+                    Some(link) if self.can_decide(&link).await => Some(link.principal),
+                    link => {
+                        let mut excluded = vec![self.principal().await?];
+                        excluded.extend(link.map(|link| link.principal));
+                        approvers = self
+                            .endpoint
+                            .approvers(config.space, excluded)
+                            .await
+                            .map_err(mapped)?;
+                        asked_by = Some(account);
+                        approvers.first().copied()
+                    }
+                }
+            }
+        };
+        let Some(principal) = principal else {
+            return Ok(None);
+        };
+        let proposal = self
+            .identities()
+            .propose_operation(
+                Some(principal),
+                operation,
+                asked_by,
+                self.clock.now(),
+                &mut rtk_crypto::OsRng,
             )
             .await?;
-        }
-        self.store.put(marker, true).await
+        Ok(Some(Dialogue::OperationProposal {
+            registration: config.id,
+            proposal,
+            approvers,
+        }))
     }
 
     /// A mail as its own signature attributes it (PRD §17.6 "Email", §4.11). A valid OpenPGP or
     /// S/MIME signature by a key that a live mail-signing binding of a member names makes it that
     /// member's. Mail with no signature, one this build cannot check, one that does not verify or
-    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. Only a
+    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. So is one
+    /// signed too long ago or for other recipients, which says so. Only a
     /// fault in reading a binding that may exist defers it, so an outage never costs a member
     /// their name.
     #[cfg(feature = "email")]
@@ -353,7 +396,14 @@ impl<T> Bridge<T> {
                 known.drain(..excess);
                 self.store.put(certificates_key, known).await?;
             }
-            parsed.signed_by(&mail.mime, &signed, holder.principal)
+            parsed.signed_by(
+                &mail.mime,
+                &signed,
+                key.signed_at,
+                holder.principal,
+                &mail.namespace,
+                now,
+            )
         }
     }
 

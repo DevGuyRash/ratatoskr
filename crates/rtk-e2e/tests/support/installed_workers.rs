@@ -638,13 +638,14 @@ async fn attach(
     let asks = world::until(&base.bob.endpoint, || async {
         base.bob
             .endpoint
-            .bridge_attach_asks(space)
+            .approval_asks(space)
             .await
             .ok()
             .filter(|asks| !asks.is_empty())
     })
     .await;
-    base.decide(&base.bob, &asks[0].attachment).await;
+    let attachment = rtk_codec::from_slice(&asks[0].request.args).unwrap();
+    base.decide(&base.bob, &attachment).await;
     // The approval is sequenced and returns to Alice's endpoint before it can attach anything.
     world::until(&alice.endpoint, || async {
         match daemon

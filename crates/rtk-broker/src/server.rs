@@ -52,6 +52,7 @@ use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
 use crate::limits::Subject;
+use crate::router::LinkAnswer;
 use crate::router::Router;
 use crate::session::{
     ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
@@ -491,6 +492,9 @@ where
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
     }
+    if method == Method::POST && path == "/v1/enrollment/request" {
+        return enrollment_request(&server, request, ip).await;
+    }
     if method == Method::POST
         && let Some(registration) = path.strip_prefix("/ratatoskr-ingest/")
     {
@@ -889,7 +893,12 @@ where
 }
 
 /// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
-async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+async fn feed<P, J>(
+    server: Arc<Server<P, J>>,
+    path: &str,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -907,20 +916,34 @@ where
         return not_found();
     };
     let shared = &server.shared;
-    let (reply, response) = tokio::sync::oneshot::channel();
-    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
-    if crate::space::handle(shared, space)
-        .submit(crate::space::Command::Feed { reply }, retry)
-        .is_err()
-    {
+    let rate = shared.rates.feeds;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-feed" } else { "feed" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
             Bytes::from_static(b"overloaded"),
         );
     }
-    let Ok(Ok(feed)) = response.await else {
-        return not_found();
+    let feed = match crate::posts::feed(shared, space).await {
+        Ok(feed) => feed,
+        Err(crate::BrokerError::Overloaded { .. }) => {
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+        Err(_) => return not_found(),
     };
     if format == "atom" {
         respond(
@@ -1026,7 +1049,9 @@ where
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => {
+            feed(server, path, ip, relayed).await
+        }
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
             link(server, request, ip, relayed).await
         }
@@ -1243,6 +1268,67 @@ where
     }
 }
 
+/// Relay a request of a device without an identity to its org's authority and answer with what
+/// that says (§4.2, §4.6). An org this broker does not serve is not found.
+async fn enrollment_request<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "enrollment",
+        &[(Subject::Address(ip), shared.rates.sessions)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.sessions.per_ms),
+        ));
+    }
+    let limit = crate::enrollment_relay::MAX_BODY + 1024;
+    let body = match read_body(shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(error) => return error.response(),
+    };
+    let Ok(post) = crate::wire::decode::<crate::wire::EnrollmentPost>(&body) else {
+        return closing(not_found());
+    };
+    if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
+        return closing(not_found());
+    }
+    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
+        Ok(held) => held,
+        Err(error) => return enrollment_failure(error),
+    };
+    let waited = tokio::time::timeout(
+        Duration::from_millis(shared.limits.long_poll_ms),
+        &mut held.answer,
+    );
+    tokio::select! {
+        () = shared.cancel.cancelled() => closing(not_found()),
+        answer = waited => match answer {
+            Ok(Ok(answer)) => respond(
+                StatusCode::OK,
+                "application/octet-stream",
+                Bytes::from(answer),
+            ),
+            // The authority is not attached now. Nothing was decided; the device may ask again.
+            _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
+        },
+    }
+}
+
 async fn device_code<P, J>(
     server: &Server<P, J>,
     request: Request<Incoming>,
@@ -1299,49 +1385,11 @@ where
             Err(error) => return enrollment_failure(error),
         },
     };
-    if let Some((authority, device, entry)) = reply.admission {
-        let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
-            || shared.journals.mode() != crate::ServingMode::Serving
-        {
-            return not_found();
-        }
-        let kt = shared.kt.clone();
-        let now = shared.now();
-        let publication = crate::space::run_compute(shared, move || {
-            // An entry the authority changed since follows the one held, compared under the KT
-            // lock; none held requires absence. A racing retry may have published the very same
-            // entry before this attempt.
-            let principal = entry.principal;
-            let held = kt.entry(principal);
-            if held.as_ref() == Some(&entry) {
-                return Ok(());
-            }
-            let previous = held
-                .as_ref()
-                .map(crate::wire::kt_entry_digest)
-                .transpose()?;
-            match kt.publish(org, previous, entry.clone(), now) {
-                Ok(_) => Ok(()),
-                Err(BrokerError::Refused(Outcome::CasConflict))
-                    if kt.entry(principal).as_ref() == Some(&entry) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        })
-        .await;
-        if let Err(error) = publication {
-            return enrollment_failure(error);
+    if let Some(listing) = reply.admission {
+        match crate::kt::list(shared, listing).await {
+            Ok(()) => {}
+            Err(BrokerError::Refused(Outcome::NotAdmitted)) => return not_found(),
+            Err(error) => return enrollment_failure(error),
         }
     }
     respond(
@@ -1530,11 +1578,6 @@ where
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let idempotency_key = request
-        .headers()
-        .get("x-rtk-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
     let client = if relayed {
         crate::router::AddressClass::Oblivious
     } else if is_private_address(ip) {
@@ -1556,21 +1599,30 @@ where
         accept,
         body,
         authorization,
-        idempotency_key,
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = shared
-        .pools
-        .get(crate::pool::PoolClass::Links)
-        .run(id.as_bytes(), service.serve(fetch));
-    // A stalled link service never holds the request past shutdown.
-    let answer = tokio::select! {
-        answer = served => answer,
+    // A stalled link service, or an answer that is long in coming, never holds the request past
+    // shutdown.
+    let mut answer = tokio::select! {
+        answer = shared
+            .pools
+            .get(crate::pool::PoolClass::Links)
+            .run(id.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
+    while let Ok(LinkAnswer::Later {
+        answer: later,
+        meanwhile,
+    }) = answer
+    {
+        answer = Ok(tokio::select! {
+            answer = later => answer,
+            () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
+        });
+    }
     match answer {
-        Ok(Some(answer)) => {
+        Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
@@ -1590,11 +1642,14 @@ where
             );
             response
         }
-        Ok(None) => not_found(),
+        Ok(LinkAnswer::Busy) => overloaded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+        ),
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
     }
 }
 

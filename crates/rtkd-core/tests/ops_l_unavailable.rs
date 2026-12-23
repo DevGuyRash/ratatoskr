@@ -44,7 +44,12 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
         Outcome::NotFound,
     );
     outcome(
-        daemon.call::<ops::LinkRevoke>(&LinkRequest { link }).await,
+        daemon
+            .call::<ops::LinkRevoke>(&LinkRevokeRequest {
+                link,
+                remove_guests: false,
+            })
+            .await,
         Outcome::TargetUnavailable,
     );
     daemon.stop();

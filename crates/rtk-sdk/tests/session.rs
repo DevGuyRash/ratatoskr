@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use common::{Member, WAIT, direct_space, eventually, introduce, loopback_network};
 use rtk_net::{Destination, Limits};
+use rtk_policy::SpaceTemplate;
 use rtk_proto::{DispatchPayload, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{
     BrokerClient, ClientStatus, Compose, Connector, EffectRunner, OutboxStatus, SdkError,
-    WssConnector,
+    SpaceKind, WssConnector,
 };
 use rtk_testkit::TestCa;
-use rtk_types::{DurationMs, Outcome, RequestId, WakeLevel};
+use rtk_types::{DurationMs, HasOutcome, Outcome, RequestId, WakeLevel};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agent() {
@@ -229,6 +230,104 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         refused,
         SdkError::Outcome(Outcome::BrokerRecordRegressed)
     ));
+    a.close().await;
+
+    // The hold survives a new session. It ends by itself once the broker has its record again.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    assert!(!alice.endpoint.broker_regressed());
+    let held = alice.endpoint.space_info(space).await.unwrap().cursor;
+    a.close().await;
+
+    // It ends as well when Alice's human takes the loss as it is, and only for that loss.
+    let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.broker_regressed()
+    })
+    .await;
+    let of = rtk_sdk::Acknowledge::Regression(Some(space));
+    let queued = alice
+        .endpoint
+        .send_text(space, thread, "held again".into())
+        .await
+        .unwrap();
+    let proposal = alice.endpoint.propose_acknowledgment(of).await.unwrap();
+    let shown = alice.endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        shown.contains(&format!("up to sequence {}", held.0)),
+        "{shown}"
+    );
+    let confirmation = common::confirmed(&alice, proposal).await;
+    let mut shell = confirmation.statement.clone();
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let key = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .confirm_recovery(proposal, rtk_proto::Signed::sign(shell, &key).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    assert!(alice.endpoint.broker_regressed());
+    alice
+        .endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await
+        .unwrap();
+    assert!(!alice.endpoint.broker_regressed());
+    // Other spaces go on. This one does not: a message sent into it would get a position Alice
+    // holds another message at, which would contradict the space for good.
+    let other = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    alice.endpoint.publish_space(&a, other).await.unwrap();
+    a.reconnect();
+    let elsewhere = alice.endpoint.space_info(other).await.unwrap().main_thread;
+    let note = alice
+        .endpoint
+        .send_text(other, elsewhere, "goes on".into())
+        .await
+        .unwrap();
+    a.wait_accepted(note, WAIT).await.unwrap();
+    assert!(!alice.endpoint.broker_regressed(), "the same loss is known");
+    assert_eq!(
+        alice.endpoint.outbox_status(queued).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert!(restored.log(space).await.is_empty());
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let trouble = alice.endpoint.trouble(space).await.unwrap();
+    assert!(trouble.regressions[0].1.is_some());
+    a.close().await;
+
+    // The broker gets its record back, and what waited goes out. That settles the loss: the next
+    // one is a new one, and holds everything again.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    assert!(
+        alice
+            .endpoint
+            .trouble(space)
+            .await
+            .unwrap()
+            .regressions
+            .is_empty()
+    );
+    a.close().await;
+    let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.broker_regressed()
+    })
+    .await;
     a.close().await;
 }
 

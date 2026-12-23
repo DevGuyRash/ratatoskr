@@ -6,7 +6,7 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     {
         let result = async {
             let endpoint = context.endpoint()?;
@@ -23,14 +23,14 @@ pub(super) async fn dispatch(
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
         }
     }
-    #[cfg(not(feature = "calls"))]
+    #[cfg(not(all(unix, feature = "calls")))]
     {
         let _ = (request, context);
         crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,
             None,
-            Some("calls component is not built"),
+            Some("this build has no calls component"),
         )
     }
 }
@@ -39,7 +39,7 @@ impl DispatchContext {
     /// Start the call driver with the daemon: a call this device started or took part in before
     /// the daemon last went away is settled now, not when somebody next uses calls.
     pub async fn resume_calls(&self) {
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if let Some(endpoint) = &self.endpoint
             && let Err(error) = async { endpoint.calls(self.config.active_calls()?).await }.await
         {

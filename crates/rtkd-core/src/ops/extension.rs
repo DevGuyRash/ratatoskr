@@ -106,6 +106,18 @@ async fn run(
                 .await?;
             crate::api::completed(operation, installation(installed))
         }
+        Request::ExtRemove(input) => {
+            let instance = extensions
+                .remove(
+                    endpoint,
+                    &client,
+                    runtime.principal(),
+                    input.space,
+                    &input.namespace,
+                )
+                .await?;
+            crate::api::completed(operation, dto::ExtensionRemoval { instance })
+        }
         Request::ExtGrant(input) => {
             let name = crate::extension::grant_name(&capability(&input.capability))
                 .ok_or_else(|| Error::absent("extension capability"))?;
