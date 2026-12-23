@@ -336,23 +336,12 @@ impl Base {
         approver: &sdk::Member,
         attachment: &rtk_sdk::BridgeAttachment,
     ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
-        let space = self.space;
-        let args = rtk_codec::to_vec(attachment).unwrap();
-        sdk::eventually(&approver.endpoint, || async {
-            approver
-                .endpoint
-                .approval_asks(space)
-                .await
-                .is_ok_and(|asks| asks.iter().any(|ask| ask.request.args == args))
-        })
-        .await;
-        let ask = approver
+        // The same typed arguments the ask carries. An approver finds the ask itself in their list
+        // (rtk-sdk tests/bridge_approval.rs, rtkd-core tests/bridge_platforms.rs).
+        let request = approver
             .endpoint
-            .approval_asks(space)
+            .bridge_attach_request(self.space, attachment)
             .await
-            .unwrap()
-            .into_iter()
-            .find(|ask| ask.request.args == args)
             .unwrap();
         let expiry = approver
             .endpoint
@@ -360,7 +349,7 @@ impl Base {
             .saturating_add(DurationMs::from_mins(10));
         let rtk_sdk::SdkError::CeremonyRequired(proposal) = approver
             .endpoint
-            .approve(ask.request, rtk_proto::ApprovalDecision::Approve, expiry)
+            .approve(request, rtk_proto::ApprovalDecision::Approve, expiry)
             .await
             .unwrap_err()
         else {

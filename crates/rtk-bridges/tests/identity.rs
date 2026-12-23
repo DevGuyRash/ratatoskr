@@ -261,6 +261,16 @@ async fn an_unlinked_accounts_operation_journey() {
         rights.retain(|right| right.as_str() != "approval:sign");
     })
     .await;
+    // The bridge asks whom its own view of the policy names.
+    let named = [s.bob.principal, s.carol.principal].into();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .approvers(s.space, vec![])
+            .await
+            .is_ok_and(|held| held == named)
+    })
+    .await;
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let stores = dirs.each_ref().map(|dir| {
         rtk_bridges::store::BridgeStore::new(
