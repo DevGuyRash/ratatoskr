@@ -65,11 +65,7 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     // Bob signed something the space's state holds: the key his own capabilities are minted
     // under. Carol checks it before she takes the state on, and only Bob's card lets her.
     bob.endpoint
-        .request_capability(
-            space,
-            "send".into(),
-            rtk_types::DurationMs::from_mins(5),
-        )
+        .request_capability(space, "send".into(), rtk_types::DurationMs::from_mins(5))
         .await
         .unwrap();
     eventually(&alice.endpoint, || async {
