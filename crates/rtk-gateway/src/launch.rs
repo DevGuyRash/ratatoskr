@@ -362,7 +362,7 @@ async fn serve(
     let joining = service.client.clone();
     let kt = gateway.observer.clone();
     let joins = JoinDriver::start(gateway.endpoint.clone(), move || {
-        let session = (joining.clone(), std::future::ready(Some(kt.clone())));
+        let session = (joining.clone(), Some(kt.clone()));
         async move { Some(session) }
     });
     tasks.spawn(upkeep(
