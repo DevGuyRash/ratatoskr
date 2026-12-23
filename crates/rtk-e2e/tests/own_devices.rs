@@ -122,9 +122,8 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let alice = Daemon::start().await;
     done(&alice, &["up"]).await;
     let place = tempfile::tempdir().unwrap();
-    // A space for several people needs its creator's controllers out of their agents' reach.
-    phone_of(&alice, &place.path().join("alice")).await;
     let (bob, endpoint, _) = enrolled(&alice).await;
+    // A space for several people needs its creator's controllers out of their agents' reach.
     let phone = phone_of(&bob, &place.path().join("bob")).await;
     // The org, which is Alice's, declares where each device is once it has read of it.
     done(&alice, &["up"]).await;
@@ -149,9 +148,10 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         verified_within: None,
     };
     let space = serde_json::to_value(&space).unwrap();
-    let space = completes(&alice, &["space", "create"], &space).await["space"].take();
-    joins(&bob, &alice, &space).await;
-    joins(&laptop, &alice, &space).await;
+    let space = completes(&bob, &["space", "create"], &space).await["space"].take();
+    // Bob lets Alice in, and his own second daemon.
+    joins(&alice, &bob, &space).await;
+    joins(&laptop, &bob, &space).await;
 
     let message = json!({
         "space": space, "thread": null, "text": "for one pair of eyes",
