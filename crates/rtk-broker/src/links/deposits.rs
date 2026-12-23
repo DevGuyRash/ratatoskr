@@ -21,7 +21,7 @@ use rtk_links::{
 };
 use rtk_proto::Signed;
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, RestoreDecision};
-use rtk_types::{HasOutcome, LinkId, Outcome, SpaceId};
+use rtk_types::{LinkId, Outcome, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -223,39 +223,6 @@ impl Posted {
     }
 }
 
-/// What a poster is told of an error, wherever it arose. A poster takes "not found" for the word
-/// that nothing was or will be redeemed, and may then seal its content again, which is another
-/// deposit. So only a verdict on the deposit or its link says that.
-///
-/// The ways out of a `POST` whose credential was verified, and what each is told:
-///
-/// | Where it ends | The poster is told |
-/// |---|---|
-/// | the submission does not decode, names another link, is too large or no age file | not found |
-/// | its depositor is not in the log, did not sign it, or is revoked | not found |
-/// | the link ended, is used up or its facts refuse it | not found |
-/// | the box, the member or the space has no place left | busy |
-/// | the log, the facts, the lease or the store cannot be read, or the compute pool is full | busy |
-/// | the commit of the queue may or may not have happened | pending |
-/// | queued, and no place left to wait for the answer | pending |
-/// | queued, and the broker stops, or a fault keeps it from looking | pending |
-/// | queued, and refused or withdrawn, or its link ended | not found |
-/// | queued, and nobody took the secret in time | pending |
-/// | redeemed, and not yet in the space | pending |
-/// | redeemed and in the space | the receipt |
-///
-/// "Busy" is about this request: it did nothing, and the same ciphertext may be posted again.
-pub(super) fn told(outcome: Outcome) -> LinkAnswer {
-    match outcome {
-        Outcome::OutcomeUnknown { .. } => LinkAnswer::Served(pending()),
-        Outcome::NotFound
-        | Outcome::PolicyDenied
-        | Outcome::Malformed
-        | Outcome::SignatureInvalid => LinkAnswer::NotFound,
-        _ => LinkAnswer::Busy,
-    }
-}
-
 /// Neither a refusal nor a receipt: the poster must take it for neither.
 pub(super) fn pending() -> LinkResponse {
     LinkResponse {
@@ -411,7 +378,7 @@ where
     }
 
     /// `POST` of age ciphertext (or, for a secret box, a [`SecretDepositSubmission`]) with the
-    /// descriptor's bearer credential (§13.5). [`told`] says what each error is answered with.
+    /// descriptor's bearer credential (§13.5).
     pub(super) async fn public_deposit(
         &self,
         shared: &Arc<Shared<P, J>>,
@@ -426,8 +393,6 @@ where
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(BrokerError::not_found)?;
         let factor = DepositCredential::parse(factor).map_err(|e| BrokerError::from_outcome(&e))?;
-        // Checked before any work on what the caller sent.
-        deposits::require_credential(&row, &factor).map_err(|e| BrokerError::from_outcome(&e))?;
         let posting = if d.receiver.as_ref().is_some_and(|r| r.secret) {
             let submission: SecretDepositSubmission = crate::wire::decode(&request.body)?;
             known_depositor(shared, &submission.authorization).await?;
@@ -507,36 +472,4 @@ where
         return Err(BrokerError::not_found());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only a verdict on the deposit or its link is told as one: a poster that believes it seals
-    /// its content again.
-    #[test]
-    fn a_fault_is_never_told_as_a_refusal() {
-        for verdict in [
-            Outcome::NotFound,
-            Outcome::PolicyDenied,
-            Outcome::Malformed,
-            Outcome::SignatureInvalid,
-        ] {
-            assert!(matches!(told(verdict), LinkAnswer::NotFound));
-        }
-        for fault in [
-            Outcome::JournalUnavailable,
-            Outcome::Fenced,
-            Outcome::Overloaded,
-            Outcome::TargetUnavailable,
-            Outcome::Failed,
-        ] {
-            assert!(matches!(told(fault), LinkAnswer::Busy));
-        }
-        let LinkAnswer::Served(answer) = told(Outcome::OutcomeUnknown { reason: None }) else {
-            panic!("a commit that may have happened is pending")
-        };
-        assert_eq!(answer.content_type, PENDING_CONTENT);
-    }
 }

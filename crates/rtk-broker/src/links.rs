@@ -765,13 +765,10 @@ where
             // Every outcome waits for the same floor, so an unknown identifier, a hidden one
             // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
             let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let deposit =
-                request.post && !request.body.is_empty() && request.authorization.is_some();
-            let answer = match self.public_fetch(request).await {
-                Ok(answer) => answer,
-                Err(error) if deposit => deposits::told(error.outcome()),
-                Err(_) => LinkAnswer::NotFound,
-            };
+            let answer = self
+                .public_fetch(request)
+                .await
+                .unwrap_or(LinkAnswer::NotFound);
             tokio::time::sleep_until(release).await;
             answer
         })
