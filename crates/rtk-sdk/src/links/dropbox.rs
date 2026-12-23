@@ -227,7 +227,7 @@ impl BrokerClient {
     /// landings in flight. A fault in one deposit never stops the pass.
     pub async fn drive_deposits(&self) -> Result<()> {
         // A fault in releasing the screened deposits never keeps the next ones from screening.
-        let released = self.release_deposits().await;
+        let released = self.release_deposits().await.map(drop);
         let screened = self.screen_deposits().await;
         released.and(screened)
     }
@@ -365,8 +365,9 @@ impl BrokerClient {
     }
 
     /// Release or retire each landing according to the broker's word: the held message is sent
-    /// only after the redemption is committed, and dropped if the deposit failed.
-    pub async fn release_deposits(&self) -> Result<()> {
+    /// only after the redemption is committed, and dropped if the deposit failed or the send was
+    /// given up on. Returns how many screened deposits still wait.
+    pub async fn release_deposits(&self) -> Result<usize> {
         let landings = self
             .endpoint
             .run(|ctx| ctx.tx.scan::<Landing>(LANDING, &[]))
@@ -490,7 +491,9 @@ impl BrokerClient {
                 tracing::debug!(outcome = %error.outcome(), "link deposit landing deferred");
             }
         }
-        Ok(())
+        self.endpoint
+            .run(|ctx| Ok(ctx.tx.scan::<Landing>(LANDING, &[])?.len()))
+            .await
     }
 }
 

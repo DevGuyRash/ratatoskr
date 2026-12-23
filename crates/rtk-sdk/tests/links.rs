@@ -273,9 +273,17 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
 }
 
 async fn space_with_message(world: &World, text: &str) -> (SpaceId, MessageRef) {
+    space_with_message_of(world, SpaceTemplate::Team, text).await
+}
+
+async fn space_with_message_of(
+    world: &World,
+    template: SpaceTemplate,
+    text: &str,
+) -> (SpaceId, MessageRef) {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
-        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(world.pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     endpoint.publish_space(&world.client, space).await.unwrap();
@@ -1577,6 +1585,370 @@ async fn a_secret_deposit_from_a_depositor_the_endpoint_cannot_authenticate_is_n
         response = post => panic!("a forged depositor was answered: {}", response.status),
     }
     assert_eq!(world.redemptions(&boxed).await, 0);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_deposit_whose_send_is_given_up_is_dropped() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let sealed = descriptor.seal_external(b"never to be sent").unwrap();
+    let post = world.post_only(boxed.link, Some(bearer.as_str()), sealed.ciphertext);
+    let steps = async {
+        loop {
+            world.client.screen_deposits().await.unwrap();
+            if world.redemptions(&boxed).await == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Between the redemption and the release the creator asks to leave the space, which
+        // gives up its unsent messages for good.
+        world
+            .alice
+            .endpoint
+            .request_space_leave(space)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        while world.client.release_deposits().await.unwrap() != 0 {
+            assert!(started.elapsed() < WAIT, "the landing is retried forever");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let (response, ()) = tokio::join!(post, steps);
+    // Redeemed, so the poster is not told it was refused.
+    assert_eq!(response.status, 200);
+    assert_eq!(world.externals(space).await, 0);
+    shutdown(world).await;
+}
+
+/// Declare that the creator's own traffic of `space` already passes a service the host runs.
+async fn publish_host_proxy(world: &World, space: SpaceId) {
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "host proxy".into(),
+        kind: rtk_labels::inventory::DestinationKind::CredentialProxy,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: None,
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let identity = world.alice.endpoint.identity().await.unwrap();
+    let info = world.alice.endpoint.space_info(space).await.unwrap();
+    let publication = world
+        .alice
+        .endpoint
+        .publish_egress_declaration(
+            rtk_labels::inventory::EgressDeclaration {
+                space,
+                member: world.alice.principal,
+                device: identity.certificate.statement.device,
+                policy_generation: info.policy_generation,
+                issued_at: world.pki.now(),
+                refresh_interval: DurationMs::from_days(1),
+                destinations: vec![destination],
+                persists_plaintext_to_disk: false,
+                user_backup: false,
+                backup_includes_custodian_keys: false,
+                unmediated_paths: vec![],
+                unknown_paths: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(publication, WAIT).await.unwrap();
+}
+
+/// Whether `endpoint`'s label for `space` counts `link` as a standing host-readable path.
+async fn counts_link(
+    endpoint: &rtk_sdk::Endpoint,
+    space: SpaceId,
+    link: rtk_types::LinkId,
+) -> bool {
+    let description = format!("link {link} reaches a host-operated gateway");
+    endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .history
+        .ranges()
+        .last()
+        .is_some_and(|range| {
+            range
+                .decision
+                .open_paths
+                .iter()
+                .any(|path| path.description == description)
+        })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_ends_the_links_path_in_another_members_label() {
+    let world = world().await;
+    // A sealed space its creator may export from; a gateway the host runs may serve it once
+    // the host already reads something of it.
+    let (space, message) =
+        space_with_message_of(&world, SpaceTemplate::Paste, "through our own gateway").await;
+    let (bob, bob_client) = second_member(&world, space, 314).await;
+    grant_l3(&world, space).await;
+    // A gateway the host runs is a host-readable export, which the creator needs the right for.
+    let rights = [
+        "send",
+        "read",
+        "invite",
+        "admit",
+        "declassify",
+        "request:root",
+        "space:admin",
+        "link:create:L3",
+    ];
+    let update = world
+        .alice
+        .endpoint
+        .publish_authority(
+            space,
+            world.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    rights
+                        .into_iter()
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .collect(),
+                ),
+                host_exports: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(update, WAIT).await.unwrap();
+    publish_host_proxy(&world, space).await;
+    let mut gateway = independent_gateway(bob.principal);
+    gateway.declaration = rtk_policy::GatewayDeclaration {
+        operator: None,
+        infrastructure: None,
+        host_independent: false,
+    };
+    let input = view(space, vec![message], LinkLevel::L3, &world);
+    let endpoint = world.alice.endpoint.clone();
+    let prepared = std::sync::Mutex::new(None);
+    common::eventually(&endpoint, || async {
+        match endpoint
+            .prepare_gateway_link(input.clone(), world.origin(), gateway.clone())
+            .await
+        {
+            Ok(value) => {
+                *prepared.lock().unwrap() = Some(value);
+                true
+            }
+            Err(_) => false,
+        }
+    })
+    .await;
+    let link = prepared.into_inner().unwrap().unwrap().link;
+    world.client.create_link(link).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        counts_link(&bob.endpoint, space, link).await
+    })
+    .await;
+    world.client.revoke_link(space, link).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        !counts_link(&bob.endpoint, space, link).await
+    })
+    .await;
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_admin_revokes_another_members_link() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 315).await;
+    let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let admin = [rtk_policy::Right::new("space:admin").unwrap()].into();
+    let update = world
+        .alice
+        .endpoint
+        .extend_authority(&world.client, space, bob.principal, admin)
+        .await
+        .unwrap();
+    world.client.wait_accepted(update, WAIT).await.unwrap();
+    // Bob, who made neither the link nor the space, ends it once his rights reach the broker
+    // and he has seen the link declared.
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
+            && bob_client.revoke_link(space, boxed.link).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        world
+            .client
+            .link_get(space, boxed.link, world.origin())
+            .await
+            .unwrap()
+            .state,
+        State::Revoked
+    );
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// A secret box whose custodian key nothing here holds.
+async fn secret_box(world: &World, space: SpaceId, uses: u32) -> (Dropbox, age::x25519::Recipient) {
+    let custodian = age::x25519::Identity::generate().to_public();
+    let mut input = drop_input(space, LinkLevel::L1, uses, world);
+    input.drop = Some(DropSpec {
+        uses,
+        secret_receiver: Some(rtk_links::machine::DropReceiver {
+            principal: world.alice.principal,
+            age_recipient: custodian.to_string(),
+            secret: true,
+        }),
+    });
+    let boxed = made_drop(world, input, None).await;
+    world
+        .alice
+        .endpoint
+        .open_drop_box(&boxed.url, None, &world.holder())
+        .await
+        .unwrap();
+    (boxed, custodian)
+}
+
+/// The waiting task that carries `ciphertext`.
+async fn waiting(world: &World, ciphertext: &[u8]) -> Option<rtk_links::deposits::DepositTask> {
+    world
+        .client
+        .pending_secret_deposits()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|task| task.deposit.ciphertext == ciphertext)
+}
+
+/// Post `ciphertext` and walk away once it waits for the custodian, or return how the post was
+/// answered if it was never queued.
+async fn post_and_leave(
+    world: &World,
+    link: rtk_types::LinkId,
+    ciphertext: &[u8],
+    request: u8,
+) -> Option<Outcome> {
+    let network = world.holder();
+    let post = world.alice.endpoint.post_deposit(
+        link,
+        ciphertext.to_vec(),
+        rtk_types::RequestId::from_bytes([request; 16]),
+        &network,
+    );
+    let queued = async {
+        while waiting(world, ciphertext).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        answer = post => match waiting(world, ciphertext).await {
+            Some(_) => None,
+            None => Some(answer.expect_err("nothing took the deposit").outcome()),
+        },
+        () = queued => None,
+    }
+}
+
+/// Post `ciphertext` until the receiver has held it and the poster has its receipt.
+async fn post_and_hold(world: &World, link: rtk_types::LinkId, ciphertext: &[u8], request: u8) {
+    let network = world.holder();
+    let taken = async {
+        loop {
+            let post = world.alice.endpoint.post_deposit(
+                link,
+                ciphertext.to_vec(),
+                rtk_types::RequestId::from_bytes([request; 16]),
+                &network,
+            );
+            let custody = async {
+                loop {
+                    if let Some(task) = waiting(world, ciphertext).await {
+                        let certificate = world.client.secret_depositor(&task).await.unwrap();
+                        // Fails until the poster's request is the one waiting; offered again
+                        // by the drive below.
+                        let _ = world
+                            .client
+                            .hold_secret_deposit(
+                                task,
+                                certificate,
+                                "token".into(),
+                                rtk_types::ProposalId::from_bytes([request; 16]),
+                            )
+                            .await;
+                    }
+                    world.client.drive_deposits().await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            };
+            tokio::select! {
+                answer = post => if answer.is_ok() { return },
+                () = custody => unreachable!("the hand-off runs until the post is answered"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), taken)
+        .await
+        .expect("the deposit is taken");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_secret_deposit_is_taken_after_another_took_its_place() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (boxed, custodian) = secret_box(&world, space, 2).await;
+    let first = age::encrypt(&custodian, b"first").unwrap();
+    let second = age::encrypt(&custodian, b"second").unwrap();
+    // The first waits, holding the next place in the box's count without having redeemed it.
+    assert_eq!(post_and_leave(&world, boxed.link, &first, 1).await, None);
+    post_and_hold(&world, boxed.link, &second, 2).await;
+    assert_eq!(world.redemptions(&boxed).await, 1);
+    // Another redemption under that place does not end the first: it takes the next one.
+    post_and_hold(&world, boxed.link, &first, 1).await;
+    assert_eq!(world.redemptions(&boxed).await, 2);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_box_keeps_at_most_eight_waiting_deposits() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (boxed, custodian) = secret_box(&world, space, 100).await;
+    let mut queued = 0;
+    for n in 0..9u8 {
+        let ciphertext = age::encrypt(&custodian, &[n]).unwrap();
+        // One post at a time is screened for a box, so a post may find the last one's screening
+        // still open; only a full queue refuses it for good.
+        let started = tokio::time::Instant::now();
+        let refused = loop {
+            match post_and_leave(&world, boxed.link, &ciphertext, n).await {
+                None => break false,
+                Some(_) if started.elapsed() > std::time::Duration::from_secs(40) => break true,
+                Some(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            }
+        };
+        if !refused {
+            queued += 1;
+        }
+    }
+    assert_eq!(queued, 8);
+    assert_eq!(
+        world.client.pending_secret_deposits().await.unwrap().len(),
+        8
+    );
     shutdown(world).await;
 }
 
