@@ -692,7 +692,7 @@ impl Fixture {
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.
             stdin
-                .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+                .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
                 .unwrap();
             drop(stdin);
             assert!(
@@ -1040,7 +1040,7 @@ impl RevealDevice {
         self.send("proposal", proposal);
         let rendered = self.line();
         self.stdin
-            .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+            .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
             .unwrap();
         self.stdin.flush().unwrap();
         let request = serde_json::from_value(self.line()).unwrap();

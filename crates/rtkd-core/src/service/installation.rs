@@ -66,6 +66,10 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// While a failed upgrade is undone: the installation that is put back. The next run finishes
+    /// that before anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Box<Receipt>>,
 }
 impl Receipt {
     pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
@@ -77,6 +81,7 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
+            restoring: None,
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.

@@ -22,7 +22,19 @@ enum DeviceStep {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Take on the identity `rtk enroll --admit-device` approved.
+    /// On the daemon's machine, as root: admit the first device of an installed service, whose
+    /// answer comes on the input. Its operator cannot, because their agents hold the same
+    /// credential.
+    #[cfg(target_os = "linux")]
+    Admit {
+        /// The installed service: `endpoint` or `bridge-<platform>`.
+        #[arg(long)]
+        service: String,
+        /// The code the device shows.
+        #[arg(long)]
+        code: String,
+    },
+    /// Take on the identity the daemon's machine approved.
     Finish {
         #[arg(long)]
         state_dir: PathBuf,
@@ -535,6 +547,10 @@ fn entry() -> Result<()> {
             use rtkd_core::second_device;
             match step {
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
+                #[cfg(target_os = "linux")]
+                DeviceStep::Admit { service, code } => {
+                    second_device::admit_as_root(Service::parse(&service)?, code).await
+                }
                 DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
                 DeviceStep::Confirm { state_dir } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
@@ -1590,14 +1606,14 @@ async fn run(
         let _shared = share_token
             .then(|| rtkd_core::api::SharedToken::publish(&state_dir, &bootstrap))
             .transpose()?;
-        let api = LocalApi::bind(
-            &socket,
-            caller,
-            tokens,
-            executor,
-            config.loopback(),
-        )
-        .await?;
+        #[cfg(target_os = "linux")]
+        let api = if installed.is_some() {
+            LocalApi::bind_installed(&socket, caller, tokens, executor, config.loopback()).await?
+        } else {
+            LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
         // An installed service has no session behind it to attach its broker.
         #[cfg(target_os = "linux")]
         let attaching = if installed.is_some() {

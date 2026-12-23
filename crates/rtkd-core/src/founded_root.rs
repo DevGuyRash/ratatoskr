@@ -239,7 +239,6 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             reissue.credentials.len(),
             outside.len(),
         ),
-        &reissue,
     )
     .await?;
     let keys = runtime.identity_keys()?;

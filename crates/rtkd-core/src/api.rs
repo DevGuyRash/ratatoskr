@@ -51,6 +51,16 @@ pub struct ApiCaller {
     /// Browser code provenance, in addition to the enrolled device's own class. An executor
     /// must not weaken a host-trusting device classification when this field is absent.
     pub frontend: Option<crate::frontend::FrontendClass>,
+    /// The kernel names root as the peer. Only an installed service admits it beside its
+    /// operator (§17.5): whoever elevated is not one of the operator's agents.
+    pub administrator: bool,
+}
+
+/// Whether root itself makes the call this task serves, on an installed service's socket.
+pub(crate) fn by_administrator() -> bool {
+    CALLER
+        .try_with(|caller| caller.administrator)
+        .unwrap_or(false)
 }
 
 tokio::task_local! {
@@ -1022,6 +1032,7 @@ struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
+    administrator: bool,
 }
 impl<E> Clone for Connection<E> {
     fn clone(&self) -> Self {
@@ -1029,6 +1040,7 @@ impl<E> Clone for Connection<E> {
             shared: self.shared.clone(),
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
+            administrator: self.administrator,
         }
     }
 }
@@ -1053,6 +1065,32 @@ impl<E: ApiExecutor> LocalApi<E> {
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind(socket, expected_uid).await?;
+        Self::serving(local, socket, expected_uid, tokens, executor, loopback).await
+    }
+    /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
+    /// caller is only by an elevation the operator's agents cannot make.
+    #[cfg(target_os = "linux")]
+    pub async fn bind_installed(
+        socket: impl AsRef<FsPath>,
+        operator: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        Self::serving(local, socket, operator, tokens, executor, loopback).await
+    }
+    async fn serving(
+        local: PeerListener,
+        socket: &FsPath,
+        expected_uid: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let decision = loopback.decision(tokens.clone())?;
@@ -1063,8 +1101,7 @@ impl<E: ApiExecutor> LocalApi<E> {
             }
             LoopbackDecision::Disabled => None,
         };
-        let socket = socket.as_ref().to_path_buf();
-        let local = PeerListener::bind(&socket, expected_uid).await?;
+        let socket = socket.to_path_buf();
         #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
@@ -1112,8 +1149,9 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, _peer)) => {
-                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None }));
+                        Ok((socket, peer)) => {
+                            let administrator = peer.uid == 0 && self.shared.uid != 0;
+                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None, administrator }));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1121,7 +1159,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard) })); },
+                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard), administrator: false })); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -1476,6 +1514,7 @@ fn authorize<E>(
         uid: state.shared.uid,
         token,
         frontend,
+        administrator: state.administrator,
     };
     // The token's registry ID may be reused after a restart. Bind staging to the actual
     // authenticated credential without retaining it; scheme capitalization is immaterial.

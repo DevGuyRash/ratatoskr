@@ -39,9 +39,9 @@ fn step(
     let mut printed = Vec::new();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        match value["digest"].as_str() {
-            Some(digest) if confirm => {
-                writeln!(stdin.as_mut().unwrap(), "CONFIRM {digest}").unwrap();
+        match value["code"].as_str() {
+            Some(code) if confirm => {
+                writeln!(stdin.as_mut().unwrap(), "CONFIRM {code}").unwrap();
             }
             Some(_) => drop(stdin.take()),
             None => printed.push(value),

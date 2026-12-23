@@ -797,6 +797,10 @@ pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Propo
     Ok(result)
 }
 
+/// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root
+/// says so of the device itself. What an identity authority declares follows from where the
+/// controllers are, and once they were moved they are elsewhere for the agents' own machine too:
+/// there a device that serves agents, or ever did, may have its key in their hands.
 pub(crate) fn separated_device(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
@@ -805,7 +809,15 @@ pub(crate) fn separated_device(
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
-    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    let served_agents = posture.issued.is_some()
+        && records
+            .standings
+            .get(&device)
+            .is_some_and(|standings| standings.iter().any(|standing| standing.serves_agents));
+    if served_agents
+        || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
+    {
         return Err(Outcome::SeparationRequired.into());
     }
     Ok(())
