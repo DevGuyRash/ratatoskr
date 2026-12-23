@@ -22,11 +22,16 @@ use crate::{BrokerClient, ControllerWrite, Endpoint, Result, SdkError, TypedDeci
 /// How long a removal waits for the sequencer's acknowledgement.
 const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The devices whose removal the person confirmed, each with the confirmation.
+pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
+
 /// What a confirmed identity proposal did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityOutcome {
     /// The new device was admitted; hand it this approval out of band.
     Linked(Box<LinkApproval>),
+    /// This device is to be removed; the caller records it with the authority and the broker.
+    RemovalDecided(DeviceId),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
@@ -143,6 +148,11 @@ impl Endpoint {
                             &offer,
                         )?;
                         Confirmed::Done(IdentityOutcome::Linked(Box::new(approval)))
+                    }
+                    IdentityDecision::RemoveDevice { device } => {
+                        ctx.tx
+                            .put(REMOVAL_DECIDED, device.as_bytes(), &confirmation)?;
+                        Confirmed::Done(IdentityOutcome::RemovalDecided(device))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;

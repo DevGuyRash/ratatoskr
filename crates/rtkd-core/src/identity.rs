@@ -545,6 +545,10 @@ pub(crate) async fn confirm(
         .confirm_identity(&client, proposal, confirmation)
         .await
         .map_err(domain)?;
+    if let IdentityOutcome::RemovalDecided(device) = outcome {
+        // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
+        crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
+    }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision.
     let _ = maintain(runtime).await;
@@ -559,6 +563,7 @@ pub(crate) async fn confirm(
             reported(OperationId::Confirm, Outcome::PolicyDenied, None, None)
         }
         IdentityOutcome::Linked(_)
+        | IdentityOutcome::RemovalDecided(_)
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked

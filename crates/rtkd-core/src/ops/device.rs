@@ -97,6 +97,22 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
+            // Root on an installed service is the person who installed it, and nobody's agent.
+            if !crate::api::by_administrator()
+                && endpoint
+                    .removal_needs_decision(input.device)
+                    .await
+                    .map_err(domain)?
+            {
+                return prepare(
+                    operation,
+                    endpoint,
+                    IdentityDecision::RemoveDevice {
+                        device: input.device,
+                    },
+                )
+                .await;
+            }
             let committed =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;

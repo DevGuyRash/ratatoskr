@@ -407,47 +407,72 @@ pub async fn answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that device
-/// printed comes on the input, and what to carry back is printed. This executable is root's own,
-/// where `rtk` may lie in a directory the agents write to.
+/// The local API of the installed `service`, for root alone.
 #[cfg(target_os = "linux")]
-pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
-    use rtk_api::{dto::EnrollLink, ops::Enroll};
+fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
-            "only root admits the device of a system install",
+            "only root decides this about a system install",
         ));
     }
-    let answer = read().await?;
     let access = crate::service::Access::load(service)?;
     let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
     client.set_token(rtk_ipc::BearerToken::from_authorization(
         access.authorization,
     )?);
-    let request = rtk_api::dto::EnrollRequest {
-        new_device: false,
-        principal: None,
-        display_name: String::new(),
-        org: None,
-        link: Some(EnrollLink::AdmitDevice { answer, code }),
-    };
-    let response = client
-        .call::<Enroll>(&request, std::time::Duration::from_secs(120))
+    Ok(client)
+}
+
+/// What the service completed, or its refusal with the reason on the error output.
+#[cfg(target_os = "linux")]
+async fn asked_as_root<O: rtk_api::Operation>(
+    service: crate::service::Service,
+    request: &O::Request,
+) -> Result<O::Result> {
+    let response = as_root(service)?
+        .call::<O>(request, std::time::Duration::from_secs(120))
         .await
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "the installed service"))?;
     match response.reply {
-        rtk_api::dto::Reply::Completed { result } => {
-            print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
-        }
+        rtk_api::dto::Reply::Completed { result } => Ok(result),
         rtk_api::dto::Reply::Reported {
             outcome, reason, ..
         } => {
             if let Some(reason) = reason {
                 eprintln!("rtkd: {reason}");
             }
-            Err(Error::refused(outcome, "second device admission"))
+            Err(Error::refused(outcome, "the installed service"))
         }
     }
+}
+
+/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
+/// device printed comes on the input, and what to carry back is printed. This executable is root's
+/// own, where `rtk` may lie in a directory the agents write to.
+#[cfg(target_os = "linux")]
+pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    let answer = read().await?;
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::AdmitDevice { answer, code }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
+}
+
+/// As root, remove a device of the installed `service`'s own principal, also the one its person
+/// decides on: when that is lost, nobody else could.
+#[cfg(target_os = "linux")]
+pub async fn revoke_as_root(
+    service: crate::service::Service,
+    device: rtk_types::DeviceId,
+) -> Result<()> {
+    let request = rtk_api::dto::DeviceRequest { device };
+    asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
+    print(&serde_json::json!({ "removed": device }))
 }
 
 /// How the admission of a second device left the principal's controllers.

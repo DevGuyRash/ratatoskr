@@ -2082,7 +2082,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .unwrap();
     }
-    let (_second_dir, second, _) = move_controllers(&f, &b, elsewhere(member)).await;
+    let (second_dir, second, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     rtkd_core::identity::maintain(&f.members[1]).await.unwrap();
     let peer = f.members[0].endpoint();
     let known = async |device| {
@@ -2129,19 +2129,50 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
     })
     .await;
 
-    // The separate device confirms secrets. Whoever holds this daemon's token can remove it, and
-    // still cannot link one of their own in the shell instead (§20.1).
+    // The separate device confirms secrets. Whoever holds this daemon's token can ask to remove it,
+    // and only it can agree (§4.6): an agent could otherwise take away the one device that decides.
     f.members[1]
         .endpoint()
         .secret_confirming_device(second.device())
         .await
         .unwrap();
-    api::completed(
-        b.call::<ops::DeviceRevoke>(&DeviceRequest {
-            device: second.device(),
-        })
-        .await,
+    let removal = DeviceRequest {
+        device: second.device(),
+    };
+    let asked = proposed(
+        b.call::<ops::DeviceRevoke>(&removal).await,
+        Outcome::CeremonyRequired,
     );
+    let agree = async |endpoint: &rtk_sdk::Endpoint, key: &rtk_crypto::SigningKey| {
+        let confirmation = Some(confirmation(&b, endpoint, key, asked).await);
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation,
+            proposal: asked,
+        })
+        .await
+    };
+    reported(
+        agree(f.members[1].endpoint(), &f.devices[1]).await,
+        Outcome::SeparationRequired,
+    );
+    f.members[1]
+        .endpoint()
+        .secret_confirming_device(second.device())
+        .await
+        .unwrap();
+    rtkd_core::second_device::take_on(&second, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    drop(second);
+    let key = rtk_crypto::KeyStore::signing_key(
+        support::keys(second_dir.path()).await.as_ref(),
+        rtk_sdk::DEVICE_KEY,
+    )
+    .unwrap()
+    .unwrap();
+    let second = support::open_runtime(second_dir.path()).await;
+    reported(agree(second.endpoint(), &key).await, Outcome::DurablyQueued);
     assert!(
         f.members[1]
             .endpoint()
@@ -2149,6 +2180,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .is_err()
     );
+    // Nor does its absence let anybody link one of their own in the shell instead (§20.1).
     reported(
         b.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
             .await,
