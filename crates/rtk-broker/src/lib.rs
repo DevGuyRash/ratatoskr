@@ -12,7 +12,8 @@
 //! and probation), §13.4 and §13.9 (link fetches through the link service; non-enumeration and
 //! the uniform not-found), §15.1–§15.2 (one single-writer actor per space, store-once fan-out
 //! with pointer queues, catch-up, bounded channels and worker pools, `overloaded`), §17.3
-//! (socketless members through frame sinks), §17.5 (feeds of Listed transparent spaces),
+//! (socketless members through frame sinks), §6.2, §6.9 and §17.5 (search, reaction ranking and
+//! feeds of transparent spaces),
 //! §18.1–§18.3 and §18.6–§18.7 (federation by peering: forwarding to a space's one sequencer,
 //! handle resolution through the hosting peer's KT, revocations first, route headers and
 //! message-ID deduplication; sequencer leases and generations), §4.6 and §12.9 (each
@@ -86,6 +87,7 @@ mod peer_trust;
 pub mod pg;
 pub mod policy;
 mod pool;
+mod posts;
 mod push;
 #[cfg(feature = "raft")]
 mod raft;

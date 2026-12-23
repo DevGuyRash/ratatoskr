@@ -506,6 +506,10 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    #[serde(default)]
+    pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
     /// [`crate::OperatorInclusion`]), once the log's operator logged it.
     #[serde(default)]

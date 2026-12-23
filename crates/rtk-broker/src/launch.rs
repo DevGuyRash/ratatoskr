@@ -533,7 +533,8 @@ where
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres)
-    .enrollment(enrollment);
+    .enrollment(enrollment)
+    .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
         None => broker,

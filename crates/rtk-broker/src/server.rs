@@ -899,21 +899,16 @@ where
     let (Some(space), "atom" | "json") = (space, format) else {
         return not_found();
     };
-    let shared = &server.shared;
-    let (reply, response) = tokio::sync::oneshot::channel();
-    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
-    if crate::space::handle(shared, space)
-        .submit(crate::space::Command::Feed { reply }, retry)
-        .is_err()
-    {
-        return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
-    }
-    let Ok(Ok(feed)) = response.await else {
-        return not_found();
+    let feed = match crate::posts::feed(&server.shared, space).await {
+        Ok(feed) => feed,
+        Err(crate::BrokerError::Overloaded { .. }) => {
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+        Err(_) => return not_found(),
     };
     if format == "atom" {
         respond(

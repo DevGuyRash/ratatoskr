@@ -322,7 +322,9 @@ impl SpacePolicy {
                     || slice.concurrency == 0
                     || slice.concurrency > 4096
             })
-            || (locked && self.visibility != Discoverability::Private)
+            || (locked
+                && (self.visibility != Discoverability::Private
+                    || self.confidentiality != Confidentiality::Sealed))
             || self.max_hops == 0
             || self
                 .assignments
@@ -338,7 +340,7 @@ impl SpacePolicy {
 
     /// Whether this policy may replace `current` when submitted by `principal`: the next
     /// generation, the administrator right for any change, `list` for every step into or out of
-    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11).
+    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11) and confidentiality.
     pub fn check_change(
         &self,
         current: &SpacePolicy,
@@ -349,7 +351,8 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_of(principal);
-        if self.lock != current.lock {
+        // Whether the space is transparent is fixed with its MLS group (§6.2).
+        if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // An editor of named roles may bring the rights enforced here in line with them, and

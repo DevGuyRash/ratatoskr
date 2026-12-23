@@ -82,8 +82,9 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BRIDGE_HANDOFFS
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
-                | wire::ops::POST
-                | wire::ops::POST_DELIVER
+                | wire::ops::SPACE_SEARCH
+                | wire::ops::SPACE_SEARCH_RESULTS
+                | wire::ops::POST_MODERATION
                 | wire::ops::SEND_CHILD
                 | wire::ops::SEND_RELAYED
                 | wire::ops::BLOB_PUT
@@ -1562,7 +1563,7 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-async fn ask<T>(
+pub(crate) async fn ask<T>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
     build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
@@ -1717,19 +1718,13 @@ where
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            let content = content(shared, &caller, &message).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
+                content,
                 parent: None,
                 reply,
             })
@@ -1739,69 +1734,41 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            let content = content(shared, &caller, &message).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
+                content,
                 parent: Some(parent),
                 reply,
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            let post: wire::TransparentPost = frame.open()?;
-            if post.text.len() > shared.limits.max_frame_bytes / 2 {
-                return Err(BrokerError::refused(Outcome::Malformed));
-            }
-            if post.header.statement.sender_device != caller.device {
-                return Err(BrokerError::refused(Outcome::SignatureInvalid));
-            }
-            // The sender signed the header, and the header commits to exactly this text.
-            let key = caller.key;
-            let checked = post.clone();
-            run_compute(shared, move || {
-                checked
-                    .header
-                    .verify(&key)
-                    .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
-                rtk_crypto::verify_opening(
-                    &checked.header.statement.content_commitment,
-                    &rtk_crypto::FrankingKey::from_bytes(checked.franking_key),
-                    &checked.header.statement.commitment_input()?,
-                    checked.text.as_bytes(),
-                )
-                .map_err(|_| BrokerError::refused(Outcome::HeaderMismatch))
-            })
-            .await?;
-            let space = handle(shared, post.header.statement.space);
-            let message = SendMessage {
-                header: post.header,
-                mls: Vec::new(),
-                device_generation: 0,
-            };
-            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            let search: wire::SpaceSearch = frame.open()?;
+            let found = crate::posts::search(shared, &caller, search).await?;
+            Ok(vec![Frame::wrap(0, &found)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            let moderation: wire::PostModeration = frame.open()?;
+            let space = handle(shared, moderation.post.space);
+            ask_session(session, retry, space, |reply| Command::ModeratePost {
                 caller,
-                message,
-                content: crate::space::Content::Post {
-                    text: post.text,
-                    franking_key: post.franking_key,
-                },
-                parent: None,
+                moderation,
                 reply,
             })
             .await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
@@ -2619,13 +2586,11 @@ where
                 .statement
                 .space
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            frame
-                .open::<wire::TransparentPost>()
-                .ok()?
-                .header
-                .statement
-                .space
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            frame.open::<wire::SpaceSearch>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
@@ -2828,6 +2793,42 @@ where
         certificate: relayed.certificate.clone(),
         credential: relayed.credential.clone(),
     })
+}
+
+/// Check a message as far as the broker can before its space decides on it, and read what it
+/// may of its content.
+async fn content<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    message: &SendMessage,
+) -> BrokerResult<crate::space::Content>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if rtk_proto::ClearMessage::is(&message.mls) {
+        if message.header.statement.sender_device != caller.device {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        }
+        let key = caller.key;
+        let message = message.clone();
+        return run_compute(shared, move || {
+            let clear = rtk_proto::ClearMessage::decode(&message.mls)?;
+            Ok(crate::space::Content::Clear {
+                body: Box::new(clear.open(&message.header, &key)?),
+                epoch: clear.epoch(),
+            })
+        })
+        .await;
+    }
+    let envelope = prepare(shared, caller, &message.header, &message.mls).await?;
+    if !matches!(
+        envelope.content_type,
+        ContentType::Application | ContentType::Proposal
+    ) {
+        return Err(BrokerError::refused(Outcome::HeaderMismatch));
+    }
+    Ok(crate::space::Content::Sealed(envelope))
 }
 
 async fn prepare<P, J>(
