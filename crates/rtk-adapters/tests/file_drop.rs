@@ -244,7 +244,8 @@ fn retiring_a_copy_deletes_flags_and_returns_queue_capacity() {
         )
         .unwrap();
     for n in 0..255 {
-        fs::write(dir.path().join(format!("other-{n}")), b"").unwrap();
+        let other = format!("{n:020}-{}.json", "c".repeat(64));
+        fs::write(dir.path().join(other), b"").unwrap();
     }
     let replacement = common::text("replacement", WakeLevel::None);
     assert!(
