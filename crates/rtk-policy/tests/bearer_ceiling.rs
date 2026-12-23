@@ -115,7 +115,7 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
                 "issuer",
                 "endpoint",
                 holder,
-                [Right::new(right).unwrap()],
+                [Right::new(*right).unwrap()],
                 Timestamp::UNIX_EPOCH,
                 Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
             )
