@@ -239,6 +239,10 @@ pub fn exchange(
         Request::Recover(args) => Box::pin(unary::<ops::Recover>(client, args)),
         Request::Report(args) => Box::pin(unary::<ops::Report>(client, args)),
         Request::IntroductionSend(args) => Box::pin(unary::<ops::IntroductionSend>(client, args)),
+        Request::DirectoryCard(args) => Box::pin(unary::<ops::DirectoryCard>(client, args)),
+        Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
+        Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),
+        Request::DirectoryUnlist(args) => Box::pin(unary::<ops::DirectoryUnlist>(client, args)),
         Request::DirectorySearch(args) => Box::pin(unary::<ops::DirectorySearch>(client, args)),
         Request::HandleResolve(args) => Box::pin(unary::<ops::HandleResolve>(client, args)),
     }

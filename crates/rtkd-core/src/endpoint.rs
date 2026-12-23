@@ -920,6 +920,7 @@ impl EndpointRuntime {
             .await
             .map_err(domain)?;
         self.prepare_broker_spaces(&session.client).await?;
+        refresh_listing(&session.client).await;
         session.client.flush();
         *slot = Some(session);
         drop(slot);
@@ -973,12 +974,7 @@ impl EndpointRuntime {
             .await
             .map_err(domain)?;
         self.prepare_broker_spaces(&client).await?;
-        if let Some(display_name) = load_display_name(&self.state_dir)? {
-            client
-                .publish_display_name(display_name)
-                .await
-                .map_err(|error| assembly(error, "remote broker display publication"))?;
-        }
+        refresh_listing(&client).await;
         client.flush();
         *slot = Some(BrokerSession::new(
             &self.endpoint,
@@ -1076,7 +1072,8 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    /// Persist a display name until the next authenticated broker attachment publishes it.
+    /// Keep the name this principal gives itself. It stays on this device: the directory shows it
+    /// only once the controller lists the principal (§13.9).
     pub fn set_display_name(&self, display_name: String) -> Result<()> {
         if display_name.trim().is_empty()
             || display_name.len() > 256
@@ -1086,6 +1083,10 @@ impl EndpointRuntime {
         }
         std::fs::write(self.state_dir.join("display-name"), display_name)?;
         Ok(())
+    }
+
+    pub fn display_name(&self) -> Result<Option<String>> {
+        load_display_name(&self.state_dir)
     }
 
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
@@ -1209,6 +1210,16 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         return Err(Error::malformed("remote broker endpoint"));
     }
     Ok(Some(provision))
+}
+
+/// A listed card says what it must disclose now. An edit never lists (§13.9), so a principal
+/// nobody listed stays out of the directory.
+async fn refresh_listing(client: &rtk_sdk::BrokerClient) {
+    if let Err(error) = client.edit_listing(rtk_sdk::CardEdit::default()).await
+        && error.outcome() != Outcome::NotFound
+    {
+        tracing::warn!(outcome = %error.outcome(), "listed card not refreshed");
+    }
 }
 
 fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
