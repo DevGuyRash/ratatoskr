@@ -115,7 +115,8 @@ pub(crate) fn signed(
 ) -> Result<Option<Signed<MemberPosture>>> {
     Ok(stored(tx, trust, device)?
         .filter(|(value, by)| {
-            *by == SignedBy::Live && value.statement.at <= now && now < value.statement.expires
+            // One signed later than `now` renewed what was in force then: none is recorded early.
+            *by == SignedBy::Live && now < value.statement.expires
         })
         .map(|(value, _)| value))
 }
@@ -153,6 +154,18 @@ pub(crate) fn declared(
 ) -> Result<Option<MemberPosture>> {
     Ok(signed(tx, trust, device, now)?.map(|value| value.statement))
 }
+/// Whether the principal has the controller keys `floor` asks for, counted from its credential: for
+/// a space without separation, where nobody has to declare a posture.
+pub(crate) fn enough_keys(
+    floor: &rtk_policy::TemplateFloor,
+    facts: &crate::facts::PrincipalFacts,
+) -> Result<()> {
+    let set = &facts.credential.statement.controller_set;
+    if set.as_ref().map_or(0, |set| set.keys().len()) < usize::from(floor.min_controller_keys) {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(())
+}
 pub(crate) fn floor(
     tx: &Tx<'_>,
     now: Timestamp,
@@ -173,6 +186,10 @@ pub(crate) fn floor(
     }
     let facts =
         crate::facts::load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if policy.floor.without_separation() {
+        // The weakest class is enough here, and that is what an absent declaration stands for.
+        return enough_keys(&policy.floor, &facts);
+    }
     // A root this endpoint learned of before the org's new posture leaves it without one for a
     // while. That is no word against the device: whatever needs the posture waits for it.
     let posture = current(tx, trust, device, now)?.ok_or(match stored(tx, trust, device)? {

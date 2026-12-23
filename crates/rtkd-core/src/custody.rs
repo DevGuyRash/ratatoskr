@@ -445,8 +445,74 @@ pub struct PinnedDestination {
     pub addresses: Vec<std::net::IpAddr>,
     pub spki: [u8; 32],
 }
+pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
+
+impl NetworkProvision {
+    /// The destinations the custodian may reach and the only CA it trusts for them.
+    fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
+        if self.destinations.is_empty() || self.destinations.len() > 32 {
+            return Err(Error::malformed("custodian destination bounds"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        for destination in &self.destinations {
+            let origin = rtk_net::Origin::parse(&destination.origin).map_err(domain)?;
+            let target = rtk_net::Destination::parse(&destination.origin).map_err(domain)?;
+            policy
+                .allowed_ports
+                .insert((target.protocol(), target.port()));
+            policy.allowed_origins.insert(origin.clone());
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin,
+                    addresses: destination.addresses.iter().copied().collect(),
+                });
+        }
+        let roots = rtk_net::tls::TrustRoots::Private(vec![self.ca.clone().into()]);
+        Ok((policy, roots))
+    }
+
+    /// Its PostgreSQL store, when it names one.
+    fn store(&self) -> Result<Option<StoreConfig>> {
+        let Some(dsn) = &self.postgres else {
+            return Ok(None);
+        };
+        #[cfg(feature = "postgres")]
+        {
+            let config: tokio_postgres::Config = dsn
+                .parse()
+                .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
+            if config.get_password().is_some() {
+                return Err(Error::denied(
+                    "custodian configuration cannot hold a password",
+                ));
+            }
+            let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+            deadpool_postgres::Pool::builder(manager)
+                .max_size(8)
+                .build()
+                .map(|pool| Some(StoreConfig::Postgres(pool)))
+                .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = dsn;
+            Err(Error::absent("PostgreSQL custodian store is not built"))
+        }
+    }
+}
+
+/// Whether the network file in `state` is one a custodian starts with.
+pub(crate) fn check_network(state: &Path) -> Result<()> {
+    let provision =
+        network_provision(state)?.ok_or_else(|| Error::malformed("custodian network provision"))?;
+    let (_, roots) = provision.policy()?;
+    rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(SystemClock)).map_err(domain)?;
+    provision.store().map(drop)
+}
+
 pub(crate) fn network_provision(state: &Path) -> Result<Option<NetworkProvision>> {
-    match std::fs::read(state.join("custodian-network.rce")) {
+    match std::fs::read(state.join(NETWORK_FILE)) {
         Ok(bytes) => decode_network_provision(&bytes).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -641,14 +707,20 @@ impl CustodianPeer {
             ),
         }
     }
-    /// Whether this custodian seals a value to somebody else's custodian. An installed one does
-    /// not: it holds nothing it could check the other's key with itself, and this daemon's word
-    /// for it is what its separation exists not to rest on (`Custodian::seals_to_others`).
-    pub(crate) fn seals_to_others(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if matches!(self, Self::Service(_)) {
+    /// Refuse what this custodian will: to let a value out to a key this daemon names, by sealing
+    /// to somebody else's custodian or by a reveal, where it stands apart from this daemon
+    /// (`Custodian::releases_to_named_keys`). It decides; this says so before anybody is asked.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        let apart = match self {
+            Self::Local(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => true,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) => !remote.apart,
+        };
+        if apart {
             return Err(Error::absent(
-                "an installed custodian cannot check another custodian's key itself, so it seals to no other",
+                "a custodian apart from this daemon cannot verify whose key it is named, so it seals to no other and reveals nothing",
             ));
         }
         Ok(())
@@ -1259,61 +1331,19 @@ async fn open_role(
         .await
         .map_err(domain)??;
     let clock = Arc::new(SystemClock);
-    let mut network_policy = rtk_net::NetworkPolicy::default();
-    let roots = match &provision {
-        Some(provision) => {
-            if provision.destinations.is_empty() || provision.destinations.len() > 32 {
-                return Err(Error::malformed("custodian destination bounds"));
-            }
-            for destination in &provision.destinations {
-                let origin = rtk_net::Origin::parse(&destination.origin).map_err(domain)?;
-                let target = rtk_net::Destination::parse(&destination.origin).map_err(domain)?;
-                network_policy
-                    .allowed_ports
-                    .insert((target.protocol(), target.port()));
-                network_policy.allowed_origins.insert(origin.clone());
-                network_policy
-                    .internal_destinations
-                    .push(rtk_net::InternalDestination {
-                        origin,
-                        addresses: destination.addresses.iter().copied().collect(),
-                    });
-            }
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.clone().into()])
-        }
-        None => rtk_net::tls::TrustRoots::Public,
+    let (network_policy, roots) = match &provision {
+        Some(provision) => provision.policy()?,
+        None => (
+            rtk_net::NetworkPolicy::default(),
+            rtk_net::tls::TrustRoots::Public,
+        ),
     };
-    let store = match provision
+    let store = provision
         .as_ref()
-        .and_then(|provision| provision.postgres.as_ref())
-    {
-        None => StoreConfig::Sqlite(directory.join("custodian.db")),
-        Some(dsn) => {
-            #[cfg(feature = "postgres")]
-            {
-                let config: tokio_postgres::Config = dsn
-                    .parse()
-                    .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
-                if config.get_password().is_some() {
-                    return Err(Error::denied(
-                        "custodian configuration cannot hold a password",
-                    ));
-                }
-                let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
-                StoreConfig::Postgres(
-                    deadpool_postgres::Pool::builder(manager)
-                        .max_size(8)
-                        .build()
-                        .map_err(|_| Error::malformed("custodian PostgreSQL pool"))?,
-                )
-            }
-            #[cfg(not(feature = "postgres"))]
-            {
-                let _ = dsn;
-                return Err(Error::absent("PostgreSQL custodian store is not built"));
-            }
-        }
-    };
+        .map(NetworkProvision::store)
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db")));
     let conformance = conformance(build_digest);
     let replaceable = installed.is_none();
     let custodian = open_custodian(
@@ -1696,7 +1726,6 @@ impl Calls {
     }
 }
 
-/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 /// When this build's statement was first made here: KT carries its digest, so a restart of the
 /// same build states the same thing.
 fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
@@ -1719,6 +1748,7 @@ fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
     now
 }
 
+/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
     ConformanceInput {
         issued_at,

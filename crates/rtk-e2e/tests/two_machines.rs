@@ -1,0 +1,883 @@
+#![cfg(unix)]
+//! A team on several machines through the shipped programs alone (PRD §4.1 to §4.6, §7.6, §18.1,
+//! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
+//! state directory and working directory. This test writes no state file itself: everything on a
+//! machine was made there by a command or carried to it as a person would carry it.
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn rtk() -> PathBuf {
+    rtk_testkit::bin_path("rtk-cli", "rtk")
+}
+fn rtkd() -> PathBuf {
+    rtk_testkit::bin_path("rtkd", "rtkd")
+}
+
+/// A process this test ends as a service manager would.
+struct Service(Child);
+impl Service {
+    fn stop(mut self) {
+        self.terminate();
+        let status = self.0.wait().unwrap();
+        assert!(status.success(), "service ended with {status}");
+    }
+    fn terminate(&self) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(self.0.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            self.terminate();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+struct Machine {
+    disk: tempfile::TempDir,
+    state: PathBuf,
+}
+impl Machine {
+    fn new() -> Self {
+        let disk = tempfile::tempdir().unwrap();
+        let state = disk.path().join("state");
+        Self { disk, state }
+    }
+    fn command(&self, program: PathBuf) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.disk.path())
+            .env_clear()
+            .env("RTKD_BIN", rtkd())
+            .env("RUST_LOG", "warn");
+        command
+    }
+    /// Run `rtk` on this machine and return its whole JSON answer.
+    fn rtk(&self, args: &[&str]) -> Value {
+        // Each agent works in a directory of its own, which enrollment binds to it (§4.4).
+        let agent = match args {
+            ["--agent", name, ..] => name,
+            _ => "first",
+        };
+        let workspace = self.disk.path().join("work").join(agent);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let output = self
+            .command(rtk())
+            .current_dir(workspace)
+            .args(["--json", "--state-dir"])
+            .arg(&self.state)
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "rtk {args:?} answered {:?}: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+    /// The result of a command that has to complete.
+    fn done(&self, args: &[&str]) -> Value {
+        let mut value = self.rtk(args);
+        assert_eq!(
+            value["reply"]["status"], "completed",
+            "rtk {args:?}: {value}"
+        );
+        value["reply"]["result"].take()
+    }
+    /// Repeat a read until it shows what `found` looks for.
+    fn wait_for<T>(&self, args: &[&str], found: impl Fn(&Value) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let value = self.rtk(args);
+            if let Some(found) = found(&value["reply"]["result"]) {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rtk {args:?} still answers {value}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    fn daemon(&self) -> Service {
+        let child = self
+            .command(rtk())
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(["daemon", "run"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let service = Service(child);
+        self.wait_for(&["daemon", "status"], |status| {
+            status["running"].is_array().then_some(())
+        });
+        service
+    }
+    /// Run this machine's daemon and bring its endpoint up. Returns its principal.
+    fn up(&self) -> (Service, String) {
+        let service = self.daemon();
+        let up = self.done(&["up"]);
+        assert_eq!(up["embedded_broker"], false);
+        (service, up["principal"].as_str().unwrap().to_owned())
+    }
+    /// Whoever controls an agent of this machine decides that its organization may write to it. On
+    /// a joined machine nobody has decided that for them (§25 F3).
+    fn review_consent(&self, agent: &[&str]) {
+        let shown = self.rtk(&[agent, &["consent", "review"]].concat());
+        let decision = shown["reply"]["reason"].as_str().unwrap().to_owned();
+        let (_, code) = decision.rsplit_once("Code: ").unwrap();
+        let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
+        assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
+    }
+    /// Where this machine's owner keeps the invitation they were sent.
+    fn invitation(&self) -> PathBuf {
+        self.disk.path().join("invitation")
+    }
+    /// Take a file another machine's owner sent.
+    fn receive(&self, from: &Path, name: &str) -> String {
+        std::fs::copy(from, self.disk.path().join(name)).unwrap();
+        name.to_owned()
+    }
+}
+
+/// The operator's server on its own machine, and the operator's daemon on it.
+struct Server {
+    machine: Machine,
+    directory: PathBuf,
+    fingerprint: String,
+}
+impl Server {
+    fn set_up(port: u16) -> Self {
+        let mut machine = Machine::new();
+        let directory = machine.disk.path().join("server");
+        let output = machine
+            .command(rtkd())
+            .args(["server", "init", "--dir"])
+            .arg(&directory)
+            .args(["--domain", "example.org", "--address"])
+            .arg(format!("127.0.0.1:{port}"))
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .args(["--member-address", "127.0.0.1", "--operator", "Example Org"])
+            .args(["--jurisdiction", "NL", "--infrastructure", "our own rack"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fingerprint = said
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Fingerprint"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        machine.state = directory.join("operator");
+        Self {
+            machine,
+            directory,
+            fingerprint,
+        }
+    }
+    fn run(&self) -> Service {
+        let child = self
+            .machine
+            .command(rtkd())
+            .args(["server", "run", "--dir"])
+            .arg(&self.directory)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let service = Service(child);
+        self.machine.wait_for(&["daemon", "status"], |status| {
+            status["running"].is_array().then_some(())
+        });
+        service
+    }
+    /// A new machine whose user compared the connection file with what the operator told them.
+    fn join(&self) -> Machine {
+        let machine = Machine::new();
+        let file = machine.receive(&self.directory.join("connection.toml"), "connection.toml");
+        let shown = machine.rtk(&["connect", &file]);
+        assert_eq!(shown["installed"], false);
+        assert_eq!(shown["connection"]["fingerprint"], self.fingerprint);
+        let joined = machine.rtk(&["connect", &file, "--fingerprint", &self.fingerprint]);
+        assert_eq!(joined["installed"], true, "{joined}");
+        machine
+    }
+    fn invitation(&self, kind: &[&str]) -> String {
+        let ticket = self
+            .machine
+            .done(&[&["enroll", "--issue-ticket"], kind].concat());
+        ticket["handoff"].as_str().unwrap().to_owned()
+    }
+    /// A joined machine with an enrolled agent and its daemon.
+    fn enroll_agent(&self) -> (Machine, Service, String) {
+        let agent = self.enroll_undecided_agent();
+        agent.0.review_consent(&[]);
+        agent
+    }
+    /// The same before anybody decided whom the agent hears.
+    fn enroll_undecided_agent(&self) -> (Machine, Service, String) {
+        let machine = self.join();
+        let enrolled = machine.done(&[
+            "--start-daemon",
+            "enroll",
+            "--ticket",
+            &self.invitation(&[]),
+        ]);
+        assert!(enrolled["credential"].is_string(), "{enrolled}");
+        let (service, principal) = machine.up();
+        (machine, service, principal)
+    }
+    /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
+    /// they wrote down.
+    fn enroll_person(&self) -> (Machine, Service, String, String) {
+        let machine = self.join();
+        std::fs::write(machine.invitation(), self.invitation(&["--human"])).unwrap();
+        let mut client = Enrolling::start(&machine);
+        client.confirm();
+        let code = client.finish();
+        let (service, principal) = machine.up();
+        (machine, service, principal, code)
+    }
+}
+
+/// `rtkd device enroll`, as a person answers it.
+struct Enrolling {
+    client: Child,
+    said: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    /// The page has one port on a computer, and these machines share one.
+    _page: std::fs::File,
+}
+impl Enrolling {
+    fn start(machine: &Machine) -> Self {
+        let page = std::fs::File::create(
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
+        )
+        .unwrap();
+        page.lock().unwrap();
+        let mut client = machine
+            .command(rtkd())
+            .args(["device", "enroll", "--state-dir"])
+            .arg(&machine.state)
+            .arg("--invitation")
+            .arg(machine.invitation())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(client.stdout.take().unwrap()).lines();
+        Self {
+            client,
+            said,
+            _page: page,
+        }
+    }
+    /// Read on until a line with `start`: everything up to it, and what follows it there.
+    fn line_with(&mut self, start: &str) -> (String, String) {
+        let mut all = String::new();
+        for line in self.said.by_ref() {
+            let line = line.unwrap();
+            all.push_str(&line);
+            all.push('\n');
+            if let Some((_, rest)) = line.split_once(start) {
+                return (all, rest.trim().to_owned());
+            }
+        }
+        panic!("the client never said {start:?}: {all}");
+    }
+    /// Read the decision, type its code and use the passkey.
+    fn confirm(&mut self) {
+        let (decision, code) = self.line_with("type: CONFIRM ");
+        assert!(
+            decision.contains("Losing every device and the recovery code loses this identity"),
+            "{decision}"
+        );
+        let typed = self.client.stdin.as_mut().unwrap();
+        writeln!(typed, "CONFIRM {code}").unwrap();
+        let (_, page) = self.line_with("http://localhost:47654/");
+        Passkey::new().use_at(&format!("http://localhost:47654/{page}"), &code);
+    }
+    /// The recovery code it shows at the end.
+    fn finish(mut self) -> String {
+        let (_, code) = self.line_with("Recovery code");
+        for line in self.said.by_ref() {
+            line.unwrap();
+        }
+        assert!(self.client.wait().unwrap().success());
+        code
+    }
+}
+
+/// A person's authenticator behind their browser, as the enrollment page drives it.
+struct Passkey(rcgen::KeyPair);
+impl Passkey {
+    const ID: [u8; 32] = [0x5a; 32];
+
+    fn new() -> Self {
+        Self(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+    }
+    fn authenticator_data(flags: u8, credential: &[u8]) -> Vec<u8> {
+        [
+            rtk_crypto::sha256(b"localhost").as_slice(),
+            &[flags],
+            &1u32.to_be_bytes(),
+            credential,
+        ]
+        .concat()
+    }
+    /// Make a passkey with the options in the page at `url`, sign its challenge, and answer.
+    fn use_at(&self, url: &str, code: &str) {
+        let base64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+        let http = reqwest::blocking::Client::new();
+        let page = http.get(url).send().unwrap().text().unwrap();
+        let after = |start: &str, end: &str| {
+            let rest = page.split_once(start).unwrap().1;
+            rest.split_once(end).unwrap().0.to_owned()
+        };
+        assert!(page.contains(&format!("<strong>{code}</strong>")), "{page}");
+        let options: Value = serde_json::from_str(&after("const registration = ", ";\n")).unwrap();
+        assert_eq!(options["rp"]["id"], "localhost");
+        assert_eq!(
+            options["authenticatorSelection"]["userVerification"],
+            "required"
+        );
+        let client_data = |kind: &str, challenge: &str| {
+            json!({"type": kind, "challenge": challenge, "origin": "http://localhost:47654", "crossOrigin": false})
+                .to_string()
+                .into_bytes()
+        };
+        let point = self.0.public_key_raw();
+        let credential = [
+            &[0; 16][..],
+            &(Self::ID.len() as u16).to_be_bytes(),
+            &Self::ID,
+            // The canonical COSE form of an ES256 key.
+            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20],
+            &point[1..33],
+            &[0x22, 0x58, 0x20],
+            &point[33..65],
+        ]
+        .concat();
+        let made = Self::authenticator_data(0x45, &credential);
+        // {"fmt": "none", "attStmt": {}, "authData": …}
+        let attestation = [
+            b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".as_slice(),
+            &[u8::try_from(made.len()).unwrap()],
+            &made,
+        ]
+        .concat();
+        let created = client_data("webauthn.create", options["challenge"].as_str().unwrap());
+        let signed = Self::authenticator_data(0x05, &[]);
+        let asserted = client_data("webauthn.get", &after("const challenge = \"", "\""));
+        let signature = rcgen::SigningKey::sign(
+            &self.0,
+            &[signed.as_slice(), &rtk_crypto::sha256(&asserted)].concat(),
+        )
+        .unwrap();
+        let answer = json!({
+            "registration": {
+                "id": base64(&Self::ID),
+                "attestationObject": base64(&attestation),
+                "clientDataJSON": base64(&created),
+            },
+            "assertion": {
+                "authenticatorData": base64(&signed),
+                "clientDataJSON": base64(&asserted),
+                "signature": base64(&signature),
+            },
+        });
+        let post = |origin: &str, url: &str, answer: &Value| {
+            http.post(url)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(answer.to_string())
+                .send()
+                .unwrap()
+                .status()
+        };
+        let here = "http://localhost:47654";
+        // Neither another site open in the same browser, nor a program that does not know the
+        // page's address, nor a passkey that signed something else answers in their place.
+        assert_eq!(post("https://elsewhere.example", url, &answer), 403);
+        assert_eq!(http.get(here).send().unwrap().status(), 404);
+        let mut other = answer.clone();
+        other["assertion"]["clientDataJSON"] =
+            base64(&client_data("webauthn.get", &base64(&[7; 32]))).into();
+        assert_eq!(post(here, url, &other), 400);
+        assert_eq!(post(here, url, &answer), 204);
+    }
+}
+
+/// Ask for a direct space. The other machine answers by the consent its owner approved, and the
+/// space is there once it did.
+fn open_direct(from: &Machine, to: &str) -> String {
+    let asked = from.rtk(&["dm", to]);
+    if asked["reply"]["status"] != "completed" {
+        assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+        from.wait_for(&["airlock", "list"], |airlock| {
+            airlock["sent"].as_array()?.iter().find_map(|sent| {
+                (sent["recipient"] == to && sent["accepted"] == true).then_some(())
+            })
+        });
+    }
+    let opened = from.done(&["dm", to]);
+    opened["space"].as_str().unwrap().to_owned()
+}
+
+fn say(from: &Machine, space: &str, text: &str) {
+    let sent = from.rtk(&["send", "--space", space, "--text", text]);
+    assert!(
+        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        "{sent}"
+    );
+}
+fn hears(machine: &Machine, text: &str) {
+    let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+    machine.wait_for(&["message", "search", "--args", &query], |found| {
+        found.to_string().contains(text).then_some(())
+    });
+}
+
+#[test]
+fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "hello from the first machine");
+    hears(&bob, "hello from the first machine");
+    say(&bob, &space, "hello back from the second machine");
+    hears(&ada, "hello back from the second machine");
+
+    // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
+    let refused = ada.rtk(&["--agent", "carol", "up"]);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    let invitation = ada.disk.path().join("invitation");
+    std::fs::write(&invitation, server.invitation(&[])).unwrap();
+    let with = format!("@{}", invitation.display());
+    let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
+    let carol = carol["principal"].as_str().unwrap();
+    // It works once.
+    let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
+    assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");
+    ada.review_consent(&["--agent", "carol"]);
+    let space = open_direct(&bob, carol);
+    say(&bob, &space, "welcome to the first machine");
+    let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
+    let args = ["--agent", "carol", "message", "search", "--args", &query];
+    ada.wait_for(&args, |found| {
+        found
+            .to_string()
+            .contains("welcome to the first machine")
+            .then_some(())
+    });
+
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+    // Each of them watched the log for entries about itself (§7.6), the further agent too.
+    let agents = ada.state.join("agents");
+    let further = std::fs::read_dir(agents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
+        .unwrap();
+    for state in [ada.state.clone(), bob.state.clone(), further] {
+        let output = ada
+            .command(rtkd())
+            .args(["transparency-status", "--state-dir"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr)));
+        assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
+        assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
+    }
+}
+
+/// An operator's view of what the server is, and a second start that keeps everything.
+/// §12.9: what waited for the person who controls an agent is decided by their approval. Nobody has
+/// to write again, and the conversation opens on both machines.
+#[test]
+fn an_introduction_that_waited_opens_once_its_controller_approved() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_undecided_agent();
+
+    let asked = ada.rtk(&["dm", &bob_id]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    bob.wait_for(&["airlock", "list"], |airlock| {
+        let waits = airlock.to_string().contains(&ada_id);
+        waits.then_some(())
+    });
+    bob.review_consent(&[]);
+    ada.wait_for(&["airlock", "list"], |airlock| {
+        let sent = airlock["sent"].as_array()?;
+        let accepted = |sent: &Value| sent["recipient"] == *bob_id && sent["accepted"] == true;
+        sent.iter().any(accepted).then_some(())
+    });
+    // Whoever asks now is given the one conversation there is.
+    let space = open_direct(&ada, &bob_id);
+    assert_eq!(open_direct(&bob, &ada_id), space);
+    say(&ada, &space, "you kept me waiting");
+    hears(&bob, "you kept me waiting");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
+#[test]
+fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let keep = |args: &[&str]| {
+        let output = server
+            .machine
+            .command(rtkd())
+            .arg("server")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let path = |name: &str| {
+        let path = server.machine.disk.path().join(name);
+        path.to_str().unwrap().to_owned()
+    };
+    let directory = path("server");
+    let (usable, stopped) = keep(&["check", "--dir", &directory]);
+    assert!(!usable && stopped.contains("does not answer"), "{stopped}");
+
+    let running = server.run();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the restart");
+    hears(&bob, "before the restart");
+    let (usable, answering) = keep(&["check", "--dir", &directory]);
+    assert!(usable, "{answering}");
+    assert!(answering.contains("The broker answers at"), "{answering}");
+    assert!(answering.contains("No independent witness"), "{answering}");
+
+    // Two of them would issue two histories.
+    let (twice, said) = keep(&["run", "--dir", &directory]);
+    assert!(!twice && said.contains("is running"), "{said}");
+    let (copied, said) = keep(&["backup", "--dir", &directory, "--to", &path("copy")]);
+    assert!(copied, "{said}");
+    let (moved, said) = keep(&[
+        "backup",
+        "--final",
+        "--dir",
+        &directory,
+        "--to",
+        &path("early"),
+    ]);
+    assert!(!moved && said.contains("is running"), "{said}");
+    let (renewed, said) = keep(&["certificate", "--dir", &directory]);
+    assert!(renewed, "{said}");
+
+    // A restart with the new certificate: members notice nothing but the gap.
+    running.stop();
+    let running = server.run();
+    say(&bob, &space, "after the restart");
+    hears(&ada, "after the restart");
+    running.stop();
+
+    // A final backup is the whole server: it serves at once where it is put back.
+    let (moved, said) = keep(&[
+        "backup",
+        "--final",
+        "--dir",
+        &directory,
+        "--to",
+        &path("last"),
+    ]);
+    assert!(moved, "{said}");
+    let (again, said) = keep(&["run", "--dir", &directory]);
+    assert!(!again && said.contains("moved"), "{said}");
+    let (restored, said) = keep(&["restore", "--from", &path("last"), "--dir", &path("new")]);
+    assert!(restored, "{said}");
+    let elsewhere = Server {
+        machine: Machine {
+            disk: tempfile::tempdir().unwrap(),
+            state: PathBuf::from(path("new")).join("operator"),
+        },
+        directory: path("new").into(),
+        fingerprint: server.fingerprint.clone(),
+    };
+    let running = elsewhere.run();
+    say(&ada, &space, "after the move");
+    hears(&bob, "after the move");
+    running.stop();
+
+    // Restored once more, the same backup would bring back everything that changed since.
+    let (again, said) = keep(&["restore", "--from", &path("last"), "--dir", &path("again")]);
+    assert!(again && said.contains("may miss"), "{said}");
+
+    // The earlier copy lacks everything said since, and its journals were on the same disk.
+    let (restored, said) = keep(&["restore", "--from", &path("copy"), "--dir", &path("old")]);
+    assert!(restored && said.contains("may miss"), "{said}");
+    for (stale, text) in [("again", "into a used backup"), ("old", "into an old copy")] {
+        let mut broker = server
+            .machine
+            .command(rtkd())
+            .args(["broker", "--config"])
+            .arg(format!("{}/broker/broker.toml", path(stale)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        for line in BufReader::new(broker.stderr.take().unwrap()).lines() {
+            said.push_str(&line.unwrap());
+            said.push('\n');
+            if said.contains("invite them again") {
+                break;
+            }
+        }
+        assert!(
+            said.contains("lets members read and accepts nothing else"),
+            "{said}"
+        );
+        ada.rtk(&["send", "--space", &space, "--text", text]);
+        // Both daemons attach again within seconds, as they did after the restart.
+        std::thread::sleep(Duration::from_secs(30));
+        let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+        let found = bob.done(&["message", "search", "--args", &query]);
+        assert_eq!(found["items"], json!([]), "{found}");
+        assert!(
+            broker.try_wait().unwrap().is_none(),
+            "it still serves reads"
+        );
+        broker.kill().unwrap();
+        broker.wait().unwrap();
+    }
+    ada_daemon.stop();
+    bob_daemon.stop();
+}
+
+#[test]
+fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    // The organization is away when it is asked, after the person confirmed everything. The same
+    // command goes on from there, and the code they need when they lose this computer still comes.
+    let petra = server.join();
+    std::fs::write(petra.invitation(), server.invitation(&["--human"])).unwrap();
+    running.stop();
+    let mut unanswered = Enrolling::start(&petra);
+    unanswered.confirm();
+    for line in unanswered.said.by_ref() {
+        assert!(!line.unwrap().contains("Recovery code"));
+    }
+    assert!(!unanswered.client.wait().unwrap().success());
+    drop(unanswered);
+    let running = server.run();
+    let code = Enrolling::start(&petra).finish();
+    // 128 bits and a check, in groups a person can copy.
+    assert_eq!(code.split('-').count(), 7, "{code}");
+    let (petra_daemon, _) = petra.up();
+
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let space = open_direct(&petra, &ada_id);
+    say(&petra, &space, "good morning from a person");
+    hears(&ada, "good morning from a person");
+    say(&ada, &space, "good morning from an agent");
+    hears(&petra, "good morning from an agent");
+
+    // An invitation that got into the wrong hands is worth nothing once it is cancelled, and one
+    // that was used says by whom.
+    let invitation = server.invitation(&[]);
+    let cancelled = server
+        .machine
+        .done(&["enroll", "--cancel-ticket", &invitation]);
+    assert!(cancelled["note"].is_string(), "{cancelled}");
+    let stranger = server.join();
+    let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+
+    // The operator expels Petra: whatever they send after that reaches nobody.
+    let petra_id = petra.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expelled = server.machine.done(&["enroll", "--expel", &petra_id]);
+    assert!(expelled["note"].as_str().unwrap().contains(&petra_id));
+    petra.rtk(&["send", "--space", &space, "--text", "still here"]);
+    std::thread::sleep(Duration::from_secs(20));
+    let query = json!({"query": "still here", "page": {"limit": 10}}).to_string();
+    let found = ada.done(&["message", "search", "--args", &query]);
+    assert_eq!(found["items"], json!([]), "{found}");
+    let myself = server.machine.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = server.machine.rtk(&["enroll", "--expel", &myself]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    petra_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// The operator gives a stolen root up (§18.6). Whoever joins afterwards trusts the new one, with a
+/// file whose fingerprint is another.
+#[test]
+fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let mut replace = server
+        .machine
+        .command(rtkd())
+        .args(["org-root", "replace", "--state-dir"])
+        .arg(&server.machine.state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = replace.stdin.take().unwrap();
+    for line in BufReader::new(replace.stdout.take().unwrap()).lines() {
+        let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(code) = line["code"].as_str() {
+            writeln!(typed, "CONFIRM {code}").unwrap();
+        }
+    }
+    assert!(replace.wait().unwrap().success());
+
+    let running = server.run();
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "under the new root");
+    hears(&bob, "under the new root");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
+/// §4.6: a person loses their computer and comes back on another one, with what they wrote down.
+#[test]
+fn a_person_who_lost_their_computer_comes_back_with_their_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let space = open_direct(&petra, &ada_id);
+    say(&petra, &space, "before the loss");
+    hears(&ada, "before the loss");
+    let lost = petra.done(&["up"])["device"].clone();
+    petra_daemon.stop();
+    drop(petra);
+
+    let new = server.join();
+    let asked = new.done(&["--start-daemon", "enroll", "--recover", &petra_id]);
+    let mut client = new
+        .command(rtkd())
+        .args(["recovery", "use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = client.stdin.take().unwrap();
+    let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&said.next().unwrap().unwrap()).unwrap() };
+    writeln!(typed, "{}", asked["handover"].as_str().unwrap()).unwrap();
+    let rendered = next();
+    assert!(rendered["rendered"].as_str().unwrap().contains(&petra_id));
+    writeln!(typed, "{written}").unwrap();
+    let sheet = next();
+    assert_eq!(sheet["principal"], petra_id.as_str());
+    assert_ne!(sheet["code"], written.as_str(), "a code works once");
+    let confirm = next();
+    writeln!(typed, "CONFIRM {}", confirm["code"].as_str().unwrap()).unwrap();
+    let proof = next();
+    assert!(client.wait().unwrap().success());
+    // The organization's server admits the new device by itself.
+    let admitted = new.done(&[
+        "--start-daemon",
+        "enroll",
+        "--recovery-proof",
+        proof["handover"].as_str().unwrap(),
+    ]);
+    assert!(admitted["credential"].is_string(), "{admitted}");
+    let (new_daemon, principal) = new.up();
+    assert_eq!(principal, petra_id);
+    let space = open_direct(&new, &ada_id);
+    say(&new, &space, "I am back");
+    hears(&ada, "I am back");
+    say(&ada, &space, "welcome back");
+    hears(&new, "welcome back");
+    // Whoever has the lost computer gets nothing with it any more.
+    let list = json!({ "principal": petra_id }).to_string();
+    let devices = || {
+        let listed = new.done(&["device", "list", "--args", &list]);
+        listed["items"].as_array().unwrap().len()
+    };
+    let before = devices();
+    let revoke = json!({ "device": lost }).to_string();
+    new.done(&["device", "revoke", "--args", &revoke]);
+    assert_eq!(devices(), before - 1);
+    new_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// One machine is off for a night, and in the meantime somebody new joins and writes.
+#[test]
+fn a_machine_that_was_off_for_a_night_reads_and_writes_in_the_morning() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let ours = open_direct(&ada, &bob_id);
+    say(&ada, &ours, "good night");
+    hears(&bob, "good night");
+    bob_daemon.stop();
+
+    let (cleo, cleo_daemon, cleo_id) = server.enroll_agent();
+    let theirs = open_direct(&cleo, &ada_id);
+    say(&cleo, &theirs, "while bob slept");
+    hears(&ada, "while bob slept");
+    say(&ada, &ours, "for bob in the morning");
+
+    let (bob_daemon, _) = bob.up();
+    hears(&bob, "for bob in the morning");
+    say(&bob, &ours, "good morning");
+    hears(&ada, "good morning");
+    let new = open_direct(&bob, &cleo_id);
+    say(&bob, &new, "nice to meet you");
+    hears(&cleo, "nice to meet you");
+    say(&cleo, &new, "and you");
+    hears(&bob, "and you");
+    for daemon in [ada_daemon, bob_daemon, cleo_daemon] {
+        daemon.stop();
+    }
+    running.stop();
+}

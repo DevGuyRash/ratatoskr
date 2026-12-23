@@ -58,6 +58,22 @@ pub struct LinkEnrollInput {
     pub principal: super::TicketPrincipal,
     /// Compare a short code with the enrolling device first. A human's link always asks for it.
     pub approve_on_redeem: bool,
+    /// For an agent the org manages: the ticket its enrollment service issued to an operator
+    /// (§4.2). The link hands it over, and the agent redeems it at that service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ticket: Option<OrgTicketInput>,
+}
+
+/// The org's own enrollment ticket. The link lasts no longer than the ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgTicketInput {
+    #[schemars(
+        description = "Canonical RCE artifact: EnrollmentTicket, as the service issued it."
+    )]
+    pub ticket: super::Rce<rtk_identity::EnrollmentTicket>,
+    /// The bearer secret that opens it, which never travels in a request body.
+    pub bearer_transfer: TransferId,
 }
 
 /// How a join link admits, and what its guests may do (§13.5). A guest reads every thread of the
@@ -241,6 +257,20 @@ pub struct LinkRedeemerView {
     /// The proposal whose confirmation admits it, where codes are compared.
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
+    /// Who asks, by the credential its org signed. A device that enrolls is nobody yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<LinkPartyView>,
+}
+
+/// Who made a join link, or who redeemed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkPartyView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    #[schemars(with = "Via<rtk_types::OrgId>")]
+    pub org: rtk_types::OrgId,
+    pub kind: super::RequesterKind,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.
@@ -599,7 +629,8 @@ pub enum WebhookUndeliveredState {
     OutcomeUnknown,
     /// The sink, or a gate at the moment of sending, refused it for good.
     Rejected,
-    /// Never sent: a gate withheld the message from this sink.
+    /// Never sent: a gate withheld the message from this sink. Of an ingest webhook: taken in and
+    /// not sealed into the space.
     Skipped,
     /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
     DeadLettered,
@@ -778,6 +809,9 @@ pub struct BridgeLinkRequest {
 /// their own account's, or one the space's policy routes to them as an approver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeProposalView {
+    /// What `proposal.get` and `bridge.confirm` name it by.
+    #[schemars(with = "Via<ProposalId>")]
+    pub id: ProposalId,
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
     #[schemars(with = "Via<SpaceId>")]
@@ -920,31 +954,139 @@ pub struct GatewayExaminationView {
     pub demoted_at: Option<Timestamp>,
 }
 
-/// Create a scoped delegate with explicit class; credentials use a separate handoff.
+/// Hand part of the caller's own authority to a delegate (PRD §12.5). Class `GD` registers a
+/// remote principal at the gateway. Otherwise the delegate is local: with a program, the daemon
+/// starts it in the sandbox and it is D1; where no sandbox can be built, or without a program, it
+/// is D2 and the caller hands it the credential file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DelegateCreateRequest {
-    #[schemars(with = "Via<PrincipalId>")]
-    pub principal: PrincipalId,
-    #[schemars(with = "Via<DelegateClass>")]
-    pub class: DelegateClass,
+    /// The remote principal, for `GD`. A local delegate is named after its own key.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    /// `GD`, or the local class wanted. The answer states the class the environment earned.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<DelegateClass>>")]
+    pub class: Option<DelegateClass>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    /// The threads it may act in. A local delegate names at least one; for `GD`, none means the
+    /// space's main thread.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<ThreadId>>")]
+    pub threads: Vec<ThreadId>,
+    /// Rights the caller holds itself, such as `read`, `send` or `claim`.
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    /// Handles the delegate may have used for it. Refused in this build: a secret's journal and
+    /// ledger cannot name a delegate yet.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub secrets: Vec<SecretHandleId>,
+    /// At most 24 hours from now for a local delegate.
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
+    #[serde(default)]
+    pub program: Option<DelegateProgram>,
+    /// For `GD`: who else receives the content it reads, such as its model provider. The members
+    /// see these names. While none is named, they see that nobody named them.
+    #[serde(default)]
+    pub services: Vec<DelegateService>,
+    /// For `GD`: the hosted assistant behind it. One that was not examined, or failed, gets no
+    /// credential (§25 A1).
+    #[serde(default)]
+    pub assistant: Option<HostedAssistant>,
 }
 
-/// Public delegate scope and the ceremony/credential handoff reference.
+/// A service outside the gateway that a delegate hands content to (PRD §7.5, §17.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateService {
+    pub name: String,
+    /// Who operates it.
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    /// Whose infrastructure it runs on, where that is another party's.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<OperatingParty>>")]
+    pub infrastructure: Option<OperatingParty>,
+}
+
+/// What a local delegate runs, confined: only system files, `rtk`, `rtk-mcp`, its own files and
+/// the workspace are there, and the daemon is its only network peer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateProgram {
+    /// An absolute path or a name in /usr/bin, and its arguments.
+    pub command: Vec<String>,
+    /// A directory it may change, seen as /workspace. Never one that holds the daemon's state.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+/// Whether a delegate can still act, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DelegateState {
+    Active,
+    Exited,
+    Expired,
+    Revoked,
+    /// The daemon that served it stopped.
+    DaemonStopped,
+}
+
+/// A delegate's scope and state. Its credential is never here: only where to find it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DelegateView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     #[schemars(with = "Via<DelegateClass>")]
     pub class: DelegateClass,
-    #[schemars(with = "Via<ProposalId>")]
-    pub credential_proposal: ProposalId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Vec<Via<ThreadId>>")]
+    pub threads: Vec<ThreadId>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub secrets: Vec<SecretHandleId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+    pub state: DelegateState,
+    /// The handoff at the gateway, for `GD`.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub credential_proposal: Option<ProposalId>,
+    /// The private file `RTK_CREDENTIAL_FILE` names for a D2 delegate while it is active.
+    pub credential_file: Option<String>,
+    /// Whether the daemon itself started the program. If not, the caller runs it.
+    pub started: bool,
+    /// What this class does and does not separate.
+    pub isolation: String,
+    /// Why the delegate is D2 although a program was given.
+    pub isolation_unavailable: Option<String>,
+    /// How a program the daemon started ended, and the end of what it printed.
+    pub exit: Option<i32>,
+    pub output: Option<String>,
+}
+
+/// The caller's local delegates, the newest first, with recently ended ones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegateListing {
+    pub delegates: Vec<DelegateView>,
+}
+
+/// End a delegate at once: its credential, its connections and, for D1, its process.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateRevokeRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// It finished by itself, so what it already queued still goes out. Otherwise that is
+    /// refused too.
+    #[serde(default)]
+    pub exited: bool,
 }
 
 /// Start a call in a space; production availability is governed by call.sframe.

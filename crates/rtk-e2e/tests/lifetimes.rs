@@ -1,0 +1,382 @@
+//! An installation has to keep working (PRD §4.1, §4.7, §17.5), proved with the shipped `rtk` and
+//! `rtkd` under a clock the test moves. Nothing here calls the library or prepares any state: a
+//! user sets up two agents, leaves them, and uses them now and then for more than a year.
+//!
+//! It runs with the ordinary test command. It needs Linux, a C compiler as `cc`, and bubblewrap
+//! with unprivileged user namespaces, and fails where one of them is missing. A daemon that keeps
+//! running notices the passed time in its next maintenance round, so expect several minutes.
+#![cfg(target_os = "linux")]
+#[path = "support/moved_clock.rs"]
+mod moved_clock;
+
+use moved_clock::MovedClock;
+use serde_json::{Value, json};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Longer than one maintenance round of a daemon that keeps running, on a loaded machine.
+const WAIT: Duration = Duration::from_secs(240);
+
+struct Machine {
+    state: tempfile::TempDir,
+    clock: Rc<MovedClock>,
+    daemon: Option<Child>,
+    sent: u32,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self::at(Rc::new(MovedClock::new()))
+    }
+
+    /// A machine that shares `clock` with another one.
+    fn at(clock: Rc<MovedClock>) -> Self {
+        Self {
+            state: rtk_testkit::private_tempdir().unwrap(),
+            clock,
+            daemon: None,
+            sent: 0,
+        }
+    }
+
+    fn command(&self, agent: Option<&str>, args: &[&str]) -> Command {
+        let mut command = self.clock.command(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            .current_dir(self.state.path())
+            .args(["--json", "--timeout-seconds", "300", "--state-dir"])
+            .arg(self.state.path());
+        if let Some(agent) = agent {
+            command.args(["--agent", agent]);
+        }
+        command.args(args);
+        command
+    }
+
+    /// What a command answered, and what it said to the person beside that.
+    fn rtk(&self, agent: Option<&str>, args: &[&str]) -> (Value, String) {
+        let output = self.command(agent, args).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?} printed no response: {}{said}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+        (value["reply"].take(), said)
+    }
+
+    fn done(&self, agent: Option<&str>, args: &[&str]) -> Value {
+        let (mut reply, said) = self.rtk(agent, args);
+        assert_eq!(reply["status"], "completed", "{args:?}: {reply} {said}");
+        reply["result"].take()
+    }
+
+    /// Ask for a change of a space until the daemon took it, at once or for the next connection.
+    fn change(&self, agent: Option<&str>, command: &[&str], arguments: &Value) -> Value {
+        let arguments = arguments.to_string();
+        let args = [command, &["--args", &arguments]].concat();
+        self.eventually(&format!("{command:?}"), || {
+            let (mut reply, _) = self.rtk(agent, &args);
+            let taken = reply["status"] == "completed" || reply["outcome"] == "durably-queued";
+            taken.then(|| reply["result"].take())
+        })
+    }
+
+    /// What this member says the space is: what its members have to agree on.
+    fn space(&self, agent: Option<&str>, space: &str) -> Value {
+        let named = json!({"space": space}).to_string();
+        let listed = json!({"cursor": null, "limit": 50, "space": space}).to_string();
+        let view = self.done(agent, &["space", "get", "--args", &named]);
+        json!({
+            "name": view["name"], "label": view["label"],
+            "policy_generation": view["policy_generation"],
+            "roles": self.done(agent, &["role", "list", "--args", &listed]),
+        })
+    }
+
+    fn texts(&self, agent: Option<&str>) -> Vec<String> {
+        let inbox = self.done(agent, &["inbox"]);
+        let messages = inbox["messages"].as_array().unwrap();
+        messages
+            .iter()
+            .filter_map(|message| message["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn belongs(&self, agent: Option<&str>, space: &str) -> bool {
+        let page = json!({"cursor": null, "limit": 50, "space": null}).to_string();
+        let (reply, _) = self.rtk(agent, &["space", "list", "--args", &page]);
+        reply["result"].to_string().contains(space)
+    }
+
+    fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn start(&mut self) {
+        let child = self
+            .command(None, &["daemon", "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(child);
+        self.eventually("the daemon answers", || {
+            (self.rtk(None, &["daemon", "status"]).0["status"] == "completed").then_some(())
+        });
+    }
+
+    fn stop(&mut self) {
+        let Some(mut child) = self.daemon.take() else {
+            return;
+        };
+        // Bubblewrap waits for the daemon it started and passes no signal on.
+        let id = child.id();
+        let started = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
+        for daemon in started.split_whitespace() {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(daemon.parse().unwrap()),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .unwrap();
+        }
+        child.wait().unwrap();
+    }
+
+    /// One message each way in `space`, each read by the other agent.
+    fn talk(&mut self, space: &str, agents: [Option<&str>; 2]) {
+        for (from, to) in [(agents[0], agents[1]), (agents[1], agents[0])] {
+            self.sent += 1;
+            let text = format!("message {}", self.sent);
+            self.eventually("a message is sent", || {
+                let args = ["send", "--space", space, "--text", &text];
+                (self.rtk(from, &args).0["status"] == "completed").then_some(())
+            });
+            self.eventually(&text, || {
+                self.done(to, &["inbox"])["messages"]
+                    .as_array()?
+                    .iter()
+                    .any(|message| message["text"] == *text)
+                    .then_some(())
+            });
+        }
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // After a failure too, nothing is left running.
+        self.stop();
+    }
+}
+
+fn text<'a>(value: &'a Value, field: &str) -> &'a str {
+    value[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} in {value}"))
+}
+
+#[test]
+fn two_agents_left_alone_still_work_after_more_than_a_year() {
+    let mut machine = Machine::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    machine.start();
+    let space = machine.done(None, &["dm", text(&bob, "principal")]);
+    let space = text(&space, "space").to_owned();
+    machine.talk(&space, [None, Some("bob")]);
+
+    // A daemon that keeps running: past the renewal, and then further than anything lasts.
+    machine.clock.pass_days(21);
+    machine.talk(&space, [None, Some("bob")]);
+    machine.clock.pass_days(31);
+    machine.talk(&space, [None, Some("bob")]);
+
+    // A machine that was off: for two months, and for the better part of a year.
+    for days in [60, 100, 200] {
+        machine.stop();
+        machine.clock.pass_days(days);
+        machine.start();
+        machine.talk(&space, [None, Some("bob")]);
+    }
+    assert!(machine.clock.moved() > Duration::from_secs(400 * 24 * 3600));
+
+    // A newcomer after all that time: it is certified, and joins what is there.
+    let carol = machine.done(Some("carol"), &["up"]);
+    let space = machine.eventually("a conversation with the newcomer", || {
+        let (reply, _) = machine.rtk(None, &["dm", text(&carol, "principal")]);
+        reply["result"]["space"].as_str().map(str::to_owned)
+    });
+    machine.talk(&space, [None, Some("carol")]);
+    // The one thing that needs a person is said to whoever runs a command, with what to do.
+    let (_, said) = machine.rtk(None, &["inbox"]);
+    assert!(said.contains("rtk consent review"), "{said}");
+    assert!(!said.contains("credential"), "{said}");
+    machine.stop();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// One member's machine is off while everything happens in a space that can: somebody is added,
+/// removed and added again, a role and the policy change, messages expire and are deleted, a file
+/// is sent, and credentials are renewed. When it is back it reads and writes there, and says of the
+/// space what the others say (PRD §4.3, §5, §6.13).
+#[test]
+fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
+    let mut home = Machine::new();
+    home.done(None, &["up"]);
+    let bob = home.done(Some("bob"), &["up"]);
+    let carol = home.done(Some("carol"), &["up"]);
+    let (bob, carol) = (text(&bob, "principal"), text(&carol, "principal"));
+    home.start();
+
+    // Another machine, of the same organization.
+    let mut away = Machine::at(home.clock.clone());
+    let ticket = home.done(None, &["enroll", "--issue-ticket"]);
+    let ticket = text(&ticket, "handoff");
+    let claim = away.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
+    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+    let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
+    let approval = home.done(None, &["enroll", "--args", &redeem]);
+    let install = step(json!({"step": "install", "approval": approval["approval"]}));
+    away.done(None, &["--start-daemon", "enroll", "--args", &install]);
+    away.start();
+    let mia = away.done(None, &["up"]);
+    let mia = text(&mia, "principal");
+
+    let created = json!({
+        "name": "team", "template": "template.team", "confidentiality": "sealed",
+        "discoverability": "unlisted", "required_capabilities": [], "retention": null,
+        "policy": null, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null,
+        "verified_within": null,
+    });
+    let space = home.change(None, &["space", "create"], &created);
+    let space = text(&space, "space").to_owned();
+    let member = |principal: &str| json!({"space": space, "principal": principal});
+    home.change(None, &["space", "invite"], &member(bob));
+    home.change(None, &["space", "invite"], &member(mia));
+    home.eventually("Bob is a member", || {
+        home.belongs(Some("bob"), &space).then_some(())
+    });
+    away.eventually("Mia is a member", || {
+        away.belongs(None, &space).then_some(())
+    });
+    let send = |machine: &Machine, words: &str, more: Value| {
+        let mut message = json!({
+            "space": space, "thread": null, "text": words, "reply_to": null, "quote": null,
+            "idempotency_key": rtk_types::RequestId::from_bytes(key_of(words)),
+            "retention": null, "burn": null, "derivative_policy": null,
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        machine.change(None, &["send"], &message)
+    };
+
+    for (round, absence) in [2 * HOUR, 48 * HOUR, 31 * 24 * HOUR]
+        .into_iter()
+        .enumerate()
+    {
+        away.stop();
+        home.change(None, &["space", "invite"], &member(carol));
+        home.eventually("Carol is a member", || {
+            home.belongs(Some("carol"), &space).then_some(())
+        });
+        send(
+            &home,
+            &format!("a file, round {round}"),
+            json!({"attachments": [{
+                "name": "notes.txt", "media_type": "text/plain",
+                "source": {"kind": "inline", "data": "bm90ZXM="},
+            }]}),
+        );
+        send(
+            &home,
+            &format!("gone in a minute, round {round}"),
+            json!({
+                "burn": [{"after-duration": {"after": 60_000}}],
+            }),
+        );
+        let taken_back = format!("taken back, round {round}");
+        let sent = send(&home, &taken_back, json!({}));
+        home.change(
+            None,
+            &["burn"],
+            &json!({
+                "message": sent["message"], "preserve_for_report": false,
+            }),
+        );
+        home.change(None, &["space", "remove"], &member(carol));
+        home.eventually("Carol is out", || {
+            (!home.belongs(Some("carol"), &space)).then_some(())
+        });
+        home.change(
+            None,
+            &["role", "create"],
+            &json!({
+                "space": space, "role": format!("helper-{round}"), "if_generation": 0,
+                "rights": ["post"], "constraints": [], "holders": [bob], "parents": [],
+                "expires": null, "reason": "somebody helps",
+            }),
+        );
+        home.clock.pass(absence / 2);
+        let generation = home.space(None, &space)["policy_generation"].clone();
+        home.change(
+            None,
+            &["space", "update"],
+            &json!({
+                "space": space, "if_generation": generation,
+                "kt_max_staleness": 3_600_000 + 60_000 * (round + 1),
+                "archive_custodians": null, "confidentiality": null, "discoverability": null,
+                "history_policy": null, "policy": null, "profile": null,
+                "required_capabilities": null, "retention": null, "verified_within": null,
+                "witnesses": null, "register_writers": null,
+            }),
+        );
+        home.change(None, &["space", "invite"], &member(carol));
+        home.eventually("Carol is back", || {
+            home.belongs(Some("carol"), &space).then_some(())
+        });
+        let words = format!("welcome back, round {round}");
+        send(&home, &words, json!({}));
+        home.clock.pass(absence / 2);
+
+        away.start();
+        away.eventually(&words, || away.texts(None).contains(&words).then_some(()));
+        assert!(!away.texts(None).contains(&taken_back));
+        let answer = format!("thank you, round {round}");
+        send(&away, &answer, json!({}));
+        for agent in [None, Some("bob"), Some("carol")] {
+            home.eventually(&answer, || {
+                home.texts(agent).contains(&answer).then_some(())
+            });
+        }
+        let held = home.space(None, &space);
+        assert_eq!(home.space(Some("bob"), &space), held);
+        assert_eq!(away.space(None, &space), held);
+        // Carol is out again, for the next time.
+        home.change(None, &["space", "remove"], &member(carol));
+        home.eventually("Carol is out", || {
+            (!home.belongs(Some("carol"), &space)).then_some(())
+        });
+    }
+}
+
+/// The idempotency key of `words`: asking twice sends them once.
+fn key_of(words: &str) -> [u8; 16] {
+    let digest = rtk_crypto::sha256(words.as_bytes());
+    std::array::from_fn(|index| digest[index])
+}

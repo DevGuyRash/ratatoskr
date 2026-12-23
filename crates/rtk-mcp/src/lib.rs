@@ -14,8 +14,8 @@ use futures::{FutureExt, StreamExt};
 pub use network::{Network, bind_http, run_http};
 use rtk_api::operation_for_tool;
 use rtk_cli::{
-    DaemonLease, SurfaceClient, SurfaceError, authorization_from_environment,
-    daemon_state_for_socket, expected_uid_from_environment, reported, socket_from_environment,
+    DaemonLease, SurfaceClient, SurfaceError, daemon_state_for_socket, reported,
+    socket_from_environment,
 };
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::{Value, json};
@@ -70,6 +70,7 @@ impl Installation {
         let agent = agent.map(|name| rtk_cli::session::Agent {
             name,
             create: false,
+            ticket: None,
         });
         rtk_cli::session::connect(
             state,
@@ -640,15 +641,11 @@ pub async fn configured_server(
     start_daemon: bool,
 ) -> Result<McpServer, SurfaceError> {
     let socket = socket_from_environment(state_dir);
-    if let Some(token) = authorization_from_environment() {
+    if let Some(client) = SurfaceClient::from_environment(&socket)? {
         if agent.is_some() {
             return Err(SurfaceError::TwoAgents);
         }
-        return Ok(McpServer::new(Some(SurfaceClient::new(
-            socket,
-            expected_uid_from_environment(),
-            token.as_str().to_owned(),
-        ))));
+        return Ok(McpServer::new(Some(client)));
     }
     if start_daemon {
         let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();

@@ -222,6 +222,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         approval_required: true,
         ceremony_required: true,
         unavailable: vec![],
+        andons: vec![],
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
     let response = ops::Preflight::response(Reply::Completed { result }).unwrap();

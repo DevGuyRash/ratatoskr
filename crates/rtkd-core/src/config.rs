@@ -1,6 +1,10 @@
 //! Bounded handle-only TOML. No parser diagnostic echoes input; serialization goes through the
 //! same validator as file/API input. Bounds come only from rtk-types' registry (§3.9).
-use crate::{Error, Result, platform::InstallType};
+use crate::{
+    Error, Result,
+    operator_files::{self, Writer},
+    platform::InstallType,
+};
 use rtk_types::{
     DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
     defaults::{Unit, Value},
@@ -8,7 +12,6 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -584,12 +587,14 @@ impl DaemonConfig {
         raw.try_into()
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
-        let input =
-            std::str::from_utf8(&bytes).map_err(|_| Error::malformed("configuration UTF-8"))?;
-        Self::from_toml(input)
+        let bytes = operator_files::read(path.as_ref())?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Self::from_bytes(&bytes)
+    }
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_toml(
+            std::str::from_utf8(bytes).map_err(|_| Error::malformed("configuration UTF-8"))?,
+        )
     }
     pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
@@ -600,6 +605,21 @@ impl DaemonConfig {
     }
     pub fn broker_endpoint(&self) -> Option<&str> {
         self.0.broker_endpoint.as_deref()
+    }
+    /// This configuration attaching to `endpoint` instead of a broker of its own.
+    pub fn with_broker_endpoint(mut self, endpoint: &str) -> Result<Self> {
+        self.0.broker_endpoint = Some(endpoint.to_owned());
+        self.validate()?;
+        Ok(self)
+    }
+    /// This configuration verifying passkeys made for `relying_party` at `origin`.
+    pub(crate) fn with_webauthn(mut self, (relying_party, origin): (&str, &str)) -> Result<Self> {
+        self.0.webauthn = Some(WebAuthnConfig {
+            rp_id: relying_party.to_owned(),
+            origin: origin.to_owned(),
+        });
+        self.validate()?;
+        Ok(self)
     }
     pub fn socket_directory(&self) -> Option<&Path> {
         self.0.socket_directory.as_deref()
@@ -933,8 +953,14 @@ pub struct ConfigStore {
     active: String,
     active_operational: rtk_types::OperationalDefaults,
     active_consent: ConsentConfig,
-    current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
+    current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
+}
+/// The configuration as this daemon last read or wrote it.
+struct Current {
+    config: DaemonConfig,
+    /// The file it stands for, byte for byte; `None` while there was no file.
+    file: Option<Zeroizing<Vec<u8>>>,
 }
 impl ConfigStore {
     pub fn open(
@@ -942,17 +968,17 @@ impl ConfigStore {
         active: DaemonConfig,
         pool: std::sync::Arc<rtk_crypto::ComputePool>,
     ) -> Result<Self> {
-        let current = if path.try_exists()? {
-            DaemonConfig::load(&path)?
-        } else {
-            active.clone()
+        let file = operator_files::read(&path)?;
+        let config = match &file {
+            Some(bytes) => DaemonConfig::from_bytes(bytes)?,
+            None => active.clone(),
         };
         Ok(Self {
             path,
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
             active_consent: active.consent().clone(),
-            current: std::sync::Arc::new(std::sync::Mutex::new(current)),
+            current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
         })
     }
@@ -967,6 +993,7 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .config
             .webhooks()
             .clone())
     }
@@ -987,7 +1014,7 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?;
-        let toml = current.to_toml()?;
+        let toml = current.config.to_toml()?;
         Ok(rtk_api::dto::ConfigResult {
             restart_required: toml != self.active,
             toml,
@@ -1085,7 +1112,7 @@ impl ConfigStore {
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
-                if next.consent() != current.consent() {
+                if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
                     ));
@@ -1100,12 +1127,21 @@ impl ConfigStore {
                 {
                     return Err(Error::denied("configuration must be a regular file"));
                 }
+                let writer = Writer::open(&this.path)?;
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;
                 file.as_file().sync_all()?;
-                file.persist(&this.path)
-                    .map_err(|error| Error::from(error.error))?;
-                *current = next;
+                // The file is the operator's. What was typed into it since this daemon read it is
+                // in no document a caller could have started from, so nothing is written over it.
+                writer.replace(
+                    current.file.as_ref().map(|file| file.as_slice()),
+                    file.into_temp_path(),
+                    "daemon.toml changed since this daemon read it; restart the daemon first",
+                )?;
+                *current = Current {
+                    config: next,
+                    file: Some(Zeroizing::new(toml.clone().into_bytes())),
+                };
                 rtk_crypto::private_fs::sync_directory(parent).map_err(|_| {
                     Error::refused(
                         rtk_types::Outcome::OutcomeUnknown { reason: None },

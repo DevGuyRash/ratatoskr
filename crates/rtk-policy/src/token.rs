@@ -553,11 +553,7 @@ pub fn verify_capability(
     let holders = token_holders(&mut authorizer, biscuit.block_count())?;
     let parsed = token_claims_with_holders(&mut authorizer, &holders)?;
     let claims = parsed.claims;
-    if matches!(
-        claims.bearer_class,
-        Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
-    {
+    if !within_bearer_ceiling(registry, claims.bearer_class, &claims.rights) {
         return Err(PolicyError::PolicyDenied);
     }
     if claims.audience != audience {
@@ -619,11 +615,7 @@ fn validate_claims(
     {
         return Err(PolicyError::InvalidToken);
     }
-    if matches!(
-        claims.bearer_class,
-        Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
-    {
+    if !within_bearer_ceiling(registry, claims.bearer_class, &claims.rights) {
         return Err(PolicyError::PolicyDenied);
     }
     claims
@@ -945,6 +937,20 @@ fn intersect_right_groups(groups: &[BTreeSet<Right>]) -> Result<BTreeSet<Right>,
         effective = intersection;
     }
     Ok(effective)
+}
+
+/// Whether a token of this class may carry `rights` at all (§13.5, §17.4). The issuer and every
+/// checker apply it, because a remote issuer can skip ours.
+fn within_bearer_ceiling(
+    registry: &OperationRegistry,
+    class: Option<BearerClass>,
+    rights: &BTreeSet<Right>,
+) -> bool {
+    match class {
+        None => true,
+        Some(BearerClass::Link) => crate::links::link_grants_allowed(registry, rights),
+        Some(BearerClass::Gateway) => crate::links::gateway_bearer_allowed(registry, rights),
+    }
 }
 
 fn token_holders(

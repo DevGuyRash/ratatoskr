@@ -19,7 +19,8 @@ const QUORUM: &str = "quorum-wake";
 const PENDING: &str = "quorum-wake-pending";
 /// The most quorums one endpoint waits for at a time.
 const MAX_PENDING: usize = 256;
-/// How soon a deadline that passed here is asked about again when the sequencer's clock is behind.
+/// How soon the sequencer is asked again when it did not answer for now, or when a deadline that
+/// passed here has not passed by its clock.
 const RETRY: DurationMs = DurationMs::from_secs(1);
 
 /// A quorum wake to arrange.
@@ -51,7 +52,8 @@ pub enum QuorumProgress {
     Pending,
     /// Met: the message was queued.
     Fired(OutboxId),
-    /// Met, and this endpoint may no longer send its message.
+    /// Over without a message: it was met and this endpoint may no longer send, or the sequencer
+    /// no longer evaluates it for this member (it left the space, or the message burned).
     Refused(Outcome),
     /// The deadline passed first.
     ExpiredUnmet,
@@ -152,9 +154,49 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, state: QuorumState) -> Result<()> {
             }
         }
     };
+    close(ctx, &record)
+}
+
+/// Whether the sequencer said no, as opposed to not answering for now.
+fn is_final(outcome: &Outcome) -> bool {
+    !matches!(
+        outcome,
+        Outcome::TimedOut
+            | Outcome::TargetUnavailable
+            | Outcome::Overloaded
+            | Outcome::JournalUnavailable
+            | Outcome::Fenced
+            | Outcome::OutcomeUnknown { .. }
+    )
+}
+
+/// The sequencer refused to say how a pending quorum stands. A final refusal ends it; after any
+/// other it is asked again soon, because nothing else may happen before the deadline.
+pub(crate) fn refused(ctx: &mut Ctx<'_>, id: RequestId, outcome: Outcome) -> Result<()> {
+    if !is_final(&outcome) {
+        let again = ctx.now.saturating_add(RETRY);
+        let mut clock = clock(ctx);
+        clock.next = Some(clock.next.map_or(again, |next| next.min(again)));
+        return Ok(());
+    }
+    let key = id.as_bytes();
+    let Some(mut record) = ctx
+        .tx
+        .get::<QuorumRecord>(QUORUM, key)?
+        .filter(|record| record.progress == QuorumProgress::Pending)
+    else {
+        return Ok(());
+    };
+    record.progress = QuorumProgress::Refused(outcome);
+    close(ctx, &record)
+}
+
+/// Keep how a quorum ended, without the message it held.
+fn close(ctx: &Ctx<'_>, record: &QuorumRecord) -> Result<()> {
+    let key = record.watch.id.as_bytes();
     ctx.tx.delete(PENDING, key)?;
     ctx.tx.clear_secret(QUORUM, key)?;
-    ctx.tx.put(QUORUM, key, &record)
+    ctx.tx.put(QUORUM, key, record)
 }
 
 fn queue(ctx: &mut Ctx<'_>, record: &QuorumRecord, text: String) -> Result<OutboxId> {
@@ -169,7 +211,7 @@ fn queue(ctx: &mut Ctx<'_>, record: &QuorumRecord, text: String) -> Result<Outbo
     );
     compose.wake = record.wake;
     compose.wake_targets.clone_from(&record.wake_targets);
-    crate::outbox::queue(ctx, compose)
+    crate::outbox::queue_checked(ctx, compose)
 }
 
 impl Endpoint {
@@ -203,6 +245,7 @@ impl Endpoint {
         let kept = record.clone();
         self.run(move |ctx| {
             crate::space::require_sendable(&crate::space::load(ctx.tx, kept.watch.space)?)?;
+            crate::outbox::check_wake_targets(ctx, kept.watch.space, &kept.wake_targets)?;
             let key = kept.watch.id.as_bytes();
             if let Some(held) = ctx.tx.get::<QuorumRecord>(QUORUM, key)? {
                 return if held.watch == kept.watch
@@ -230,13 +273,7 @@ impl Endpoint {
                 // Refused, the condition does not exist. Unanswered, it may: it stays pending
                 // here and is asked about again.
                 if let SdkError::Outcome(outcome) = &error
-                    && !matches!(
-                        outcome,
-                        Outcome::TimedOut
-                            | Outcome::TargetUnavailable
-                            | Outcome::Overloaded
-                            | Outcome::OutcomeUnknown { .. }
-                    )
+                    && is_final(outcome)
                 {
                     self.run(move |ctx| {
                         ctx.tx.delete(PENDING, id.as_bytes())?;

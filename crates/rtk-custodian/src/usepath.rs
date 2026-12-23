@@ -1423,7 +1423,12 @@ impl Custodian {
             released_projection(scrubber, output, received, request.handle).map(|release| {
                 match delivered {
                     Ok(()) => release,
-                    Err(error) => release.refused(error),
+                    // The destination took a journaled use: only its answer cannot enter the
+                    // cell. A read that is refused here can simply be made again.
+                    Err(error) => release.refused(match request.effect {
+                        UseEffect::Journaled { .. } => Error::unknown(error.reason),
+                        UseEffect::Internal => error,
+                    }),
                 }
             })
         };

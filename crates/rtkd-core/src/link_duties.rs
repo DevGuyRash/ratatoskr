@@ -10,7 +10,7 @@ use crate::{
 };
 use rtk_api::dto::SecretMetadataInput;
 use rtk_custodian::protocol::{GateAnswer, GateCall, IngestAnswer};
-use rtk_sdk::links::{AbandonedDeposit, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs};
+use rtk_sdk::links::{DepositRef, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs};
 use rtk_sdk::{CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, LookupAnswer};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome, SecretHandleId};
@@ -125,6 +125,12 @@ async fn take_deposits(
             tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
         }
     }
+    for deposit in client.unannounced_deposits().await.map_err(domain)? {
+        let handle = deposit_handle(deposit.link, deposit.digest)?;
+        if let Err(error) = secret::renew_deposit(handle, endpoint, context).await {
+            tracing::debug!(outcome = %error.outcome(), "deposit proposal not renewed");
+        }
+    }
     for deposit in client.abandoned_deposits().await.map_err(domain)? {
         if let Err(error) = discard(context, deposit).await {
             tracing::debug!(outcome = %error.outcome(), "abandoned deposit deferred");
@@ -164,6 +170,7 @@ async fn import(
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;
     custodian.ingests_locally()?;
+    secret::renew_deposit(handle, endpoint, context).await?;
     let (record, request) =
         secret::plan_deposit(&intake.metadata, handle, endpoint, context).await?;
     let proposal = record.proposal.id;
@@ -195,7 +202,7 @@ async fn import(
 
 /// Remove what the custodian and this daemon hold of a deposit that is nobody's: its link ended
 /// before it was redeemed for it, so the receiver was never told of it.
-async fn discard(context: &Arc<DispatchContext>, deposit: AbandonedDeposit) -> Result<()> {
+async fn discard(context: &Arc<DispatchContext>, deposit: DepositRef) -> Result<()> {
     let handle = deposit_handle(deposit.link, deposit.digest)?;
     match crate::secret_state::load(&context.state_dir, handle) {
         Ok(record) if record.activation.is_none() => {}

@@ -22,6 +22,8 @@ pub struct FakeStore {
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
     pub omit_head_put_tag: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
+    /// The next head write's connection closes at once; the write is decided half a second later.
+    pub delay_head_write: Arc<std::sync::atomic::AtomicBool>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
     requested_retention: Arc<Mutex<HashMap<String, String>>>,
@@ -207,6 +209,10 @@ pub async fn serve_s3(
                 if lock_mode.is_some() && !checksum {
                     let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
+                }
+                if method == "PUT" && path.ends_with("/head") && state.delay_head_write.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = socket.shutdown().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
                 let (status, response_body, tag) = {
                     let mut objects = state.objects.lock().unwrap();

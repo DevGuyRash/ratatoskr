@@ -8,7 +8,7 @@ use rtk_proto::{
     ControllerSet, ControllerSignature, DeviceCertificate, KeyMaterial, Proposal, Signed,
     Statement, rendered_digest,
 };
-use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, KeyCustody, OperatingParty, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -68,6 +68,8 @@ pub struct EnrollmentTicket {
     pub principal: Option<PrincipalId>,
     /// Ticket mode.
     pub mode: EnrollmentMode,
+    /// Who holds the first device's keys. Its certificate must say the same.
+    pub custody: KeyCustody,
     /// Issue time.
     pub issued_at: Timestamp,
     /// Expiry time.
@@ -230,6 +232,27 @@ pub struct EnrollmentAuthentication {
     pub key: KeyMaterial,
     /// Its assertion over the [`FirstDeviceAuthentication`] of the enrollment.
     pub assertion: ControllerSignature,
+}
+
+impl EnrollmentAuthentication {
+    /// Check that a passkey signed exactly `enrollment`, with user verification.
+    pub fn verify(
+        &self,
+        enrollment: &FirstDeviceAuthentication,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
+        if !matches!(self.key, KeyMaterial::Passkey { .. }) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        crate::external::verify_webauthn(
+            verifier.ok_or(IdentityError::WebAuthnUnavailable)?,
+            &self.key,
+            FIRST_DEVICE_AUTHENTICATION,
+            enrollment,
+            &self.assertion,
+        )
+        .map_err(|_| IdentityError::SignatureInvalid)
+    }
 }
 
 /// What a human's authenticator signs to enroll a first device: the invitation, the keys the
@@ -587,12 +610,23 @@ impl EnrollmentTicket {
             org,
             principal,
             mode,
+            custody: KeyCustody::PrincipalHeld,
             issued_at: now,
             expiry,
             token_digest: token.digest(),
             used: false,
         };
         Ok((ticket, token))
+    }
+
+    /// The same ticket for a service whose keys `operator` holds (§4.1), such as a gateway. The
+    /// device must declare that custody, so every member learns who operates it.
+    pub fn operated_by(mut self, operator: OperatingParty) -> Result<Self, IdentityError> {
+        if self.mode != EnrollmentMode::AgentTicket {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.custody = KeyCustody::OperatedBy(operator);
+        Ok(self)
     }
 
     /// The default C1 ticket lifetime (24 hours).
@@ -649,10 +683,10 @@ impl EnrollmentTicket {
     /// Redeems the ticket exactly once with an enrolling device's presentation (§4.2): unexpired,
     /// unused, with its bearer token and a valid proof of possession, for a device whose
     /// self-signed certificate starts the device set of exactly the principal the ticket names,
-    /// as a native client holding its own keys. The device key, the controller keys and the
-    /// recovery signer are all distinct. A human's first device brings the recovery signer it
-    /// generated and a second controller key, so that no one key changes the set (§4.5, §4.6,
-    /// §12.9). Nothing is consumed when a check fails.
+    /// as a native client whose keys are held by whom the ticket names. The device key, the
+    /// controller keys and the recovery signer are all distinct. A human's first device brings the
+    /// recovery signer it generated and a second controller key, so that no one key changes the
+    /// set (§4.5, §4.6, §12.9). Nothing is consumed when a check fails.
     ///
     /// A human's first device must also bring its enrollment ceremony, confirmed on a separated
     /// channel over `rendering` (the caller's rendering of the ceremony's proposal, which it has
@@ -683,7 +717,7 @@ impl EnrollmentTicket {
             principal,
             device_key: proof.device_key,
             client_class: rtk_types::ClientClass::Native,
-            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            key_custody: self.custody.clone(),
             admitted_by: Admitter::Device(proof.device),
             issued_at: certificate.issued_at,
         };
@@ -732,14 +766,7 @@ impl EnrollmentTicket {
                 .authentication
                 .as_ref()
                 .ok_or(IdentityError::PolicyDenied)?;
-            if !matches!(authentication.key, KeyMaterial::Passkey { .. }) {
-                return Err(IdentityError::PolicyDenied);
-            }
-            let verifier = verifier.ok_or(IdentityError::WebAuthnUnavailable)?;
-            crate::external::verify_webauthn(
-                verifier,
-                &authentication.key,
-                FIRST_DEVICE_AUTHENTICATION,
+            authentication.verify(
                 &FirstDeviceAuthentication {
                     ticket: self.id,
                     principal,
@@ -749,9 +776,8 @@ impl EnrollmentTicket {
                     recovery_key: recovery.key,
                     proposal: ceremony.proposal.id,
                 },
-                &authentication.assertion,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+                verifier,
+            )?;
         }
         self.redeem(token, proof, now)
     }
@@ -984,19 +1010,25 @@ pub fn validate_device_link(
     if !approving_device.is_active() || approving_device.current_key() != request.approving_key {
         return Err(IdentityError::NotAdmitted);
     }
+    // Once the principal has a device its agents cannot drive, the person confirms there and not on
+    // the machine that links the new one (§20.1). The caller checks where that device stands.
+    let confirming = device_set
+        .device(request.confirmation.statement.device)
+        .filter(|device| device.is_active())
+        .ok_or(IdentityError::NotAdmitted)?;
     let confirmation = request
         .confirmation
-        .verify(&request.approving_key)
+        .verify(&confirming.current_key())
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmation.proposal != request.proposal.id
         || request.proposal.principal != device_set.principal()
         || request.proposal.class != CeremonyClass::DeviceLinking
         || confirmation.class != request.proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
-        || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || (confirmation.channel == CeremonyChannel::SharedShell && !request.first_separate_device)
+        || (confirmation.channel == CeremonyChannel::SharedShell
+            && (!request.first_separate_device || confirmation.device != request.approving_device))
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered

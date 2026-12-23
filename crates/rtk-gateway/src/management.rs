@@ -1,15 +1,19 @@
-//! Trusted parent control channel. It is never exposed on the delegate HTTP listener.
+//! What the operator may ask of a running gateway (PRD §17.4). The requests arrive from the
+//! daemon that started it over inherited pipes, or on the gateway's private local socket
+//! ([`crate::control`]). Neither is ever exposed on the delegates' HTTP listener.
 use crate::classification::{Assistant, ExaminationRecord};
-use crate::{DelegateRegistration, Error, Gateway, Result};
+use crate::{DelegateRegistration, DelegateService, Error, Gateway, Result, launch::GatewayConfig};
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
     ipc, policy,
-    types::{DelegateClass, HasOutcome, Outcome, ProposalId, Timestamp},
+    types::{DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, Timestamp},
 };
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 const LIMIT: usize = dto::MAX_JSON_BYTES;
+/// Below the daemon's own limit for a management call.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
 pub(crate) struct Parent {
     #[cfg(unix)]
@@ -65,12 +69,7 @@ impl Parent {
         operation: OperationId,
         result: Result<serde_json::Value>,
     ) -> Result<()> {
-        let value = crate::server::operation_response(operation, result);
-        let bytes = serde_json::to_vec(&value).map_err(|_| Error::from(Outcome::Malformed))?;
-        operation
-            .spec()
-            .validate_response(&bytes)
-            .map_err(|e| Error::from(e.outcome()))?;
+        let bytes = answer(operation, result)?;
         ipc::write_frame(&mut self.output, &bytes, LIMIT)
             .await
             .map_err(|e| Error::from(e.outcome()))?;
@@ -81,11 +80,7 @@ impl Parent {
         Ok(())
     }
 
-    pub async fn serve(
-        &mut self,
-        gateway: &Arc<Gateway>,
-        config: &crate::launch::GatewayConfig,
-    ) -> Result<()> {
+    pub async fn serve(&mut self, gateway: &Arc<Gateway>, config: &GatewayConfig) -> Result<()> {
         loop {
             let bytes = match ipc::read_frame(&mut self.input, LIMIT).await {
                 Ok(bytes) => bytes,
@@ -95,36 +90,167 @@ impl Parent {
             let request = Request::from_json(&bytes).map_err(|e| Error::from(e.outcome()))?;
             let operation = request.operation();
             let result = match request {
-                Request::GatewayStart(input) => {
-                    if input == self.start {
-                        view(gateway).await
-                    } else {
-                        Err(Outcome::PolicyDenied.into())
-                    }
-                }
-                Request::GatewayStatus(_) => view(gateway).await,
+                Request::GatewayStart(input) if input == self.start => view(gateway).await,
                 Request::GatewayStop(_) => {
                     self.stopped = true;
                     return Ok(());
                 }
-                Request::GatewayExamine(input) => examine(gateway, config, input).await,
-                Request::DelegateCreate(input) => create(gateway, &config.state, input).await,
-                Request::DelegateRevoke(input) => {
-                    match gateway.auth.revoke(input.principal).await {
-                        // The SDK persists the local hold but has no principal-journal receipt.
-                        // Do not invent the generation/sequence required by Committed.
-                        Ok(()) => Err(Error::new(
-                            Outcome::OutcomeUnknown { reason: None },
-                            "delegate revoked locally; sequenced revocation receipt unavailable",
-                        )),
-                        Err(error) => Err(error),
-                    }
-                }
-                _ => Err(Outcome::PolicyDenied.into()),
+                request => manage(gateway, config, request).await,
             };
             self.send(operation, result).await?;
         }
     }
+}
+
+/// The answer to `operation`, held to the operation's published contract.
+pub(crate) fn answer(operation: OperationId, result: Result<serde_json::Value>) -> Result<Vec<u8>> {
+    let value = crate::server::operation_response(operation, result);
+    let bytes = serde_json::to_vec(&value).map_err(|_| Error::from(Outcome::Malformed))?;
+    operation
+        .spec()
+        .validate_response(&bytes)
+        .map_err(|e| Error::from(e.outcome()))?;
+    Ok(bytes)
+}
+
+/// One request of the operator to the running gateway. It ends in time for a caller that waits
+/// less than a minute: a broker that does not answer must not cost anybody the gateway. What a
+/// request ended here had not finished yet is not done: no credential is handed out.
+pub(crate) async fn manage(
+    gateway: &Gateway,
+    config: &GatewayConfig,
+    request: Request,
+) -> Result<serde_json::Value> {
+    tokio::time::timeout(DEADLINE, carry_out(gateway, config, request))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                Outcome::TargetUnavailable,
+                "the broker did not answer in time",
+            ))
+        })
+}
+
+async fn carry_out(
+    gateway: &Gateway,
+    config: &GatewayConfig,
+    request: Request,
+) -> Result<serde_json::Value> {
+    match request {
+        Request::GatewayStatus(_) => view(gateway).await,
+        Request::GatewayExamine(input) => examine(gateway, config, input).await,
+        Request::DelegateCreate(input) => create(gateway, &config.state, input).await,
+        Request::DelegateRevoke(input) => revoke(gateway, input.principal).await,
+        Request::Join(input) => join(gateway, input).await,
+        Request::RequestGet(input) => joining(gateway, input).await,
+        Request::SpaceLeave(input) => {
+            let info = gateway.endpoint.space_info(input.space).await?;
+            if info.state == rtk_sdk::SpaceState::Removed {
+                return serde_json::to_value(dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                })
+                .map_err(|_| Error::from(Outcome::Malformed));
+            }
+            gateway.endpoint.request_space_leave(input.space).await?;
+            gateway.broker.flush();
+            Err(Error::new(
+                Outcome::LeavePending,
+                "another member still has to commit the removal",
+            ))
+        }
+        _ => Err(Outcome::PolicyDenied.into()),
+    }
+}
+
+/// Ask to join a space as an ordinary member (§13.9). Whoever approves sees what this gateway is
+/// and who operates it, because its declaration travels with the request. The exchange goes on by
+/// itself from here, across restarts, until it is decided or lapses.
+async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::Value> {
+    // A gateway becomes an ordinary member by asking; a link would make it a guest.
+    let (Some(space), None, None) = (input.space, &input.link, &input.introduction) else {
+        return Err(Outcome::UnsupportedForReachClass.into());
+    };
+    let mut id = [0; 16];
+    crypto::OsRng.fill_bytes(&mut id);
+    let request = RequestId::from_bytes(id);
+    let key = gateway
+        .broker
+        .space_join_key(&gateway.endpoint, space, Some(&gateway.observer))
+        .await
+        .map_err(|e| Error::new(e.outcome(), "the space takes no join requests from here"))?;
+    // The request introduces this gateway to an approver that may never have met it.
+    gateway
+        .endpoint
+        .refresh_own_lookup(&gateway.observer)
+        .await?;
+    gateway
+        .endpoint
+        .prepare_join_egress(gateway.join_declaration(space)?)
+        .await?;
+    let sealed = gateway
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, input.note)
+        .await?;
+    let progress = gateway.endpoint.queue_join_submission(sealed).await?;
+    let view = join_view(progress);
+    serde_json::to_value(dto::JoinView {
+        space: view.space,
+        request: view.request,
+        state: view.state,
+        deadline: view.deadline,
+        outcome: view.outcome,
+        accepted: view.accepted,
+        code: None,
+        guest_of: None,
+    })
+    .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json::Value> {
+    let progress = gateway
+        .endpoint
+        .join_progress(input.request)
+        .await?
+        .filter(|progress| progress.space == input.space)
+        .ok_or(Outcome::NotFound)?;
+    serde_json::to_value(dto::RequestDetail {
+        status: join_view(progress),
+        request: None,
+        result: None,
+    })
+    .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+fn join_view(progress: rtk_sdk::JoinProgress) -> dto::RequestView {
+    use rtk_sdk::JoinStatus;
+    dto::RequestView {
+        space: progress.space,
+        request: progress.request,
+        deadline: progress.expires,
+        state: match progress.status {
+            JoinStatus::Pending => dto::RequestStateView::Submitted,
+            _ => dto::RequestStateView::OperationallyClosed,
+        },
+        accepted: progress.status == JoinStatus::Admitted,
+        outcome: match progress.status {
+            JoinStatus::Pending | JoinStatus::Admitted => None,
+            JoinStatus::NotAdmitted => Some(Outcome::NotAdmitted),
+            JoinStatus::Failed(outcome) => Some(outcome),
+        },
+        result: None,
+    }
+}
+
+/// End a delegate: nothing it sends or has queued is taken from here on, and the members' list
+/// of who receives plaintext loses it. The gateway is the only one that ever accepted its
+/// credential, so its own durable record is what ends it.
+async fn revoke(gateway: &Gateway, principal: PrincipalId) -> Result<serde_json::Value> {
+    let ended = gateway.auth.revoke(principal).await?;
+    // The members are told at once, and the operator does not have to wait for the broker.
+    gateway.changed.notify_one();
+    let delegate = ended.ok_or(Outcome::NotFound)?;
+    delegate_view(&delegate, dto::DelegateState::Revoked, None)
 }
 
 pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
@@ -138,26 +264,30 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
         .map(|registration| registration.principal)
         .collect::<std::collections::BTreeSet<_>>();
     serde_json::to_value(dto::GatewayView {
-        principal: gateway.declaration.principal,
+        principal: gateway.principal,
         operator: gateway.declaration.operator.to_string(),
-        infrastructure: gateway.declaration.infrastructure.clone(),
+        infrastructure: gateway.declaration.infrastructure.to_string(),
         delegates: delegates.into_iter().collect(),
     })
     .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+fn named(assistant: dto::HostedAssistant) -> Assistant {
+    match assistant {
+        dto::HostedAssistant::Grokbot => Assistant::Grokbot,
+        dto::HostedAssistant::Muse => Assistant::Muse,
+        dto::HostedAssistant::Dots => Assistant::Dots,
+    }
 }
 
 /// Record a dated examination of a named assistant (§25 A1): a signed record, or the
 /// operator's own failed check.
 async fn examine(
     gateway: &Gateway,
-    config: &crate::launch::GatewayConfig,
+    config: &GatewayConfig,
     input: dto::GatewayExamineRequest,
 ) -> Result<serde_json::Value> {
-    let assistant = match input.assistant {
-        dto::HostedAssistant::Grokbot => Assistant::Grokbot,
-        dto::HostedAssistant::Muse => Assistant::Muse,
-        dto::HostedAssistant::Dots => Assistant::Dots,
-    };
+    let assistant = named(input.assistant);
     match input.record {
         Some(record) => {
             let record: ExaminationRecord = serde_json::from_value(record)
@@ -194,74 +324,118 @@ async fn create(
     state: &Path,
     input: dto::DelegateCreateRequest,
 ) -> Result<serde_json::Value> {
-    if input.class != DelegateClass::Gd {
+    let (Some(DelegateClass::Gd), Some(principal), None) =
+        (input.class, input.principal, &input.program)
+    else {
+        return Err(Outcome::UnsupportedForReachClass.into());
+    };
+    // This gateway's custodian and its remote tools stay below the floor for secret uses (§7.11).
+    if !input.secrets.is_empty() {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
     let space = gateway.endpoint.space_info(input.space).await?;
-    let lifetime = input
-        .expiry
-        .checked_since(gateway.endpoint.now())
-        .filter(|duration| duration.as_millis() > 0)
-        .ok_or(Outcome::PolicyDenied)?;
+    // Members read this name beside what the delegate writes. It is no member's (§10.6).
+    if principal == gateway.principal || space.members.contains(&principal) {
+        return Err(Error::new(
+            Outcome::PolicyDenied,
+            "this principal is a member of the space; name the agent by an ID of its own",
+        ));
+    }
+    let threads: BTreeSet<_> = if input.threads.is_empty() {
+        [space.main_thread].into()
+    } else {
+        input.threads.into_iter().collect()
+    };
+    let rights: BTreeSet<_> = input.rights.into_iter().collect();
     let capability = gateway
         .endpoint
-        .grant_capability(
-            input.space,
-            gateway.endpoint.device_key(),
-            input.rights.into_iter().collect(),
-            lifetime,
-        )
+        .delegate_capability(input.space, threads.clone(), rights.clone(), input.expiry)
         .await?;
+    // The capability names a key of this device that the members learn in the space's sequence.
+    gateway.broker.flush();
     let token =
         policy::CapabilityToken::from_bytes(capability.0).map_err(|e| Error::from(e.outcome()))?;
     let registration = DelegateRegistration {
-        principal: input.principal,
+        principal,
         holder: gateway.endpoint.device_key(),
         signature_key: None,
         space: input.space,
-        thread: space.main_thread,
-        assistant: None,
-        services: Vec::new(),
+        threads,
+        rights,
+        assistant: input.assistant.map(named),
+        services: input
+            .services
+            .into_iter()
+            .map(|service| DelegateService {
+                name: service.name,
+                operator: Some(service.operator),
+                infrastructure: service.infrastructure,
+            })
+            .collect(),
         expires: Some(input.expiry),
     };
-    // AuthStore enforces the entire bearer ceiling, against the gateway's current authority.
-    let bytes = zeroize::Zeroizing::new(token.to_bytes());
-    gateway.auth.register(registration, token).await?;
-    gateway.publish_inventory().await?;
+    // What goes into an `Authorization: Bearer` header, so that the file can be used as it is.
+    let bearer = zeroize::Zeroizing::new(
+        data_encoding::BASE64URL_NOPAD.encode(&zeroize::Zeroizing::new(token.to_bytes())),
+    );
+    // Members learn of the delegate before it can read anything (§7.10). AuthStore then holds it
+    // to the bearer ceiling and to the gateway's current authority.
+    gateway.admit_delegate(registration.clone(), token).await?;
     let mut id = [0; 16];
     crypto::OsRng.fill_bytes(&mut id);
     let proposal = ProposalId::from_bytes(id);
     let directory = state.join("delegate-handoffs");
+    let expiry = input.expiry;
     gateway
         .pool
-        .submit(move || -> Result<()> {
-            use std::io::Write;
-            crate::custodian::secure_dir(&directory)?;
-            let mut expiry_file =
-                crypto::private_fs::create(directory.join(format!("{proposal}.expires")))
-                    .map_err(|_| Error::from(Outcome::Failed))?;
-            let expiry_bytes = rtk_sdk::services::codec::to_vec(&input.expiry)
-                .map_err(|_| Error::from(Outcome::Malformed))?;
-            expiry_file
-                .write_all(&expiry_bytes)
-                .and_then(|()| expiry_file.sync_all())
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            // Commit the expiry marker before the bearer so a crash cannot strand a token
-            // that the expiry sweep cannot identify.
-            let mut file = crypto::private_fs::create(directory.join(proposal.to_string()))
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            crypto::private_fs::sync_directory(directory)
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            Ok(())
-        })?
+        .submit(move || hand_off(&directory, proposal, expiry, &bearer))?
         .await??;
+    delegate_view(&registration, dto::DelegateState::Active, Some(proposal))
+}
+
+/// Leave the credential in a private file for whoever hands it to the agent.
+fn hand_off(directory: &Path, proposal: ProposalId, expiry: Timestamp, bearer: &str) -> Result<()> {
+    use std::io::Write;
+    let failed = |_| Error::from(Outcome::Failed);
+    crate::custodian::secure_dir(directory)?;
+    let write = |name: String, bytes: &[u8]| -> Result<()> {
+        let mut file = crypto::private_fs::create(directory.join(name)).map_err(failed)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(failed)
+    };
+    // The expiry marker comes before the bearer, so that a crash cannot strand a credential that
+    // the expiry sweep cannot identify.
+    let expiry =
+        rtk_sdk::services::codec::to_vec(&expiry).map_err(|_| Error::from(Outcome::Malformed))?;
+    write(format!("{proposal}.expires"), &expiry)?;
+    write(proposal.to_string(), bearer.as_bytes())?;
+    crypto::private_fs::sync_directory(directory).map_err(failed)
+}
+
+fn delegate_view(
+    delegate: &DelegateRegistration,
+    state: dto::DelegateState,
+    credential_proposal: Option<ProposalId>,
+) -> Result<serde_json::Value> {
     serde_json::to_value(dto::DelegateView {
-        principal: input.principal,
-        class: input.class,
-        credential_proposal: proposal,
+        principal: delegate.principal,
+        class: DelegateClass::Gd,
+        space: delegate.space,
+        threads: delegate.threads.iter().copied().collect(),
+        rights: delegate.rights.iter().cloned().collect(),
+        secrets: Vec::new(),
+        expires: delegate.expires.unwrap_or(Timestamp::UNIX_EPOCH),
+        state,
+        credential_proposal,
+        credential_file: None,
+        started: false,
+        isolation: "isolated by the gateway's process and network boundary; compromise of the \
+                    gateway exposes every delegate under it"
+            .into(),
+        isolation_unavailable: None,
+        exit: None,
+        output: None,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
 }

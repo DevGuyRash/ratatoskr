@@ -8,6 +8,7 @@ use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, SpaceId
 
 on_both! {
     every_position_reaches_a_member_that_comes_back => positions;
+    no_burn_removes_a_commit_or_a_change_of_authority => kept;
 }
 
 async fn post(
@@ -132,6 +133,59 @@ async fn positions(env: Env) {
             }
             Item::Welcome(_) => {}
         }
+    }
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A member that was away could not follow the group past a missing commit, and would hold another
+/// state than the rest without a change of authority. Their sender may not burn them either.
+async fn kept(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, added) = space_with(&mut owner, &mut [&mut member]).await;
+    member.close().await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    resume(&mut member, space, added - 1).await;
+    let welcome = items(&mut member, 1, WAIT).await.remove(0);
+    let commit = welcome.annotation().statement.message_ref();
+    let mut control = Spec::text();
+    control.kind = rtk_types::Kind::Control;
+    control.op_class = rtk_types::OpClass::Control;
+    // A title, for example: a control that changes no authority.
+    let mut title = control.clone();
+    title.op_class = rtk_types::OpClass::Inform;
+    title.idempotency = random16();
+    let title = sequenced(&post(&mut owner, space, 1, &title, |_| {}).await.unwrap()).0;
+    let control = sequenced(&post(&mut owner, space, 1, &control, |_| {}).await.unwrap()).0;
+    let text = sequenced(
+        &post(&mut owner, space, 1, &Spec::text(), |_| {})
+            .await
+            .unwrap(),
+    )
+    .0;
+    for (target, expected) in [
+        (commit, Err(Outcome::PolicyDenied)),
+        (control, Err(Outcome::PolicyDenied)),
+        (title, Ok(())),
+        (text, Ok(())),
+    ] {
+        let request = rtk_broker::wire::BurnSubmit {
+            request: Signed::sign(
+                rtk_proto::BurnRequest {
+                    target,
+                    requester: id.device,
+                    requested_at: now(),
+                },
+                &id.key,
+            )
+            .unwrap(),
+        };
+        let answer = open_or_refusal::<rtk_broker::wire::AuthorityAck>(&owner.call(&request).await);
+        assert_eq!(answer.map(drop), expected, "{target:?}");
     }
     member.close().await;
     owner.close().await;

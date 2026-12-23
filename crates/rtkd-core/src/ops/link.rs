@@ -130,20 +130,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let mut view = link_view(summary, None);
-            if let Some(join) = &mut view.join {
-                join.redeemers = redeemers(&endpoint, input.link).await?;
-                join.guests = endpoint
-                    .endpoint()
-                    .link_guests(space, input.link)
-                    .await
-                    .map_err(domain)?;
-            }
-            view.enrolling = endpoint
-                .endpoint()
-                .enrollment_link_redeemer(input.link)
-                .await
-                .map_err(domain)?
-                .map(redeemer_view);
+            add_redeemers(&endpoint, space, &mut view).await?;
             crate::api::completed(operation, view)
         }
         (OperationId::LinkList, Request::LinkList(input)) => {
@@ -193,7 +180,9 @@ pub(super) async fn dispatch(
                 };
                 for row in rows {
                     next_cursor = Some(format!("{}/{}", space, row.declaration.link));
-                    items.push(link_view(row, None));
+                    let mut view = link_view(row, None);
+                    add_redeemers(&endpoint, space, &mut view).await?;
+                    items.push(view);
                 }
                 if items.len() == input.limit as usize {
                     break;
@@ -332,17 +321,39 @@ fn link_view(
     }
 }
 
-/// Who redeemed a join link of this endpoint's and waits for its decision (§13.8).
-async fn redeemers(
+/// Who redeemed a link of this endpoint's and waits for its decision, and who came in by it
+/// (§13.8).
+async fn add_redeemers(
     endpoint: &EndpointRuntime,
-    link: rtk_types::LinkId,
-) -> Result<Vec<rtk_api::dto::LinkRedeemerView>> {
-    let waiting = endpoint
-        .endpoint()
-        .link_redeemers(link)
-        .await
-        .map_err(domain)?;
-    Ok(waiting.into_iter().map(redeemer_view).collect())
+    space: rtk_types::SpaceId,
+    view: &mut rtk_api::dto::LinkView,
+) -> Result<()> {
+    let endpoint = endpoint.endpoint();
+    if let Some(join) = &mut view.join {
+        let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
+        join.redeemers = waiting.into_iter().map(redeemer_view).collect();
+        join.guests = endpoint
+            .link_guests(space, view.link)
+            .await
+            .map_err(domain)?;
+    }
+    if view.verb == rtk_policy::LinkVerb::Enroll {
+        view.enrolling = endpoint
+            .enrollment_link_redeemer(view.link)
+            .await
+            .map_err(domain)?
+            .map(redeemer_view);
+    }
+    Ok(())
+}
+
+pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyView {
+    rtk_api::dto::LinkPartyView {
+        principal: party.principal,
+        handle: party.handle,
+        org: party.org,
+        kind: super::governance::requester_kind(party.kind),
+    }
 }
 
 fn redeemer_view(waiting: rtk_sdk::LinkRedemption) -> rtk_api::dto::LinkRedeemerView {
@@ -352,6 +363,7 @@ fn redeemer_view(waiting: rtk_sdk::LinkRedemption) -> rtk_api::dto::LinkRedeemer
         device: waiting.device,
         code: waiting.code,
         proposal: waiting.proposal,
+        who: waiting.party.map(party_view),
     }
 }
 
@@ -474,11 +486,26 @@ async fn create(
     let enroll = match &input.enroll {
         None => None,
         Some(enroll) => {
-            // Only who keeps the org's identity authority can enroll whoever redeems it.
-            crate::identity::org_authority(&endpoint).await?;
+            let (kind, custody) = crate::identity::ticket_principal(enroll.principal.clone())?;
+            // A link names no operator, and a service is enrolled only with one.
+            if custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a service enrolls by ticket and not by link",
+                ));
+            }
+            let org_ticket = match &enroll.org_ticket {
+                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                None => {
+                    // Only who keeps the org's identity authority can enroll whoever redeems it.
+                    crate::identity::org_authority(&endpoint).await?;
+                    None
+                }
+            };
             Some(rtk_sdk::EnrollSpec {
-                kind: crate::identity::kind_of(&enroll.principal),
+                kind,
                 approve_on_redeem: enroll.approve_on_redeem,
+                org_ticket,
             })
         }
     };
@@ -523,6 +550,29 @@ async fn create(
         context,
     )
     .await
+}
+
+/// Keep the org's ticket that an enrollment link is to hand over, once its secret opens it.
+async fn hold_org_ticket(
+    input: &rtk_api::dto::OrgTicketInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<rtk_identity::EnrollmentTicketId> {
+    let ticket = input
+        .ticket
+        .decode()
+        .map_err(|_| Error::malformed("org enrollment ticket"))?;
+    let bearer = super::transfer::read_completed(context, input.bearer_transfer, 32).await?;
+    let token = crate::roles::enrollment::bearer_token(&bearer)?;
+    endpoint
+        .endpoint()
+        .enrollment_proof(&ticket, &token)
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .hold_org_ticket(ticket, bearer)
+        .await
+        .map_err(domain)
 }
 
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).

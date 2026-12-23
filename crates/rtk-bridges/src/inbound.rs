@@ -7,7 +7,9 @@
 //! hands it to the SDK as data. A source's cursor moves past an event only once the SDK holds
 //! its receipt, so a crash replays an event into the same receipt, never into a second message.
 use crate::bridge::{Bridge, transient};
+use crate::dialogue::Dialogue;
 use crate::error::mapped;
+use crate::identity::TypedBy;
 use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
 use crate::{Error, Result};
@@ -64,9 +66,35 @@ pub(crate) fn source_of(registration: &Registration) -> String {
 enum Proposer {
     /// Whoever this platform account is linked to, if anyone.
     Account(crate::identity::Account),
-    /// The member whose own signature carried it.
+    /// The member whose own signature carried it, in a mail from this address.
     #[cfg_attr(not(feature = "email"), allow(dead_code))]
-    Member(rtk_types::PrincipalId),
+    Member(rtk_types::PrincipalId, crate::identity::Account),
+    /// Whoever wrote a mail that claims to be from this address and that no member signed.
+    #[cfg_attr(not(feature = "email"), allow(dead_code))]
+    Claimed(crate::identity::Account),
+}
+/// What became of the operation one platform event typed.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Asked {
+    /// The proposal as it is said to the space, which may or may not have heard it yet.
+    Kept(Dialogue),
+    /// It was said, or there was nobody to ask.
+    Said,
+}
+/// Operations that may wait for the approvers at once, from everybody who cannot decide for
+/// themselves together and from one account, so that no stranger can flood the approvers. A
+/// mail can claim any address, so there the first is the one that counts.
+const MAX_WAITING: usize = 16;
+const MAX_WAITING_ONE: usize = 3;
+/// An operation that waits for the approvers.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Waiting {
+    proposal: rtk_types::ProposalId,
+    typed_by: TypedBy,
+    until: rtk_types::Timestamp,
+}
+fn waiting_key(registration: rtk_types::RegistrationId) -> Result<Vec<u8>> {
+    crate::store::key("operations-waiting", &registration)
 }
 /// Certificates of bound signing keys one attachment keeps.
 #[cfg(any(feature = "openpgp", feature = "smime"))]
@@ -180,8 +208,12 @@ impl<T> Bridge<T> {
                 let taken = ingest
                     .accept_mail_inner(&self.endpoint, mail, config.space, now, blobs, parsed)
                     .await?;
-                let command = taken.command.map(|(principal, operation)| {
-                    (taken.event_id, operation, Proposer::Member(principal))
+                let command = taken.command.map(|(signer, account, operation)| {
+                    let proposer = match signer {
+                        Some(principal) => Proposer::Member(principal, account),
+                        None => Proposer::Claimed(account),
+                    };
+                    (taken.event_id, operation, proposer)
                 });
                 (taken.outbox, taken.replay, command)
             }
@@ -231,64 +263,150 @@ impl<T> Bridge<T> {
         proposer: Proposer,
     ) -> Result<()> {
         let config = registration.config();
-        let marker = crate::store::key("operation-proposed", &(config.id, event_id))?;
-        if self
-            .store
-            .get::<bool>(marker.clone())
-            .await?
-            .unwrap_or(false)
-        {
-            return Ok(());
+        // Kept before it is said, and said again as it was kept: a bridge that stopped in between
+        // asks for the same proposal, which is confirmed and runs once.
+        let marker = crate::store::key("operation-asked", &(config.id, event_id))?;
+        let ask = match self.store.get::<Asked>(marker.clone()).await? {
+            Some(Asked::Said) => return Ok(()),
+            Some(Asked::Kept(ask)) => Some(ask),
+            None => match self.operation_ask(config, operation, proposer).await? {
+                Some((ask, typed_by)) => self.keep_ask(config.id, &marker, ask, typed_by).await?,
+                None => None,
+            },
+        };
+        if let Some(ask) = ask {
+            crate::dialogue::send(&self.endpoint, &self.client, config.space, &ask).await?;
+            crate::bridge::boundary("bridge.operation.said")?;
         }
+        self.store.put(marker, Asked::Said).await
+    }
+
+    /// Keep `ask` under `marker` before it is said, unless as many operations as may wait for the
+    /// approvers already do: then it lapses, and is counted.
+    async fn keep_ask(
+        &self,
+        registration: rtk_types::RegistrationId,
+        marker: &[u8],
+        ask: Dialogue,
+        typed_by: TypedBy,
+    ) -> Result<Option<Dialogue>> {
+        let Dialogue::OperationProposal { proposal, .. } = &ask else {
+            return Ok(None);
+        };
+        let entry = Waiting {
+            proposal: proposal.id,
+            typed_by: typed_by.clone(),
+            until: proposal.expiry,
+        };
+        let (now, marker) = (self.clock.now(), marker.to_vec());
+        let kept = ask.clone();
+        let lapsed = self
+            .store
+            .transaction(move |tx| {
+                if typed_by.routed() {
+                    let key = waiting_key(registration)?;
+                    let mut waiting: Vec<Waiting> =
+                        crate::store::get(tx, &key)?.unwrap_or_default();
+                    waiting.retain(|held| now < held.until);
+                    let own = waiting
+                        .iter()
+                        .filter(|held| held.typed_by == typed_by)
+                        .count();
+                    if waiting.len() >= MAX_WAITING || own >= MAX_WAITING_ONE {
+                        let key = crate::store::key("operations-lapsed", &registration)?;
+                        let lapsed = crate::store::get::<u64>(tx, &key)?.unwrap_or(0) + 1;
+                        crate::store::put(tx, &key, &lapsed)?;
+                        return Ok(Some(lapsed));
+                    }
+                    waiting.push(entry);
+                    crate::store::put(tx, &key, &waiting)?;
+                }
+                crate::store::put(tx, &marker, &Asked::Kept(kept))?;
+                Ok(None)
+            })
+            .await?;
+        if let Some(lapsed) = lapsed {
+            tracing::warn!(%registration, lapsed, "a typed operation lapsed: too many wait for the approvers");
+            return Ok(None);
+        }
+        Ok(Some(ask))
+    }
+
+    /// A member took `proposal`: it waits no more.
+    pub(crate) async fn operation_settled(
+        &self,
+        registration: rtk_types::RegistrationId,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<()> {
+        self.store
+            .transaction(move |tx| {
+                let key = waiting_key(registration)?;
+                let mut waiting: Vec<Waiting> = crate::store::get(tx, &key)?.unwrap_or_default();
+                waiting.retain(|held| held.proposal != proposal);
+                crate::store::put(tx, &key, &waiting)
+            })
+            .await
+    }
+
+    /// Whom to ask for `operation`, and what; nothing where nobody may decide it.
+    async fn operation_ask(
+        &self,
+        config: &crate::registration::Config,
+        operation: crate::identity::Operation,
+        proposer: Proposer,
+    ) -> Result<Option<(Dialogue, TypedBy)>> {
+        // The approvers the space's policy names, without the bridge and `asker`.
+        let approvers_but = async |asker: Option<rtk_types::PrincipalId>| -> Result<_> {
+            let excluded = [Some(self.principal().await?), asker];
+            self.endpoint
+                .approvers(config.space, excluded.into_iter().flatten().collect())
+                .await
+                .map_err(mapped)
+        };
         // Whoever can confirm it for themselves does. An account linked to nobody, or to someone
-        // with no enrolled device, cannot: the approvers the space's policy names are asked
-        // instead (PRD §17.6, §6.9), and where it names none the operation lapses.
+        // with no device out of their agents' reach, cannot: the approvers the space's policy
+        // names are asked instead (PRD §17.6, §6.9), and where it names none the operation lapses.
         let mut approvers = BTreeSet::new();
-        let mut asked_by = None;
-        let principal = match proposer {
-            Proposer::Member(principal) => Some(principal),
+        let (principal, typed_by) = match proposer {
+            Proposer::Member(principal, account) => (Some(principal), TypedBy::Signed(account)),
+            Proposer::Claimed(account) => {
+                approvers = approvers_but(None).await?;
+                (approvers.first().copied(), TypedBy::Claimed(account))
+            }
             Proposer::Account(account) => {
                 let link = self.identities().linked(&account).await?;
+                let decides = match &link {
+                    Some(link) => self.can_decide(link).await?,
+                    None => false,
+                };
                 match link {
-                    Some(link) if self.can_decide(&link).await => Some(link.principal),
+                    Some(link) if decides => (Some(link.principal), TypedBy::Linked(account)),
                     link => {
-                        let mut excluded = vec![self.principal().await?];
-                        excluded.extend(link.map(|link| link.principal));
-                        approvers = self
-                            .endpoint
-                            .approvers(config.space, excluded)
-                            .await
-                            .map_err(mapped)?;
-                        asked_by = Some(account);
-                        approvers.first().copied()
+                        approvers = approvers_but(link.map(|link| link.principal)).await?;
+                        (approvers.first().copied(), TypedBy::Unlinked(account))
                     }
                 }
             }
         };
-        if let Some(principal) = principal {
-            let proposal = self
-                .identities()
-                .propose_operation(
-                    Some(principal),
-                    operation,
-                    asked_by,
-                    self.clock.now(),
-                    &mut rtk_crypto::OsRng,
-                )
-                .await?;
-            crate::dialogue::send(
-                &self.endpoint,
-                &self.client,
-                config.space,
-                &crate::dialogue::Dialogue::OperationProposal {
-                    registration: config.id,
-                    proposal,
-                    approvers,
-                },
+        let Some(principal) = principal else {
+            return Ok(None);
+        };
+        let proposal = self
+            .identities()
+            .propose_operation(
+                Some(principal),
+                operation,
+                typed_by.clone(),
+                self.clock.now(),
+                &mut rtk_crypto::OsRng,
             )
             .await?;
-        }
-        self.store.put(marker, true).await
+        let ask = Dialogue::OperationProposal {
+            registration: config.id,
+            proposal,
+            approvers,
+        };
+        Ok(Some((ask, typed_by)))
     }
 
     /// A mail as its own signature attributes it (PRD §17.6 "Email", §4.11). A valid OpenPGP or

@@ -1030,6 +1030,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
         )
         .unwrap(),
         credential: Signed::sign(principal_credential(keys), &keys.authority).unwrap(),
+        authority: None,
     };
     Handshake {
         hello,

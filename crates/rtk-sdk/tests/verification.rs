@@ -7,7 +7,7 @@ use rtk_proto::{Payload, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Compose, SpaceState};
 use rtk_types::{HasOutcome, Outcome, Seq};
 
-async fn comparison<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+async fn comparison<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, names: Option<Seq>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -55,7 +55,8 @@ where
         .unwrap();
     a.wait_accepted(post, WAIT).await.unwrap();
     let mut first = view.checkpoint.statement.clone();
-    first.position = Seq(first.position.0 + 2);
+    // Whatever position the lie is about, it is found out where it is sequenced.
+    first.position = names.unwrap_or(Seq(first.position.0 + 2));
     let id = bob
         .endpoint
         .send(Compose::new(
@@ -65,12 +66,25 @@ where
         ))
         .await
         .unwrap();
-    let first_lie = id;
     let seq = b.wait_accepted(id, WAIT).await.unwrap();
     eventually(&alice.endpoint, || async {
         alice.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // A claim about something else in between hides nothing.
+    let mut between = first.clone();
+    between.position = Seq(first.position.0 + 1_000);
+    between.epoch += 1_000;
+    let id = bob
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Checkpoint(Signed::sign(between, &signer).unwrap()),
+        ))
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
     let mut second = first.clone();
     second.epoch_authenticator[0] ^= 1;
     let id = bob
@@ -82,11 +96,19 @@ where
         ))
         .await
         .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
+    let lie = b.wait_accepted(id, WAIT).await.unwrap();
     eventually(&alice.endpoint, || async {
-        alice.endpoint.space_info(space).await.unwrap().state == SpaceState::Contradicted
+        alice.endpoint.fork_response(space).await.ok()
+            == Some(rtk_sdk::ForkResponse::MemberReinitialize {
+                member: bob.principal,
+                checkpoint: Seq(lie.0 - 1),
+            })
     })
     .await;
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
     let rtk_kt::VerificationState::Contradicted { evidence } =
         alice.endpoint.peer_verification(space).await.unwrap()
     else {
@@ -112,24 +134,35 @@ where
             .outcome(),
         Outcome::PolicyDenied
     );
-    // Only what came before the fork carries over: not the first of the two conflicting
-    // statements, nor anything after it.
+    // Only what came before the fork carries over, not the statement that completed the lie.
     let solo = || pki.template(rtk_policy::SpaceTemplate::Solo);
-    let conflicting = bob.endpoint.sent_ref(first_lie).await.unwrap();
-    for (survivors, carry) in [
-        (None, vec![carried, conflicting]),
-        (Some([alice.principal, bob.principal].into()), vec![carried]),
-    ] {
-        assert_eq!(
-            alice
-                .endpoint
-                .propose_reinitialization(space, survivors, carry, solo())
-                .await
-                .unwrap_err()
-                .outcome(),
-            Outcome::PolicyDenied
-        );
-    }
+    let conflicting = bob.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .propose_reinitialization(space, None, vec![carried, conflicting], solo())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // Whoever takes the named member along decides that by name, and is told what it means.
+    let along = alice
+        .endpoint
+        .propose_reinitialization(
+            space,
+            Some([alice.principal, bob.principal].into()),
+            vec![],
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+        )
+        .await
+        .unwrap();
+    assert_eq!(along.plan.excluded, None);
+    let shown = alice.endpoint.proposal(along.proposal).await.unwrap().text;
+    assert!(
+        shown.contains(&format!("Principal {} goes on all the same", bob.principal)),
+        "{shown}"
+    );
     let proposed = alice
         .endpoint
         .propose_reinitialization(space, None, vec![carried], solo())
@@ -137,7 +170,7 @@ where
         .unwrap();
     assert!(proposed.invitations.is_empty(), "nobody else is left");
     let agreed = &proposed.plan.checkpoint.statement;
-    assert_eq!(agreed.position, Seq(first.position.0 - 1));
+    assert_eq!(agreed.position, Seq(lie.0 - 1));
     // Nothing exists before Alice's human confirmed exactly this.
     let refused = alice
         .endpoint
@@ -147,6 +180,10 @@ where
     assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
     let rendered = alice.endpoint.proposal(proposed.proposal).await.unwrap();
     assert!(rendered.text.contains(&bob.principal.to_string()));
+    assert!(rendered.text.contains(&format!(
+        "Principal {} creates the new space",
+        alice.principal
+    )));
     let confirmation = common::confirmed(&alice, proposed.proposal).await;
     alice
         .endpoint
@@ -200,7 +237,7 @@ where
 async fn member_checkpoint_equivocation_on_sqlite() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    comparison(&pki, &broker).await;
+    comparison(&pki, &broker, Some(Seq(0))).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_checkpoint_equivocation_on_postgresql() {
@@ -208,5 +245,131 @@ async fn member_checkpoint_equivocation_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    comparison(&pki, &broker).await;
+    comparison(&pki, &broker, None).await;
+}
+
+/// PRD §7.7: a member that the broker kept one of the two conflicting statements from can still go
+/// on with the others. The proposer hands it both, and its own device checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4311, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4312, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 4313, PrincipalKind::Human).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let clients = [&alice, &bob, &carol]
+        .map(|member| BrokerClient::start(member.endpoint.clone(), broker.connector()));
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let [a, b, c] = clients;
+    let team = || pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = alice
+        .endpoint
+        .create_space(team(), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
+    let head = alice.endpoint.space_info(space).await.unwrap().cursor;
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().cursor >= head
+        })
+        .await;
+    }
+    c.close().await;
+    let read = carol.endpoint.space_info(space).await.unwrap().cursor;
+    let signer = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let first = bob
+        .endpoint
+        .chain_checkpoint(space)
+        .await
+        .unwrap()
+        .statement;
+    let mut second = first.clone();
+    second.epoch_authenticator[0] ^= 1;
+    let mut withheld = Seq(0);
+    for claim in [first, second] {
+        let id = bob
+            .endpoint
+            .send(Compose::new(
+                space,
+                thread,
+                Payload::Checkpoint(Signed::sign(claim, &signer).unwrap()),
+            ))
+            .await
+            .unwrap();
+        withheld = b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.fork_response(space).await.is_ok()
+    })
+    .await;
+    for mut delivery in broker.log(space).await {
+        let seq = delivery.annotation.statement.seq;
+        if seq > read && seq <= withheld {
+            if seq == withheld {
+                delivery.mls.clear();
+            }
+            carol.endpoint.process_delivery(delivery).await.unwrap();
+        }
+    }
+    assert_eq!(
+        carol.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    let proposed = alice
+        .endpoint
+        .propose_reinitialization(space, None, vec![], team())
+        .await
+        .unwrap();
+    let [(to, invited)] = proposed.invitations.as_slice() else {
+        panic!("one invitation");
+    };
+    assert_eq!(*to, carol.principal);
+    // Somebody else's name on the same statements is no proof.
+    let mut framed = invited.clone();
+    framed.plan.excluded = Some(alice.principal);
+    assert_eq!(
+        carol
+            .endpoint
+            .answer_reinitialization(framed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let rtk_sdk::SdkError::CeremonyRequired(proposal) = carol
+        .endpoint
+        .answer_reinitialization(invited.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("Carol's human decides");
+    };
+    let shown = carol.endpoint.proposal(proposal).await.unwrap().text;
+    assert!(shown.contains("This device checked that"), "{shown}");
+    let confirmation = common::confirmed(&carol, proposal).await;
+    carol
+        .endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await
+        .unwrap();
+    carol
+        .endpoint
+        .answer_reinitialization(invited.clone())
+        .await
+        .unwrap();
+    for client in [a, b] {
+        client.close().await;
+    }
 }

@@ -87,6 +87,11 @@ pub struct WakeTrace {
     pub requested: WakeLevel,
     #[schemars(with = "Via<WakeLevel>")]
     pub granted: WakeLevel,
+    /// For the caller's own message, why less was granted than it asked for (PRD §11.2). With
+    /// several targets this and `granted` are the lowest of them.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
     #[schemars(with = "Option<Via<WakeTier>>")]
     pub tier: Option<WakeTier>,
 }
@@ -227,6 +232,8 @@ pub struct PreflightResult {
     pub approval_required: bool,
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
+    /// The andons in force in the action's space (§14.5), which consent does not lift.
+    pub andons: Vec<AndonView>,
     /// Full resulting template policy, previewed without creating a space.
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub template_policy: Option<rtk_policy::TemplatePolicy>,

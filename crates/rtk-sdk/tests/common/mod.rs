@@ -51,7 +51,9 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
-    kt_log: std::sync::Mutex<kt::Log>,
+    kt_log: Arc<std::sync::Mutex<kt::Log>>,
+    /// Roots of other orgs this deployment's endpoints pin (§18.1).
+    pub peers: Vec<OrgRoot>,
     pub org: OrgId,
     pub root: SigningKey,
     pub authority: SigningKey,
@@ -113,8 +115,26 @@ impl Pki {
         endpoint.record_posture(posture).await.unwrap();
     }
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        let mut rng = SeededRng::from_u64(4242);
-        let org = OrgId::from_bytes([7; 16]);
+        Self::for_org(clock, OrgId::from_bytes([7; 16]), 4242)
+    }
+
+    /// Another org with a broker of its own, whose devices are in the same KT log. Each of the
+    /// two pins the other's root.
+    pub fn peer_org(&mut self, seed: u64) -> Self {
+        let mut peer = Self::for_org(
+            self.clock.clone(),
+            OrgId::from_bytes([seed as u8; 16]),
+            seed,
+        );
+        peer.kt_log = self.kt_log.clone();
+        peer.peers = vec![OrgRoot::new(self.org, self.root.verifying_key())];
+        self.peers
+            .push(OrgRoot::new(peer.org, peer.root.verifying_key()));
+        peer
+    }
+
+    fn for_org(clock: Arc<dyn Clock>, org: OrgId, seed: u64) -> Self {
+        let mut rng = SeededRng::from_u64(seed);
         let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
         let now = clock.now();
@@ -149,7 +169,8 @@ impl Pki {
             .unwrap(),
         );
         Pki {
-            kt_log: std::sync::Mutex::new(kt::Log::new()),
+            kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
+            peers: Vec::new(),
             org,
             root,
             authority,
@@ -191,7 +212,7 @@ impl Pki {
         .unwrap();
         TrustAnchors {
             kt: kt::trust(),
-            org_roots: vec![org],
+            org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
         }
@@ -231,6 +252,14 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
+    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, self.now())
+    }
+    /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
+    pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().current(principal, self.now())
+    }
     pub fn kt_with_attributes(
         &self,
         certificate: rtk_proto::DeviceCertificate,
@@ -240,11 +269,6 @@ impl Pki {
             .lock()
             .unwrap()
             .record_with_attributes(certificate, attributes, self.now())
-    }
-
-    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
-    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
-        self.kt_log.lock().unwrap().record_entry(entry, self.now())
     }
 
     /// KT inclusion evidence that `handle` names `certificate`'s principal, at a head witnessed
@@ -899,6 +923,114 @@ fn rand16(rng: &mut SeededRng) -> [u8; 16] {
     bytes
 }
 
+/// Turn `agent`, just enrolled, into one that `human`'s device admitted (§4.2), and whose first
+/// device certified the returned one and was then removed by it.
+pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -> Member {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{Admitter, DeviceCertificate};
+    let key = human.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap();
+    let first = Signed::sign(
+        DeviceCertificate {
+            admitted_by: Admitter::Device(human.device),
+            ..agent.facts.chain[0].certificate.statement.clone()
+        },
+        &key.unwrap(),
+    )
+    .unwrap();
+    let signer = human.endpoint.device_key();
+    let confirmed = Signed::sign(
+        rtk_proto::SponsoredAdmission::new(
+            pki.org,
+            PrincipalKind::Agent,
+            signer,
+            pki.now(),
+            &first,
+        )
+        .unwrap(),
+        &pki.authority,
+    )
+    .unwrap();
+    let entry = |device: &DeviceCertificate| rtk_kt::KtEntry {
+        principal: device.principal,
+        devices: vec![device.clone()],
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: vec![rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            confirmed.clone(),
+        ))],
+    };
+    agent.facts.kt = vec![pki.kt_entry(entry(&first.statement))];
+    agent.facts.chain = vec![ChainEntry {
+        certificate: first,
+        signer,
+    }];
+
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(MemoryKeyStore::new());
+    let db = dir.path().join("endpoint.db");
+    let store = EndpointStore::open(&db).unwrap();
+    let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    let second = agent
+        .endpoint
+        .certify_device(DeviceCertificate {
+            device,
+            device_key: endpoint.device_key(),
+            admitted_by: Admitter::Device(agent.device),
+            issued_at: pki.now(),
+            ..agent.facts.chain[0].certificate.statement.clone()
+        })
+        .await
+        .unwrap();
+    let certificate_signer = agent.endpoint.device_key();
+    let mut facts = agent.facts.clone();
+    facts.chain.push(ChainEntry {
+        certificate: second.clone(),
+        signer: certificate_signer,
+    });
+    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+    facts.removals = vec![rtk_sdk::DeviceRemoval {
+        after_certificates: 2,
+        removal: Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: agent.principal,
+                device: agent.device,
+                removed_at: pki.now(),
+            },
+            &device_key,
+        )
+        .unwrap(),
+        signer: device_key.verifying_key(),
+    }];
+    facts.kt.push(pki.kt_entry(entry(&second.statement)));
+    endpoint.record_principal(facts.clone()).await.unwrap();
+    endpoint
+        .install_identity(Identity {
+            certificate: second,
+            certificate_signer,
+            credential: facts.credential.clone(),
+            authority: pki.authority_cert.clone(),
+        })
+        .await
+        .unwrap();
+    pki.install_posture(&endpoint).await;
+    configure_default_consent(pki, &endpoint, agent.principal).await;
+    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    Member {
+        endpoint,
+        principal: agent.principal,
+        device,
+        facts,
+        keystore,
+        dir,
+        db,
+        seed,
+    }
+}
+
 /// Each member records the other's authenticated identity facts.
 pub async fn introduce(a: &Member, b: &Member) {
     a.endpoint.record_principal(b.facts.clone()).await.unwrap();
@@ -958,6 +1090,10 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         JoinDecision::Held { .. } => accept_from_airlock(b, space).await,
         JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
     };
+    a.endpoint
+        .prepare_introductions(a_client, None, space, b.principal)
+        .await
+        .unwrap();
     let pending = a.endpoint.admit(offer).await.unwrap();
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();

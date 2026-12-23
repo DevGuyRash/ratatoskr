@@ -125,6 +125,11 @@ byte_id!(
     LinkId, 16, "link"
 );
 byte_id!(
+    /// One introduction of a principal to another (§12.9). 128-bit random, so that the host that
+    /// carries it learns nothing of the space it proposes.
+    IntroductionId, 16, "introduction"
+);
+byte_id!(
     /// A webhook, notify, or ingest registration (§17.3, §17.6).
     RegistrationId, 16, "registration"
 );

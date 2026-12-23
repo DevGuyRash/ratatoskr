@@ -966,12 +966,12 @@ async fn workflow_execution_preserves_the_daemons_default_consent_after_restart(
     };
     outcome(
         daemon.call::<ops::CoordinationApply>(&begin(second)).await,
-        Outcome::DeclinedByRecipientPolicy,
+        Outcome::DeclinedByExecutor,
     );
     // A default daemon is an agent without an affirmative dispatch manifest (§12.9).
     outcome(
         daemon.call::<ops::CoordinationApply>(&begin(first)).await,
-        Outcome::DeclinedByRecipientPolicy,
+        Outcome::DeclinedByExecutor,
     );
     daemon.restart().await;
     let state: CoordinationView = completed(
