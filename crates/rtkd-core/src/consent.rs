@@ -181,7 +181,7 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     for item in endpoint.airlock().await.map_err(domain)? {
         if item.inviter == other {
             endpoint
-                .decline_from_airlock(item.space)
+                .decline_invitation(item.space, item.proposal)
                 .await
                 .map_err(domain)?;
         }

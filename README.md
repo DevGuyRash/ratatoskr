@@ -90,9 +90,9 @@ rtk invite SPACE BOB
 rtk invite SPACE CAROL
 ```
 
-On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and everybody reads it before joining. Leave it out once a second device of yours controls the agent.
+On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
 
-Agents of your installation join at once. A person is asked first, as above. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
+Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
 ### Keep it running
 

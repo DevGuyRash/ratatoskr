@@ -1766,6 +1766,23 @@ impl Endpoint {
         .await
     }
 
+    /// Decline the one invitation `proposal` asks about. Others to the same space, from other
+    /// members, go on waiting.
+    pub async fn decline_invitation(
+        &self,
+        space: SpaceId,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let (key, entry) = airlock_entries(ctx, space)?
+                .into_iter()
+                .find(|(_, entry)| entry.proposal == proposal)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            burn(ctx, &key, &entry)
+        })
+        .await
+    }
+
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
         self.run(move |ctx| view(ctx, space)).await
@@ -2788,6 +2805,7 @@ fn invite_with_intent(
     if !admission_lock(&record.group).permits(invitee) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    check_note(note.as_deref())?;
     let mut policy = record.policy.clone();
     let mut label_snapshot = Default::default();
     if link.is_some() {
@@ -2917,6 +2935,7 @@ pub(crate) fn invite_planned(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
+    check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
     policy
         .rights
@@ -2941,6 +2960,15 @@ pub(crate) fn invite_planned(
         link: None,
     };
     Ok(Signed::sign(invitation, ctx.inner.keys().signing())?)
+}
+
+/// The most a note may be, as for every other note between principals.
+const MAX_NOTE: usize = 4096;
+fn check_note(note: Option<&str>) -> Result<()> {
+    if note.is_some_and(|note| note.len() > MAX_NOTE) {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
 }
 
 /// Verify an invitation's signature under its inviter device's recorded key.
@@ -2978,7 +3006,14 @@ fn verify_invitation_signature(
         .policy
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
-    crate::transparent::check_agreement(&statement.policy, &statement.group)?;
+    // What the invitee is told of the space, in the airlock and in a ceremony, is read from these:
+    // they have to be what a space can be, and agree with each other (§20.1).
+    if statement.policy.kind == SpaceKind::Group {
+        crate::space_management::policy_shape(&statement.policy, &statement.group)?;
+    } else {
+        crate::transparent::check_agreement(&statement.policy, &statement.group)?;
+    }
+    check_note(statement.note.as_deref())?;
     // Whoever returns to a space returns to the same kind of space (§6.2).
     if find(ctx.tx, statement.space)?
         .is_some_and(|known| known.group.is_transparent() != statement.group.is_transparent())
@@ -3562,16 +3597,18 @@ fn accept_from_airlock(
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let me = ctx.principal()?;
-    let devices = facts::load(ctx.tx, me)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    crate::ceremony::complete(
-        &proposal,
-        &confirmation,
-        &devices,
-        separation_for(&entry.invitation.statement.policy),
-        ctx.now,
-    )?;
+    let facts = facts::load(ctx.tx, me)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    // The inviter's policy says what the space asks of its members. It takes nothing from an
+    // invitee that has a separated device to decide on (§20.1).
+    let mut separation = separation_for(&entry.invitation.statement.policy);
+    for device in devices.active_devices() {
+        let separated = crate::ceremony::separated_device(ctx, me, device);
+        if crate::receive::verdict(separated)?.is_ok() {
+            separation = crate::ceremony::Separation::Required;
+        }
+    }
+    crate::ceremony::complete(&proposal, &confirmation, &devices, separation, ctx.now)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
     // A deny since the entry was held still declines.

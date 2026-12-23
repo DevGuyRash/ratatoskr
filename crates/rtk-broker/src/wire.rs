@@ -1007,7 +1007,11 @@ pub enum IntroductionStep {
     Refuse(serde_bytes::ByteBuf),
     /// The sender's Welcome for the join it admitted.
     Welcome(serde_bytes::ByteBuf),
-    /// Either party is done: the content is deleted, and the introduction cannot be sent again.
+    /// The recipient took the Welcome and is in: the content is deleted.
+    Joined,
+    /// Either party ends it without a join: the content is deleted, and the introduction cannot be
+    /// sent again. Not for a recipient that was handed a Welcome: it is a member by then, and says
+    /// `Joined` or `Refuse`.
     End,
 }
 /// Submit one step of the introduction of the calling principal, or to it.
@@ -1050,6 +1054,8 @@ pub struct IntroductionContent {
     pub answer: Option<serde_bytes::ByteBuf>,
     pub welcome: Option<serde_bytes::ByteBuf>,
     pub ended: bool,
+    /// It ended because the recipient took the Welcome.
+    pub joined: bool,
 }
 frame_body!(
     IntroductionCardPublish,
