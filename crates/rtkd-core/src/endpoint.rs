@@ -365,15 +365,15 @@ impl EndpointRuntime {
         )
         .await?;
         // A root somebody replaced: the credentials signed again come with it.
-        let pinned = match (&replaced, &remote) {
+        let reissued = match (&replaced, &remote) {
             (Some(replaced), _) => Some(replaced.clone()),
             (None, Some(provision)) => crate::org_root::pinned(state_dir, provision.anchor.root)?,
             (None, None) => None,
         };
-        if let Some(pinned) = &pinned
+        if let Some(reissued) = &reissued
             && endpoint.identity().await.is_ok()
         {
-            match crate::founded_root::take_on(&endpoint, pinned).await {
+            match crate::founded_root::take_on(&endpoint, reissued).await {
                 Ok(()) => crate::org_root::taken_on(state_dir)?,
                 Err(error) => {
                     tracing::warn!(target: "rtk_service", %error, "the org's replaced root names no credential for this device");
