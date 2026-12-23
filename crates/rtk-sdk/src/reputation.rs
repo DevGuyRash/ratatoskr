@@ -1,24 +1,53 @@
-//! Local, explainable reputation (§13.3). Individual observations retain their evidence and
-//! the subject's signed response. There is no global score or authority derived from signals.
-use crate::endpoint::Endpoint;
+//! Local, explainable reputation (PRD §13.3; spec 11 §2.7, §4.8). This endpoint derives a signal
+//! from each event §13.3 names that it observes itself: a message it bounced, a defect report it
+//! filed, a message it quarantined, a report it verified. A signal cites the message it rests on,
+//! goes to its subject, which can answer it, and fades. There is no score and no ledger: nothing
+//! here grants or removes a right, and a signal counts only at its observer.
+use crate::dispatch::content_gone;
+use crate::endpoint::{Ctx, Endpoint};
+use crate::receive::{self, verdict};
 use crate::{Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{Signed, Statement};
-use rtk_types::{DeviceId, DurationMs, MessageRef, Outcome, PrincipalId, Timestamp};
+use rtk_proto::{Audience, ControlPayload, Payload, Signed, Statement};
+use rtk_types::{DeviceId, DurationMs, Kind, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
+
 const SIGNAL: &str = "reputation-signal";
+const RESPONSE: &str = "reputation-response";
+const RESPONSE_REF: &str = "reputation-response-ref";
+/// The sealed control that shows a subject a signal about it.
+pub(crate) const SIGNAL_CONTROL: &str = "rtk-sdk.reputation-signal";
 /// Authenticated in-group domain name of a subject's reputation response.
 pub const REPUTATION_RESPONSE_CONTROL: &str = "rtk-sdk.reputation-response";
-const RESPONSE_REF: &str = "reputation-response-ref";
+/// How long a signal takes to lose half its weight.
+pub const REPUTATION_HALF_LIFE: DurationMs = DurationMs::from_days(30);
+/// A signal this many half-lives old weighs under a thousandth, and is forgotten.
+const FORGOTTEN: u64 = 10;
+/// The most signals about one principal derived in a day, whatever it does.
+const DAILY: usize = 16;
+/// The most signals one device may have shown this principal.
+const SHOWN: usize = 256;
+const MAX_TEXT: usize = 4096;
+
+/// Names the event a signal rests on: the same for every endpoint that observed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SignalId(pub [u8; 16]);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+/// What was observed about the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SignalKind {
-    ObservedMessage,
+    /// The observer refused a message of the subject and told it so. The evidence is the message.
+    Bounce,
+    /// The observer reported a defect in what the subject owns. The evidence is the report.
     DefectReport,
-    DeniedDelivery,
-    Report,
+    /// The observer quarantined a message of the subject: handling it kept failing, or it was
+    /// part of a wake loop. The evidence is the message.
+    Quarantine,
+    /// The observer, a declared moderator, verified a franked report of a message of the subject.
+    /// The evidence is the message.
+    VerifiedReport,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReputationResponse {
     pub signal: SignalId,
@@ -32,6 +61,7 @@ impl Statement for ReputationResponse {
         StatementClass::new("ratatoskr.sdk.reputation-response", KeyClass::Device)
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReputationSignal {
     pub id: SignalId,
@@ -41,13 +71,14 @@ pub struct ReputationSignal {
     pub kind: SignalKind,
     pub observed_at: Timestamp,
     pub half_life: DurationMs,
-    pub response: Option<Signed<ReputationResponse>>,
 }
 impl Statement for ReputationSignal {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.reputation-signal", KeyClass::Device)
     }
 }
+
+/// A signal as it stands now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReputationView {
     pub signal: ReputationSignal,
@@ -55,85 +86,400 @@ pub struct ReputationView {
     pub half_lives: u64,
     /// Burned evidence is usable only as an attestation, never as verifiable evidence.
     pub evidence_unavailable: bool,
+    /// The subject's answer.
+    pub response: Option<Signed<ReputationResponse>>,
 }
-fn key(subject: PrincipalId, id: SignalId) -> Vec<u8> {
-    let mut key = subject.as_bytes().to_vec();
-    key.extend_from_slice(&id.0);
+
+fn signal_id(subject: PrincipalId, kind: SignalKind, evidence: MessageRef) -> Result<SignalId> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.sdk.reputation-signal-id",
+        &(subject, kind, evidence),
+    )?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(SignalId(id))
+}
+fn event_key(subject: PrincipalId, id: SignalId) -> Vec<u8> {
+    [subject.as_bytes().as_slice(), &id.0].concat()
+}
+fn key(signal: &ReputationSignal) -> Vec<u8> {
+    let mut key = event_key(signal.subject, signal.id);
+    key.extend_from_slice(signal.observer.as_bytes());
     key
 }
+fn half_lives(signal: &ReputationSignal, now: Timestamp) -> Result<u64> {
+    now.saturating_since(signal.observed_at)
+        .as_millis()
+        .checked_div(signal.half_life.as_millis())
+        .ok_or_else(|| crate::store::corrupt("reputation signal"))
+}
+fn faded(signal: &ReputationSignal, now: Timestamp) -> Result<bool> {
+    Ok(half_lives(signal, now)? >= FORGOTTEN)
+}
+
+/// Whether the message a signal cites can no longer be shown: it burned, or it is not held here.
+/// A refused message is held as it was delivered, so its refusal can still be checked.
+fn evidence_unavailable(ctx: &Ctx<'_>, evidence: MessageRef) -> Result<bool> {
+    let held = receive::message(ctx.tx, evidence.space, evidence.seq)?
+        .filter(|held| held.reference() == evidence);
+    Ok(match held {
+        None => true,
+        Some(held) if matches!(held.status, receive::MessageStatus::Denied(_)) => {
+            content_gone(ctx.tx, evidence)?
+        }
+        Some(_) => crate::dispatch::retention_gate(ctx, evidence)?.is_err(),
+    })
+}
+
+/// Derive this endpoint's signal about `subject` from an event it observed itself, once per
+/// event, and show it to the subject. Observing never fails the event it observes.
+pub(crate) fn observe(
+    ctx: &mut Ctx<'_>,
+    subject: PrincipalId,
+    kind: SignalKind,
+    evidence: MessageRef,
+) -> Result<()> {
+    if subject == ctx.principal()? {
+        return Ok(());
+    }
+    let signal = ReputationSignal {
+        id: signal_id(subject, kind, evidence)?,
+        subject,
+        observer: ctx.inner.device,
+        evidence,
+        kind,
+        observed_at: ctx.now,
+        half_life: REPUTATION_HALF_LIFE,
+    };
+    if ctx.tx.exists(SIGNAL, &key(&signal))? {
+        return Ok(());
+    }
+    let mut today = 0;
+    for (at, old) in ctx
+        .tx
+        .scan::<ReputationSignal>(SIGNAL, subject.as_bytes())?
+    {
+        if faded(&old, ctx.now)? {
+            ctx.tx.delete(SIGNAL, &at)?;
+            ctx.tx.delete(RESPONSE, &event_key(old.subject, old.id))?;
+        } else if old.observer == ctx.inner.device
+            && ctx.now.saturating_since(old.observed_at) < DurationMs::from_days(1)
+        {
+            today += 1;
+        }
+    }
+    if today >= DAILY {
+        return Ok(());
+    }
+    ctx.tx.put(SIGNAL, &key(&signal), &signal)?;
+    // The subject sees it where it can be reached: in the space it happened in. A space this
+    // endpoint cannot send in leaves the signal here.
+    ctx.tx.raw().execute_batch("SAVEPOINT reputation_show")?;
+    match verdict(show(ctx, signal)) {
+        Ok(Ok(())) => ctx.tx.raw().execute_batch("RELEASE reputation_show")?,
+        Ok(Err(outcome)) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO reputation_show; RELEASE reputation_show")?;
+            tracing::debug!(target: "rtk_sdk", %outcome, "a reputation signal was not shown to its subject");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn show(ctx: &mut Ctx<'_>, signal: ReputationSignal) -> Result<()> {
+    let record = crate::space::load(ctx.tx, signal.evidence.space)?;
+    if !crate::space::roster(ctx, record.space)?
+        .iter()
+        .any(|member| member.principal == signal.subject)
+    {
+        return Err(Outcome::NotVisible.into());
+    }
+    let subject = signal.subject;
+    let signed = Signed::sign(signal, ctx.inner.keys().signing())?;
+    control(
+        ctx,
+        &record,
+        SIGNAL_CONTROL,
+        rtk_codec::to_vec(&signed)?,
+        [subject].into(),
+    )?;
+    Ok(())
+}
+
+/// Queue a sealed control for `to` and this principal's own devices.
+fn control(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    name: &str,
+    body: Vec<u8>,
+    mut to: std::collections::BTreeSet<PrincipalId>,
+) -> Result<crate::OutboxId> {
+    to.insert(ctx.principal()?);
+    let mut compose = crate::Compose::new(
+        record.space,
+        record.main_thread,
+        Payload::Control(ControlPayload::Domain {
+            name: name.into(),
+            body,
+        }),
+    );
+    compose.audience = Audience::Principals(to);
+    crate::outbox::queue(ctx, compose)
+}
+
+/// This endpoint refused `message` with `outcome` and queued the denial its sender receives.
+pub(crate) fn bounced(ctx: &mut Ctx<'_>, message: MessageRef, outcome: &Outcome) -> Result<()> {
+    // What this endpoint lacked, or what time or the host did, says nothing about the sender.
+    if !matches!(
+        outcome,
+        Outcome::Malformed
+            | Outcome::HeaderMismatch
+            | Outcome::PolicyDenied
+            | Outcome::BudgetDenied
+            | Outcome::DeclinedByRecipientPolicy
+            | Outcome::DeclinedByExecutor
+    ) {
+        return Ok(());
+    }
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(());
+    };
+    // Whoever carried the message chose who it claims to be from until step 1 authenticated it: a
+    // refusal there says nothing about that principal.
+    if held.refused_at.is_some_and(|step| step < 2) {
+        return Ok(());
+    }
+    // A bounced signal or answer would otherwise beget another signal.
+    if matches!(
+        held.header.statement.kind,
+        Kind::Control | Kind::Receipt | Kind::Checkpoint
+    ) {
+        return Ok(());
+    }
+    observe(ctx, held.sender, SignalKind::Bounce, message)
+}
+
+/// This endpoint sent a defect report to the owners of its target, and it was sequenced.
+pub(crate) fn defect_reported(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    audience: &Audience,
+) -> Result<()> {
+    if let Audience::Principals(owners) = audience {
+        for owner in owners {
+            observe(ctx, *owner, SignalKind::DefectReport, message)?;
+        }
+    }
+    Ok(())
+}
+
+/// This endpoint stopped handling `message`, or its sender's wakes with it.
+pub(crate) fn quarantined(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<()> {
+    match receive::message(ctx.tx, message.space, message.seq)? {
+        Some(held) => observe(ctx, held.sender, SignalKind::Quarantine, message),
+        None => Ok(()),
+    }
+}
+
+/// This endpoint, a declared moderator, opened a franked report and verified it.
+#[expect(
+    dead_code,
+    reason = "the moderator's report intake calls it once it is on this branch"
+)]
+pub(crate) fn report_verified(
+    ctx: &mut Ctx<'_>,
+    source: MessageRef,
+    sender: DeviceId,
+) -> Result<()> {
+    match crate::facts::principal_of(ctx.tx, sender)? {
+        Some(subject) => observe(ctx, subject, SignalKind::VerifiedReport, source),
+        None => Ok(()),
+    }
+}
+
+/// Keep a signal `sender` shows this principal about itself.
+pub(crate) fn apply_signal(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let signed: Signed<ReputationSignal> = rtk_codec::from_slice(bytes)?;
+    let signal = &signed.statement;
+    let me = ctx.principal()?;
+    if signal.subject != me {
+        return Ok(());
+    }
+    if sender == me
+        || signal.observer != device
+        || signal.evidence.space != space
+        || signal.half_life != REPUTATION_HALF_LIFE
+        || signal.id != signal_id(me, signal.kind, signal.evidence)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    signed.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
+    // A cited message this endpoint holds must be what the signal says it is.
+    if let Some(held) = receive::message(ctx.tx, space, signal.evidence.seq)? {
+        let author = match signal.kind {
+            SignalKind::DefectReport => sender,
+            _ => me,
+        };
+        if held.reference() != signal.evidence
+            || held.sender != author
+            || (signal.kind == SignalKind::DefectReport)
+                != (held.header.statement.kind == Kind::DefectReport)
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+    }
+    let mut signal = signed.statement;
+    // Decay is read here by this endpoint's clock, whatever the observer's says.
+    signal.observed_at = signal.observed_at.min(ctx.now);
+    let mut shown = 0;
+    for (at, old) in ctx.tx.scan::<ReputationSignal>(SIGNAL, me.as_bytes())? {
+        if faded(&old, ctx.now)? {
+            ctx.tx.delete(SIGNAL, &at)?;
+        } else if old.observer == device {
+            shown += 1;
+        }
+    }
+    if shown >= SHOWN {
+        return Err(Outcome::Overloaded.into());
+    }
+    ctx.tx.put(SIGNAL, &key(&signal), &signal)
+}
+
+/// Keep the subject's answer to a signal this endpoint knows.
+pub(crate) fn apply_response(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let (evidence, response): (MessageRef, Signed<ReputationResponse>) =
+        rtk_codec::from_slice(bytes)?;
+    let value = &response.statement;
+    if evidence.space != message.space
+        || value.subject != sender
+        || value.device != device
+        || value.text.len() > MAX_TEXT
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    response.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        device,
+    )?)?;
+    let at = event_key(sender, value.signal);
+    let Some((_, signal)) = ctx
+        .tx
+        .scan::<ReputationSignal>(SIGNAL, &at)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(());
+    };
+    if signal.evidence != evidence {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    ctx.tx.put(RESPONSE, &at, &response)?;
+    ctx.tx
+        .put(RESPONSE_REF, &rtk_codec::to_vec(&evidence)?, &message)
+}
+
+fn view(ctx: &Ctx<'_>, signal: ReputationSignal) -> Result<ReputationView> {
+    Ok(ReputationView {
+        half_lives: half_lives(&signal, ctx.now)?,
+        evidence_unavailable: evidence_unavailable(ctx, signal.evidence)?,
+        response: ctx
+            .tx
+            .get(RESPONSE, &event_key(signal.subject, signal.id))?,
+        signal,
+    })
+}
+
 impl Endpoint {
-    /// All locally observed inputs in a space, including their authenticated responses.
-    /// This is local evidence, never a global reputation score or a roster enumeration.
+    /// The signals this endpoint derived, and those others derived about this principal, with
+    /// the subject's answers. This is local evidence, never a global score or a roster.
     pub async fn reputation_observations(
         &self,
-        space: Option<rtk_types::SpaceId>,
+        space: Option<SpaceId>,
     ) -> Result<Vec<ReputationView>> {
         self.run_changed(move |ctx| {
             let mut views = Vec::new();
             for (_, signal) in ctx.tx.scan::<ReputationSignal>(SIGNAL, &[])? {
-                if space.is_some_and(|space| signal.evidence.space != space) {
+                if space.is_some_and(|space| signal.evidence.space != space)
+                    || faded(&signal, ctx.now)?
+                {
                     continue;
                 }
-                let unavailable = crate::dispatch::retention_gate(ctx, signal.evidence)?.is_err();
-                views.push(ReputationView {
-                    half_lives: ctx
-                        .now
-                        .saturating_since(signal.observed_at)
-                        .as_millis()
-                        .checked_div(signal.half_life.as_millis())
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                    evidence_unavailable: unavailable,
-                    signal,
-                });
+                views.push(view(ctx, signal)?);
             }
+            views.sort_by_key(|view| (view.signal.observed_at, view.signal.id));
             Ok(views)
         })
         .await
     }
 
-    /// Queue only the subject's response to an observation it actually holds. The response
-    /// is sealed to the observing principal and remains prose, never authorization.
+    /// Answer, as its subject, every signal shown to this principal that cites `evidence`. The
+    /// answer is sealed to their observers and remains prose, never authorization.
     pub async fn respond_reputation_evidence(
         &self,
         evidence: MessageRef,
         text: String,
     ) -> Result<crate::OutboxId> {
-        if text.len() > 4096 {
+        if text.trim().is_empty() || text.len() > MAX_TEXT {
             return Err(Outcome::Malformed.into());
         }
         self.run_changed(move |ctx| {
             let me = ctx.principal()?;
-            let signals = ctx.tx.scan::<ReputationSignal>(SIGNAL, me.as_bytes())?;
-            let signal = signals
-                .into_iter()
-                .map(|(_, signal)| signal)
-                .find(|signal| signal.evidence == evidence)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let held = crate::receive::message(ctx.tx, evidence.space, evidence.seq)?
-                .filter(|held| held.reference() == evidence && held.sender == me)
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-            let response = Signed::sign(
-                ReputationResponse {
-                    signal: signal.id,
-                    subject: me,
-                    device: ctx.inner.device,
-                    text,
-                    at: ctx.now,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            let mut compose = crate::Compose::new(
-                evidence.space,
-                held.header.statement.thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: REPUTATION_RESPONSE_CONTROL.into(),
-                    body: rtk_codec::to_vec(&(evidence, response))?,
-                }),
-            );
-            compose.audience = rtk_proto::Audience::Principals([me, observer].into());
-            crate::outbox::queue(ctx, compose)
+            let mut signals: std::collections::BTreeMap<_, std::collections::BTreeSet<_>> =
+                Default::default();
+            for (_, signal) in ctx.tx.scan::<ReputationSignal>(SIGNAL, me.as_bytes())? {
+                if signal.evidence == evidence
+                    && !faded(&signal, ctx.now)?
+                    && let Some(observer) = crate::facts::principal_of(ctx.tx, signal.observer)?
+                {
+                    signals.entry(signal.id).or_default().insert(observer);
+                }
+            }
+            let record = crate::space::load(ctx.tx, evidence.space)?;
+            let mut first = None;
+            for (signal, observers) in signals {
+                let response = Signed::sign(
+                    ReputationResponse {
+                        signal,
+                        subject: me,
+                        device: ctx.inner.device,
+                        text: text.clone(),
+                        at: ctx.now,
+                    },
+                    ctx.inner.keys().signing(),
+                )?;
+                let id = control(
+                    ctx,
+                    &record,
+                    REPUTATION_RESPONSE_CONTROL,
+                    rtk_codec::to_vec(&(evidence, response))?,
+                    observers,
+                )?;
+                first.get_or_insert(id);
+            }
+            first.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
     }
@@ -146,253 +492,4 @@ impl Endpoint {
         self.run(move |ctx| ctx.tx.get(RESPONSE_REF, &rtk_codec::to_vec(&evidence)?))
             .await
     }
-    /// Export this observer's inputs for the subject to inspect and answer (§13.3).
-    /// Transport belongs to the caller; each observation carries its observer's signature.
-    pub async fn reputation_inputs(
-        &self,
-        subject: PrincipalId,
-        after: Option<SignalId>,
-        limit: usize,
-    ) -> Result<Vec<Signed<ReputationSignal>>> {
-        if limit == 0 || limit > 128 {
-            return Err(Outcome::Overloaded.into());
-        }
-        self.run(move |ctx| {
-            let after = after.map(|id| key(subject, id));
-            ctx.tx
-                .scan_after::<ReputationSignal>(
-                    SIGNAL,
-                    subject.as_bytes(),
-                    after.as_deref(),
-                    limit,
-                )?
-                .into_iter()
-                .filter(|(_, signal)| signal.observer == ctx.inner.device)
-                .map(|(_, signal)| Ok(Signed::sign(signal, ctx.inner.keys().signing())?))
-                .collect()
-        })
-        .await
-    }
-
-    /// Verify an observer's input addressed to this subject before presenting it for response.
-    pub async fn inspect_reputation_input(
-        &self,
-        signed: Signed<ReputationSignal>,
-    ) -> Result<ReputationView> {
-        self.run_changed(move |ctx| {
-            let signal = &signed.statement;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            signed.verify(&crate::facts::device_key(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                observer,
-                signal.observer,
-            )?)?;
-            if signal.subject != ctx.principal()?
-                || signal.observed_at > ctx.now
-                || signal.half_life == DurationMs::ZERO
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            if let Some(held) =
-                crate::receive::message(ctx.tx, signal.evidence.space, signal.evidence.seq)?
-                && (held.reference() != signal.evidence || held.sender != signal.subject)
-            {
-                return Err(Outcome::TargetMismatch.into());
-            }
-            if let Some(response) = &signal.response {
-                let value = &response.statement;
-                if value.signal != signal.id
-                    || value.subject != signal.subject
-                    || value.text.len() > 4096
-                    || value.at > ctx.now
-                {
-                    return Err(Outcome::Malformed.into());
-                }
-                response.verify(&crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    &ctx.inner.trust,
-                    value.subject,
-                    value.device,
-                )?)?;
-            }
-            let evidence_unavailable =
-                crate::dispatch::retention_gate(ctx, signal.evidence)?.is_err();
-            let at = key(signal.subject, signal.id);
-            if let Some(old) = ctx.tx.get::<ReputationSignal>(SIGNAL, &at)?
-                && (old.subject != signal.subject
-                    || old.observer != signal.observer
-                    || old.evidence != signal.evidence)
-            {
-                return Err(Outcome::CasConflict.into());
-            }
-            ctx.tx.put(SIGNAL, &at, signal)?;
-            Ok(ReputationView {
-                half_lives: ctx.now.saturating_since(signal.observed_at).as_millis()
-                    / signal.half_life.as_millis(),
-                evidence_unavailable,
-                signal: signed.statement,
-            })
-        })
-        .await
-    }
-
-    /// Derive a local signal from an event this endpoint actually holds. Decay is the local
-    /// org's explicit policy input. The signal never grants a right or changes a global score.
-    pub async fn observe_reputation(
-        &self,
-        subject: PrincipalId,
-        evidence: MessageRef,
-        half_life: DurationMs,
-    ) -> Result<SignalId> {
-        if half_life == DurationMs::ZERO {
-            return Err(Outcome::Malformed.into());
-        }
-        self.run(move |ctx| {
-            let held = crate::receive::message(ctx.tx, evidence.space, evidence.seq)?
-                .filter(|m| m.reference() == evidence && m.sender == subject)
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let kind = if matches!(held.status, crate::receive::MessageStatus::Denied(_)) {
-                SignalKind::DeniedDelivery
-            } else {
-                match held.header.statement.kind {
-                    rtk_types::Kind::DefectReport => SignalKind::DefectReport,
-                    rtk_types::Kind::Report => SignalKind::Report,
-                    _ => SignalKind::ObservedMessage,
-                }
-            };
-            let id = SignalId(ctx.random());
-            ctx.tx.put(
-                SIGNAL,
-                &key(subject, id),
-                &ReputationSignal {
-                    id,
-                    subject,
-                    observer: ctx.inner.device,
-                    evidence,
-                    kind,
-                    observed_at: ctx.now,
-                    half_life,
-                    response: None,
-                },
-            )?;
-            Ok(id)
-        })
-        .await
-    }
-    /// The subject sees every input and response, with current decay and evidence availability.
-    pub async fn reputation(&self, subject: PrincipalId) -> Result<Vec<ReputationView>> {
-        self.run_changed(move |ctx| {
-            let rows = ctx
-                .tx
-                .scan::<ReputationSignal>(SIGNAL, subject.as_bytes())?;
-            let mut out = Vec::new();
-            for (_, signal) in rows {
-                let availability = crate::dispatch::retention_gate(ctx, signal.evidence)?;
-                out.push(ReputationView {
-                    half_lives: ctx
-                        .now
-                        .saturating_since(signal.observed_at)
-                        .as_millis()
-                        .checked_div(signal.half_life.as_millis())
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                    evidence_unavailable: availability.is_err(),
-                    signal,
-                });
-            }
-            Ok(out)
-        })
-        .await
-    }
-    /// Sign a response as the subject; it remains untrusted prose and conveys no authority.
-    pub async fn respond_reputation(
-        &self,
-        signal: SignalId,
-        text: String,
-    ) -> Result<Signed<ReputationResponse>> {
-        if text.len() > 4096 {
-            return Err(Outcome::Malformed.into());
-        }
-        self.run(move |ctx| {
-            Ok(Signed::sign(
-                ReputationResponse {
-                    signal,
-                    subject: ctx.principal()?,
-                    device: ctx.inner.device,
-                    text,
-                    at: ctx.now,
-                },
-                ctx.inner.keys().signing(),
-            )?)
-        })
-        .await
-    }
-    /// Attach only the actual subject's authenticated response to the local observation.
-    pub async fn attach_reputation_response(
-        &self,
-        response: Signed<ReputationResponse>,
-    ) -> Result<()> {
-        self.run(move |ctx| {
-            let r = &response.statement;
-            if r.text.len() > 4096 || r.at > ctx.now {
-                return Err(Outcome::Malformed.into());
-            }
-            response.verify(&crate::facts::device_key(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                r.subject,
-                r.device,
-            )?)?;
-            let at = key(r.subject, r.signal);
-            let mut signal: ReputationSignal = ctx
-                .tx
-                .get(SIGNAL, &at)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            signal.response = Some(response);
-            ctx.tx.put(SIGNAL, &at, &signal)
-        })
-        .await
-    }
-}
-
-pub(crate) fn apply_response(
-    ctx: &crate::endpoint::Ctx<'_>,
-    message: MessageRef,
-    sender: PrincipalId,
-    device: DeviceId,
-    bytes: &[u8],
-) -> Result<()> {
-    let (evidence, response): (MessageRef, Signed<ReputationResponse>) =
-        rtk_codec::from_slice(bytes)?;
-    let value = &response.statement;
-    if evidence.space != message.space
-        || value.subject != sender
-        || value.device != device
-        || value.at > ctx.now
-        || value.text.len() > 4096
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    response.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
-    let at = key(sender, value.signal);
-    let Some(mut signal) = ctx.tx.get::<ReputationSignal>(SIGNAL, &at)? else {
-        return Ok(());
-    };
-    if signal.evidence != evidence {
-        return Err(Outcome::TargetMismatch.into());
-    }
-    signal.response = Some(response);
-    ctx.tx.put(SIGNAL, &at, &signal)?;
-    ctx.tx
-        .put(RESPONSE_REF, &rtk_codec::to_vec(&evidence)?, &message)
 }

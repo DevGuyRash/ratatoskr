@@ -193,7 +193,8 @@ pub(crate) fn release(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
 }
 
 /// The agent run that carried `message` failed: a failed handling attempt, retried with
-/// backoff until the bound quarantines it.
+/// backoff until the bound quarantines it. It says nothing about the message's sender, whose
+/// reputation it leaves alone: the operator's command may be what is broken.
 pub(crate) fn activation_failed(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
@@ -202,7 +203,7 @@ pub(crate) fn activation_failed(
     let rows = queue(ctx, message)?;
     if let Some(row) = rows.entry(message) {
         return match row.state() {
-            DeliveryState::Handling => handling_failed(ctx, row, reason),
+            DeliveryState::Handling => Ok(after_failure(&handling_failed(ctx, row, reason)?)),
             // The agent reported its own handling before the run failed.
             _ => Ok(crate::dispatch::inbox_entry(ctx.tx, message)?
                 .map_or(crate::InboxState::InboxOnly, |entry| entry.state)),
@@ -214,11 +215,14 @@ pub(crate) fn activation_failed(
         &crate::store::seq_key(message.space, message.seq),
         &entry,
     )?;
-    Ok(if matches!(decision, RetryDecision::RetryAt(_)) {
-        crate::InboxState::Pending
-    } else {
-        crate::InboxState::Held(Outcome::Failed)
-    })
+    Ok(after_failure(&decision))
+}
+
+fn after_failure(decision: &RetryDecision) -> crate::InboxState {
+    match decision {
+        RetryDecision::RetryAt(_) => crate::InboxState::Pending,
+        _ => crate::InboxState::Held(Outcome::Failed),
+    }
 }
 
 /// The agent that was given `message` ended normally. Its handling is over; what it did with a
@@ -297,6 +301,7 @@ pub(crate) fn dispatch_failed(
                 queue.dead_letter(message, reason, ctx.now)?;
                 save(ctx, queue, message)?;
             }
+            crate::reputation::quarantined(ctx, message)?;
             crate::InboxState::Held(Outcome::Failed)
         }
     };
@@ -442,9 +447,12 @@ pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
         {
             return Ok(());
         }
-        let state = handling_failed(ctx, &entry, Outcome::Failed)?;
+        let decision = handling_failed(ctx, &entry, Outcome::Failed)?;
+        if matches!(decision, RetryDecision::Quarantine) {
+            crate::reputation::quarantined(ctx, message)?;
+        }
         if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-            inbox.state = state;
+            inbox.state = after_failure(&decision);
             crate::dispatch::store_entry(ctx.tx, &inbox)?;
         }
         Ok(())
@@ -458,7 +466,7 @@ fn handling_failed(
     ctx: &mut Ctx<'_>,
     row: &DeliveryEntry,
     reason: Outcome,
-) -> Result<crate::InboxState> {
+) -> Result<RetryDecision> {
     let message = row.item().message;
     let request = row.item().request;
     let unknown = match request {
@@ -475,17 +483,16 @@ fn handling_failed(
     let mut queue = queue(ctx, message)?;
     let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
     save(ctx, &queue, message)?;
-    if matches!(decision, RetryDecision::RetryAt(_)) {
-        return Ok(crate::InboxState::Pending);
-    }
-    if let Some(request) = request {
+    if !matches!(decision, RetryDecision::RetryAt(_))
+        && let Some(request) = request
+    {
         ctx.tx.put(
             "handling-close-pending",
             &crate::store::seq_key(message.space, message.seq),
             &(message.space, request, reason),
         )?;
     }
-    Ok(crate::InboxState::Held(Outcome::Failed))
+    Ok(decision)
 }
 
 impl Endpoint {
@@ -524,6 +531,9 @@ impl Endpoint {
             let mut queue = queue(ctx, message)?;
             if let Some(reason) = failure {
                 let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+                if matches!(decision, RetryDecision::Quarantine) {
+                    crate::reputation::quarantined(ctx, message)?;
+                }
                 if matches!(
                     decision,
                     RetryDecision::DeadLetter | RetryDecision::Quarantine
