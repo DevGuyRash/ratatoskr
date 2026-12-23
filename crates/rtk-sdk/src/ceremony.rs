@@ -749,7 +749,8 @@ pub(crate) fn require_once(
 }
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
-/// device of the proposal's principal.
+/// device of the proposal's principal, another member. It reads the channel as the confirmation
+/// names it. This endpoint's own decisions are judged by [`complete_own`], which does not.
 pub fn complete(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
