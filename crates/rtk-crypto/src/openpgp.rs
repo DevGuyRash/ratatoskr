@@ -177,7 +177,8 @@ impl OpenPgpCert {
     /// listed first never decides (§17.6 relay-sealed: ciphertext to the human's own key).
     ///
     /// `UnsupportedAlgorithm` when every such subkey is off the encryption list: X25519
-    /// (RFC 9580 or the older ECDH form) and RSA. ECDH on the NIST curves and X448 are off it,
+    /// (RFC 9580 or the older ECDH form), and RSA of at least 3072 bits, the floor for signing
+    /// keys. ECDH on the NIST curves and X448 are off it,
     /// because encrypting to them computes on the message's secrets with `crypto-bigint` 0.5,
     /// whose timing can depend on them (RUSTSEC-2026-0387).
     pub fn encryption_subkey(
@@ -223,7 +224,7 @@ impl OpenPgpCert {
             .ok_or(CryptoError::UnsupportedAlgorithm)
     }
 
-    /// Whether mail may be encrypted to the subkey with this fingerprint, by its algorithm alone:
+    /// Whether mail may be encrypted to the subkey with this fingerprint, by its algorithm and size alone:
     /// the encryption list of [`encryption_subkey`](Self::encryption_subkey).
     pub fn check_encryption_algorithm(&self, subkey: &[u8]) -> Result<(), CryptoError> {
         self.0
@@ -336,9 +337,10 @@ fn check_allowed(params: &PublicParams) -> Result<(), CryptoError> {
 
 fn check_encryption(params: &PublicParams) -> Result<(), CryptoError> {
     match params {
-        PublicParams::X25519(_)
-        | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. })
-        | PublicParams::RSA(_) => Ok(()),
+        PublicParams::X25519(_) | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. }) => {
+            Ok(())
+        }
+        PublicParams::RSA(rsa) if rsa.key.n().bits() >= MIN_RSA_BITS => Ok(()),
         _ => Err(CryptoError::UnsupportedAlgorithm),
     }
 }
