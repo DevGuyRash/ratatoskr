@@ -537,6 +537,11 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
 async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     let mut w = World::new().await;
     let drop = w.file("inbox");
+    // The folder is one its owner already uses.
+    std::fs::create_dir(&drop).unwrap();
+    std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign = drop.join("package.json");
+    std::fs::write(&foreign, "{\"name\": \"mine\"}").unwrap();
     w.start(
         &format!("[agent]\nwake_tier = \"F\"\nwake = \"none\"\nfile_drop = {drop:?}\n"),
         None,
@@ -548,7 +553,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
             .map(|entries| {
                 entries
                     .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .filter(|path| {
+                        path.extension().is_some_and(|ext| ext == "json")
+                            && !path.ends_with("package.json")
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -606,6 +614,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     assert!(files(&drop).is_empty());
     std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
     until(async || files(&drop).len() == 1).await;
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "{\"name\": \"mine\"}"
+    );
 }
 
 /// A harness as both supported ones behave: it reads its settings and runs each handler of an
