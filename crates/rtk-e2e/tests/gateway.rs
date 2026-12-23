@@ -46,12 +46,24 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
+/// Ask to join `space`; returns the request. A space takes requests as soon as those who decide them
+/// have shared its admission key, which their daemon does by itself after the space was made.
+async fn request_to_join(gateway: &GatewayService, space: SpaceId, note: &str) -> Value {
+    let mut request = Value::Null;
+    until("the space takes requests", || {
+        match gateway.ask("join", &[&space.to_string(), note]) {
+            Ok(asked) => request = asked["reply"]["result"]["request"].clone(),
+            Err((outcome, reason)) => assert_eq!(outcome, "not-found", "{reason}"),
+        }
+        !request.is_null()
+    })
+    .await;
+    request
+}
+
 /// Ask to join `space` and have the organization's operator approve what `join list` shows.
 async fn join(organization: &Organization, gateway: &GatewayService, space: SpaceId) -> Value {
-    let asked = gateway
-        .ask("join", &[&space.to_string(), "Serves our build agents"])
-        .unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
+    let request = request_to_join(gateway, space, "Serves our build agents").await;
     let mut shown = Value::Null;
     until("the approver sees the request", || {
         let page = organization.operation(
@@ -375,8 +387,7 @@ async fn exercise(
 
 /// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.
 async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
-    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
+    let request = request_to_join(gateway, space, "").await;
     let mut progress = Value::Null;
     until("the join ends", || {
         progress =
@@ -402,8 +413,8 @@ async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
     let principal = enroll(&organization, &gateway);
     gateway.start().await;
     let undecided = organization.space("decides later");
-    let asked = gateway.ask("join", &[&undecided.to_string(), ""]).unwrap();
-    let asked = json!({"space": undecided, "request": asked["reply"]["result"]["request"]});
+    let asked = request_to_join(&gateway, undecided, "").await;
+    let asked = json!({"space": undecided, "request": asked});
     // Such a space takes a request by hand only after a comparison of codes, so a rule admits.
     let space = organization.host_confidential_space("host must not read");
     organization.admit_members_by_rule(space);
