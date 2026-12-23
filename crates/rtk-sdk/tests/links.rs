@@ -1620,8 +1620,13 @@ async fn a_held_deposit_whose_send_is_given_up_is_dropped() {
         }
     };
     let (response, ()) = tokio::join!(post, steps);
-    // Redeemed, so the poster is not told it was refused.
+    // Redeemed, so the poster is not told it was refused, and is given no receipt it could
+    // take for a landing.
     assert_eq!(response.status, 200);
+    assert_eq!(
+        response.headers[http::header::CONTENT_TYPE],
+        rtk_links::deposits::PENDING_CONTENT
+    );
     assert_eq!(world.externals(space).await, 0);
     shutdown(world).await;
 }
