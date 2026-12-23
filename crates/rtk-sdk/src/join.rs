@@ -299,12 +299,12 @@ impl Endpoint {
                 {
                     continue;
                 }
-                // One that lapsed, that this principal may no longer decide, or whose requester
+                // One that lapsed, that this principal may no longer decide, or whose device
                 // is in by now is not shown.
                 if let Ok(pending) = crate::receive::verdict(pending_request(ctx, pending.request))?
                     && !crate::space::roster(ctx, pending.space)?
                         .iter()
-                        .any(|member| member.principal == pending.requester)
+                        .any(|member| member.device == pending.device)
                 {
                     requests.push(info(ctx, pending)?);
                 }
