@@ -1,5 +1,6 @@
 //! §17.4 and D2: current authority, burn and author consent before a durable read
 //! disclosure. Read disclosures are local journaled E1 observations, never external E2/E3.
+use crate::GATEWAY_READ;
 use crate::endpoint::Ctx;
 use crate::store::kind;
 use crate::{DelegatedEndpoint, Result, SdkError};
@@ -13,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
 const READS: &str = "gateway-read-disclosures";
 
 /// Declaration supplied by the operator, never by the delegate request body.

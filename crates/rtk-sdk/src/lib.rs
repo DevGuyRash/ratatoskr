@@ -292,7 +292,9 @@ pub use client::{
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use declaration::IssuedPosture;
-pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
+pub use delegate::{
+    DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
+};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
@@ -311,7 +313,7 @@ pub use facts::{
     PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
 #[cfg(feature = "gateway")]
-pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
+pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{
     ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
     RoleWrite,
