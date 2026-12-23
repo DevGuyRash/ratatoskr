@@ -111,7 +111,7 @@ impl DispatchContext {
                     IntroductionStatus::Ended(outcome) => {
                         return Some(outcome == rtk_types::Outcome::NotFound);
                     }
-                    IntroductionStatus::Pending if !sent.delivered => {
+                    IntroductionStatus::Pending if !sent.submitted => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     _ => return Some(false),

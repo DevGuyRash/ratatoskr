@@ -101,8 +101,9 @@ pub struct SentIntroduction {
     pub recipient: PrincipalId,
     pub until: Timestamp,
     pub status: IntroductionStatus,
-    /// Whether the broker holds it for the recipient. Until then nobody can answer it.
-    pub delivered: bool,
+    /// Whether the broker has answered its submission. Until then it is not known whether the
+    /// recipient takes introductions there.
+    pub submitted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -410,8 +411,7 @@ impl Endpoint {
                         space: SpaceId::from_bytes(crate::store::exact(&key, "introduction key")?),
                         recipient: sent.recipient,
                         until: sent.until,
-                        delivered: !matches!(sent.phase, Phase::Seal(_) | Phase::Submit(_))
-                            && !matches!(sent.phase, Phase::Done(IntroductionStatus::Ended(_))),
+                        submitted: !matches!(sent.phase, Phase::Seal(_) | Phase::Submit(_)),
                         status: match sent.phase {
                             Phase::Done(status) => status,
                             _ => IntroductionStatus::Pending,

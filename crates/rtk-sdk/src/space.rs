@@ -2729,7 +2729,7 @@ pub(crate) fn invite_planned(
 /// (§18.1): the endpoint pins one org's root and log and its own broker's key, so it could check
 /// neither the members of another org nor what that broker signs. Said before anything of the
 /// invitation is taken up, so that nobody consents to a space they would then wait for in vain.
-pub(crate) fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
+fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
     let own = rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker);
     match invitation.sequencer {
         Some(sequencer) if sequencer != own => Err(Outcome::CapabilityAbsent.into()),

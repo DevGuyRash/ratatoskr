@@ -2721,6 +2721,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if error.outcome() != Outcome::NotFound {
+        return error;
+    }
     let Some(peer) = remote_space(shared, session, space).await else {
         return error;
     };
