@@ -437,7 +437,8 @@ async fn a_reply_whose_quoted_message_burned_holds_up_no_archive() {
     let b = world.deployment.client(&bob).await;
     let space = world.space((&alice, &a), &[&bob]).await;
     world.join((&alice, &a), (&bob, &b), space).await;
-    let (words, from) = ("the quick brown fox", (&alice, &a));
+    let from: Seat<'_> = (&alice, &a);
+    let words = "the quick brown fox";
     let seq = say(from, space, words, |_| {}).await;
     let history = alice.endpoint.history(space).await.unwrap();
     let said = history.iter().find(|entry| entry.message.seq == seq);

@@ -73,6 +73,7 @@ The daemon role serves tickets, device codes, org-managed and first-human enroll
 - **Legacy status watches** (`monitor.rs`): a watch registered by a build without the polling index is not enumerated by `monitor_page` until its binding is renewed, and a watch registered without its OpenPGP certificate (`monitor_binding` rather than `register_monitor`) accepts a certificate-carrying revocation but not a standalone signature. No shipped build stored either, because the role did not exist; renew any such binding with `register_monitor`.
 - **Private frame and derivation buffers**. The workspace enables the `zeroize` features of `hmac` and `sha2` for the SHA-256 states used in enrollment. The daemon wipes private frames it owns exclusively. Transport buffers shared with hyper, HKDF temporaries and compiler-generated stack copies remain outside that guarantee.
 - **Backups past one frame** (`rtk-authority` `MAX_ENCRYPTED_BACKUP`, `rtkd-core`): a backup crosses the 1 MiB IPC frame in one piece each way, so the limit is 960 KiB. A larger limit needs a chunked upload and retrieval protocol with its own authenticated read handle; the PRD sets no backup size.
+- **A restored backup leaves out a reply whose quoted message burned** (PRD §7.9, §8.5; `rtk-sdk` `backup.rs`). The device that made the backup had taken the excerpt out of its copy, so that copy no longer matches what its author signed, and a restore refuses it with a warning in the log.
 
 ## rtk-broker
 
