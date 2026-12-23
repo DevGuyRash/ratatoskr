@@ -65,7 +65,7 @@ TLS is mandatory and uses `rtk-net`'s TLS 1.3 configuration. There is no TLS ver
 | `POST /mcp` | JSON-RPC initialization, tool discovery and tool calls using the shared `rtk-api` schemas. |
 | `GET /.well-known/agent-card.json`, `POST /a2a` | A2A card and `message/send` containing one explicit typed data operation. Prose cannot become an operation under gateway authority. |
 | `GET /classification/{grokbot,muse,dots}` | Examined evidence and construction floor reported separately. |
-| `GET /l/{id}`, `POST /l/{id}` | Installed L3 links through `rtk-links::GatewayStore`. View links: once-mode GET supplies instructions and POST consumes the read. Drop boxes: GET supplies instructions; POST deposits its body as content. |
+| `GET /l/{id}`, `POST /l/{id}` | Installed L3 links through `rtk-links::GatewayStore`. View links: once-mode GET supplies instructions and POST consumes the read. Drop boxes: GET supplies instructions; POST deposits its body as content. 200 means the receiver took it, 404 that nothing was left, 503 that this request did nothing and 202 that it may still be taken. The last two name an `Idempotency-Key`: the same body sent again with it is never left twice. |
 
 REST/MCP/A2A delegates send the base64url encoding of their Biscuit in `Authorization: Bearer …`. Signed delegates also supply the RFC 9421 headers produced by `rtk-sdk::services::http_signatures`, binding the effective HTTPS URI, method, body digest, timestamps and a unique nonce. Nonces persist across restart. Credentials in URL queries or paths are rejected, recognized bearer delegates are revoked, and no credential or supplied URL is logged. Use fresh signature nonces when retrying; preserve the operation's idempotency key so the durable SDK operation is deduplicated.
 

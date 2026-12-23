@@ -271,12 +271,8 @@ impl Gateway {
             ));
         }
         if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
-            let content = match parts.method {
-                Method::POST => read_body(body).await?,
-                _ => Bytes::new(),
-            };
             return self
-                .serve_l3(path, &parts.method, &parts.headers, content)
+                .serve_l3(path, &parts.method, &parts.headers, body)
                 .await;
         }
         if parts.method != Method::POST {
@@ -827,7 +823,10 @@ pub(crate) fn random_request() -> RequestId {
 }
 /// A request's body, bounded in size and time.
 async fn read_body(body: Incoming) -> Result<Bytes> {
-    let body = Limited::new(body, MAX_BODY).collect();
+    read_at_most(body, MAX_BODY).await
+}
+pub(crate) async fn read_at_most(body: Incoming, limit: usize) -> Result<Bytes> {
+    let body = Limited::new(body, limit).collect();
     Ok(tokio::time::timeout(Duration::from_secs(20), body)
         .await
         .map_err(|_| Error::from(Outcome::TimedOut))?
