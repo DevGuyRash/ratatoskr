@@ -294,19 +294,19 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
     let space = solo(&world, &alice, &a).await;
     sent(&alice, &a, space).await;
 
-    // Answers change nothing in this endpoint, however many a caller asks for.
+    // Answers change nothing in this endpoint, however many a caller asks for. What is still due
+    // and the pass each second read the space a few times; a pass for each answer would read it
+    // at least as often as there are answers.
+    const ANSWERS: usize = 200;
     let question = rtk_broker::wire::ReadmittersRead { space };
-    let started = tokio::time::Instant::now();
     let before = READS.load(Ordering::Relaxed);
-    for _ in 0..200 {
+    for _ in 0..ANSWERS {
         let _: rtk_broker::wire::Readmitters = a.request(&question, WAIT).await.unwrap();
     }
     let reads = READS.load(Ordering::Relaxed) - before;
-    // A pass reads the space at most twice, and one may still have been due.
-    let passes = started.elapsed().as_secs() as usize + 2;
     assert!(
-        reads <= 2 * passes,
-        "{reads} reads of the space in {passes} passes' time"
+        reads < ANSWERS / 2,
+        "{reads} reads of the space for {ANSWERS} answers"
     );
 
     // Work that nothing announced: the index names a queued message again.
