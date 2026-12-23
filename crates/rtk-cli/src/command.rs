@@ -636,7 +636,7 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(AuthorityCommand { Get => AuthorityGet });
+simple_group!(AuthorityCommand { Get => AuthorityGet, Set => AuthoritySet });
 simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
 #[derive(Subcommand, Debug)]
 pub enum ConsentCommand {
