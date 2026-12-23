@@ -23,7 +23,7 @@ use rtk_adapters::activation::{
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
-use rtk_sdk::{ActivationEnd, Dispatched};
+use rtk_sdk::{ActivationEnd, WokenMessage};
 use rtk_types::{
     ActivationId, CustodianClass, EnforcementClass, HasOutcome, Outcome, PrincipalId, ReachClass,
     WakeTier,
@@ -500,7 +500,7 @@ async fn prepare(
     context: &Arc<DispatchContext>,
     agent: &Agent,
     run: ActivationId,
-    wakes: &[Dispatched],
+    wakes: &[WokenMessage],
     token: &rtk_ipc::ClientToken,
 ) -> Result<(Activation, Vec<rtk_types::MessageRef>)> {
     let briefing = briefing::assemble(
@@ -514,7 +514,7 @@ async fn prepare(
     .await?;
     let activation = Activation::authorize(
         agent.runtime.principal(),
-        wakes.iter().map(|wake| &wake.message_value),
+        wakes.iter().map(|wake| &wake.evidence),
         settings(context, agent, token).await?,
         &briefing,
         directory(&agent.state_dir, run),
@@ -528,7 +528,7 @@ async fn launch_and_wait(
     agent: &Agent,
     stop: &CancellationToken,
     run: ActivationId,
-    wakes: &[Dispatched],
+    wakes: &[WokenMessage],
     token: rtk_ipc::ClientToken,
 ) -> Result<Ended> {
     let endpoint = agent.runtime.endpoint();

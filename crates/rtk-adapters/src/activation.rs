@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rtk_proto::DispatchableMessage;
-use rtk_types::{CustodianClass, EnforcementClass, Outcome, PrincipalId, WakeLevel};
+use rtk_proto::WakeCleared;
+use rtk_types::{CustodianClass, EnforcementClass, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
@@ -140,23 +140,13 @@ impl Activation {
     /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
     pub fn authorize<'a>(
         agent: PrincipalId,
-        wakes: impl IntoIterator<Item = &'a DispatchableMessage>,
+        wakes: impl IntoIterator<Item = &'a WakeCleared>,
         settings: RunSettings,
         briefing: &Rendered,
         directory: PathBuf,
     ) -> Result<Self, AdapterError> {
         let mut wakes = wakes.into_iter().peekable();
-        if wakes.peek().is_none()
-            || !wakes.all(|wake| {
-                matches!(wake.level(), WakeLevel::Normal | WakeLevel::Urgent)
-                    && wake
-                        .message()
-                        .header()
-                        .statement
-                        .wake_targets
-                        .contains(&agent)
-            })
-        {
+        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
             return Err(AdapterError::NotValidated);
         }
         Ok(Self {

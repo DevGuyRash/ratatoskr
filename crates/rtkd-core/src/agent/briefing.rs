@@ -9,7 +9,7 @@ use rtk_adapters::briefing::{
 };
 use rtk_api::dto::TrustFloorView;
 use rtk_policy::Constraint;
-use rtk_sdk::{Dispatched, InboxEntry};
+use rtk_sdk::{InboxEntry, WokenMessage};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use rtk_wake::NotificationFlags;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,61 +24,39 @@ pub(crate) async fn assemble(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     occasion: Occasion,
-    wakes: &[Dispatched],
+    wakes: &[WokenMessage],
     limit: usize,
 ) -> Result<Rendered> {
     let endpoint = runtime.endpoint();
     let mut messages = Vec::new();
-    // A message with limited views was opened for this briefing and for nothing else: it goes
-    // first, so that it is never left out for length.
-    let limited = |wake: &&Dispatched| {
-        wake.message_value
-            .message()
-            .header()
-            .statement
-            .burn_class
-            .is_per_principal()
-    };
-    let (first, rest): (Vec<_>, Vec<_>) = wakes.iter().partition(limited);
-    for wake in first.into_iter().chain(rest) {
+    for wake in wakes {
         let entry = endpoint
             .inbox_entry(wake.message)
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotFound, "woken message"))?;
-        let read = content(runtime, wake.message).await;
-        // What the gate verified holds whatever else can be learned of the message now.
-        let known = Content {
-            text: String::new(),
-            trust: wake
-                .message_value
-                .message()
-                .body()
-                .lineage
-                .trust_floor
-                .into(),
-            origin: None,
-            host_readable: None,
-        };
-        let (content, body) = if limited(&wake) {
-            // Its view was taken for this briefing.
-            let text = opened(wake)?;
-            (
-                read.ok().flatten().unwrap_or(known),
-                Body::Text(text.into()),
-            )
-        } else {
-            match read {
-                Ok(Some(mut content)) => {
-                    let text = std::mem::take(&mut content.text);
-                    (content, Body::Text(text.into()))
-                }
-                // Burned between the gate and here.
-                Ok(None) => continue,
-                Err(error) => {
-                    unreadable(&error);
-                    (known, Body::Unreadable)
-                }
+        let (content, body) = match content(runtime, wake.message).await {
+            Ok(Some(mut content)) => {
+                let text = std::mem::take(&mut content.text);
+                let body = if wake.limited_views {
+                    Body::Limited
+                } else {
+                    Body::Text(text.into())
+                };
+                (content, body)
+            }
+            // Burned between the gate and here.
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable(&error);
+                // What the gate verified holds whatever else can be learned of it now.
+                let known = Content {
+                    text: String::new(),
+                    trust: wake.trust.into(),
+                    origin: None,
+                    host_readable: None,
+                };
+                (known, Body::Unreadable)
             }
         };
         messages.push(content.shown(&entry, true, body));
@@ -381,18 +359,6 @@ pub(super) async fn content(
         origin: view.provenance,
         host_readable: view.host_readable,
     }))
-}
-
-/// The content the dispatch gate opened, for a message that may be shown only so often.
-fn opened(wake: &Dispatched) -> Result<String> {
-    use rtk_proto::{DispatchPayload, Payload};
-    match wake.message_value.payload() {
-        DispatchPayload::Secret(handle) => Ok(format!("secret handle: {}", handle.id())),
-        DispatchPayload::Content(Payload::Text(text)) => Ok(text.text.clone()),
-        DispatchPayload::Content(payload) => {
-            serde_json::to_string(payload).map_err(|_| Error::malformed("message content"))
-        }
-    }
 }
 
 /// Handles of the secrets available to the agent, with their use classes (§7.11).

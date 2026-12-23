@@ -17,7 +17,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dispatch::{self, Dispatched, InboxEntry, InboxState, Pass};
+use crate::dispatch::{self, InboxEntry, InboxState, Pass};
 use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
 use crate::receive;
@@ -49,6 +49,24 @@ pub struct ActivationRun {
     pub messages: Vec<MessageRef>,
     /// The messages its briefing shows, wakes and others, once it is started.
     pub shown: Vec<MessageRef>,
+}
+
+/// A wake that cleared the gates for an agent outside this process. It opens nothing: the
+/// message is read like any other, and one with limited views by the agent itself (§8.4).
+#[derive(Clone, Debug)]
+pub struct WokenMessage {
+    /// The message.
+    pub message: MessageRef,
+    /// Its sender.
+    pub sender: PrincipalId,
+    /// How far its origin is established (§14.8).
+    pub trust: rtk_proto::TrustFloor,
+    /// Whether its burn class limits how often it may be shown.
+    pub limited_views: bool,
+    /// What may start the agent.
+    pub evidence: rtk_proto::WakeCleared,
+    /// Accumulated constraints of the request it carries (§14.9).
+    pub inherited_constraints: rtk_policy::InheritedConstraints,
 }
 
 /// How a run ended.
@@ -201,12 +219,19 @@ fn unread_at(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Unread>> {
     )
 }
 
-fn mark_presented(tx: &Tx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
+/// The agent knows of a wake a hook took for it: the wake has done its work.
+fn handed_over(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     let key = seq_key(message.space, message.seq);
     if tx.exists(HANDED, &key)? {
         tx.delete(HANDED, &key)?;
         crate::handling::activation_settled(tx, message)?;
     }
+    Ok(())
+}
+
+fn mark_presented(tx: &Tx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
+    let key = seq_key(message.space, message.seq);
+    handed_over(tx, message)?;
     // An acknowledged or burned message stays out of the index.
     if tx.exists(UNREAD, &key)? {
         tx.put(UNREAD, &key, &Some(tier))?;
@@ -294,13 +319,24 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     Ok(())
 }
 
+/// Report the dispatch of a wake through `tier`. Of a message with limited views the receipt is
+/// the record of a view (§8.4), and naming the message to an agent takes none.
+fn attempted(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
+    if limited(ctx.tx, message)? {
+        return Ok(());
+    }
+    let receipt = dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, Some(tier))?;
+    dispatch::queue_receipt(ctx, receipt)
+}
+
 /// Put a wake whose agent never ran back where it was.
 fn release(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)? else {
         return Ok(());
     };
-    // A view that was claimed stays claimed (§8.4), and a burned message is gone.
-    if !matches!(entry.state, InboxState::Dispatched(_)) || limited(ctx.tx, message)? {
+    // A view the agent took stays taken (§8.4), and a burned message is gone.
+    let taken = limited(ctx.tx, message)? && !dispatch::view_available(ctx, message)?;
+    if !matches!(entry.state, InboxState::Dispatched(_)) || taken {
         return Ok(());
     }
     crate::handling::release(ctx, message)?;
@@ -325,8 +361,8 @@ fn fail(ctx: &mut Ctx<'_>, message: MessageRef, reason: Outcome) -> Result<()> {
     if !ctx.tx.exists(UNREAD, &key)? && !crate::handling::in_handling(ctx, message)? {
         return crate::handling::activation_settled(ctx.tx, message);
     }
-    if limited(ctx.tx, message)? {
-        return dispatch::view_unconfirmed(ctx.tx, message);
+    if limited(ctx.tx, message)? && dispatch::view_unconfirmed(ctx.tx, message)? {
+        return Ok(());
     }
     entry.state = crate::handling::activation_failed(ctx, message, reason)?;
     if let InboxState::Held(outcome) = &entry.state {
@@ -365,7 +401,7 @@ impl Endpoint {
     pub async fn prepare_activation(
         &self,
         limit: usize,
-    ) -> Result<Option<(ActivationId, Vec<Dispatched>)>> {
+    ) -> Result<Option<(ActivationId, Vec<WokenMessage>)>> {
         let mut run: Option<ActivationId> = None;
         let mut wakes = Vec::new();
         let mut after = None;
@@ -379,7 +415,7 @@ impl Endpoint {
                         return Err(Outcome::CasConflict.into());
                     }
                     let pass = dispatch::next(ctx, from, Some(WakeTier::D))?;
-                    if let Pass::Dispatched(wake) = &pass {
+                    if let Pass::Woken(wake) = &pass {
                         let id = ActivationId::from_bytes(ctx.random::<16>());
                         let open = open.get_or_insert(ActivationRun {
                             id,
@@ -405,7 +441,8 @@ impl Endpoint {
             };
             run = open;
             match pass {
-                Pass::Dispatched(wake) => wakes.push(*wake),
+                Pass::Woken(wake) => wakes.push(*wake),
+                Pass::Dispatched(_) => return Err(Outcome::Failed.into()),
                 Pass::Exhausted => break,
                 Pass::More(key) => after = Some(key),
             }
@@ -429,16 +466,7 @@ impl Endpoint {
             run.shown = shown;
             ctx.tx.put(kind::SINGLETON, RUN, &run)?;
             for message in run.messages {
-                // The gate already recorded the attempt of a view-limited message.
-                if !limited(ctx.tx, message)? {
-                    let receipt = dispatch_receipt(
-                        ctx,
-                        ReceiptKind::DispatchAttempted,
-                        message,
-                        Some(WakeTier::D),
-                    )?;
-                    dispatch::queue_receipt(ctx, receipt)?;
-                }
+                attempted(ctx, message, WakeTier::D)?;
             }
             Ok(())
         })
@@ -474,7 +502,7 @@ impl Endpoint {
     /// Take the wakes that are due for an agent that is already running, at most `limit`
     /// (tier B, §17.1). The caller hands them to the agent now and reports what it showed with
     /// [`presented`](Self::presented). A wake it does not report is due again a minute later.
-    pub async fn take_wakes(&self, limit: usize) -> Result<Vec<Dispatched>> {
+    pub async fn take_wakes(&self, limit: usize) -> Result<Vec<WokenMessage>> {
         let mut wakes = Vec::new();
         let mut after = None;
         while wakes.len() < limit {
@@ -483,27 +511,20 @@ impl Endpoint {
                 .run(move |ctx| {
                     reclaim(ctx)?;
                     let pass = dispatch::next(ctx, from, Some(WakeTier::B))?;
-                    if let Pass::Dispatched(wake) = &pass
-                        && !limited(ctx.tx, wake.message)?
-                    {
+                    if let Pass::Woken(wake) = &pass {
                         ctx.tx.put(
                             HANDED,
                             &seq_key(wake.message.space, wake.message.seq),
                             &ctx.now,
                         )?;
-                        let receipt = dispatch_receipt(
-                            ctx,
-                            ReceiptKind::DispatchAttempted,
-                            wake.message,
-                            Some(WakeTier::B),
-                        )?;
-                        dispatch::queue_receipt(ctx, receipt)?;
+                        attempted(ctx, wake.message, WakeTier::B)?;
                     }
                     Ok(pass)
                 })
                 .await?
             {
-                Pass::Dispatched(wake) => wakes.push(*wake),
+                Pass::Woken(wake) => wakes.push(*wake),
+                Pass::Dispatched(_) => return Err(Outcome::Failed.into()),
                 Pass::Exhausted => break,
                 Pass::More(key) => after = Some(key),
             }
@@ -514,9 +535,19 @@ impl Endpoint {
         Ok(wakes)
     }
 
-    /// Report that the content of `messages` reached the agent's context through `tier`.
-    pub async fn presented(&self, messages: Vec<MessageRef>, tier: WakeTier) -> Result<()> {
+    /// Report that the content of `messages` reached the agent's context through `tier`, and
+    /// that it was told of the wakes `named` without their content. Those stay unread, and are
+    /// not due again: the agent reads them itself.
+    pub async fn presented(
+        &self,
+        messages: Vec<MessageRef>,
+        named: Vec<MessageRef>,
+        tier: WakeTier,
+    ) -> Result<()> {
         self.run_changed(move |ctx| {
+            for message in named {
+                handed_over(ctx.tx, message)?;
+            }
             for message in messages {
                 let held = dispatch::inbox_entry(ctx.tx, message)?
                     .filter(|entry| entry.message == message)

@@ -178,6 +178,10 @@ proptest! {
             let there = output.text.contains(&format!("  | other-{n} "));
             prop_assert_eq!(there, output.shown.contains(&message.message));
         }
+        let told: Vec<_> = output.shown.iter().chain(&output.named).collect();
+        for wake in &input.unread_messages[..wakes] {
+            prop_assert_eq!(told.iter().filter(|told| ***told == wake.message).count(), 1);
+        }
         // The first wake is always shown and not only named.
         prop_assert!(output.shown.contains(&input.unread_messages[0].message));
         // What is not listed is counted.

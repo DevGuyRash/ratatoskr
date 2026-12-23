@@ -281,7 +281,8 @@ pub struct BriefingMessage {
 pub enum Body {
     /// Its text.
     Text(Theirs),
-    /// It may be read only so often, and this briefing did not take one of those views.
+    /// It may be read only so often. A briefing takes none of those views, because it cannot
+    /// promise to show all of the message: the agent reads it itself.
     Limited,
     /// The endpoint could not read it now.
     Unreadable,
@@ -323,8 +324,16 @@ impl BriefingMessage {
         }
     }
 
-    fn without_content(&self, reason: &'static str) -> String {
-        Item::new(self.own().say(reason)).render(0)
+    /// The message by name alone, with the reason.
+    fn name(&self) -> String {
+        Item::new(self.own().say(match self.body {
+            Body::Text(_) => ", no room to show it here; read it with `rtk message read`",
+            Body::Limited => {
+                ", may be read only a limited number of times; `rtk message read` takes one of them"
+            }
+            Body::Unreadable => ", could not be read; try `rtk message read`",
+        }))
+        .render(0)
     }
 }
 
@@ -359,6 +368,8 @@ pub struct Rendered {
     pub text: String,
     /// The messages it shows, for their receipts.
     pub shown: Vec<MessageRef>,
+    /// The wakes it only names: the agent knows of them and reads them itself.
+    pub named: Vec<MessageRef>,
 }
 
 impl Briefing {
@@ -366,9 +377,6 @@ impl Briefing {
     /// never dropped silently, and stays unread. The wakes go first: nothing else takes the room
     /// they need to be named.
     pub fn render(&self, limit: usize) -> Rendered {
-        const NO_ROOM: &str = ", no room to show it here; read it with `rtk message read`";
-        const LIMITED: &str = ", may be read only a limited number of times, so it is not shown";
-        const UNREADABLE: &str = ", could not be read; try `rtk message read`";
         // A long text leaves room for the ones after it.
         let share = limit / 5;
         let mut page = Page {
@@ -379,7 +387,7 @@ impl Briefing {
             .unread_messages
             .iter()
             .filter(|message| message.wake)
-            .map(|message| message.without_content(NO_ROOM).len())
+            .map(|message| message.name().len())
             .sum();
 
         page.text.push_str("\nInherited constraints:\n");
@@ -398,29 +406,27 @@ impl Briefing {
         );
 
         let mut shown = Vec::new();
+        let mut named = Vec::new();
         let mut unlisted = self.more_unread;
         let mut unnamed = 0;
         page.text.push_str("Unread messages:\n");
         for message in &self.unread_messages {
             if message.wake {
-                reserved = reserved.saturating_sub(message.without_content(NO_ROOM).len());
+                reserved = reserved.saturating_sub(message.name().len());
             }
-            let added = match &message.body {
-                Body::Text(text) if page.add(&message.item(text).render(share), reserved) => {
-                    shown.push(message.message);
-                    true
-                }
-                Body::Text(_) if message.wake => {
-                    page.add(&message.without_content(NO_ROOM), reserved)
-                }
-                Body::Text(_) => false,
-                Body::Limited => page.add(&message.without_content(LIMITED), reserved),
-                Body::Unreadable => page.add(&message.without_content(UNREADABLE), reserved),
-            };
-            if !added && message.wake {
-                unnamed += 1;
-            } else if !added {
-                unlisted += 1;
+            if let Body::Text(text) = &message.body
+                && page.add(&message.item(text).render(share), reserved)
+            {
+                shown.push(message.message);
+                continue;
+            }
+            // A text that is no wake is not worth a line without its content: it stays unread.
+            let worth_naming = message.wake || !matches!(message.body, Body::Text(_));
+            match worth_naming && page.add(&message.name(), reserved) {
+                true if message.wake => named.push(message.message),
+                true => {}
+                false if message.wake => unnamed += 1,
+                false => unlisted += 1,
             }
         }
         page.count(unnamed, "more wakes; `rtk inbox` lists them");
@@ -451,6 +457,7 @@ impl Briefing {
         Rendered {
             text: page.text,
             shown,
+            named,
         }
     }
 

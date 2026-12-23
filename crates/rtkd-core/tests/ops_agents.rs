@@ -850,6 +850,31 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
             .unwrap()
             .contains("may be read only a limited number of times")
     );
+
+    // A wake that may be read once is named and not opened, however long it is: the agent reads
+    // all of it, and is not woken for it a second time (PRD §8.4).
+    let long = format!("once {}", "and more ".repeat(2_000));
+    let once = w.send_burning(&long, WakeLevel::Normal, true).await;
+    until(async || !w.not_arrived_entry(once).await).await;
+    let (status, output) = agent.fire("Stop", json!({}));
+    assert_eq!(status, Some(0));
+    let answer: Value = serde_json::from_str(&output).unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("- wake, text from "), "{reason}");
+    assert!(!reason.contains("and more"));
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
+    let read = w
+        .cli(&[
+            "--json",
+            "message",
+            "read",
+            "--args",
+            &json!({"message": once}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(read["reply"]["result"]["text"], json!(long));
 }
 
 /// A command that never looks at its briefing did not take it: the wake is tried again and its
@@ -890,6 +915,21 @@ async fn completed_or_queued(w: &World, message: MessageRef) {
 }
 
 impl World {
+    /// As [`Self::not_arrived`], for a message whose one view reading it here would take.
+    async fn not_arrived_entry(&self, message: MessageRef) -> bool {
+        let page = completed(
+            self.daemon()
+                .call::<ops::Inbox>(&InboxRequest {
+                    page: daemon::page(Some(self.space), 100),
+                    wait: rtk_types::DurationMs::ZERO,
+                    mentioned: false,
+                    replied_to: false,
+                })
+                .await,
+        );
+        !page.messages.iter().any(|held| held.message == message)
+    }
+
     /// Whether the daemon does not hold `message` yet.
     async fn not_arrived(&self, message: MessageRef) -> bool {
         !matches!(
