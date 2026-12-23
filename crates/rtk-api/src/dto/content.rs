@@ -240,6 +240,7 @@ pub enum MessageContent {
         subject: PrincipalId,
         #[schemars(with = "Via<SpaceId>")]
         proposed_space: SpaceId,
+        note_withheld: bool,
     },
     /// Sealed to the space's admission key and decided through the join operations (§13.9).
     JoinRequest,
@@ -280,7 +281,7 @@ pub enum MessageContent {
 }
 
 /// Whether the operation, arguments and scope of an approval request are those of the request it
-/// names.
+/// names. For a bridge or a webhook the registration in its own arguments is that request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalRequestCheck {

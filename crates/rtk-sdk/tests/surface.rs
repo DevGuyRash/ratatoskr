@@ -625,6 +625,109 @@ async fn an_approval_request_says_whether_it_asks_for_the_request_it_names() {
     w.close().await;
 }
 
+/// PRD §17.6, §6.9: no request message stands behind the approval of a bridge. What is asked is
+/// checked against its own arguments, so a genuine one does not look doubtful.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_request_for_a_bridge_is_checked_against_its_own_arguments() {
+    let w = World::new(9511, PrincipalKind::Human).await;
+    let attachment = rtk_sdk::BridgeAttachment {
+        registration: rtk_types::RegistrationId::from_bytes([5; 16]),
+        bridge: PrincipalId::from_bytes([6; 16]),
+        attacher: w.alice.principal,
+        platform: "slack".into(),
+        mode: rtk_proto::BridgeMode::Mirror,
+        operator: "Acme Bridges".into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: rtk_types::E3Stance::AtLeastOnce,
+        reach_bound: 1000,
+        expires: w
+            .alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_days(30)),
+    };
+    let somebody_elses = rtk_sdk::BridgeAttachment {
+        attacher: w.bob.principal,
+        ..attachment.clone()
+    };
+    for (attachment, reach_bound, expected) in [
+        (&attachment, 1000, ApprovalRequestCheck::MatchesRequest),
+        (
+            &attachment,
+            u64::MAX,
+            ApprovalRequestCheck::DiffersFromRequest,
+        ),
+        (
+            &somebody_elses,
+            1000,
+            ApprovalRequestCheck::DiffersFromRequest,
+        ),
+    ] {
+        let mut asked = w
+            .alice
+            .endpoint
+            .bridge_attach_request(w.space, attachment)
+            .await
+            .unwrap();
+        if let ApprovalScope::Standing { reach_bound: r, .. } = &mut asked.scope {
+            *r = reach_bound;
+        }
+        let view = w
+            .shown(Payload::ApprovalRequest(ApprovalRequestPayload {
+                op: asked.op,
+                args: asked.args,
+                scope: asked.scope,
+                request_id: asked.request,
+                request_generation: asked.request_generation,
+            }))
+            .await;
+        assert!(
+            matches!(
+                view.content,
+                Some(MessageContent::ApprovalRequest { check, .. }) if check == expected
+            ),
+            "{:?}",
+            view.content
+        );
+    }
+    w.close().await;
+}
+
+/// PRD §8.4: only a read takes a counted view, so a list of notices leaves such a notice out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notice_whose_views_are_counted_is_not_listed_with_its_text() {
+    let w = World::new(9521, PrincipalKind::Human).await;
+    let mut listed = Vec::new();
+    for burn in [None, Some(BurnTrigger::ViewOnce)] {
+        let mut compose = w.compose(Payload::Notice(rtk_proto::NoticePayload {
+            text: "the build is red".into(),
+            scope: "space".into(),
+            expiry: w
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(30)),
+            supersedes: None,
+        }));
+        compose.burn = burn.map(|trigger| HeaderBurnClass {
+            triggers: BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let message = w.send(compose).await;
+        listed.push(
+            w.bob
+                .endpoint
+                .notices(w.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|notice| notice.message == message),
+        );
+    }
+    assert_eq!(listed, [true, false]);
+    w.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
     let w = World::new(9471, PrincipalKind::Human).await;
@@ -734,6 +837,7 @@ async fn a_read_never_shows_an_introductions_note() {
             Some(MessageContent::Introduction {
                 subject: w.alice.principal,
                 proposed_space: w.space,
+                note_withheld: true,
             })
         );
         w.close().await;

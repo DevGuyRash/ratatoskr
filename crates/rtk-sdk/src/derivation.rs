@@ -114,7 +114,9 @@ impl DerivedContent {
                     pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
                     None
                 }
-                Payload::External(value) => String::from_utf8(value.content).ok(),
+                Payload::External(value) => {
+                    String::from_utf8(crate::external::copied(&value).body).ok()
+                }
                 Payload::Control(ControlPayload::Domain { name, body })
                     if name == crate::SUMMARY_CONTROL =>
                 {
@@ -133,6 +135,28 @@ impl DerivedContent {
             }
         }
         Ok((!text.is_empty()).then(|| text.join("\n")))
+    }
+
+    /// The first message from outside its space among what was copied, however deep: a copy of
+    /// one is nobody's word either.
+    #[cfg(feature = "surface")]
+    pub(crate) fn outside(&self) -> Option<rtk_proto::ExternalPayload> {
+        let mut pending: Vec<_> = self.payloads.iter().cloned().map(|p| (0, p)).collect();
+        let mut visited = 0usize;
+        while let Some((depth, payload)) = pending.pop() {
+            visited += 1;
+            if depth > 64 || visited > 4096 {
+                return None;
+            }
+            if let Payload::External(value) = payload {
+                if !value.source.starts_with("ratatoskr:space/") {
+                    return Some(value);
+                }
+                let derived: Self = rtk_codec::from_slice(&value.content).ok()?;
+                pending.extend(derived.payloads.into_iter().map(|p| (depth + 1, p)));
+            }
+        }
+        None
     }
 }
 

@@ -242,7 +242,7 @@ pub(crate) fn held_view(
         Payload::Report(bytes) => report(ctx, &bytes)?,
         payload if !established(ctx, held, &payload)? => Content::typed(MessageContent::Unverified),
         Payload::ApprovalRequest(asked) => {
-            let check = approval_check(ctx, message.space, &asked)?;
+            let check = approval_check(ctx, held, &asked)?;
             approval_request(&ctx.inner.registry, asked, check)
         }
         Payload::Notice(mut notice) => {
@@ -419,9 +419,17 @@ fn established(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result
 /// Whether an approval request asks for the operation of the request it names (§6.9).
 fn approval_check(
     ctx: &Ctx<'_>,
-    space: rtk_types::SpaceId,
+    held: &MessageRecord,
     asked: &rtk_proto::ApprovalRequestPayload,
 ) -> Result<ApprovalRequestCheck> {
+    let space = held.header.statement.space;
+    if let Some(same) = crate::bridge_approval::states_itself(space, held.sender, asked) {
+        return Ok(if same {
+            ApprovalRequestCheck::MatchesRequest
+        } else {
+            ApprovalRequestCheck::DiffersFromRequest
+        });
+    }
     let Some(request) = crate::request::load(ctx.tx, space, asked.request_id)? else {
         return Ok(ApprovalRequestCheck::RequestNotHeld);
     };
@@ -640,6 +648,9 @@ fn derived(bytes: &[u8]) -> Content {
         let content: crate::DerivedContent = rtk_codec::from_slice(bytes).ok()?;
         Some(Content {
             text: content.text().ok()?,
+            provenance: content
+                .outside()
+                .map(|payload| crate::external::copied(&payload).statement()),
             ..Content::typed(MessageContent::Derived {
                 sources: content.manifest.statement.selection.sources,
             })
@@ -737,6 +748,7 @@ fn introduced(bytes: &[u8]) -> Content {
             Ok(introduction) => MessageContent::Introduction {
                 subject: introduction.subject,
                 proposed_space: introduction.proposed_space,
+                note_withheld: true,
             },
             Err(_) => MessageContent::Malformed,
         },

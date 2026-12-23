@@ -104,6 +104,12 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
         if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
             continue;
         }
+        // Only a read takes a counted view (§8.4).
+        if receive::message(ctx.tx, space, notice.message.seq)?
+            .is_some_and(|held| crate::dispatch::views_limited(&held))
+        {
+            continue;
+        }
         let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
             continue;
         };
