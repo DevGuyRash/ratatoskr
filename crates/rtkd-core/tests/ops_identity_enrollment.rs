@@ -23,7 +23,9 @@ use rtk_identity::{
     TicketClaim, TicketGrant, TicketPresentation,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, KeyMaterial, PrincipalKind, Signed};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, ProposalId,
+};
 use std::time::Duration;
 use support::{Fixture, until};
 
