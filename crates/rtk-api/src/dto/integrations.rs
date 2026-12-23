@@ -786,6 +786,10 @@ pub struct BridgeView {
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
     pub infrastructure: String,
+    /// Only in the list of whoever attached it: the attachment is over although nobody detached it,
+    /// and why. `bridge.detach` takes it off the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<String>,
 }
 
 /// Prepare the two-sided platform-account-linking ceremony.

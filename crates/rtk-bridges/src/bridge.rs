@@ -457,6 +457,7 @@ impl<T> Bridge<T> {
             if invitation.statement.space != space {
                 continue;
             }
+            self.declare_operator(space).await?;
             let offer = match self.accept_invitation(invitation).await {
                 Ok(offer) => offer,
                 Err(error) if transient(&error.0) => return Err(error),
@@ -501,6 +502,58 @@ impl<T> Bridge<T> {
             }
         }
         Ok(report)
+    }
+
+    /// Prepare what a space is told of this bridge before it is let in (PRD §3.4 path 4): who
+    /// operates it, as its own certificate says, and where it posts. A service that says neither
+    /// counts as the host's, and a host-confidential space refuses it. Once it is attached, what it
+    /// declares is the destination the space approved ([`Self::make_ready`]).
+    async fn declare_operator(&self, space: SpaceId) -> Result<()> {
+        use rtk_labels::inventory::{
+            Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+        };
+        let certificate = self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement;
+        let rtk_types::KeyCustody::OperatedBy(operator) = certificate.key_custody else {
+            return Ok(());
+        };
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: self.provision.platform.display_name().into(),
+            kind: DestinationKind::Bridge {
+                platform: self.provision.platform.name().into(),
+                mode: rtk_proto::BridgeMode::Mirror,
+            },
+            placement: Placement::Service {
+                operator: Some(operator),
+                // Not in the bridge's own configuration, so it does not claim to know it.
+                infrastructure: None,
+            },
+        };
+        destination.id = destination.expected_id().map_err(mapped)?;
+        self.endpoint
+            .prepare_join_egress(EgressDeclaration {
+                space,
+                member: certificate.principal,
+                device: certificate.device,
+                // The endpoint signs it for the generation that the invitation names.
+                policy_generation: rtk_types::Generation(0),
+                issued_at: self.endpoint.now(),
+                refresh_interval: rtk_types::DurationMs::from_days(1),
+                destinations: vec![destination],
+                persists_plaintext_to_disk: true,
+                user_backup: false,
+                backup_includes_custodian_keys: false,
+                unmediated_paths: Vec::new(),
+                unknown_paths: Vec::new(),
+            })
+            .await
+            .map_err(mapped)
     }
 
     /// The bridge's own acceptance of an invitation to a space it will serve: the signed
@@ -592,7 +645,7 @@ pub async fn journal_ended(
 }
 
 /// Faults that say nothing about the declaration or message itself: a later pass retries.
-pub(crate) fn transient(outcome: &Outcome) -> bool {
+pub fn transient(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::JournalUnavailable

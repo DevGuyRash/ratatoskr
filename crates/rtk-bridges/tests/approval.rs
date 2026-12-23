@@ -661,3 +661,49 @@ async fn what_came_before_stays_the_members() {
         world::vouched_as(reader, space, "too early", world::MEMBERS_WORD).await;
     }
 }
+
+/// Bob takes his opt-in back while somebody who joined waits to be confirmed, with other words of his
+/// already waiting for that. The withdrawal goes out at once, ahead of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_opt_in_does_not_wait_for_a_growth() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    let (late, _client) = s.joins_late(s.space, 9205, &[]).await;
+    sdk::eventually(&s.bob.endpoint, || async {
+        let changes = s.bob.endpoint.membership_changes(s.space).await.unwrap();
+        let joined = |added: &rtk_proto::DeviceCertificate| added.principal == late.principal;
+        changes.proposal.is_some() && changes.added.iter().any(joined)
+    })
+    .await;
+    let waiting = s.bob.endpoint.create_thread(s.space, "aside".into()).await;
+    waiting.unwrap();
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await, "the withdrawal is sequenced");
+    sdk::eventually(&s.member.endpoint, || async {
+        let held = s
+            .member
+            .endpoint
+            .consent_projections(s.space, [s.bob.principal].into())
+            .await
+            .unwrap();
+        held.fresh(
+            s.bob.principal,
+            s.space,
+            s.world.pki.now(),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .is_some_and(|projection| {
+            !projection
+                .bridge_attachments
+                .contains(&registration.config().id)
+        })
+    })
+    .await;
+    let changes = s.bob.endpoint.membership_changes(s.space).await.unwrap();
+    assert!(
+        changes.proposal.is_some(),
+        "Bob still has the growth to confirm"
+    );
+}

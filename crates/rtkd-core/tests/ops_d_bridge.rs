@@ -835,11 +835,12 @@ async fn void_attachment() {
     daemon.worker_pass().await;
     assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
     daemon.worker_pass().await;
-    assert!(
-        completed(daemon.call::<ops::BridgeList>(&page()).await)
-            .items
-            .is_empty()
-    );
+    // Alice reads why in her list, and nobody else is shown it.
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    assert_eq!(listed.len(), 1);
+    let why = listed[0].withdrawn.as_deref().expect("it lapsed");
+    assert!(why.contains("did not take this attachment"), "{why}");
+    held_by(&base.carol, space, &[]).await;
     let status: rtk_broker::wire::BridgeStatus = base
         .a
         .request(
@@ -853,7 +854,49 @@ async fn void_attachment() {
         .await
         .unwrap();
     assert!(status.removed);
+    let _: Committed = completed(
+        daemon
+            .call::<ops::BridgeDetach>(&RegistrationRequest {
+                registration: view.registration,
+            })
+            .await,
+    );
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await);
+    assert!(listed.items.is_empty());
     daemon.close().await;
+}
+
+/// Carol administers the space and did not attach the bridge. Without that right she cannot detach
+/// it, and with it she does, for everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_detaches_what_somebody_else_attached() {
+    Box::pin(administrator_detaches()).await;
+}
+async fn administrator_detaches() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let alice = Daemon::start(&base).await;
+    let id = attached(&base, &alice).await;
+    let carol = Daemon::start_for(&base, &base.carol, base.c.clone()).await;
+    held_by(&base.carol, base.space, &[id]).await;
+    let detach = RegistrationRequest { registration: id };
+    outcome(
+        carol.call::<ops::BridgeDetach>(&detach).await,
+        Outcome::PolicyDenied,
+    );
+    base.grant(&base.carol, |rights| {
+        rights.insert(rtk_policy::Right::new("space:admin").unwrap());
+    })
+    .await;
+    let _: Committed = completed(carol.call::<ops::BridgeDetach>(&detach).await);
+    for member in [&base.alice, &base.bob, &base.carol, &base.member] {
+        held_by(member, base.space, &[]).await;
+    }
+    alice.worker_pass().await;
+    let listed = completed(alice.call::<ops::BridgeList>(&page()).await);
+    assert!(listed.items.is_empty());
+    alice.close().await;
+    carol.close().await;
 }
 
 /// The expiry ends an attachment for everybody without a word: it is on no list, and what the
