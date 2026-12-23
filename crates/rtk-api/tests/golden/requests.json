@@ -1165,7 +1165,8 @@
       "until": "07:00",
       "utc_offset_minutes": -420,
       "ceiling": "none"
-    }
+    },
+    "principal": null
   },
   "webhook.get": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"

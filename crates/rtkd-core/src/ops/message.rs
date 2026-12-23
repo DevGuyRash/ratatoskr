@@ -118,8 +118,11 @@ pub(super) async fn dispatch(
                     .wait_accepted(*id, std::time::Duration::from_secs(10))
                     .await
                 {
-                    Ok(_) if input.wake == rtk_types::WakeLevel::None => {
-                        let message = endpoint.endpoint().sent_ref(*id).await.map_err(domain)?;
+                    Ok(_) => {
+                        let sent = endpoint.endpoint();
+                        let message = sent.sent_ref(*id).await.map_err(domain)?;
+                        let granted = sent.wake_granted(*id).await.map_err(domain)?;
+                        let wake_outcome = sent.wake_outcome(*id).await.map_err(domain)?;
                         context
                             .changes
                             .send_modify(|value| *value = value.wrapping_add(1));
@@ -128,8 +131,8 @@ pub(super) async fn dispatch(
                             rtk_api::dto::SendResult {
                                 message,
                                 requested: input.wake,
-                                granted: input.wake,
-                                wake_outcome: None,
+                                granted,
+                                wake_outcome,
                             },
                         );
                     }

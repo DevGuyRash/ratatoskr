@@ -282,7 +282,7 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
-pub use quiet_hours::QuietHoursView;
+pub use quiet_hours::{BrokerQuietHours, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};

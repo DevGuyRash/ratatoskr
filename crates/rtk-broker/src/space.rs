@@ -2088,9 +2088,17 @@ where
     ) -> BrokerResult<SendAccepted> {
         let signer = self.shared.signer();
         let (wake, sender_view) = match record {
+            // The lowest over everybody the sender asked to wake: a target that was denied has
+            // no grant, and counts as none.
             LogRecord::Message(m) => (
                 m.wake.clone(),
-                m.grants.values().copied().min().unwrap_or(WakeLevel::None),
+                m.header
+                    .statement
+                    .wake_targets
+                    .iter()
+                    .map(|target| m.grants.get(target).copied().unwrap_or(WakeLevel::None))
+                    .min()
+                    .unwrap_or(WakeLevel::None),
             ),
             _ => (None, WakeLevel::None),
         };
@@ -3138,9 +3146,12 @@ where
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
             ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
-                let target = crate::quorum::QuorumTarget::Message(*reference);
-                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
-                    .await?;
+                // A burn removed what was counted, and nothing is counted after it.
+                if !self.is_burned(&mut txn, reference.seq).await? {
+                    let target = crate::quorum::QuorumTarget::Message(*reference);
+                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                        .await?;
+                }
             }
         }
         if let Some(seq) = delivered_through {
@@ -3181,6 +3192,16 @@ where
         Ok(())
     }
 
+    /// Whether the message at `seq` burned.
+    async fn is_burned(&self, txn: &mut P::Txn, seq: Seq) -> BrokerResult<bool> {
+        Ok(txn
+            .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?
+            .is_some_and(|history| history.burned))
+    }
+
     /// Count a member that acknowledged a message or claimed a request (§6.6).
     async fn arrive(
         &self,
@@ -3189,7 +3210,7 @@ where
         principal: PrincipalId,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let key = crate::quorum::key(target)?;
+        let key = crate::quorum::key(target);
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -3208,11 +3229,11 @@ where
         caller: Caller,
         asked: crate::quorum::QuorumWatch,
     ) -> BrokerResult<crate::quorum::QuorumState> {
-        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let now = self.shared.now();
-        let key = crate::quorum::key(&asked.target)?;
+        let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3231,7 +3252,7 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if presence.watches.len() >= MAX_WATCHES {
+            if !presence.has_room(caller.principal, now) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -3251,6 +3272,7 @@ where
                         .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
                         .and_then(|record| record.sender());
                     message.space == self.space
+                        && !self.is_burned(&mut txn, message.seq).await?
                         && sender
                             .and_then(|device| self.roster.members.get(&device))
                             .is_some_and(|entry| entry.principal == caller.principal)

@@ -9317,7 +9317,9 @@
     "reply": {
       "result": {
         "hours": null,
-        "at_broker": false
+        "broker": {
+          "state": "unknown"
+        }
       },
       "status": "completed"
     },
@@ -9333,7 +9335,15 @@
           "utc_offset_minutes": -420,
           "ceiling": "none"
         },
-        "at_broker": true
+        "broker": {
+          "state": "applied",
+          "hours": {
+            "from": "22:00",
+            "until": "07:00",
+            "utc_offset_minutes": -420,
+            "ceiling": "none"
+          }
+        }
       },
       "status": "completed"
     },

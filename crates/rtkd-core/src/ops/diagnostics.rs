@@ -1005,6 +1005,7 @@ async fn explain_endpoint(
             wake: Some(rtk_api::dto::WakeTrace {
                 requested: trace.requested,
                 granted: trace.granted,
+                outcome: trace.wake_outcome.clone(),
                 tier: None,
             }),
             denials,

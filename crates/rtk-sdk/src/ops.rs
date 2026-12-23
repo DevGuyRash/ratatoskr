@@ -1098,6 +1098,18 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
 /// its target is a message of the same space that this endpoint holds, its depth is one more
 /// than the chain it answers, and an automatic reply stops where rule 6 stops it.
 pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32> {
+    // An edit stands where the message it replaces does. It is not another turn, and it does not
+    // start the chain again.
+    if let Payload::Text(TextPayload {
+        supersedes: Some(original),
+        ..
+    }) = &compose.payload
+    {
+        let body = receive::message_body(ctx.tx, original.space, original.seq)?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        let body = crate::store::stored_body(&body)?;
+        return Ok(derived_depth(ctx.tx, body.reply_depth, body.reply_to)?.depth);
+    }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
             Err(Outcome::Malformed.into())
@@ -1138,8 +1150,12 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
 /// automatic unless it answers a human: two agents that answer each other then stop, whatever
 /// started them, and a person can talk with an agent for as long as they like.
 fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool> {
-    use rtk_proto::PrincipalKind::{Agent, Human};
-    let agent = ctx.delegate.is_some() || ctx.identity()?.credential.statement.kind == Agent;
+    use rtk_proto::PrincipalKind::{Agent, ExtensionHost, Human};
+    let agent = ctx.delegate.is_some()
+        || matches!(
+            ctx.identity()?.credential.statement.kind,
+            Agent | ExtensionHost
+        );
     Ok(agent
         && crate::facts::load(ctx.tx, author)?
             .is_none_or(|facts| facts.credential.statement.kind != Human))
@@ -1338,7 +1354,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            let compose = Compose::new(
+            let mut compose = Compose::new(
                 target.space,
                 thread,
                 Payload::Text(TextPayload {
@@ -1346,6 +1362,7 @@ impl Endpoint {
                     supersedes: Some(target),
                 }),
             );
+            compose.reply_to = receive::held_body(ctx.tx, &held)?.reply_to;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {

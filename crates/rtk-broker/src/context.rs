@@ -64,7 +64,6 @@ pub(crate) struct Shared<P, J> {
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
-    pub(crate) quiet_hours: Mutex<HashMap<PrincipalId, Option<rtk_types::QuietHours>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
@@ -193,26 +192,15 @@ where
         Ok(filter)
     }
 
-    /// The highest wake the principal's quiet hours let through at `now` (§11.2).
+    /// The highest wake the principal's quiet hours let through at `now` (§11.2). Read for every
+    /// grant: another broker of the cluster may have taken the last choice.
     pub(crate) async fn quiet_hours_ceiling(
         &self,
         principal: PrincipalId,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<rtk_types::WakeLevel> {
-        let cache = || self.quiet_hours.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache().get(&principal).copied();
-        let hours = match cached {
-            Some(hours) => hours,
-            None => {
-                let hours = self
-                    .journals
-                    .quiet_hours(principal)
-                    .await?
-                    .and_then(|(_, hours)| hours);
-                // A choice made meanwhile is newer than what was read here.
-                *cache().entry(principal).or_insert(hours)
-            }
-        };
+        let choice = self.journals.quiet_hours(principal).await?;
+        let hours = choice.and_then(|(_, hours)| hours);
         Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), now))
     }
 

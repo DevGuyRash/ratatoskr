@@ -401,6 +401,10 @@ pub struct QuorumView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuietHoursRequest {
+    /// The agent of this installation they are for; only the installation's owner names one.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
     pub hours: Option<QuietHours>,
 }
 
@@ -412,7 +416,8 @@ pub struct QuietHours {
     pub from: String,
     /// `HH:MM`, the first minute after it. Before `from` when the stretch passes midnight.
     pub until: String,
-    /// The clock, in minutes east of UTC.
+    /// The clock, in minutes east of UTC. It is fixed: set the hours again when daylight saving
+    /// time starts or ends.
     pub utc_offset_minutes: i16,
     /// The highest wake that still gets through; `none` withholds every wake.
     #[serde(default)]
@@ -420,12 +425,23 @@ pub struct QuietHours {
     pub ceiling: WakeLevel,
 }
 
-/// The quiet hours in force at this endpoint.
+/// The quiet hours in force for the caller.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuietHoursView {
+    /// What this device applies: the choice made here.
     pub hours: Option<QuietHours>,
-    /// Whether the broker has them too. Until it does, only this endpoint applies them.
-    pub at_broker: bool,
+    pub broker: BrokerQuietHours,
+}
+
+/// What the broker applies: the latest choice of any device of the principal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum BrokerQuietHours {
+    /// The broker could not be asked. It is told of a choice made here once it can be.
+    Unknown,
+    Applied {
+        hours: Option<QuietHours>,
+    },
 }
 
 /// Sequenced message and the separately reported wake result.

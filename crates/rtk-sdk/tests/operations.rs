@@ -1434,7 +1434,8 @@ async fn automatic_replies_stop_at_the_depth_cap() {
 }
 
 /// Two agents that answer each other stop without either saying that its replies are automatic
-/// (§6.7 rule 6): the chain's depth decides, also at the one that lost an ancestor to a burn.
+/// (§6.7 rule 6): the chain's depth decides. An edit keeps its place in the chain, so editing a
+/// reply before it is answered buys no further turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_that_answer_each_other_stop_and_people_do_not() {
     let p = Pair::agents(217).await;
@@ -1453,6 +1454,14 @@ async fn agents_that_answer_each_other_stop_and_people_do_not() {
         {
             Ok(id) => target = p.delivered(from, id, to).await,
             Err(error) => break error,
+        }
+        if sent % 3 == 2 {
+            let id = from
+                .endpoint
+                .edit(target, p.thread, format!("pong {sent}, corrected"))
+                .await
+                .unwrap();
+            target = p.delivered(from, id, to).await;
         }
         sent += 1;
         assert!(sent <= 8, "the agents never stop");

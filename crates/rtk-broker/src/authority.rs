@@ -543,7 +543,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if submit.hours.is_some_and(|hours| !hours.is_valid()) {
+    // The latest choice stands, so one dated ahead would shut out every later one.
+    if submit.hours.is_some_and(|hours| !hours.is_valid())
+        || submit.at > shared.now().saturating_add(CLOCK_SKEW)
+    {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let event = AuthorityEvent::QuietHoursChange {
@@ -561,23 +564,15 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let committed = shared
+    let outcome = shared
         .journals
         .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
-        .await;
-    let mut cache = shared.quiet_hours.lock().unwrap_or_else(|e| e.into_inner());
-    match committed {
-        Ok(outcome) => {
-            cache.insert(caller.principal, submit.hours);
-            Ok(ack(&outcome))
-        }
-        Err(error) => {
-            // The journal decides what is in force; the next grant reads it again.
-            cache.remove(&caller.principal);
-            Err(error)
-        }
-    }
+        .await?;
+    Ok(ack(&outcome))
 }
+
+/// How far ahead of the broker a device's clock may run.
+const CLOCK_SKEW: DurationMs = DurationMs::from_mins(5);
 
 /// How often a principal's declared availability may change (§13.1).
 const AVAILABILITY_CHANGE: DurationMs = DurationMs::from_millis(3_600_000);
