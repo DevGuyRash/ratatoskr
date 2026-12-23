@@ -1289,7 +1289,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     // The agent the service made is there too, with the credential it had.
-    result(as_agent(&minted, &["space".into(), "list".into()]));
+    result(as_agent(&minted, &["up".into()]));
     fs::remove_dir_all(only_new).unwrap();
     systemctl(&["daemon-reload"]);
     installed(&release.options(&next, true));
