@@ -9712,7 +9712,8 @@
                 "call_started": null,
                 "may_reconcile": true
               }
-            ]
+            ],
+            "unplaced": 0
           }
         },
         "text": "1 effect may or may not have happened.",

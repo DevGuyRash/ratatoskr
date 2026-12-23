@@ -638,6 +638,9 @@ pub struct UnknownAnswer {
     pub effects: Vec<UnknownEffect>,
     /// Attempts whose executor still holds its claim: they may yet report an outcome.
     pub in_progress: u64,
+    /// Requests with an attempt on record whose request is not held here, so that nothing here
+    /// says what they were for or whether they were settled.
+    pub unplaced: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

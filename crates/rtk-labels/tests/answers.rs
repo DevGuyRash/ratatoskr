@@ -98,6 +98,7 @@ fn an_answer_carries_what_its_driver_could_not_establish() {
     let answer = SecurityAnswer::outcome_unknown(UnknownAnswer {
         effects: vec![],
         in_progress: 1,
+        unplaced: 0,
     })
     .without(["the journal of a space".to_owned()]);
     assert_eq!(answer.question(), QuestionId::Ux17);

@@ -81,8 +81,17 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
                 None => endpoint.spaces().await.map_err(domain)?,
             };
             let missing = synchronize(&runtime, &spaces).await;
-            SecurityAnswer::outcome_unknown(endpoint.unknown_effects(space).await.map_err(domain)?)
+            let inbox = endpoint.unknown_effects(space).await.map_err(domain)?;
+            let unplaced = (inbox.unplaced > 0).then(|| {
+                format!(
+                    "how {} other attempted effect{} ended: the request is not held here",
+                    inbox.unplaced,
+                    if inbox.unplaced == 1 { "" } else { "s" }
+                )
+            });
+            SecurityAnswer::outcome_unknown(inbox)
                 .without(missing)
+                .without(unplaced)
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             guarantees(&runtime, space, guarantee).await?
