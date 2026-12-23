@@ -105,6 +105,17 @@ fn a_test_program_that_no_part_can_build_is_an_error() {
         listed,
         [program("rtk-custodian", "test", "gated", Features::All)]
     );
+    // Cargo would refuse `--test gated` for the whole workspace.
+    let mut twice = metadata("rtk-custodian");
+    let mut namesake = metadata("p")["packages"][0].clone();
+    namesake["targets"][0]["required-features"] = json!([]);
+    twice["packages"].as_array_mut().unwrap().push(namesake);
+    let features = "rtk-custodian v0.1.0 (/x)|\np v0.1.0 (/x)|\n";
+    let refused = ci::select(&twice, features).unwrap_err();
+    assert!(
+        refused.starts_with("p.test.gated: another package"),
+        "{refused}"
+    );
 }
 
 fn write(path: &Path, value: &impl serde::Serialize) {

@@ -219,6 +219,7 @@ pub fn select(metadata: &Value, tree: &str) -> Result<Vec<Program>, String> {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let mut programs = Vec::new();
     let mut problems = Vec::new();
+    let mut gated = BTreeSet::new();
     for package in list(&metadata["packages"]) {
         let package_name = package["name"].as_str().ok_or("a package has no name")?;
         for target in list(&package["targets"]) {
@@ -242,6 +243,9 @@ pub fn select(metadata: &Value, tree: &str) -> Result<Vec<Program>, String> {
             if ALL_FEATURES_PACKAGES.contains(&package_name) {
                 chosen.push(Features::All);
             }
+            if !in_workspace && target["test"] == true {
+                gated.insert((kind.to_owned(), name.to_owned()));
+            }
             for (enabled, kind) in [("test", kind), ("doctest", "doc")] {
                 if target[enabled] != true {
                     continue;
@@ -259,6 +263,20 @@ pub fn select(metadata: &Value, tree: &str) -> Result<Vec<Program>, String> {
                     features: *features,
                 }));
             }
+        }
+    }
+    // Cargo selects by name in every package, and stops when one of them lacks the features.
+    for program in programs
+        .iter()
+        .filter(|p| p.features == Features::Workspace)
+    {
+        if gated.contains(&(program.kind.clone(), program.name.clone())) {
+            problems.push(format!(
+                "{}: another package has a {} of this name that needs features the workspace \
+                 build does not turn on; rename one of them",
+                program.id(),
+                program.kind
+            ));
         }
     }
     if problems.is_empty() {
