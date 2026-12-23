@@ -239,6 +239,17 @@ pub enum EnrollLink {
     PollDeviceCode { ticket: String },
     /// On a device of the principal: the invitation to show the new device.
     Invite,
+    /// On the daemon's machine: the text to carry to the person's second device
+    /// (`rtkd device join`), which will hold the principal's controller keys (§12.9).
+    InviteDevice,
+    /// On the daemon's machine: link the second device that answered, change the controllers to
+    /// the keys made on it and destroy the ones here. The result has the text to carry back.
+    AdmitDevice {
+        /// The text the second device answered.
+        answer: String,
+        /// The code the second device shows, typed by the person who compared it.
+        code: String,
+    },
     /// On the new device: answer the invitation with this device's key. Compare the returned
     /// code with the one the inviting device shows.
     Offer {
@@ -453,6 +464,12 @@ pub struct EnrollmentResult {
         description = "Canonical RCE artifact: RecoveryAdmission, to carry to the principal's identity authority."
     )]
     pub admission: Option<Rce<rtk_identity::RecoveryAdmission>>,
+    /// Text the person carries to the other device. It holds no private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+    /// What this step left the principal's controllers at, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Canonical signed device certificate.
@@ -541,6 +558,19 @@ pub struct ControllerView {
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
     pub pending: Vec<ProposalId>,
+    /// Where each key of the set is, as signed in the principal's identity journal (§12.9).
+    #[serde(default)]
+    pub custody: Vec<ControllerCustodyView>,
+}
+
+/// Where one controller key is and on whose word.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ControllerCustodyView {
+    pub key: super::intent::ControllerKeyId,
+    #[schemars(with = "Via<ControllerSeparation>")]
+    pub separation: ControllerSeparation,
+    /// What the class rests on, in words.
+    pub basis: String,
 }
 
 /// Canonical signed consent manifest.
