@@ -2973,6 +2973,11 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
                 ReplyState::TargetUnavailable(Some(Quoted::Hidden(outcome)))
             }
         }
+        // The target arrived after the reply and does not bear the quote out: the quote is dropped
+        // and the reply stays readable (§6.7 rule 8).
+        Err(rtk_retention::Error::Refused(
+            outcome @ (Outcome::QuoteNotInTarget | Outcome::QuoteWeakensClass),
+        )) => ReplyState::Resolved(Some(Quoted::Hidden(outcome))),
         Err(error) => return Err(error.into()),
     })
 }
