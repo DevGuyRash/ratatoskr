@@ -415,7 +415,7 @@ impl Worker {
         if let Some(tell) = slot {
             if let Some(id) = tell.id {
                 match self.endpoint().outbox_status(id).await {
-                    Ok(OutboxStatus::Queued) => return Ok(()),
+                    Ok(OutboxStatus::Queued | OutboxStatus::Held(_)) => return Ok(()),
                     Ok(OutboxStatus::Accepted { .. }) => tell.refused = None,
                     Ok(OutboxStatus::Failed(outcome)) => tell.refused = Some(outcome),
                     Err(error) => tell.refused = Some(error.outcome()),
@@ -650,6 +650,10 @@ impl Worker {
                 crate::api::reported(op, outcome, Some(proposal), None)
                     .map(|refusal| Some(Turn::Done(refusal)))
             }
+            Some((Outcome::VerificationStale, None)) => Err(Error::refused(
+                Outcome::VerificationStale,
+                "the space requires a more recent comparison with another member",
+            )),
             Some((outcome, None)) => Err(Error::refused(
                 outcome,
                 "this agent's policy does not accept the space's new members",
@@ -1172,7 +1176,7 @@ impl Worker {
                 && let Some(id) = media.joining
                 && !matches!(
                     self.runtime.endpoint().outbox_status(id).await,
-                    Ok(OutboxStatus::Queued)
+                    Ok(OutboxStatus::Queued | OutboxStatus::Held(_))
                 )
             {
                 media.joining = None;
@@ -1239,7 +1243,10 @@ impl Worker {
                 continue;
             };
             let status = self.endpoint().outbox_status(id).await;
-            if matches!(status, Ok(OutboxStatus::Queued)) {
+            if matches!(
+                status,
+                Ok(OutboxStatus::Queued | OutboxStatus::Held(_))
+            ) {
                 continue;
             }
             let Some(mut starting) = self.starting.remove(&space) else {
