@@ -201,6 +201,10 @@ pub struct StateConfig {
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
+    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
+    /// without independent journals still accepts, so a server for others leaves it out.
+    #[serde(default)]
+    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -555,6 +559,10 @@ pub struct RateLimits {
     pub lookups: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
+    /// Searches of transparent spaces, per member and per org.
+    pub space_searches: Rate,
+    /// Feed reads, per address.
+    pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
     /// Push pings, per device.
@@ -582,6 +590,8 @@ impl Default for RateLimits {
             readmissions: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
+            space_searches: Rate::new(600, 60_000),
+            feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
@@ -642,6 +652,10 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    #[serde(default)]
+    pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
     /// [`crate::OperatorInclusion`]), once the log's operator logged it.
     #[serde(default)]
@@ -748,6 +762,21 @@ transparency_report_cadence = "yearly"
         ))
         .unwrap();
         assert_eq!(config.state.bootstrap_kt, vec![PathBuf::from("first.rce")]);
+    }
+
+    #[test]
+    fn parses_the_operators_moderators() {
+        let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let named = format!("[operator]\nmoderators = [\"{principal}\"]");
+        let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
+        assert_eq!(config.operator.moderators, vec![principal]);
+        assert!(
+            BrokerConfig::parse(BASE)
+                .unwrap()
+                .operator
+                .moderators
+                .is_empty()
+        );
     }
 
     #[test]

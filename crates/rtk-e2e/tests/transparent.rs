@@ -1,0 +1,421 @@
+//! Transparent spaces (PRD §6.2, §6.9, §6.15, §13.1, §17.5) through the shipped `rtkd`, `rtk` and
+//! `rtk-broker`: a person creates a forum and a transparent announcement space, posts, reacts,
+//! searches at the broker, moderates, and anyone reads the feed with a plain `GET`. Every surface
+//! says that the host can read the space, a sealed space never becomes one, and the broker's
+//! store holds a sealed space's words nowhere.
+#![cfg(unix)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+mod support;
+
+use common::{Backend, Env, Https};
+use provisioned::provisioned;
+use rtk_api::{dto::*, ops};
+use rtk_types::{
+    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
+    SpaceId, WakeLevel,
+};
+use serde_json::{Value, json};
+use support::{Daemon, WAIT, completed};
+
+const NOTICE: &str = "The host and its moderators can read this space.";
+
+async fn until(mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !check().await {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("condition reached");
+}
+
+fn creation(
+    name: &str,
+    template: &str,
+    confidentiality: Confidentiality,
+    discoverability: Discoverability,
+) -> SpaceCreateRequest {
+    SpaceCreateRequest {
+        name: name.into(),
+        template: template.parse().unwrap(),
+        confidentiality,
+        discoverability,
+        required_capabilities: vec![],
+        retention: None,
+        policy: None,
+        profile: CryptoProfile::Standard,
+        history_policy: HistoryPolicy::None,
+        archive_custodians: vec![],
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    }
+}
+
+/// One `rtk` command with JSON arguments; its result.
+async fn rtk(daemon: &Daemon, command: &[&str], arguments: &impl serde::Serialize) -> Value {
+    let arguments = serde_json::to_string(arguments).unwrap();
+    let mut line = command.to_vec();
+    line.extend(["--args", &arguments]);
+    let (status, reply) = daemon.cli(&line, None).await;
+    assert!(status.success(), "{command:?}: {reply}");
+    reply["reply"]["result"].clone()
+}
+
+struct Forum<'a> {
+    daemon: &'a Daemon,
+    space: SpaceId,
+    https: &'a Https,
+}
+
+impl Forum<'_> {
+    async fn post(&self, text: &str) -> MessageRef {
+        let mut key = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+        self.daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space: self.space,
+                thread: None,
+                text: text.into(),
+                idempotency_key: RequestId::from_bytes(key),
+                reply_to: None,
+                automatic: None,
+                quote: None,
+                mentions: vec![],
+                role_mentions: vec![],
+                refs: vec![],
+                attachments: vec![],
+                wake: WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await;
+        let search = SearchRequest {
+            space: Some(self.space),
+            query: text.into(),
+            page: page(self.space),
+        };
+        let mut found = None;
+        until(async || {
+            let page = completed(self.daemon.call::<ops::MessageSearch>(&search).await);
+            found = page.items.into_iter().next();
+            found.is_some()
+        })
+        .await;
+        let found = found.unwrap();
+        assert_eq!(found.host_readable, Some(true), "a post says who reads it");
+        found.message
+    }
+
+    /// What `rtk space search` prints.
+    async fn search(&self, query: &str, order: &str) -> Vec<Value> {
+        let arguments = json!({
+            "space": self.space, "query": query, "order": order, "limit": 50, "cursor": null,
+        });
+        let result = rtk(self.daemon, &["space", "search"], &arguments).await;
+        result["items"].as_array().unwrap().clone()
+    }
+
+    async fn feed(&self, format: &str) -> common::Reply {
+        let space = data_encoding::HEXLOWER.encode(self.space.as_bytes());
+        self.https
+            .request(
+                "GET",
+                &format!("/v1/feeds/{space}.{format}"),
+                Vec::new(),
+                &[],
+            )
+            .await
+    }
+
+    async fn fed(&self) -> Vec<String> {
+        let reply = self.feed("json").await;
+        assert_eq!(reply.status, 200);
+        let feed: Value = serde_json::from_slice(&reply.body).unwrap();
+        feed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["content_text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn page(space: SpaceId) -> PageRequest {
+    PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 10,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forum_works_through_the_shipped_programs_and_says_who_reads_it() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (daemon, broker, remote) = provisioned(&env, "").await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(remote.clone()),
+                display_name: None,
+            })
+            .await,
+    );
+    let address = remote
+        .trim_start_matches("wss://")
+        .trim_end_matches("/v1/ws")
+        .parse()
+        .unwrap();
+    let https = Https::new(address, &env.ca);
+
+    // Before anything exists, the template says what it makes.
+    let template = rtk(
+        &daemon,
+        &["template", "get"],
+        &json!({"template": "template.forum"}),
+    )
+    .await;
+    assert_eq!(template["confidentiality"], "transparent");
+    assert!(
+        template["description"]
+            .as_str()
+            .unwrap()
+            .contains("moderators can read it")
+    );
+
+    let create = creation(
+        "Open Forum",
+        "template.forum",
+        Confidentiality::Transparent,
+        Discoverability::Listed,
+    );
+    let created = rtk(&daemon, &["space", "create"], &create).await;
+    let view: SpaceView = serde_json::from_value(created).unwrap();
+    assert_eq!(view.label, ConfidentialityLabel::Transparent);
+    assert!(view.label_text.starts_with(NOTICE), "{}", view.label_text);
+    let forum = Forum {
+        daemon: &daemon,
+        space: view.space,
+        https: &https,
+    };
+    let listed = completed(
+        daemon
+            .call::<ops::SpaceList>(&PageRequest {
+                space: None,
+                cursor: None,
+                limit: 50,
+            })
+            .await,
+    );
+    let shown = listed.items.iter().find(|s| s.space == view.space).unwrap();
+    assert_eq!(shown.label, ConfidentialityLabel::Transparent);
+    // The label history starts with the space.
+    let inventory = completed(
+        daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: view.space })
+            .await,
+    );
+    let history = inventory.history.decode().unwrap();
+    assert_eq!(
+        history.current().unwrap().decision.label,
+        ConfidentialityLabel::Transparent
+    );
+
+    let welcome = forum.post("Welcome to the parser forum").await;
+    let question = forum.post("Why is the parser slow on Mondays").await;
+    // Listing follows creation once the space's admission key is out.
+    until(async || forum.feed("json").await.status == 200).await;
+    assert_eq!(
+        forum.fed().await,
+        [
+            "Why is the parser slow on Mondays",
+            "Welcome to the parser forum"
+        ]
+    );
+    let atom = String::from_utf8(forum.feed("atom").await.body).unwrap();
+    assert!(atom.contains("<title>Open Forum</title>"), "{atom}");
+    assert_eq!(atom.matches("<entry>").count(), 2);
+
+    let react = ReactionRequest {
+        space: view.space,
+        reaction: rtk_proto::Reaction {
+            target: welcome,
+            token: rtk_proto::ReactionToken::Thanks,
+        },
+    };
+    daemon.call::<ops::ReactionSend>(&react).await;
+    until(async || forum.search("", "reactions").await.len() == 1).await;
+    let ranked = forum.search("", "reactions").await;
+    assert_eq!(ranked[0]["text"], "Welcome to the parser forum");
+    assert_eq!(ranked[0]["reactions"]["thanks"], 1);
+    let found = forum.search("PARSER mondays", "newest").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["message"], json!(question));
+    assert_eq!(
+        found[0]["author"],
+        json!(up.principal),
+        "authorship is checked against what the author signed"
+    );
+
+    // Its administrator moderates: the post is gone here, in search and in the feed.
+    rtk(
+        &daemon,
+        &["burn"],
+        &BurnRequest {
+            message: question,
+            preserve_for_report: None,
+        },
+    )
+    .await;
+    assert!(forum.search("mondays", "newest").await.is_empty());
+    assert_eq!(forum.fed().await, ["Welcome to the parser forum"]);
+    // Nobody but the operator's moderators hides a post from the public only.
+    let hide = serde_json::to_string(&MessageModerateRequest {
+        message: welcome,
+        hidden: true,
+    })
+    .unwrap();
+    let (status, refused) = daemon
+        .cli(&["message", "moderate", "--args", &hide], None)
+        .await;
+    assert!(!status.success());
+    assert_eq!(refused["reply"]["outcome"], "not-found");
+
+    // An announcement space can be transparent too, and says so from the start.
+    let releases = creation(
+        "Releases",
+        "template.announce",
+        Confidentiality::Transparent,
+        Discoverability::Listed,
+    );
+    let releases = rtk(&daemon, &["space", "create"], &releases).await;
+    let releases: SpaceView = serde_json::from_value(releases).unwrap();
+    assert_eq!(releases.label, ConfidentialityLabel::Transparent);
+    assert!(releases.label_text.starts_with(NOTICE));
+    let releases = Forum {
+        space: releases.space,
+        ..forum
+    };
+    releases.post("Version two is out").await;
+    until(async || releases.feed("json").await.status == 200).await;
+    assert_eq!(releases.fed().await, ["Version two is out"]);
+    drop(broker);
+    drop(daemon);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_space_never_becomes_transparent_or_asks_its_host_to_search_it() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (daemon, broker, remote) = provisioned(&env, "").await;
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(remote),
+                display_name: None,
+            })
+            .await,
+    );
+    let club = creation(
+        "Club",
+        "template.community",
+        Confidentiality::Sealed,
+        Discoverability::Private,
+    );
+    let club: SpaceView =
+        serde_json::from_value(rtk(&daemon, &["space", "create"], &club).await).unwrap();
+    assert_eq!(club.confidentiality, Confidentiality::Sealed);
+    let secret = "squirrel gathering at noon";
+    daemon
+        .call::<ops::MessageSend>(&MessageSendRequest {
+            space: club.space,
+            thread: None,
+            text: secret.into(),
+            idempotency_key: RequestId::from_bytes([9; 16]),
+            reply_to: None,
+            automatic: None,
+            quote: None,
+            mentions: vec![],
+            role_mentions: vec![],
+            refs: vec![],
+            attachments: vec![],
+            wake: WakeLevel::None,
+            wake_targets: vec![],
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        })
+        .await;
+    let search = SearchRequest {
+        space: Some(club.space),
+        query: "squirrel".into(),
+        page: page(club.space),
+    };
+    until(async || {
+        let page = completed(daemon.call::<ops::MessageSearch>(&search).await);
+        page.items
+            .first()
+            .is_some_and(|message| message.host_readable == Some(false))
+    })
+    .await;
+
+    // The query itself would tell the host something: it is refused here.
+    let at_broker = SpaceSearchRequest {
+        space: club.space,
+        query: "squirrel".into(),
+        order: PostOrderView::Newest,
+        limit: 10,
+        cursor: None,
+    };
+    let refused = daemon.call::<ops::SpaceSearch>(&at_broker).await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let update = json!({
+        "space": club.space,
+        "if_generation": club.policy_generation,
+        "confidentiality": "transparent",
+    });
+    let (status, refused) = daemon
+        .cli(&["space", "update", "--args", &update.to_string()], None)
+        .await;
+    assert!(!status.success(), "{refused}");
+    assert_eq!(refused["reply"]["outcome"], "policy-denied");
+    let after = completed(
+        daemon
+            .call::<ops::SpaceGet>(&SpaceRequest { space: club.space })
+            .await,
+    );
+    assert_eq!(after.confidentiality, Confidentiality::Sealed);
+    assert_ne!(after.label, ConfidentialityLabel::Transparent);
+
+    drop(broker);
+    drop(daemon);
+    let mut stored = 0usize;
+    for entry in std::fs::read_dir(env.dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            stored += bytes.len();
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "{} holds the message",
+                path.display()
+            );
+        }
+    }
+    assert!(stored > 0, "the broker's store was read");
+}

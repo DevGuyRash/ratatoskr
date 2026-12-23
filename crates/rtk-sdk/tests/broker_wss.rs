@@ -192,6 +192,7 @@ async fn start_broker(
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -202,6 +203,8 @@ async fn start_broker(
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .start()
     .await

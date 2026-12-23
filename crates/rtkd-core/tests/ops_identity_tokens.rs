@@ -1076,6 +1076,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .verify_authorization(alice.header.as_str())
             .unwrap(),
         frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
+        administrator: false,
     };
     let locator = a
         .create_locator_artifact(rtk_proto::LocatorTarget {
@@ -1468,6 +1469,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                         on_agent_host: false,
                     })
                     .collect(),
+                issued: None,
             },
             &root,
         )

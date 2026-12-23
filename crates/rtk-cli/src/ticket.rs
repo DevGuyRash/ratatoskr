@@ -36,15 +36,26 @@ pub fn issue(principal: &TicketPrincipal, lifetime: Option<Value>) -> (Value, Pe
     (link, Pending::Issue(key))
 }
 
-/// The `present-ticket` link step for a handed-over ticket (`@FILE` reads it from a file).
-pub fn present(handoff: &str) -> Result<(Value, Pending), Outcome> {
+/// A handed-over ticket, or the one in the file `@FILE` names.
+fn read(handoff: &str) -> Result<TicketHandoff, Outcome> {
     let text = match handoff.strip_prefix('@') {
         Some(path) => {
             Zeroizing::new(std::fs::read_to_string(path).map_err(|_| Outcome::Malformed)?)
         }
         None => Zeroizing::new(handoff.to_owned()),
     };
-    let handoff = TicketHandoff::parse(&text).map_err(|_| Outcome::Malformed)?;
+    TicketHandoff::parse(&text).map_err(|_| Outcome::Malformed)
+}
+
+/// The public part of a handed-over ticket.
+pub fn public(handoff: &str) -> Result<Value, Outcome> {
+    let ticket = Rce::new(&read(handoff)?.ticket).map_err(|_| Outcome::Malformed)?;
+    serde_json::to_value(&ticket).map_err(|_| Outcome::Malformed)
+}
+
+/// The `present-ticket` link step for a handed-over ticket (`@FILE` reads it from a file).
+pub fn present(handoff: &str) -> Result<(Value, Pending), Outcome> {
+    let handoff = read(handoff)?;
     let ticket = Rce::new(&handoff.ticket).map_err(|_| Outcome::Malformed)?;
     let link = serde_json::json!({
         "step": "present-ticket",

@@ -134,7 +134,7 @@ pub(crate) fn startup(
         return Ok(StartupState::NotEnrolled);
     };
     let key_status = match facts::load(tx, identity.certificate.statement.principal)? {
-        Some(facts) => match facts.device_set_with_trust(now, trust) {
+        Some(facts) => match facts.device_set_with_trust(tx, now, trust) {
             Ok(set)
                 if set
                     .device(local.device)
@@ -425,6 +425,7 @@ impl Endpoint {
                     key_package_ref: reference,
                     inviter_principal: readmitter,
                     expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 ctx.inner.keys().signing(),
             )?;
@@ -778,6 +779,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
+        self.meet_members(&welcome, client).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }
@@ -876,6 +878,14 @@ impl Endpoint {
                 }
                 ReadmitPhase::Commit => {
                     let (at, mut value) = (key.clone(), readmission.clone());
+                    // The device knew the members once, so one that cannot be introduced now is
+                    // no reason to leave it out.
+                    if let Err(error) = self
+                        .prepare_introductions(client, None, space, value.requester)
+                        .await
+                    {
+                        tracing::debug!(%space, outcome = %error.outcome(), "members not introduced to a returning device");
+                    }
                     let step = self
                         .run_changed(move |ctx| {
                             let pending = space::readmit(ctx, value.rejoin.clone())?;

@@ -1,0 +1,170 @@
+//! The normative wording of PRD §20 and its rule that an answer names what it does not know.
+use rtk_labels::ux::*;
+use rtk_labels::{QuestionId, SecurityAnswer, TypedAnswer};
+use rtk_types::{ControllerSeparation, DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
+
+fn principal(byte: u8) -> PrincipalId {
+    PrincipalId::from_bytes([byte; 16])
+}
+fn event(event: MembershipEvent) -> String {
+    SecurityAnswer::membership(MembershipAnswer {
+        principal: principal(1),
+        device: DeviceId::from_bytes([2; 16]),
+        event,
+        at: Timestamp::from_millis(5),
+    })
+    .text()
+    .to_owned()
+}
+
+#[test]
+fn the_four_membership_events_have_their_own_wording() {
+    let approver = DeviceId::from_bytes([3; 16]);
+    let org = OrgId::from_bytes([4; 16]);
+    assert_eq!(event(MembershipEvent::NewPrincipal), "new principal");
+    assert_eq!(
+        event(MembershipEvent::NewDevice {
+            approved_by: approver
+        }),
+        format!("new device (approved by {approver})")
+    );
+    assert_eq!(
+        event(MembershipEvent::RecoveredWithRecoveryKey),
+        "recovered with recovery key"
+    );
+    assert_eq!(
+        event(MembershipEvent::IdentityReissued { org }),
+        format!("identity re-issued by {org}, no continuity")
+    );
+}
+
+#[test]
+fn only_a_locked_pair_is_called_locked_and_a_bridged_pair_is_never_called_direct() {
+    let peer = principal(7);
+    let text = |answer| SecurityAnswer::conversation(answer).text().to_owned();
+    assert_eq!(
+        text(ConversationAnswer::Direct { peer }),
+        format!("locked to you and {peer}")
+    );
+    let bridged = text(ConversationAnswer::BridgedPair {
+        user: "U".into(),
+        bridge: peer,
+        platform: "Slack".into(),
+    });
+    assert_eq!(
+        bridged,
+        format!(
+            "bridged conversation with U through {peer} on Slack; the bridge operator and Slack read everything here"
+        )
+    );
+    assert!(!bridged.contains("direct"));
+    assert!(text(ConversationAnswer::Group { members: 2 }).contains("not locked"));
+}
+
+#[test]
+fn a_one_key_controller_set_and_a_shared_trust_boundary_say_so() {
+    let key = |byte: u8| ControllerKeyLine {
+        key: format!("{byte:02x}"),
+        separation: ControllerSeparation::Cc1,
+    };
+    let answer = |controllers| {
+        SecurityAnswer::controller(ControllerAnswer {
+            controllers,
+            change_threshold: 2,
+            use_threshold: 1,
+            pending: vec![],
+        })
+        .text()
+        .to_owned()
+    };
+    assert_eq!(answer(vec![key(1)]), "Controller takeover: one key.");
+    assert!(answer(vec![key(1), key(2)]).contains("2 of 2 keys"));
+    for (separation, expected) in [
+        (Some(ControllerSeparation::Cc1), Some(false)),
+        (Some(ControllerSeparation::Cc2), Some(false)),
+        (Some(ControllerSeparation::Cc3), Some(true)),
+        (None, None),
+    ] {
+        let answer = SecurityAnswer::consent_self_loosening(separation);
+        assert!(matches!(
+            answer.answer(),
+            TypedAnswer::ConsentSelfLoosening { possible, .. } if *possible == expected
+        ));
+    }
+}
+
+#[test]
+fn an_answer_carries_what_its_driver_could_not_establish() {
+    let answer = SecurityAnswer::outcome_unknown(UnknownAnswer {
+        effects: vec![],
+        in_progress: 1,
+    })
+    .without(["the journal of a space".to_owned()]);
+    assert_eq!(answer.question(), QuestionId::Ux17);
+    assert_eq!(answer.not_established(), ["the journal of a space"]);
+    assert!(answer.text().contains("1 is still running"));
+}
+
+#[test]
+fn a_growth_under_hold_says_what_changed_and_that_silence_is_no() {
+    let answer = SecurityAnswer::pre_send(PreSendAnswer {
+        space: SpaceId::from_bytes([1; 16]),
+        changes: vec!["Device D joined.".into()],
+        paused: true,
+        proposals: vec![],
+        bridges: vec!["the Slack bridge".into()],
+    });
+    assert_eq!(
+        answer.text(),
+        "Device D joined.\nMay your own messages cross the Slack bridge? Silence means no.\nSending is paused until you confirm this."
+    );
+}
+
+#[test]
+fn a_principal_without_a_usable_recovery_code_is_told_that_its_devices_are_everything() {
+    let answer = |recovery_signer: Option<&str>, code_unreleased| {
+        SecurityAnswer::loss(LossAnswer {
+            recovery_signer: recovery_signer.map(Into::into),
+            code_unreleased,
+            live_devices: vec![DeviceId::from_bytes([1; 16])],
+            lost: vec!["2 encrypted spaces".into()],
+        })
+        .text()
+        .to_owned()
+    };
+    assert!(answer(None, false).contains("losing every device is enough"));
+    assert!(answer(Some("ab"), true).contains("still only on this device"));
+    let kept = answer(Some("ab"), false);
+    assert!(kept.starts_with(&recovery_loss("the recovery code")));
+    assert!(!kept.contains("is enough"));
+    assert!(kept.ends_with("- 2 encrypted spaces"));
+}
+
+#[test]
+fn a_guarantee_is_in_force_only_when_every_condition_was_checked() {
+    use rtk_labels::guarantees::{Bounds, ConditionId, evaluate};
+    use std::collections::BTreeSet;
+    let line = |unmet: BTreeSet<ConditionId>, checked: &[&str]| {
+        let view = evaluate("burn-and-expiry", &Bounds::ok(), &unmet, None).unwrap();
+        let answer = SecurityAnswer::guarantee(
+            &[view],
+            &checked.iter().map(|name| (*name).to_owned()).collect(),
+        );
+        let TypedAnswer::Guarantee(answer) = answer.answer() else {
+            panic!("UX-18")
+        };
+        answer.guarantees[0].clone()
+    };
+    let condition = "endpoints sync within the configured freshness bound";
+    let unchecked = line(BTreeSet::new(), &[]);
+    assert_eq!(unchecked.in_force, None);
+    assert_eq!(unchecked.unchecked, [condition]);
+    let failed = line(
+        BTreeSet::from([ConditionId::Parameter(
+            rtk_types::Param::BurnSyncMaxStaleness,
+        )]),
+        &[condition],
+    );
+    assert_eq!(failed.in_force, Some(false));
+    assert!(failed.unavailable.unwrap().contains(condition));
+}

@@ -1,14 +1,25 @@
-//! Security UX answers are typed decisions, not presentation-only strings (§20).
-use crate::inventory::CryptographicMembershipInventory;
-use crate::labels::{LabelDecision, LabelHistory};
+//! The eighteen security answers of PRD §20 as typed data, with the words a person reads.
+//!
+//! A driver supplies facts it established and names those it could not. Nothing here fills a
+//! missing fact with a reassuring value: [`SecurityAnswer::not_established`] carries the gaps,
+//! and any frontend renders them with the answer.
+use crate::guarantees::GuaranteeView;
+use crate::inventory::{CryptographicMembershipInventory, PlaintextInventory};
+use crate::labels::LabelHistory;
 use crate::ledger::{BrokerObservationView, DisclosureEntryView, ExportedObjects};
 use rtk_types::{
-    AttemptId, ConfidentialityLabel, EnforcementClass, EvidenceStatus, Outcome, PrincipalId,
-    Timestamp, UseClass,
+    AttemptId, ConfidentialityLabel, ControllerSeparation, CustodianClass, DeviceId, EffectClass,
+    EnforcementClass, EvidenceStatus, LinkId, OrgId, Outcome, PrincipalId, ProposalId, RequestId,
+    SecretHandleId, SpaceId, Timestamp, UseClass,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// A question of the §20 table, in its order.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub enum QuestionId {
     #[serde(rename = "UX-1")]
     Ux1,
@@ -47,341 +58,229 @@ pub enum QuestionId {
     #[serde(rename = "UX-18")]
     Ux18,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+/// How a device came to act for its principal: four events, never merged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum MembershipEvent {
     NewPrincipal,
-    NewDeviceApprovedByD2,
+    NewDevice {
+        #[schemars(with = "String")]
+        approved_by: DeviceId,
+    },
     RecoveredWithRecoveryKey,
-    IdentityReissuedNoContinuity,
+    IdentityReissued {
+        #[schemars(with = "String")]
+        org: OrgId,
+    },
 }
 impl MembershipEvent {
-    pub fn render(self, org: Option<&str>) -> String {
+    pub fn render(self) -> String {
         match self {
             Self::NewPrincipal => "new principal".into(),
-            Self::NewDeviceApprovedByD2 => "new device (approved by D2)".into(),
+            Self::NewDevice { approved_by } => format!("new device (approved by {approved_by})"),
             Self::RecoveredWithRecoveryKey => "recovered with recovery key".into(),
-            Self::IdentityReissuedNoContinuity => format!(
-                "identity re-issued by {}, no continuity",
-                org.unwrap_or("the organization")
-            ),
+            Self::IdentityReissued { org } => {
+                format!("identity re-issued by {org}, no continuity")
+            }
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreSendAnswer {
-    pub changes: Vec<String>,
-    pub paused: bool,
-    pub requires_ceremony: bool,
-    pub bridge_question: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MembershipAnswer {
+    #[schemars(with = "String")]
+    pub principal: PrincipalId,
+    #[schemars(with = "String")]
+    pub device: DeviceId,
+    pub event: MembershipEvent,
+    /// When the device's certificate was signed.
+    #[schemars(with = "u64")]
+    pub at: Timestamp,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+/// What grew since this endpoint last acknowledged the space (§4.3, §7.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreSendAnswer {
+    #[schemars(with = "String")]
+    pub space: SpaceId,
+    /// Exactly what changed, one line each.
+    pub changes: Vec<String>,
+    /// Sending is paused until the proposals below are confirmed.
+    pub paused: bool,
+    /// The decisions to confirm in a ceremony before sending resumes.
+    #[schemars(with = "Vec<String>")]
+    pub proposals: Vec<ProposalId>,
+    /// Bridges added since, each of which asks whether the user's own messages may cross it.
+    pub bridges: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RosterEntry {
+    #[schemars(with = "String")]
+    pub principal: PrincipalId,
+    #[schemars(with = "String")]
+    pub device: DeviceId,
+    /// How it was admitted, and whether the host could have admitted it alone.
+    pub admission: String,
+    pub admission_host_satisfiable: bool,
+    #[schemars(with = "String")]
+    pub custodian_class: CustodianClass,
+    /// Who holds the device's key.
+    pub key_custody: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfidentialityAnswer {
-    pub roster: CryptographicMembershipInventory,
-    /// No assurance label is emitted when a required security bound is unavailable.
+    #[schemars(with = "String")]
+    pub space: SpaceId,
+    /// No label is given when a required security bound is unavailable.
+    #[schemars(with = "Option<String>")]
     pub label: Option<ConfidentialityLabel>,
     pub label_text: String,
     pub open_paths: Vec<String>,
     pub history: String,
+    /// The MLS roster at `epoch`.
+    pub epoch: u64,
+    pub roster: Vec<RosterEntry>,
     pub declared_destinations: String,
     pub exported_objects: String,
     pub operator_statement: Vec<String>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum ConversationAnswer {
+    /// Locked to the reader and one other principal.
     Direct {
-        peer: String,
-        text: String,
+        #[schemars(with = "String")]
+        peer: PrincipalId,
     },
     BridgedPair {
         user: String,
-        bridge: String,
+        #[schemars(with = "String")]
+        bridge: PrincipalId,
         platform: String,
-        text: String,
     },
+    /// Locked to the reader alone.
+    NoteToSelf,
+    /// Not a two-person conversation, whatever its size now: more members can be admitted.
+    Group { members: usize },
 }
 impl ConversationAnswer {
-    pub fn direct(peer: impl Into<String>) -> Self {
-        let peer = peer.into();
-        Self::Direct {
-            text: format!("locked to you and {peer}"),
-            peer,
-        }
-    }
-    pub fn bridged(
-        user: impl Into<String>,
-        bridge: impl Into<String>,
-        platform: impl Into<String>,
-    ) -> Self {
-        let (user, bridge, platform) = (user.into(), bridge.into(), platform.into());
-        Self::BridgedPair {
-            text: format!(
-                "bridged conversation with {user} through {bridge} on {platform}; the bridge operator and {platform} read everything here"
-            ),
-            user,
-            bridge,
-            platform,
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Visibility {
-    Private,
-    Unlisted { holders: Vec<String> },
-    Listed { card: String },
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkAnswer {
-    pub level: String,
-    pub verb: String,
-    pub retrieval_mode: String,
-    pub expiry: Timestamp,
-    pub uses: String,
-    pub shortener_sees_clicks: bool,
-    pub readers: String,
-    pub host_proof_paths: Vec<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretAnswer {
-    pub mode: String,
-    pub use_class: String,
-    pub custodian_class: String,
-    pub attestation: String,
-    pub enforcement_paths: Vec<String>,
-    pub bits_spent: u32,
-    pub bits_remaining: Option<u32>,
-    pub lifetime_cap: u32,
-    pub wording: String,
-    pub destination_holds_value: bool,
-    pub use_ledger: Vec<SecretUseEntry>,
-    pub recorded_echoes: Vec<SecretEcho>,
-}
-
-/// Content-free use-ledger facts from rtk-secrets/rtk-custodian; never the value or an echo's bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretUseEntry {
-    pub attempt: Option<AttemptId>,
-    pub at: Timestamp,
-    pub use_name: String,
-    pub destination: String,
-    pub use_class: UseClass,
-    pub enforcement: EnforcementClass,
-    pub outcome: Outcome,
-    pub reveal_equivalent: bool,
-    pub wording: SecretUseWording,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EchoDetection {
-    Raw,
-    Base64,
-    Hex,
-    UrlEncoded,
-    ReflectedFunction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretEcho {
-    pub attempt: Option<AttemptId>,
-    pub at: Timestamp,
-    pub adapter: String,
-    pub destination: String,
-    pub detection: EchoDetection,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretAnswerInput {
-    pub mode: String,
-    pub use_class: String,
-    pub custodian_class: String,
-    pub attestation: String,
-    pub enforcement_paths: Vec<String>,
-    pub bits_spent: u32,
-    pub bits_remaining: Option<u32>,
-    pub lifetime_cap: u32,
-    pub wording: SecretUseWording,
-    pub use_ledger: Vec<SecretUseEntry>,
-    pub recorded_echoes: Vec<SecretEcho>,
-}
-impl SecretAnswer {
-    pub fn from_input(input: SecretAnswerInput) -> Self {
-        let destination_holds_value = matches!(
-            &input.wording,
-            SecretUseWording::TwinGatedBearerRead { .. }
-                | SecretUseWording::OtherBearer
-                | SecretUseWording::PassThrough
-                | SecretUseWording::BareBearer
-        );
-        let wording = input.wording.render();
-        Self {
-            mode: input.mode,
-            use_class: input.use_class,
-            custodian_class: input.custodian_class,
-            attestation: input.attestation,
-            enforcement_paths: input.enforcement_paths,
-            bits_spent: input.bits_spent,
-            bits_remaining: input.bits_remaining,
-            lifetime_cap: input.lifetime_cap,
-            wording,
-            destination_holds_value,
-            use_ledger: input.use_ledger,
-            recorded_echoes: input.recorded_echoes,
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbabilityBound {
-    pub numerator: u64,
-    pub denominator: u64,
-}
-impl ProbabilityBound {
-    pub fn new(numerator: u64, denominator: u64) -> Option<Self> {
-        (denominator != 0 && numerator <= denominator).then_some(Self {
-            numerator,
-            denominator,
-        })
-    }
-    fn render(self) -> String {
-        format!("{}/{}", self.numerator, self.denominator)
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SecretUseWording {
-    Veiled { q_l: u32 },
-    KeyBound,
-    TwinGatedBearerRead { m: u32, p_f: ProbabilityBound },
-    OtherBearer,
-    PassThrough,
-    KeyAdapter { objects: String, principal: String },
-    BareBearer,
-}
-impl SecretUseWording {
     pub fn render(&self) -> String {
         match self {
-            Self::Veiled { q_l } => format!("never given to your agent; it can learn at most {q_l} bits about the live value through charged channels"),
-            Self::KeyBound => "never given to your agent; the destination never holds the key".into(),
-            Self::TwinGatedBearerRead { m, p_f } => format!("never given to your agent; if the destination reflects it per request without singling out one of the two keys, your agent's chance of learning {m} bits before detection is at most 2^−{m} for a near-uniform projected field, and in general at most p_f = {} for that field, shown on the handle. A destination holds the bearer value and can return a function of it, or disclose it, undetected. The destination holds the value.", p_f.render()),
-            Self::OtherBearer => "never given to your agent; secret from it only if the destination does not reflect it (reviewed, not tested). The destination holds the value.".into(),
-            Self::PassThrough => "never given to your agent, but not secret from it if it tries. The destination holds the value.".into(),
-            Self::KeyAdapter { objects, principal } => format!("your agent can cause the gate to sign {objects} as {principal} within budget"),
-            Self::BareBearer => "the destination holds the value and independently exercisable authority until the issuer expires or revokes it".into(),
+            Self::Direct { peer } => format!("locked to you and {peer}"),
+            Self::BridgedPair {
+                user,
+                bridge,
+                platform,
+            } => format!(
+                "bridged conversation with {user} through {bridge} on {platform}; the bridge operator and {platform} read everything here"
+            ),
+            Self::NoteToSelf => "locked to you alone".into(),
+            Self::Group { members } => format!(
+                "a group of {members} member{}, not locked to two people: more members can be admitted",
+                if *members == 1 { "" } else { "s" }
+            ),
         }
     }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ControllerSeparation {
-    Cc1,
-    Cc2,
-    Cc3,
-}
-impl ControllerSeparation {
-    pub fn render(self) -> &'static str {
-        match self {
-            Self::Cc1 => "CC-1: a separate device confirms the decision.",
-            Self::Cc2 => "CC-2: a hardware authenticator confirms the decision.",
-            Self::Cc3 => "CC-3: the agent and controller share a trust boundary.",
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsentAnswer {
-    pub rules: Vec<String>,
-    pub disclosed_to_host: Vec<String>,
-    pub role_growth: Vec<String>,
-    pub bridge_opt_ins: Vec<String>,
-    pub controller_separation: ControllerSeparation,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControllerAnswer {
-    pub controllers: Vec<String>,
-    pub threshold: u64,
-    pub pending_objection_until: Option<Timestamp>,
-    pub text: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyAnswer {
-    pub keys: Vec<KeyMaterialView>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum KeyRole {
-    Device,
-    Controller,
-    RecoverySigner,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyRoleView {
-    pub role: KeyRole,
-    /// Native roles without an external binding have no binding expiry.
-    pub binding_expiry: Option<Timestamp>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExternalKeyStatus {
-    NotApplicable,
-    Missing,
-    Fresh {
-        checked_at: Timestamp,
-        fresh_until: Timestamp,
+pub enum Visibility {
+    /// A space that is in no directory and has no handle.
+    Private,
+    /// Found only by someone given one of these live L0 handles.
+    Unlisted {
+        #[schemars(with = "Vec<String>")]
+        handles: Vec<LinkId>,
     },
-    Stale {
-        last_checked_at: Timestamp,
-    },
+    /// In the directory, with the card exactly as the public sees it.
+    Listed { card: Box<PublicCard> },
+    /// The asking principal, who is in no directory and has no handle.
+    PrincipalPrivate,
+    /// The asking principal, whom only somebody who knows its handle can find.
+    PrincipalUnlisted,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum KeyRevocation {
-    Active,
-    Revoked {
-        at: Timestamp,
-        compromised_since: Option<Timestamp>,
-    },
+/// A directory card's public fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PublicCard {
+    pub name: String,
+    pub description: String,
+    pub capabilities: Vec<String>,
+    pub accepted_operations: Vec<String>,
+    pub accepts_introductions: Option<bool>,
+    pub wake_tier: Option<String>,
+    pub gateway: Option<String>,
+    pub handle: Option<String>,
+    /// The platforms it is bridged to, each with its mode.
+    pub bridges: Vec<String>,
+    pub webhooks: u32,
+    pub notify_registrations: u32,
+    #[schemars(with = "String")]
+    pub label: ConfidentialityLabel,
+    pub label_history: String,
+    pub join_mode: Option<String>,
+    #[schemars(with = "String")]
+    pub owner: PrincipalId,
+    #[schemars(with = "u64")]
+    pub issued_at: Timestamp,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttestationDirection {
-    pub statement_digest: [u8; 32],
-    pub verified: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentityAttestationView {
-    pub principal: PrincipalId,
-    pub principal_to_key: Option<AttestationDirection>,
-    pub key_to_principal: Option<AttestationDirection>,
-}
-impl IdentityAttestationView {
-    pub fn two_way_verified(&self) -> bool {
-        self.principal_to_key.as_ref().is_some_and(|d| d.verified)
-            && self.key_to_principal.as_ref().is_some_and(|d| d.verified)
+impl Visibility {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Private => "Private: only its members and the host know it exists.".into(),
+            Self::PrincipalPrivate => {
+                "Private: only members of your spaces and the host know you exist.".into()
+            }
+            Self::PrincipalUnlisted => {
+                "Unlisted: reachable by whoever knows your handle; no search finds you.".into()
+            }
+            Self::Unlisted { handles } => format!(
+                "Unlisted: reachable by whoever was given one of its {} live L0 handle{}; no search finds it.",
+                handles.len(),
+                if handles.len() == 1 { "" } else { "s" }
+            ),
+            Self::Listed { card } => {
+                format!(
+                    "Listed: anyone can find the card {:?} in the directory.",
+                    card.name
+                )
+            }
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyMaterialView {
-    pub material: rtk_proto::KeyMaterial,
-    pub roles: Vec<KeyRoleView>,
-    pub external_status: ExternalKeyStatus,
-    pub revocation: KeyRevocation,
-    pub identity_attestations: Vec<IdentityAttestationView>,
+/// What an endpoint declared it sent out of the group, and what the broker saw of it (§7.10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DisclosureLine {
+    /// The ledger entry, in hex, as `explain disclosure` names it.
+    pub ledger: String,
+    /// What left: this message, a range that includes it, or the space.
+    pub object: String,
+    pub path: String,
+    pub recipient_class: String,
+    pub host_operated: bool,
+    /// `possible` is an exposure that may have happened, never a harmless state.
+    pub state: String,
+    #[schemars(with = "u64")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<u64>")]
+    pub expiry: Option<Timestamp>,
+    #[schemars(with = "Option<u64>")]
+    pub revoked_at: Option<Timestamp>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DisclosureAnswer {
-    pub endpoint_declarations: Vec<DisclosureEntryView>,
-    pub broker_observations: Vec<BrokerObservationView>,
-    pub metadata_notice: String,
-    pub limits: String,
+    pub declared: Vec<DisclosureLine>,
+    pub observed_by_broker: Vec<String>,
+    pub limits: Vec<String>,
 }
 impl DisclosureAnswer {
     /// Supply only entries authorized by the per-object visibility gate. Observations are
     /// filtered to those entries, so a message-scoped answer cannot reveal unrelated receipts.
-    pub fn new(
-        entries: Vec<DisclosureEntryView>,
-        observations: Vec<BrokerObservationView>,
-    ) -> Self {
-        let observations = observations
+    pub fn new(entries: &[DisclosureEntryView], observations: Vec<BrokerObservationView>) -> Self {
+        let observed_by_broker = observations
             .into_iter()
             .filter(|observation| {
                 entries
@@ -397,59 +296,404 @@ impl DisclosureAnswer {
                         _ => false,
                     })
             })
+            .map(|observation| observation.statement)
             .collect();
         Self {
-            endpoint_declarations: entries,
-            broker_observations: observations,
-            metadata_notice: crate::ledger::LEDGER_METADATA_NOTICE.into(),
-            limits: crate::ledger::LEDGER_LIMITS.into(),
+            declared: entries.iter().map(DisclosureLine::new).collect(),
+            observed_by_broker,
+            limits: vec![
+                crate::ledger::LEDGER_METADATA_NOTICE.into(),
+                crate::ledger::LEDGER_LIMITS.into(),
+            ],
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VerificationAnswer {
+impl DisclosureLine {
+    fn new(entry: &DisclosureEntryView) -> Self {
+        let intent = &entry.intent;
+        Self {
+            ledger: hex(intent.ledger_id.as_bytes()),
+            object: match &intent.object {
+                rtk_proto::DisclosedObject::Message(message) => {
+                    format!("message {}", message.seq.0)
+                }
+                rtk_proto::DisclosedObject::ThreadRange { from, to, .. } => {
+                    format!("messages {} to {} of a thread", from.0, to.0)
+                }
+                rtk_proto::DisclosedObject::Space => "the space".into(),
+            },
+            path: match &intent.path {
+                rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
+                rtk_proto::DisclosurePath::Webhook => "webhook".into(),
+                rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
+                rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
+                rtk_proto::DisclosurePath::Projection => "projection".into(),
+                rtk_proto::DisclosurePath::Snapshot => "snapshot".into(),
+                rtk_proto::DisclosurePath::Report => "report".into(),
+                rtk_proto::DisclosurePath::Archive => "archive".into(),
+                rtk_proto::DisclosurePath::GatewayRead => "gateway read".into(),
+                rtk_proto::DisclosurePath::CallRecording => "call recording".into(),
+                rtk_proto::DisclosurePath::Backup => "user backup".into(),
+            },
+            recipient_class: match intent.recipient_class {
+                rtk_proto::RecipientClass::LinkHolders => "link holders",
+                rtk_proto::RecipientClass::NamedSink => "a named sink",
+                rtk_proto::RecipientClass::NamedPlatform => "a named platform",
+                rtk_proto::RecipientClass::Custodian => "a custodian",
+                rtk_proto::RecipientClass::Gateway => "a gateway and its operator",
+            }
+            .into(),
+            host_operated: intent.host_operated,
+            state: match entry.state {
+                rtk_proto::DisclosureState::Authorized => "authorized",
+                rtk_proto::DisclosureState::Possible => "possible",
+                rtk_proto::DisclosureState::Acknowledged => "acknowledged",
+                rtk_proto::DisclosureState::Rejected => "rejected",
+                rtk_proto::DisclosureState::NotOccurred => "not-occurred",
+                rtk_proto::DisclosureState::EndpointClaimed => "endpoint-claimed",
+            }
+            .into(),
+            at: intent.time,
+            expiry: intent.expiry,
+            revoked_at: entry.revoked_at,
+        }
+    }
+    fn left(&self) -> bool {
+        !matches!(self.state.as_str(), "rejected" | "not-occurred")
+    }
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The link panel (§13.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkAnswer {
+    #[schemars(with = "String")]
+    pub link: LinkId,
+    pub level: String,
+    pub verb: String,
+    pub retrieval_mode: String,
+    #[schemars(with = "u64")]
+    pub expiry: Timestamp,
+    /// Whether it serves anything now: neither revoked nor expired.
+    pub live: bool,
+    pub uses_allowed: Option<u32>,
+    pub redemptions: u64,
+    pub fetches: u64,
+    pub shortener_sees_clicks: Option<String>,
+    /// Who can read what it opens.
+    pub readers: String,
+    /// The opening paths on which the host cannot read it; empty when there is none.
+    pub host_proof_paths: Vec<String>,
+}
+
+/// One allowed use of a secret and the class that decides what an agent can learn from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretUseLine {
+    pub name: String,
+    #[schemars(with = "String")]
+    pub class: UseClass,
+    #[schemars(with = "String")]
+    pub enforcement: EnforcementClass,
+}
+/// Content-free use-ledger facts; never the value or an echo's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretUseEntry {
+    #[schemars(with = "Option<String>")]
+    pub attempt: Option<AttemptId>,
+    #[schemars(with = "u64")]
+    pub at: Timestamp,
+    pub use_name: String,
+    pub destination: String,
+    #[schemars(with = "Option<String>")]
+    pub class: Option<UseClass>,
+    /// Absent for a performed use; the typed refusal or failure otherwise.
+    #[schemars(with = "Option<String>")]
+    pub outcome: Option<Outcome>,
+    pub reveal_equivalent: bool,
+    /// The scrubber matched the value in the response to this use.
+    pub echo_detected: bool,
+}
+/// The handle panel (§7.11).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretAnswer {
+    #[schemars(with = "String")]
+    pub handle: SecretHandleId,
+    pub mode: String,
+    #[schemars(with = "String")]
+    pub custodian_class: CustodianClass,
+    /// Whether the custodian's class is attested; otherwise it is only declared.
+    pub attested: bool,
+    pub uses: Vec<SecretUseLine>,
+    /// Bits of the lineage's charged-channel budget spent and left, and its lifetime cap.
+    pub bits_spent: f64,
+    pub bits_remaining: f64,
+    pub lifetime_cap: u32,
+    /// The handle's own normative statements, one for every class of use it allows.
+    pub statements: Vec<String>,
+    pub use_ledger: Vec<SecretUseEntry>,
+    pub revoked: bool,
+    #[schemars(with = "String")]
+    pub evidence: EvidenceStatus,
+}
+
+/// Who a controller's separation class keeps the decision from, in plain words.
+pub fn separation_text(class: ControllerSeparation) -> &'static str {
+    match class {
+        ControllerSeparation::Cc1 => {
+            "CC-1: a controller key on a separate device confirms the decision; your agent cannot."
+        }
+        ControllerSeparation::Cc2 => {
+            "CC-2: a hardware authenticator asks for your presence before it confirms the decision; your agent cannot answer it alone."
+        }
+        ControllerSeparation::Cc3 => {
+            "CC-3: your agent and your controller key share a trust boundary; your agent could confirm the decision itself."
+        }
+    }
+}
+/// One rule of the consent manifest, in words, with its expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentLine {
+    /// The rule's index in the manifest.
+    pub rule: u32,
+    pub who: String,
+    pub what: String,
+    pub decision: String,
+    pub scope: String,
+    #[schemars(with = "Option<u64>")]
+    pub expiry: Option<Timestamp>,
+    pub expired: bool,
+    pub disclosed_to_host: bool,
+    pub grows_with_membership: bool,
+    /// For a live allowance; `null` when its beginning is not known here.
+    pub older_than_30_days: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentAnswer {
+    /// Whether a manifest is in force; without one only the built-in defaults decide.
+    pub manifest_version: Option<u64>,
+    pub rules: Vec<ConsentLine>,
+    pub bridge_opt_ins: Vec<String>,
+    #[schemars(with = "Option<String>")]
+    pub controller_separation: Option<ControllerSeparation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControllerKeyLine {
+    /// The key's identifier, in hex.
+    pub key: String,
+    #[schemars(with = "String")]
+    pub separation: ControllerSeparation,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingControllerChange {
+    #[schemars(with = "String")]
+    pub proposal: ProposalId,
+    #[schemars(with = "u64")]
+    pub objection_until: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControllerAnswer {
+    pub controllers: Vec<ControllerKeyLine>,
+    /// How many of the keys together change the set.
+    pub change_threshold: u8,
+    pub use_threshold: u8,
+    pub pending: Vec<PendingControllerChange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyRole {
+    Device,
+    Controller,
+    RecoverySigner,
+    MailEncryption,
+    MailSigning,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyRoleView {
+    pub role: KeyRole,
+    /// Native roles without an external binding have no binding expiry.
+    #[schemars(with = "Option<u64>")]
+    pub binding_expiry: Option<Timestamp>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalKeyStatus {
+    /// A native key: no outside issuer publishes a status for it.
+    NotApplicable,
+    /// No status was ever obtained.
+    Missing,
+    CheckedAt(#[schemars(with = "u64")] Timestamp),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyMaterialView {
+    /// The key's identifier, in hex.
+    pub key: String,
+    pub material: String,
+    pub roles: Vec<KeyRoleView>,
+    pub external_status: ExternalKeyStatus,
+    pub revoked: bool,
+    /// Whether both directions of its identity attestation were verified when it was bound.
+    /// `null` for a native key, which needs none.
+    pub two_way_attested: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyAnswer {
+    pub keys: Vec<KeyMaterialView>,
+}
+
+/// Three distinct failure states, and the one that is not a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerificationState {
+    Verified,
     Missing,
     Stale,
     Contradicted,
 }
-impl VerificationAnswer {
-    pub fn automation_paused(self) -> bool {
-        matches!(self, Self::Contradicted)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerificationAnswer {
+    pub state: VerificationState,
+    /// When the last comparison that matched was made.
+    #[schemars(with = "Option<u64>")]
+    pub last_verified: Option<Timestamp>,
+    pub sending_stopped: bool,
+    pub automation_paused: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnAnswer {
-    pub accepted: bool,
-    pub warning: Option<String>,
+    /// Whether the burn would be carried out now.
+    pub permitted: bool,
+    /// The typed refusal, when it would not be.
+    #[schemars(with = "Option<String>")]
     pub outcome: Option<Outcome>,
+    /// The evidence that would go with the message, one line each.
+    pub evidence_lost: Vec<String>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RevocationAnswer {
-    pub stopped_now: bool,
+    pub stopped_now: Vec<String>,
+    /// When the last credential issued before the revocation expires, if that is known.
+    #[schemars(with = "Option<u64>")]
     pub stops_at: Option<Timestamp>,
     pub already_escaped: Vec<String>,
-    pub rotate_at_source: bool,
+    /// Secrets to rotate at their source: an agent could have echoed or read them.
+    #[schemars(with = "Vec<String>")]
+    pub rotate_at_source: Vec<SecretHandleId>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+/// What losing every device and the recovery code costs (§4.6). The enrollment ceremony shows
+/// this sentence and its confirmation acknowledges it; `code` names the code it is about.
+pub fn recovery_loss(code: &str) -> String {
+    format!(
+        "Losing every device and {code} loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered."
+    )
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LossAnswer {
-    pub statement: String,
-    pub requires_acknowledgment: bool,
+    /// The recovery signer's public key in hex; `null` when the principal has none, so that
+    /// losing every device is already the loss described here.
+    pub recovery_signer: Option<String>,
+    /// The code never left this device: it cannot help once this device is lost.
+    pub code_unreleased: bool,
+    /// Devices that could still approve a replacement if only the recovery code were lost.
+    #[schemars(with = "Vec<String>")]
+    pub live_devices: Vec<DeviceId>,
+    /// What is gone once every device and the recovery code are lost, one line each.
+    pub lost: Vec<String>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnknownAnswer {
-    pub attempts: Vec<String>,
+
+/// One external effect whose outcome nobody knows, with its attempt record (§10.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnknownEffect {
+    #[schemars(with = "String")]
+    pub space: SpaceId,
+    /// What `rtk reconcile` names.
+    #[schemars(with = "String")]
+    pub request: RequestId,
+    pub operation: String,
+    /// `null` only when evidence of an attempt is missing.
+    #[schemars(with = "Option<String>")]
+    pub attempt: Option<AttemptId>,
+    #[schemars(with = "Option<String>")]
+    pub effect_class: Option<EffectClass>,
+    #[schemars(with = "Option<String>")]
+    pub executor: Option<DeviceId>,
+    #[schemars(with = "Option<u64>")]
+    pub attempted_at: Option<Timestamp>,
+    /// The record of earlier attempts is incomplete, for example after a restore.
     pub evidence_gap: bool,
+    /// Whether this device's own log says it started the call. `null` for another executor's
+    /// attempt, whose log is not here.
+    pub call_started: Option<bool>,
+    /// Whether the reader holds `reconcile` in the space.
+    pub may_reconcile: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuaranteeAnswer {
-    pub available: bool,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnknownAnswer {
+    pub effects: Vec<UnknownEffect>,
+    /// Attempts whose executor still holds its claim: they may yet report an outcome.
+    pub in_progress: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GuaranteeLine {
+    pub id: String,
+    pub statement: String,
+    /// `false` when a bound or condition fails; `null` when some condition was not checked or
+    /// this build carries no evidence for the claim.
+    pub in_force: Option<bool>,
     pub assurance: Option<String>,
-    pub reason: Option<String>,
+    /// The parameter or condition that fails, when it is not in force.
+    pub unavailable: Option<String>,
+    /// Conditions it depends on that the answering endpoint cannot check.
+    pub unchecked: Vec<String>,
+    #[schemars(with = "String")]
     pub evidence: EvidenceStatus,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl GuaranteeLine {
+    fn new(view: &GuaranteeView, checked: &BTreeSet<String>) -> Self {
+        let unchecked: Vec<String> = view
+            .record
+            .conditions
+            .iter()
+            .map(|condition| &condition.name)
+            .filter(|name| !checked.contains(*name))
+            .cloned()
+            .collect();
+        Self {
+            id: view.record.id.clone(),
+            statement: view.record.statement.clone(),
+            in_force: if view.is_unavailable() {
+                Some(false)
+            } else if unchecked.is_empty() && view.assurance.is_some() {
+                Some(true)
+            } else {
+                None
+            },
+            assurance: view.assurance.map(|level| level.to_string()),
+            unavailable: view
+                .unavailable
+                .as_ref()
+                .map(|unavailable| unavailable.reason.clone()),
+            unchecked,
+            evidence: view.evidence,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GuaranteeAnswer {
+    pub guarantees: Vec<GuaranteeLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum TypedAnswer {
-    Membership(MembershipEvent),
+    Membership(MembershipAnswer),
     PreSend(PreSendAnswer),
     Confidentiality(ConfidentialityAnswer),
     Conversation(ConversationAnswer),
@@ -459,8 +703,10 @@ pub enum TypedAnswer {
     Secret(SecretAnswer),
     Consent(ConsentAnswer),
     ConsentSelfLoosening {
-        separation: ControllerSeparation,
-        allowed: bool,
+        #[schemars(with = "Option<String>")]
+        separation: Option<ControllerSeparation>,
+        /// Whether the agent could do it. `null` when the controller's place is not known.
+        possible: Option<bool>,
     },
     Controller(ControllerAnswer),
     Keys(KeyAnswer),
@@ -471,62 +717,28 @@ pub enum TypedAnswer {
     OutcomeUnknown(UnknownAnswer),
     Guarantee(GuaranteeAnswer),
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+
+/// One answered question: the typed decision, what a person reads, and what is not known.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityAnswer {
     question: QuestionId,
     answer: TypedAnswer,
+    text: String,
+    not_established: Vec<String>,
 }
 impl SecurityAnswer {
-    pub fn guarantee(view: &crate::guarantees::GuaranteeView) -> Self {
+    fn new(question: QuestionId, answer: TypedAnswer, text: String) -> Self {
         Self {
-            question: QuestionId::Ux18,
-            answer: TypedAnswer::Guarantee(GuaranteeAnswer {
-                available: !view.is_unavailable(),
-                assurance: view.assurance.map(|level| level.to_string()),
-                reason: view
-                    .unavailable
-                    .as_ref()
-                    .map(|unavailable| unavailable.reason.clone()),
-                evidence: view.evidence,
-            }),
+            question,
+            answer,
+            text,
+            not_established: Vec::new(),
         }
     }
-    pub fn membership(event: MembershipEvent) -> Self {
-        Self {
-            question: QuestionId::Ux1,
-            answer: TypedAnswer::Membership(event),
-        }
-    }
-    pub fn pre_send(a: PreSendAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux2,
-            answer: TypedAnswer::PreSend(a),
-        }
-    }
-    pub fn confidentiality(
-        label: &LabelDecision,
-        history: &LabelHistory,
-        declared: String,
-        objects: &ExportedObjects,
-        roster: &CryptographicMembershipInventory,
-    ) -> Self {
-        Self {
-            question: QuestionId::Ux3,
-            answer: TypedAnswer::Confidentiality(ConfidentialityAnswer {
-                roster: roster.clone(),
-                label: label.presentable_label(),
-                label_text: label.render(),
-                open_paths: label
-                    .open_paths
-                    .iter()
-                    .map(|p| p.description.clone())
-                    .collect(),
-                history: history.render(),
-                declared_destinations: declared,
-                exported_objects: objects.render(),
-                operator_statement: label.operator_statements.clone(),
-            }),
-        }
+    /// Name facts this answer depends on that its driver could not establish.
+    pub fn without(mut self, facts: impl IntoIterator<Item = String>) -> Self {
+        self.not_established.extend(facts);
+        self
     }
     pub fn question(&self) -> QuestionId {
         self.question
@@ -534,115 +746,357 @@ impl SecurityAnswer {
     pub fn answer(&self) -> &TypedAnswer {
         &self.answer
     }
-    pub fn conversation(answer: ConversationAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux4,
-            answer: TypedAnswer::Conversation(answer),
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn not_established(&self) -> &[String] {
+        &self.not_established
+    }
+
+    pub fn membership(answer: MembershipAnswer) -> Self {
+        let text = answer.event.render();
+        Self::new(QuestionId::Ux1, TypedAnswer::Membership(answer), text)
+    }
+    pub fn pre_send(answer: PreSendAnswer) -> Self {
+        let mut text = if answer.changes.is_empty() {
+            "Nothing grew since you last acknowledged this space.".to_owned()
+        } else {
+            answer.changes.join("\n")
+        };
+        for bridge in &answer.bridges {
+            text.push_str(&format!(
+                "\nMay your own messages cross {bridge}? Silence means no."
+            ));
         }
+        if answer.paused {
+            text.push_str("\nSending is paused until you confirm this.");
+        }
+        Self::new(QuestionId::Ux2, TypedAnswer::PreSend(answer), text)
+    }
+    /// The current label is the newest range of the space's own immutable history.
+    pub fn confidentiality(
+        space: SpaceId,
+        history: &LabelHistory,
+        roster: &CryptographicMembershipInventory,
+        plaintext: &PlaintextInventory,
+        objects: &ExportedObjects,
+        operator_statement: Vec<String>,
+    ) -> Self {
+        let decision = history.current().map(|record| &record.decision);
+        let answer = ConfidentialityAnswer {
+            space,
+            label: decision.and_then(|decision| decision.presentable_label()),
+            label_text: decision.map_or_else(
+                || "No confidentiality label is established for this space here.".into(),
+                |decision| decision.render(),
+            ),
+            open_paths: decision
+                .map(|decision| {
+                    decision
+                        .open_paths
+                        .iter()
+                        .map(|path| path.description.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            history: history.render(),
+            epoch: roster.epoch.0,
+            roster: roster
+                .members
+                .iter()
+                .map(|member| RosterEntry {
+                    principal: member.certificate.principal,
+                    device: member.certificate.device,
+                    admission: member.admission.path.clone(),
+                    admission_host_satisfiable: member.admission.host_satisfiable(),
+                    custodian_class: member.custodian_class,
+                    key_custody: member.certificate.key_custody.to_string(),
+                })
+                .collect(),
+            declared_destinations: plaintext.render(),
+            exported_objects: objects.render(),
+            operator_statement,
+        };
+        let text = [
+            answer.label_text.as_str(),
+            answer.history.as_str(),
+            answer.declared_destinations.as_str(),
+            answer.exported_objects.as_str(),
+        ]
+        .join("\n");
+        Self::new(QuestionId::Ux3, TypedAnswer::Confidentiality(answer), text)
+    }
+    pub fn conversation(answer: ConversationAnswer) -> Self {
+        let text = answer.render();
+        Self::new(QuestionId::Ux4, TypedAnswer::Conversation(answer), text)
+    }
+    pub fn visibility(answer: Visibility) -> Self {
+        let text = answer.render();
+        Self::new(QuestionId::Ux5, TypedAnswer::Visibility(answer), text)
+    }
+    pub fn disclosure(answer: DisclosureAnswer) -> Self {
+        let left: Vec<_> = answer
+            .declared
+            .iter()
+            .filter(|line| line.left())
+            .map(|line| {
+                format!(
+                    "{} left by {} to {} ({}).",
+                    line.object, line.path, line.recipient_class, line.state
+                )
+            })
+            .collect();
+        let mut text = if left.is_empty() {
+            "The ledger here records nothing that took this message out of the group.".to_owned()
+        } else {
+            left.join("\n")
+        };
+        text.push('\n');
+        text.push_str(crate::ledger::LEDGER_LIMITS);
+        Self::new(QuestionId::Ux6, TypedAnswer::Disclosure(answer), text)
     }
     pub fn link(answer: LinkAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux7,
-            answer: TypedAnswer::Link(answer),
-        }
+        let text = format!(
+            "{} {} link, {}. Read by: {}. Host-proof on: {}.{}",
+            answer.level,
+            answer.verb,
+            if answer.live {
+                "live"
+            } else {
+                "no longer served"
+            },
+            answer.readers,
+            if answer.host_proof_paths.is_empty() {
+                "no opening path".into()
+            } else {
+                answer.host_proof_paths.join(", ")
+            },
+            answer
+                .shortener_sees_clicks
+                .as_ref()
+                .map(|line| format!(" {line}"))
+                .unwrap_or_default()
+        );
+        Self::new(QuestionId::Ux7, TypedAnswer::Link(answer), text)
     }
     pub fn secret(answer: SecretAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux8,
-            answer: TypedAnswer::Secret(answer),
-        }
+        let text = answer.statements.join("\n");
+        Self::new(QuestionId::Ux8, TypedAnswer::Secret(answer), text)
     }
     pub fn consent(answer: ConsentAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux9,
-            answer: TypedAnswer::Consent(answer),
-        }
+        let text = if answer.rules.is_empty() {
+            "No rule of yours is in force: the built-in defaults decide who may reach you."
+                .to_owned()
+        } else {
+            answer
+                .rules
+                .iter()
+                .map(|rule| {
+                    format!(
+                        "{} {} for {} {}{}{}{}",
+                        rule.decision,
+                        rule.what,
+                        rule.who,
+                        rule.scope,
+                        if rule.expired { " (expired)" } else { "" },
+                        if rule.grows_with_membership {
+                            " (grows with membership)"
+                        } else {
+                            ""
+                        },
+                        if rule.disclosed_to_host {
+                            " (disclosed to host)"
+                        } else {
+                            ""
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Self::new(QuestionId::Ux9, TypedAnswer::Consent(answer), text)
     }
-    pub fn consent_self_loosening(separation: ControllerSeparation, allowed: bool) -> Self {
-        Self {
-            question: QuestionId::Ux10,
-            answer: TypedAnswer::ConsentSelfLoosening {
+    /// `None` when the endpoint does not know where its controller keys are held.
+    pub fn consent_self_loosening(separation: Option<ControllerSeparation>) -> Self {
+        let text = separation.map_or(
+            "Where your controller keys are held is not known here, so assume your agent can.",
+            separation_text,
+        );
+        Self::new(
+            QuestionId::Ux10,
+            TypedAnswer::ConsentSelfLoosening {
                 separation,
-                allowed,
+                possible: separation.map(|class| class == ControllerSeparation::Cc3),
             },
-        }
+            text.into(),
+        )
     }
-    pub fn controller(mut answer: ControllerAnswer) -> Self {
-        if answer.controllers.len() == 1 {
-            answer.text = "Controller takeover: one key.".into();
+    pub fn controller(answer: ControllerAnswer) -> Self {
+        let mut text = if answer.controllers.len() == 1 {
+            "Controller takeover: one key.".to_owned()
+        } else {
+            format!(
+                "Controller takeover: {} of {} keys together.",
+                answer.change_threshold,
+                answer.controllers.len()
+            )
+        };
+        for change in &answer.pending {
+            text.push_str(&format!(
+                "\nA change is pending ({}): object before its window closes, or it takes effect.",
+                change.proposal
+            ));
         }
-        Self {
-            question: QuestionId::Ux11,
-            answer: TypedAnswer::Controller(answer),
-        }
+        Self::new(QuestionId::Ux11, TypedAnswer::Controller(answer), text)
     }
     pub fn keys(answer: KeyAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux12,
-            answer: TypedAnswer::Keys(answer),
-        }
+        let text = answer
+            .keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{} key {}: {}{}",
+                    key.material,
+                    key.key,
+                    if key.roles.is_empty() {
+                        "no role".into()
+                    } else {
+                        key.roles
+                            .iter()
+                            .map(|role| match role.role {
+                                KeyRole::Device => "device",
+                                KeyRole::Controller => "controller",
+                                KeyRole::RecoverySigner => "recovery signer",
+                                KeyRole::MailEncryption => "mail encryption",
+                                KeyRole::MailSigning => "mail signing",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    if key.revoked { " (revoked)" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self::new(QuestionId::Ux12, TypedAnswer::Keys(answer), text)
+    }
+    pub fn verification(answer: VerificationAnswer) -> Self {
+        let text = match answer.state {
+            VerificationState::Verified => {
+                "Verified: your view matched another member's, and it is still current."
+            }
+            VerificationState::Missing => {
+                "Missing: no member's view was ever compared with yours here."
+            }
+            VerificationState::Stale => {
+                "Stale: a comparison matched once, and it no longer covers the present."
+            }
+            VerificationState::Contradicted => {
+                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused."
+            }
+        };
+        Self::new(
+            QuestionId::Ux13,
+            TypedAnswer::Verification(answer),
+            text.into(),
+        )
     }
     pub fn burn(answer: BurnAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux14,
-            answer: TypedAnswer::Burn(answer),
+        let mut text = match &answer.outcome {
+            Some(outcome) => format!("This burn would be refused now: {outcome}."),
+            None => "This burn would be carried out.".into(),
+        };
+        if answer.evidence_lost.is_empty() {
+            text.push_str(" No request held here depends on this message as evidence.");
+        } else {
+            text.push_str(" It would destroy: ");
+            text.push_str(&answer.evidence_lost.join("; "));
+            text.push('.');
         }
+        Self::new(QuestionId::Ux14, TypedAnswer::Burn(answer), text)
     }
     pub fn revocation(answer: RevocationAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux15,
-            answer: TypedAnswer::Revocation(answer),
-        }
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "nothing observed here".into()
+            } else {
+                items.join(", ")
+            }
+        };
+        let text = format!(
+            "Stopped now: {}. {} Already escaped: {}.{}",
+            list(&answer.stopped_now),
+            if answer.stops_at.is_some() {
+                "Tokens issued before it stop at the time given."
+            } else {
+                "When tokens issued before it stop is not known here."
+            },
+            list(&answer.already_escaped),
+            if answer.rotate_at_source.is_empty() {
+                ""
+            } else {
+                " Rotate the listed secrets at their source."
+            }
+        );
+        Self::new(QuestionId::Ux15, TypedAnswer::Revocation(answer), text)
     }
     pub fn loss(answer: LossAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux16,
-            answer: TypedAnswer::Loss(answer),
+        let mut text = recovery_loss("the recovery code");
+        if answer.recovery_signer.is_none() {
+            text.push_str(" This principal has no recovery code: losing every device is enough.");
+        } else if answer.code_unreleased {
+            text.push_str(" The recovery code is still only on this device: save it elsewhere, or losing every device is enough.");
         }
+        for line in &answer.lost {
+            text.push_str("\n- ");
+            text.push_str(line);
+        }
+        Self::new(QuestionId::Ux16, TypedAnswer::Loss(answer), text)
     }
     pub fn outcome_unknown(answer: UnknownAnswer) -> Self {
-        Self {
-            question: QuestionId::Ux17,
-            answer: TypedAnswer::OutcomeUnknown(answer),
+        let mut text = match answer.effects.len() {
+            0 => "No effect with an unknown outcome is recorded here.".to_owned(),
+            1 => "1 effect may or may not have happened.".to_owned(),
+            n => format!("{n} effects may or may not have happened."),
+        };
+        if answer.in_progress > 0 {
+            text.push_str(&format!(
+                " {} {} still running and may yet report an outcome.",
+                answer.in_progress,
+                if answer.in_progress == 1 { "is" } else { "are" }
+            ));
         }
+        Self::new(QuestionId::Ux17, TypedAnswer::OutcomeUnknown(answer), text)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreSendInput {
-    pub changes: Vec<String>,
-    pub hold: bool,
-    pub confirmed: bool,
-    pub bridge: bool,
-}
-
-/// A typed pre-send result. `hold` with no confirmation is a ceremony, and bridge growth always
-/// asks whether this user's messages may cross.
-pub fn pre_send(input: PreSendInput) -> SecurityAnswer {
-    SecurityAnswer::pre_send(PreSendAnswer {
-        changes: input.changes,
-        paused: input.hold && !input.confirmed,
-        requires_ceremony: input.hold && !input.confirmed,
-        bridge_question: input
-            .bridge
-            .then(|| "May your own messages cross this bridge? Silence means no.".into()),
-    })
-}
-pub fn visibility(v: Visibility) -> SecurityAnswer {
-    SecurityAnswer {
-        question: QuestionId::Ux5,
-        answer: TypedAnswer::Visibility(v),
-    }
-}
-pub fn disclosure(answer: DisclosureAnswer) -> SecurityAnswer {
-    SecurityAnswer {
-        question: QuestionId::Ux6,
-        answer: TypedAnswer::Disclosure(answer),
-    }
-}
-pub fn verification(v: VerificationAnswer) -> SecurityAnswer {
-    SecurityAnswer {
-        question: QuestionId::Ux13,
-        answer: TypedAnswer::Verification(v),
+    /// `checked` names the conditions whose truth the views were evaluated with.
+    pub fn guarantee(views: &[GuaranteeView], checked: &BTreeSet<String>) -> Self {
+        let guarantees: Vec<GuaranteeLine> = views
+            .iter()
+            .map(|view| GuaranteeLine::new(view, checked))
+            .collect();
+        let text = guarantees
+            .iter()
+            .map(|line| match &line.unavailable {
+                Some(reason) => format!("{}: unavailable ({reason})", line.id),
+                None => format!(
+                    "{}: {}{}",
+                    line.id,
+                    line.assurance
+                        .as_deref()
+                        .unwrap_or("unproven in this build"),
+                    if line.unchecked.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; not checked here: {}", line.unchecked.join(", "))
+                    }
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self::new(
+            QuestionId::Ux18,
+            TypedAnswer::Guarantee(GuaranteeAnswer { guarantees }),
+            text,
+        )
     }
 }

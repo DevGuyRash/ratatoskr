@@ -1450,6 +1450,33 @@ where
                 common::process::open_with_pki(dir.path(), Pki::new(pki.clock.clone())).await;
             broker.replay_evidence(&endpoint, p.space).await;
             endpoint.complete_resync().await.unwrap();
+            // The reconciliation inbox names the effect as soon as the endpoint is back,
+            // before anything runs it again: its attempt is journaled and nobody recorded how
+            // it ended. The two boundaries with a recorded result or no journaled attempt do
+            // not appear.
+            let inbox = endpoint.unknown_effects(None).await.unwrap();
+            assert_eq!(inbox.in_progress, 0, "{op} {boundary}");
+            assert_eq!(
+                inbox
+                    .effects
+                    .iter()
+                    .map(|effect| (effect.space, effect.request, effect.evidence_gap))
+                    .collect::<Vec<_>>(),
+                if ambiguous {
+                    vec![(p.space, p.request, false)]
+                } else {
+                    vec![]
+                },
+                "{op} {boundary}"
+            );
+            for effect in &inbox.effects {
+                assert_eq!(effect.operation, op);
+                assert!(effect.attempt.is_some() && effect.attempted_at.is_some());
+                assert_eq!(effect.executor, Some(endpoint.device()));
+                if called {
+                    assert_eq!(effect.call_started, Some(true), "{op} {boundary}");
+                }
+            }
             let b = BrokerClient::start(endpoint.clone(), broker.connector());
             b.connected(WAIT).await.unwrap();
             let system = HttpSystem::new(
@@ -1502,9 +1529,13 @@ where
             );
             // A PB2 retry is a possible duplicate to the executor even when this fake
             // knows the first call never reached it.
-            let pending = endpoint.unknown_effects().await.unwrap();
+            let pending = endpoint.unknown_effects(None).await.unwrap();
             assert_eq!(
-                pending,
+                pending
+                    .effects
+                    .iter()
+                    .map(|effect| (effect.space, effect.request, effect.evidence_gap))
+                    .collect::<Vec<_>>(),
                 if unknown {
                     vec![(p.space, p.request, false)]
                 } else {
@@ -1713,7 +1744,7 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
     );
     assert_eq!(fake.counts().requests, 1, "never executed again");
     assert_eq!(
-        p.bob.endpoint.unknown_effects().await.unwrap(),
+        p.bob.endpoint.unknown_effects(None).await.unwrap().effects,
         Vec::new(),
         "the complete journal resolves the lost local outcome"
     );

@@ -54,6 +54,16 @@ pub struct ApiCaller {
     /// Browser code provenance, in addition to the enrolled device's own class. An executor
     /// must not weaken a host-trusting device classification when this field is absent.
     pub frontend: Option<crate::frontend::FrontendClass>,
+    /// The kernel names root as the peer. Only an installed service admits it beside its
+    /// operator (§17.5): whoever elevated is not one of the operator's agents.
+    pub administrator: bool,
+}
+
+/// Whether root itself makes the call this task serves, on an installed service's socket.
+pub(crate) fn by_administrator() -> bool {
+    CALLER
+        .try_with(|caller| caller.administrator)
+        .unwrap_or(false)
 }
 
 tokio::task_local! {
@@ -165,8 +175,30 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 
 /// The file in an agent's directory that holds the name its user calls it by on this machine.
 const AGENT_NAME: &str = "name";
+/// In the directory of an agent whose organization has not answered its enrollment yet.
+const ENROLLING: &str = "enrolling";
 fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
+}
+/// The local names of the agents of the installation in `state`.
+pub(crate) fn agent_names(
+    state: &FsPath,
+) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
+    let Ok(agents) = std::fs::read_dir(state.join("agents")) else {
+        return Default::default();
+    };
+    agents
+        .flatten()
+        .filter_map(|entry| {
+            let directory = entry.file_name().into_string().ok()?;
+            let id = if cfg!(windows) {
+                directory.replacen('-', ":", 1)
+            } else {
+                directory
+            };
+            Some((id.parse().ok()?, agent_name(&entry.path())?))
+        })
+        .collect()
 }
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
@@ -224,6 +256,10 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            // Its user repeats `rtk up --agent NAME --ticket` to finish it.
+            if entry.path().join(ENROLLING).try_exists()? {
+                continue;
+            }
             // One agent that cannot open leaves the others and the daemon working.
             let opened = if state.agents.len() >= MAX_AGENTS {
                 Err(Error::refused(Outcome::Overloaded, "local agents"))
@@ -485,21 +521,44 @@ impl AgentDirectory {
         if ticket.is_none() {
             crate::identity::require_founder(&owner).await?;
         }
+        let invited = ticket.is_some();
+        let unfinished = name.filter(|_| invited).and_then(|name| {
+            agent_directory(&context.state_dir, name)
+                .filter(|directory| directory.join(ENROLLING).is_file())
+        });
         // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
+        let directory = unfinished.unwrap_or_else(|| {
+            let mut random = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+            context.state_dir.join("agents").join(agent_directory_name(
+                rtk_types::PrincipalId::from_bytes(random),
+            ))
+        });
+        if let Some(name) = name.filter(|_| invited) {
+            rtk_ipc::ensure_secure_socket_dir(&directory)?;
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+            std::fs::write(directory.join(ENROLLING), b"")?;
+        }
         let added = Self::add_in(&directory, &owner, context, name, ticket).await;
         let (endpoint, token) = match added {
             Ok(added) => added,
+            // The organization may have admitted these keys already, and its answer is lost: the
+            // invitation is spent for any others.
+            Err(error)
+                if invited
+                    && !matches!(error.outcome(), Outcome::NotAdmitted | Outcome::Malformed) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 // Nobody was told about this agent: leave nothing that looks like one.
                 let _ = std::fs::remove_dir_all(&directory);
                 return Err(error);
             }
         };
+        if invited {
+            std::fs::remove_file(directory.join(ENROLLING))?;
+        }
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Without a broker session the agent works offline until the installation has one.
@@ -1091,6 +1150,8 @@ struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
+    /// Root, asking an installed service of somebody else's account.
+    administrator: bool,
     /// The confined delegate whose own listener this connection came through.
     door: Option<Arc<Live>>,
     /// Closes the connection when the delegate that uses it ends.
@@ -1102,6 +1163,7 @@ impl<E> Connection<E> {
             mcp: Default::default(),
             shared,
             guard,
+            administrator: false,
             door: None,
             delegate: Arc::new(watch::channel(None).0),
         }
@@ -1113,6 +1175,7 @@ impl<E> Clone for Connection<E> {
             shared: self.shared.clone(),
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
+            administrator: self.administrator,
             door: self.door.clone(),
             delegate: self.delegate.clone(),
         }
@@ -1155,6 +1218,32 @@ impl<E: ApiExecutor> LocalApi<E> {
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind(socket, expected_uid).await?;
+        Self::serving(local, socket, expected_uid, tokens, executor, loopback).await
+    }
+    /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
+    /// caller is only by an elevation the operator's agents cannot make.
+    #[cfg(target_os = "linux")]
+    pub async fn bind_installed(
+        socket: impl AsRef<FsPath>,
+        operator: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        Self::serving(local, socket, operator, tokens, executor, loopback).await
+    }
+    async fn serving(
+        local: PeerListener,
+        socket: &FsPath,
+        expected_uid: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let decision = loopback.decision(tokens.clone())?;
@@ -1165,8 +1254,7 @@ impl<E: ApiExecutor> LocalApi<E> {
             }
             LoopbackDecision::Disabled => None,
         };
-        let socket = socket.as_ref().to_path_buf();
-        let local = PeerListener::bind(&socket, expected_uid).await?;
+        let socket = socket.to_path_buf();
         #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
@@ -1223,8 +1311,10 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, _peer)) => {
-                            tasks.spawn(connection(socket, Connection::new(self.shared.clone(), None)));
+                        Ok((socket, peer)) => {
+                            let mut state = Connection::new(self.shared.clone(), None);
+                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1644,6 +1734,7 @@ fn authorize<E>(
         uid: state.shared.uid,
         token,
         frontend,
+        administrator: state.administrator,
     };
     // The token's registry ID may be reused after a restart. Bind staging to the actual
     // authenticated credential without retaining it; scheme capitalization is immaterial.

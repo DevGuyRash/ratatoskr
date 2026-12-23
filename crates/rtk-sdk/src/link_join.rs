@@ -1,0 +1,883 @@
+//! Joining by link (PRD §13.5, §13.8; docs/notes/join-links.md): the redeemer opens the ticket box
+//! and redeems it with a KeyPackage of its own, and the link's creator approves that device,
+//! consumes the ticket and admits it. Between the redemption and the Add runs the exchange a join
+//! request runs ([`crate::join_flow`]), so a restart on either side resumes where it stood.
+//!
+//! What the space's members check is [`crate::join_link`]'s. This module is the two parties.
+use crate::ceremony::{AdmissionApproval, Separation, TypedDecision};
+use crate::endpoint::{Ctx, with_mls};
+use crate::identity_card::IdentityCard;
+use crate::join_flow::{self, JoinProgress};
+use crate::links::{mapped, private_get, private_put};
+use crate::space::{self, Invitation};
+use crate::{BrokerClient, Endpoint, Result, SdkError};
+use rtk_links::admission::{AdmissionContext, comparison_code};
+use rtk_links::machine::Declaration;
+use rtk_links::ticket::{OpenedTicket, Redemption, TicketCredential};
+use rtk_links::tickets::{self, TicketAnswer, TicketRefuse, TicketSubmission, TicketTask};
+use rtk_links::{LinkVerb, linkbox, urls::OpenUrl, urls::PublicLinkUrl};
+use rtk_mls::KeyPackage;
+use rtk_proto::{CeremonyConfirmation, Signed};
+use rtk_types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use zeroize::Zeroizing;
+
+/// What this device redeemed, by link.
+const REDEEMED: &str = "join-link-redeemed";
+/// The bearer credential of a redemption on its way, sealed locally.
+const CREDENTIAL: &str = "join-link-credential";
+/// Who redeemed a link this device created, by link and exchange.
+const WAITING: &str = "join-link-waiting";
+/// How long a redemption waits for its creator: as long as its KeyPackage admits.
+const PATIENCE: DurationMs = DurationMs::from_days(1);
+
+/// What a ticket box carries beside its credential: who made it, for a redeemer that never met
+/// them, and what it is a ticket to. Whoever finds the URL can read it, so it names no member but
+/// the creator (§13.9). A projection's manifest names its audience, and stays with the members,
+/// who checked the digest in the declaration against it.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TicketContent {
+    Join {
+        creator: Box<IdentityCard>,
+        declaration: Box<Declaration>,
+        space_name: String,
+    },
+    Enroll {
+        creator: Box<IdentityCard>,
+        declaration: Box<Declaration>,
+        ticket: Box<rtk_identity::EnrollmentTicket>,
+        token: crate::link_enroll::BoxedToken,
+        /// What the token is sealed to on its way back.
+        claim_key: rtk_crypto::X25519Public,
+    },
+}
+impl TicketContent {
+    fn creator(&self) -> &IdentityCard {
+        match self {
+            Self::Join { creator, .. } | Self::Enroll { creator, .. } => creator,
+        }
+    }
+    fn declaration(&self) -> &Declaration {
+        match self {
+            Self::Join { declaration, .. } | Self::Enroll { declaration, .. } => declaration,
+        }
+    }
+}
+
+/// Fetch a ticket's box. It is acquired by `POST`, which consumes nothing.
+pub(crate) async fn fetch(
+    mut open: OpenUrl,
+    network: &rtk_net::Network,
+) -> Result<(Zeroizing<Vec<u8>>, rtk_links::urls::Fragment)> {
+    let boxed = rtk_links::client::fetch_box(network, &mut open, true)
+        .await
+        .map_err(mapped)?;
+    Ok((boxed, open.fragment))
+}
+
+/// Open and authenticate the box of the ticket `link`: its creator is who the card in it proves,
+/// and signed the box and the declaration in it.
+pub(crate) fn open(
+    ctx: &mut Ctx<'_>,
+    link: LinkId,
+    boxed: &[u8],
+    fragment: &rtk_links::urls::Fragment,
+    passphrase: Option<&rtk_crypto::Passphrase>,
+) -> Result<(Declaration, TicketCredential, TicketContent)> {
+    let unverified = linkbox::decrypt(boxed, fragment, passphrase).map_err(mapped)?;
+    let (principal, device) = unverified.creator_hint();
+    let hint = unverified.ticket_hint().ok_or(Outcome::TargetMismatch)?;
+    let hint: TicketContent = rtk_codec::from_slice(hint)?;
+    if hint.creator().principal() != principal {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    hint.creator().clone().learn(ctx)?;
+    let certificate = crate::links::certificate_of(ctx, principal, device)?;
+    let ticket =
+        OpenedTicket::from_verified(unverified.verify(&certificate, link).map_err(mapped)?)
+            .map_err(mapped)?;
+    let content: TicketContent = rtk_codec::from_slice(&ticket.content)?;
+    let declaration = content.declaration().clone();
+    if declaration.link != link || declaration.creator != principal || declaration.device != device
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok((declaration, ticket.credential, content))
+}
+
+/// A ticket box this device opened and authenticated, before anything is redeemed.
+pub struct OpenedJoinTicket {
+    origin: String,
+    credential: TicketCredential,
+    /// What the creator declared to the space.
+    pub declaration: Declaration,
+    pub space_name: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Redeemed {
+    declaration: Declaration,
+    origin: String,
+    redemption: Signed<Redemption>,
+    #[serde(with = "serde_bytes")]
+    key_package: Vec<u8>,
+    space_name: String,
+}
+
+/// A device that redeemed a link of this endpoint's.
+#[derive(Clone, Serialize, Deserialize)]
+struct Waiting {
+    declaration: Declaration,
+    redemption: Signed<Redemption>,
+    /// The ceremony its approval takes, where the link or the space's label asks for one.
+    proposal: Option<ProposalId>,
+    approval: Option<AdmissionApproval>,
+    decision: Option<Decision>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Decision {
+    Admit,
+    Refuse,
+    /// Nobody answered in time. The device may ask again.
+    Lapsed,
+}
+
+/// What an Add through a link rests on: the redemption, the creator's confirmation, and when the
+/// first of the link and that confirmation runs out.
+pub(crate) struct Redeemer {
+    pub redemption: Signed<Redemption>,
+    pub approval: Option<AdmissionApproval>,
+    pub until: Timestamp,
+}
+
+/// Where a join by link stands, for either party. Both see the same code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRedemption {
+    pub link: LinkId,
+    pub space: SpaceId,
+    /// The exchange the join continues in, as a join request's.
+    pub request: RequestId,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    /// What the two sides compare over a channel the host does not control.
+    pub code: String,
+    /// The creator's pending decision, if it still has to take one.
+    pub proposal: Option<ProposalId>,
+    /// Who is on the other side, by the credential this device verified: for the creator who
+    /// redeemed, and for the redeemer who made the link. Nobody yet, for a new principal.
+    pub party: Option<LinkParty>,
+    /// At a redeemer: what the creator calls the space it becomes a guest of.
+    pub space_name: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkParty {
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    pub org: OrgId,
+    pub kind: rtk_proto::PrincipalKind,
+}
+fn party(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<LinkParty>> {
+    let facts = crate::facts::load(ctx.tx, principal)?;
+    Ok(facts.map(|facts| {
+        let credential = facts.credential.statement;
+        LinkParty {
+            principal,
+            handle: credential.handle,
+            org: credential.org,
+            kind: credential.kind,
+        }
+    }))
+}
+pub(crate) fn redemption_view(
+    ctx: &Ctx<'_>,
+    declaration: &Declaration,
+    redemption: &Redemption,
+    proposal: Option<ProposalId>,
+    space_name: Option<String>,
+) -> Result<LinkRedemption> {
+    let other = if redemption.device == ctx.inner.device {
+        declaration.creator
+    } else {
+        redemption.principal
+    };
+    Ok(LinkRedemption {
+        link: redemption.link,
+        space: rtk_links::ticket::target_space(declaration),
+        request: redemption.exchange().map_err(mapped)?,
+        principal: redemption.principal,
+        device: redemption.device,
+        code: comparison_code(&redemption.context(declaration)).map_err(mapped)?,
+        proposal,
+        party: party(ctx, other)?,
+        space_name,
+    })
+}
+
+/// What the ticket box of a join link says.
+pub(crate) fn ticket_content(ctx: &Ctx<'_>, declaration: &Declaration) -> Result<Vec<u8>> {
+    let record = space::load(ctx.tx, declaration.space)?;
+    Ok(rtk_codec::to_vec(&TicketContent::Join {
+        creator: Box::new(IdentityCard::own(ctx)?),
+        declaration: Box::new(declaration.clone()),
+        space_name: record.policy.name,
+    })?)
+}
+
+fn load_redeemed(ctx: &Ctx<'_>, link: LinkId) -> Result<Redeemed> {
+    ctx.tx
+        .get(REDEEMED, link.as_bytes())?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+}
+fn waiting_key(link: LinkId, request: RequestId) -> Vec<u8> {
+    [link.as_bytes().as_slice(), request.as_bytes()].concat()
+}
+fn load_waiting(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<Waiting> {
+    ctx.tx
+        .get(WAITING, &waiting_key(link, request))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// The creator's record of how `device` redeemed `link`, for the admission data of its Add. None
+/// is made once the link ended or the creator withdrew its yes: the members void such an Add, and
+/// the broker orders this device's commits only against what others did.
+pub(crate) fn redeemed(ctx: &Ctx<'_>, link: LinkId, device: DeviceId) -> Result<Redeemer> {
+    let waiting = ctx
+        .tx
+        .scan::<Waiting>(WAITING, link.as_bytes())?
+        .into_iter()
+        .map(|(_, waiting)| waiting)
+        .find(|waiting| waiting.redemption.statement.device == device)
+        .filter(|waiting| waiting.decision == Some(Decision::Admit))
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    if crate::links::has_ended(ctx, link)? {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let confirmed = waiting.approval.as_ref().map(|held| held.proposal.expiry);
+    Ok(Redeemer {
+        until: confirmed
+            .into_iter()
+            .chain([waiting.declaration.expiry])
+            .min()
+            .unwrap_or(waiting.declaration.expiry),
+        redemption: waiting.redemption,
+        approval: waiting.approval,
+    })
+}
+
+/// What this device's join-consent names, when it answers `link` (§4.3, §13.8).
+pub(crate) fn consent_digest(ctx: &Ctx<'_>, link: LinkId) -> Result<[u8; 32]> {
+    let held = load_redeemed(ctx, link)?;
+    rtk_links::ticket::consent_digest(&held.declaration, &held.redemption.statement).map_err(mapped)
+}
+
+/// The KeyPackage this device redeemed `link` with.
+pub(crate) fn key_package(ctx: &Ctx<'_>, link: LinkId) -> Result<Vec<u8>> {
+    Ok(load_redeemed(ctx, link)?.key_package)
+}
+
+/// An invitation that says it answers a redemption: this device redeemed that link, and the
+/// invitation comes from its creator, into its space.
+pub(crate) fn check_invitation(ctx: &Ctx<'_>, link: LinkId, invitation: &Invitation) -> Result<()> {
+    let declaration = load_redeemed(ctx, link)?.declaration;
+    if declaration.creator != invitation.inviter
+        || declaration.device != invitation.inviter_device
+        || rtk_links::ticket::target_space(&declaration) != invitation.space
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
+/// The invitation this device's flow for `link` waits for is one into that link's guest role.
+pub(crate) fn expects(invitation: &Invitation, link: Option<LinkId>) -> Result<()> {
+    if invitation.link != link {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Fetch and open the ticket box behind a join link's URL, without redeeming it. The creator
+    /// is authenticated by the facts in the box, against the org roots this endpoint pinned.
+    pub async fn open_join_ticket(
+        &self,
+        url: &str,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        network: &rtk_net::Network,
+    ) -> Result<OpenedJoinTicket> {
+        let open = OpenUrl::parse(url).map_err(mapped)?;
+        let public = PublicLinkUrl::parse(open.destination().url()).map_err(mapped)?;
+        let origin = public.origin().as_str().to_owned();
+        let link = public.id();
+        let passphrase = crate::links::passphrase(passphrase)?;
+        let (boxed, fragment) = fetch(open, network).await?;
+        self.run_changed(move |ctx| {
+            let (declaration, credential, content) =
+                self::open(ctx, link, &boxed, &fragment, passphrase.as_ref())?;
+            let TicketContent::Join { space_name, .. } = content else {
+                return Err(Outcome::TargetMismatch.into());
+            };
+            if declaration.verb != LinkVerb::JoinGuest {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            Ok(OpenedJoinTicket {
+                origin,
+                credential,
+                declaration,
+                space_name,
+            })
+        })
+        .await
+    }
+
+    /// Redeem an opened ticket: sign the redemption with a fresh KeyPackage and store it with the
+    /// exchange that carries it, which the join driver submits. Redeeming a link again resumes
+    /// the redemption this device already made of it.
+    pub async fn redeem_join_ticket(
+        &self,
+        ticket: OpenedJoinTicket,
+    ) -> Result<(JoinProgress, LinkRedemption)> {
+        self.run_changed(move |ctx| {
+            let declaration = ticket.declaration;
+            let link = declaration.link;
+            if let Some(held) = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())? {
+                let redemption = &held.redemption.statement;
+                let name = Some(held.space_name.clone());
+                let view = redemption_view(ctx, &held.declaration, redemption, None, name)?;
+                let progress = join_flow::progress(ctx, view.request)?.ok_or(Outcome::NotFound)?;
+                // A link somebody else held may be free again, and an approval nobody gave can be
+                // asked for again. Whether this device may is the broker's to say.
+                if matches!(
+                    progress.status,
+                    crate::JoinStatus::Pending | crate::JoinStatus::Admitted
+                ) {
+                    return Ok((progress, view));
+                }
+            }
+            let target = rtk_links::ticket::target_space(&declaration);
+            if space::find(ctx.tx, target)?
+                .is_some_and(|held| !matches!(held.state, crate::SpaceState::Removed))
+            {
+                // A member does not become a guest.
+                return Err(Outcome::CasConflict.into());
+            }
+            if ctx.now >= declaration.expiry {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            let certificate = ctx.identity()?.certificate.statement;
+            let (package, reference) = with_mls(ctx, |provider, validation| {
+                let package = KeyPackage::generate(
+                    provider,
+                    ctx.inner.keys().mls(),
+                    &certificate,
+                    PATIENCE,
+                    validation,
+                )?;
+                Ok((package.encode()?, package.reference()))
+            })?;
+            let redemption = Redemption::sign(
+                link,
+                certificate.principal,
+                certificate.device,
+                Some(reference),
+                ctx.inner.keys().signing(),
+            )
+            .map_err(mapped)?;
+            let name = Some(ticket.space_name.clone());
+            let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
+            let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+            let progress = join_flow::redeem(ctx, link, target, view.request, expires)?;
+            private_put(
+                ctx,
+                CREDENTIAL,
+                link,
+                ticket.credential.expose_for_redemption().as_bytes(),
+            )?;
+            ctx.tx.put(
+                REDEEMED,
+                link.as_bytes(),
+                &Redeemed {
+                    declaration,
+                    origin: ticket.origin,
+                    redemption,
+                    key_package: package,
+                    space_name: ticket.space_name,
+                },
+            )?;
+            Ok((progress, view))
+        })
+        .await
+    }
+
+    /// Who redeemed `link` and waits for its creator: each device, and the code to compare.
+    pub async fn link_redeemers(&self, link: LinkId) -> Result<Vec<LinkRedemption>> {
+        self.run(move |ctx| {
+            ctx.tx
+                .scan::<Waiting>(WAITING, link.as_bytes())?
+                .into_iter()
+                .filter(|(_, waiting)| waiting.decision.is_none())
+                .map(|(_, waiting)| {
+                    let redemption = &waiting.redemption.statement;
+                    let declaration = &waiting.declaration;
+                    redemption_view(ctx, declaration, redemption, waiting.proposal, None)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The creator compared codes and confirmed it on a separated channel: admit that device.
+    /// A confirmation that says no refuses it.
+    pub async fn confirm_redemption(
+        &self,
+        proposal: ProposalId,
+        confirmation: Signed<CeremonyConfirmation>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let pending = crate::ceremony::pending(ctx.tx, proposal)?.ok_or(Outcome::NotFound)?;
+            let TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) =
+                crate::ceremony::decision(&pending)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if verb == LinkVerb::Enroll {
+                return crate::link_enroll::confirm(ctx, link, pending, confirmation).map(drop);
+            }
+            let mut waiting = ctx
+                .tx
+                .scan::<Waiting>(WAITING, link.as_bytes())?
+                .into_iter()
+                .map(|(_, waiting)| waiting)
+                .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
+                .ok_or(Outcome::NotFound)?;
+            let principal = ctx.principal()?;
+            let devices = crate::facts::load(ctx.tx, principal)?
+                .ok_or(Outcome::NotAdmitted)?
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            match crate::ceremony::complete(
+                &pending,
+                &confirmation,
+                &devices,
+                Separation::Required,
+                ctx.now,
+            ) {
+                Ok(_) => {}
+                Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
+                    return decide(ctx, waiting, Decision::Refuse).map(drop);
+                }
+                Err(error) => return Err(error),
+            }
+            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+            waiting.approval = Some(AdmissionApproval {
+                proposal: pending,
+                confirmation,
+            });
+            decide(ctx, waiting, Decision::Admit).map(drop)
+        })
+        .await
+    }
+
+    /// Decide on the device that redeemed the link of exchange `request`, without a ceremony:
+    /// refuse it, or admit it where none is asked for. A yes can be taken back until the Add is
+    /// made. `false` when `request` is no redemption.
+    pub async fn decide_redemption(&self, request: RequestId, approve: bool) -> Result<bool> {
+        self.run_changed(move |ctx| {
+            for (key, mut waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+                if waiting.redemption.statement.exchange().map_err(mapped)? != request {
+                    continue;
+                }
+                match (waiting.decision, waiting.proposal) {
+                    (Some(Decision::Admit), _) if approve => {}
+                    (Some(Decision::Admit), _) => {
+                        waiting.decision = Some(Decision::Refuse);
+                        ctx.tx.put(WAITING, &key, &waiting)?;
+                        join_flow::withdraw(ctx, request)?;
+                    }
+                    (Some(_), _) if approve => return Err(Outcome::CasConflict.into()),
+                    (Some(_), _) => {}
+                    (None, Some(proposal)) if approve => {
+                        return Err(SdkError::CeremonyRequired(proposal));
+                    }
+                    (None, _) if approve => drop(decide(ctx, waiting, Decision::Admit)?),
+                    (None, _) => drop(decide(ctx, waiting, Decision::Refuse)?),
+                }
+                return Ok(true);
+            }
+            crate::link_enroll::decide(ctx, request, approve)
+        })
+        .await
+    }
+}
+
+/// Start the exchange that admits or refuses `waiting`'s device.
+fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result<JoinProgress> {
+    let declaration = waiting.declaration.clone();
+    let redemption = waiting.redemption.statement.clone();
+    waiting.decision = Some(decision);
+    if let Some(proposal) = waiting.proposal {
+        ctx.tx
+            .delete(crate::store::kind::PROPOSAL, proposal.as_bytes())?;
+    }
+    let request = redemption.exchange().map_err(mapped)?;
+    ctx.tx
+        .put(WAITING, &waiting_key(declaration.link, request), &waiting)?;
+    let target = rtk_links::ticket::target_space(&declaration);
+    let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+    if decision != Decision::Admit {
+        return join_flow::refuse(ctx, target, request, expires, redemption);
+    }
+    let invitation = space::invite_guest(ctx, target, redemption.principal, declaration.link)?;
+    join_flow::invite(
+        ctx,
+        target,
+        request,
+        expires,
+        redemption.principal,
+        invitation,
+    )
+}
+
+/// Whether the ceremony `proposal` can still be answered.
+pub(crate) fn answerable(ctx: &Ctx<'_>, proposal: ProposalId) -> Result<bool> {
+    Ok(crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|held| ctx.now < held.expiry))
+}
+
+/// Let go the redeemers whose ceremony lapsed without an answer.
+fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if let Some(proposal) = waiting.proposal
+            && waiting.decision.is_none()
+            && !answerable(ctx, proposal)?
+        {
+            decide(ctx, waiting, Decision::Lapsed)?;
+        }
+    }
+    crate::link_enroll::lapse_unanswered(ctx)
+}
+
+/// Take up one reservation of a link this device created. `false` refuses the redeemer: what it
+/// presented does not hold, or it is a member already.
+fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Result<bool> {
+    let redemption = Redemption::verify(&task.redemption)
+        .map_err(mapped)?
+        .clone();
+    let link = declaration.link;
+    let key = waiting_key(link, redemption.exchange().map_err(mapped)?);
+    if ctx.tx.exists(WAITING, &key)? {
+        return Ok(true);
+    }
+    let target = rtk_links::ticket::target_space(&declaration);
+    let record = space::load(ctx.tx, target)?;
+    if redemption.link != link
+        || record.policy.rights.contains_key(&redemption.principal)
+        || !record.policy.stands(&declaration, ctx.now)
+    {
+        return Ok(false);
+    }
+    let presented = rtk_codec::from_slice::<IdentityCard>(&task.claim)
+        .map_err(SdkError::from)
+        .and_then(|card| {
+            if card.principal() != redemption.principal {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            card.learn(ctx)
+        });
+    if crate::receive::verdict(presented)?.is_err() {
+        return Ok(false);
+    }
+    let certified = crate::links::certificate_of(ctx, redemption.principal, redemption.device);
+    if crate::receive::verdict(certified)?
+        .ok()
+        .is_none_or(|certificate| certificate.device_key != redemption.public_key)
+    {
+        return Ok(false);
+    }
+    let mut waiting = Waiting {
+        declaration: declaration.clone(),
+        redemption: task.redemption,
+        proposal: None,
+        approval: None,
+        decision: None,
+    };
+    let confidential = ConfidentialityLabel::HostConfidential;
+    if !declaration.approve_on_redeem
+        && record.policy.label != confidential
+        && space::info(ctx, target)?.label != confidential
+    {
+        decide(ctx, waiting, Decision::Admit)?;
+        return Ok(true);
+    }
+    let decision = TypedDecision::Admission(redemption.context(&declaration));
+    let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+    let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
+    crate::ceremony::keep(ctx.tx, &proposal)?;
+    waiting.proposal = Some(proposal.id);
+    ctx.tx.put(WAITING, &key, &waiting)?;
+    Ok(true)
+}
+
+impl BrokerClient {
+    /// Collect the redemptions of this device's join links and start on each: a ceremony where
+    /// one is asked for, the admission where none is.
+    pub(crate) async fn collect_redemptions(&self) -> Result<()> {
+        let links = self.live_links().await?;
+        let tickets: Vec<_> = links
+            .into_iter()
+            .filter(|link| matches!(link.verb, LinkVerb::JoinGuest | LinkVerb::Enroll))
+            .collect();
+        let spaces: BTreeSet<_> = tickets.iter().map(|link| link.space).collect();
+        // Whom their creator's human never answered is refused, so that the use is free again.
+        self.endpoint.run_changed(lapse_unanswered).await?;
+        for space in spaces {
+            // One space that does not answer keeps no other one's redeemers waiting.
+            let tasks = match self.poll_tickets(space).await {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    tracing::debug!(%space, outcome = %error.outcome(), "join link redemptions deferred");
+                    continue;
+                }
+            };
+            for task in tasks {
+                let redemption = task.redemption.statement.clone();
+                let Some(declaration) = tickets
+                    .iter()
+                    .find(|link| link.link == redemption.link)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let level = declaration.level;
+                let taken = self
+                    .endpoint
+                    .run_changed(move |ctx| match declaration.verb {
+                        LinkVerb::Enroll => crate::link_enroll::receive(ctx, declaration, task),
+                        _ => receive(ctx, declaration, task),
+                    })
+                    .await;
+                let settled = match taken {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.refuse_ticket(space, level, redemption, true).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = settled {
+                    tracing::debug!(outcome = %error.outcome(), "redemption deferred");
+                }
+            }
+        }
+        self.refuse_enrollments().await
+    }
+
+    /// Every redeemer in `space` that waits for this device.
+    pub(crate) async fn poll_tickets(&self, space: SpaceId) -> Result<Vec<TicketTask>> {
+        let mut all = Vec::new();
+        let mut after = None;
+        loop {
+            let frame = self
+                .domain_request(
+                    // Every level's handler serves the same ops; L1 carries them.
+                    crate::links::capability(LinkLevel::L1)?,
+                    tickets::POLL.into(),
+                    tickets::TicketPoll { space, after },
+                )
+                .await?;
+            let page: Vec<TicketTask> = rtk_codec::from_slice(&frame.body)?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            let last = last.redemption.statement.exchange().map_err(mapped)?;
+            // Pages move forward, whatever the broker sends.
+            if after.is_some_and(|after| last <= after) {
+                return Err(Outcome::Malformed.into());
+            }
+            after = Some(last);
+            all.extend(page);
+        }
+    }
+
+    pub(crate) async fn consume_ticket(
+        &self,
+        consume: Signed<rtk_links::wire::ConsumeTicket>,
+        reply: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.domain_request(
+            // As for a poll, whichever level the link has.
+            crate::links::capability(LinkLevel::L1)?,
+            tickets::CONSUME.into(),
+            tickets::TicketConsume { consume, reply },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn refuse_ticket(
+        &self,
+        space: SpaceId,
+        level: LinkLevel,
+        redemption: Redemption,
+        bar: bool,
+    ) -> Result<()> {
+        self.domain_request(
+            crate::links::capability(level)?,
+            tickets::REFUSE.into(),
+            TicketRefuse {
+                space,
+                redemption,
+                bar,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Redeem `link` at the broker with the redemption stored for it. The same bytes again get
+    /// the same answer, so a lost one is asked for again.
+    pub(crate) async fn submit_redemption(&self, link: LinkId) -> Result<TicketAnswer> {
+        let (level, submission) = self
+            .endpoint
+            .run(move |ctx| {
+                let held = load_redeemed(ctx, link)?;
+                let credential = private_get(ctx, CREDENTIAL, link)?.ok_or(Outcome::NotAdmitted)?;
+                let credential = std::str::from_utf8(&credential)
+                    .map_err(|_| crate::store::corrupt("ticket credential"))?;
+                let credential = TicketCredential::parse(credential).map_err(mapped)?;
+                let claim = rtk_codec::to_vec(&IdentityCard::own(ctx)?)?;
+                Ok((
+                    held.declaration.level,
+                    TicketSubmission::new(&credential, held.redemption, claim),
+                ))
+            })
+            .await?;
+        let frame = self
+            .domain_request(
+                crate::links::capability(level)?,
+                tickets::REDEEM.into(),
+                submission,
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(&frame.body)?)
+    }
+}
+
+/// The exchange ended for the redeemer: its credential is worthless now.
+pub(crate) fn forget_credential(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
+    ctx.tx.delete(CREDENTIAL, link.as_bytes())
+}
+/// The exchange ended without a guest: what this device kept about the redeemer goes.
+pub(crate) fn forget_redeemer(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<()> {
+    ctx.tx.delete(WAITING, &waiting_key(link, request))
+}
+/// The redemption behind an exchange of this device's link, with the space and level the broker
+/// knows the link by, and whether the device was let go without anybody's decision.
+pub(crate) fn waiting(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+    request: RequestId,
+) -> Result<(Redemption, SpaceId, LinkLevel, bool)> {
+    let held = load_waiting(ctx, link, request)?;
+    Ok((
+        held.redemption.statement,
+        held.declaration.space,
+        held.declaration.level,
+        held.decision == Some(Decision::Lapsed),
+    ))
+}
+
+impl Endpoint {
+    /// The guests of `space` that came by `link` and are still in it.
+    pub async fn link_guests(&self, space: SpaceId, link: LinkId) -> Result<Vec<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let guests = record.policy.join_links.guests().iter();
+            Ok(guests
+                .filter(|(_, guest)| guest.link == link)
+                .map(|(principal, _)| *principal)
+                .collect())
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Endpoint {
+    /// Test support: forget here that this device is a guest of `space`, as a modified client
+    /// would. The space's other members and the broker know better.
+    pub async fn forget_guest_role(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            crate::join_link::departed(&mut record.policy, me);
+            let rights = space::expected_rights(&record.policy, me);
+            record.policy.rights.insert(me, rights);
+            space::store(ctx.tx, &record)
+        })
+        .await
+    }
+}
+
+/// Guests of a link that are on their way out, by space and link.
+const REMOVAL: &str = "join-link-removal";
+
+impl Endpoint {
+    /// Remove the guests that came by `link` (§13.8). Its creator may, and an administrator. The
+    /// removals are stored here and committed one after another by the join driver, so neither a
+    /// restart nor a lost race drops one. Returns how many guests are to go.
+    pub async fn remove_link_guests(&self, space: SpaceId, link: LinkId) -> Result<usize> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let administers = record.policy.holds_at(me, "space:admin", ctx.now);
+            let guests: Vec<_> = record
+                .policy
+                .join_links
+                .guests()
+                .iter()
+                .filter(|(_, guest)| guest.link == link)
+                .map(|(principal, _)| *principal)
+                .collect();
+            if !administers
+                && guests
+                    .iter()
+                    .any(|guest| !crate::join_link::may_remove(&record.policy, me, *guest))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if !guests.is_empty() {
+                let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
+                ctx.tx.put(REMOVAL, &key, &(space, link))?;
+            }
+            Ok(guests.len())
+        })
+        .await
+    }
+
+    /// Take the stored removals one step further. Who still has to go is asked anew each time: a
+    /// guest that left and was invited back as a member did not come by the link.
+    pub(crate) async fn remove_guests(&self) -> Result<()> {
+        let jobs = self
+            .run(|ctx| Ok(ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[])?))
+            .await?;
+        for (key, (space, link)) in jobs {
+            self.run_changed(move |ctx| {
+                let Some(record) = space::find(ctx.tx, space)? else {
+                    return ctx.tx.delete(REMOVAL, &key);
+                };
+                if !record.is_operational() || record.pending_commit.is_some() {
+                    return Ok(());
+                }
+                let next = space::roster(ctx, space)?.into_iter().find(|member| {
+                    record
+                        .policy
+                        .guest(member.principal)
+                        .is_some_and(|guest| guest.link == link)
+                });
+                match next {
+                    Some(member) => space::remove_device(ctx, space, member.device).map(drop),
+                    None => ctx.tx.delete(REMOVAL, &key),
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}

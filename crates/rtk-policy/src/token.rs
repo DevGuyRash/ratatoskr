@@ -329,6 +329,21 @@ impl CapabilityToken {
         Ok(self.parse(root)?.revocation_identifiers())
     }
 
+    /// Who issued this token and for which audience, after signature verification, whatever its
+    /// age. It says what the root signed and is no authority: every action still takes
+    /// [`verify_capability`].
+    pub fn signed_for(&self, root: CapabilityRoot) -> Result<(String, String), PolicyError> {
+        let biscuit = self.parse(root)?;
+        let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        Ok((
+            one_authority_string(&mut authorizer, "issuer($x)")?,
+            one_authority_string(&mut authorizer, "audience($x)")?,
+        ))
+    }
+
     /// Attenuate with a proof from the current holder and bind the child to an existing public
     /// session key. The caller must possess the current holder's private key; a public key or a
     /// delegate seed is never accepted as proof. Delegation is non-exclusive: proven ancestors

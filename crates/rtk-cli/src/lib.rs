@@ -126,6 +126,10 @@ pub enum SurfaceError {
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
     Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
@@ -136,7 +140,9 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable | Self::Startup | Self::Unanswered => {
+                Outcome::TargetUnavailable
+            }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
@@ -228,12 +234,6 @@ impl SurfaceClient {
         let Some(authorization) = authorization_from_environment() else {
             return Ok(None);
         };
-        Self::with_token(socket, authorization.as_str()).map(Some)
-    }
-
-    /// The client that uses `authorization` at `socket`, or at the address `RTK_API_LOOPBACK`
-    /// names.
-    pub fn with_token(socket: &Path, authorization: &str) -> Result<Self, SurfaceError> {
         let route = match std::env::var_os("RTK_API_LOOPBACK") {
             Some(address) => Route::Loopback(
                 address
@@ -247,7 +247,7 @@ impl SurfaceClient {
                 uid: expected_uid_from_environment(),
             },
         };
-        Ok(Self::at(route, authorization))
+        Ok(Some(Self::at(route, authorization.as_str())))
     }
 
     /// Network MCP may exchange this client's identity for one scoped call.
@@ -832,7 +832,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }

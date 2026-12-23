@@ -38,9 +38,29 @@ const PORT: u16 = 47654;
 const NO_PASSKEY: &str = r#"{"unavailable":true}"#;
 const PAGE: &str = include_str!("first_device/passkey.html");
 
+/// The key the recovery code is released to. It stays until the code was shown, so that an answer
+/// that got lost costs the person nothing.
+const RECIPIENT: &str = "first-device-recovery";
+
 /// Enroll this computer as the first device of the person `invitation` invites. The state directory
-/// has to be connected to the organization's server (`rtk connect`) and unused otherwise.
+/// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
+/// after an interruption, it goes on where it stopped.
 pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
+    let runtime = EndpointRuntime::open(state).await?;
+    let endpoint = runtime.endpoint();
+    let keys = runtime.identity_keys()?;
+    crate::identity::install_webauthn(
+        endpoint,
+        WebAuthnRelyingParty::new(RELYING_PARTY.0, RELYING_PARTY.1).map_err(domain)?,
+    )?;
+    let held = keys.agreement_key(RECIPIENT).map_err(domain)?;
+    if let Err(enrolled) = runtime.enrollment() {
+        // Everything but showing the code happened before.
+        return match held {
+            Some(recipient) => show_code(&runtime, &recipient, state).await,
+            None => Err(enrolled),
+        };
+    }
     let parse = || {
         TicketHandoff::parse(invitation)
             .map_err(|_| Error::malformed("invitation: copy it whole, with the part after `#`"))
@@ -52,12 +72,16 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
             "this invitation is for an agent: ask for one made with `--human`",
         ));
     }
-    let runtime = EndpointRuntime::open(state).await?;
-    runtime.enrollment()?;
-    let endpoint = runtime.endpoint();
-    let keys = runtime.identity_keys()?;
     let controllers = crate::identity::controller_set(&keys)?;
-    let recipient = X25519Secret::generate(&mut OsRng);
+    let recipient = match held {
+        Some(recipient) => recipient,
+        None => {
+            let recipient = X25519Secret::generate(&mut OsRng);
+            keys.put_agreement_key(RECIPIENT, &recipient)
+                .map_err(domain)?;
+            recipient
+        }
+    };
     let present = async |confirmation, authentication| {
         endpoint
             .present_enrollment_ticket(
@@ -74,12 +98,10 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         TicketPresented::Ceremony(proposal) => proposal,
         // Everything was confirmed before, and the organization's answer got lost.
         TicketPresented::Presentation(presentation) => {
+            println!("Going on with what you confirmed earlier.");
             let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
-            let principal = admit(&runtime, &claim).await?;
-            println!(
-                "You are enrolled as {principal}, with what you confirmed earlier. The recovery code was not shown then: receive it with `rtkd recovery save`."
-            );
-            return Ok(());
+            admit(&runtime, &claim).await?;
+            return show_code(&runtime, &recipient, state).await;
         }
     };
     let shown = endpoint.proposal(proposal).await.map_err(domain)?;
@@ -127,26 +149,34 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     .map_err(domain)?;
     let authentication = authenticate(shown.proposal.principal, challenge, &code, deadline).await?;
     let TicketPresented::Presentation(presentation) =
-        present(Some(confirmation.clone()), Some(authentication.clone())).await?
+        present(Some(confirmation), Some(authentication)).await?
     else {
         return Err(Error::denied("first-device presentation"));
     };
     let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
-    crate::identity::install_webauthn(
-        endpoint,
-        WebAuthnRelyingParty::new(RELYING_PARTY.0, RELYING_PARTY.1).map_err(domain)?,
-    )?;
     println!("Asking the organization to admit you…");
     admit(&runtime, &claim).await?;
+    show_code(&runtime, &recipient, state).await
+}
+
+/// Show the recovery code, once this device is enrolled, and forget the key it was released to.
+async fn show_code(
+    runtime: &EndpointRuntime,
+    recipient: &X25519Secret,
+    state: &Path,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
     let sealed = endpoint
-        .seal_recovery_handoff(confirmation, Some(authentication))
+        .first_device_recovery_code()
         .await
-        .map_err(domain)?;
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "first-device recovery code"))?;
     let secret = rtk_crypto::hpke_open(
-        &recipient,
+        recipient,
         rtk_sdk::RECOVERY_CODE_CONTEXT,
-        proposal.as_bytes(),
-        &sealed,
+        sealed.proposal.as_bytes(),
+        &sealed.code,
     )
     .map_err(|_| Error::refused(Outcome::DecryptFailed, "recovery code"))?;
     let secret = zeroize::Zeroizing::new(
@@ -154,43 +184,23 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     );
     println!(
         "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
-        written(&secret).as_str(),
+        crate::recovery::written(&secret).as_str(),
         state.display(),
-        principal = shown.proposal.principal,
+        principal = identity.certificate.statement.principal,
     );
+    runtime.identity_keys()?.remove(RECIPIENT).map_err(domain)?;
     Ok(())
 }
 
 /// Have the organization redeem `claim`, and take on the identity it grants.
-async fn admit(
-    runtime: &EndpointRuntime,
-    claim: &rtk_identity::TicketClaim,
-) -> Result<rtk_types::PrincipalId> {
+async fn admit(runtime: &EndpointRuntime, claim: &rtk_identity::TicketClaim) -> Result<()> {
     let approval = crate::identity::redeem_remotely(runtime, claim).await?;
     let identity = runtime
         .endpoint()
         .install_link(approval)
         .await
         .map_err(domain)?;
-    let principal = identity.certificate.statement.principal;
-    runtime.save_bootstrap(identity)?;
-    Ok(principal)
-}
-
-/// The code as a person writes it down: its 128 bits and a check byte, in groups of four.
-fn written(code: &[u8; 16]) -> zeroize::Zeroizing<String> {
-    let mut bytes = zeroize::Zeroizing::new([0; 17]);
-    bytes[..16].copy_from_slice(code);
-    bytes[16] = rtk_crypto::sha256(code)[0];
-    let text = zeroize::Zeroizing::new(data_encoding::BASE32_NOPAD.encode(bytes.as_ref()));
-    let mut grouped = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
-    for (index, symbol) in text.chars().enumerate() {
-        if index > 0 && index % 4 == 0 {
-            grouped.push('-');
-        }
-        grouped.push(symbol);
-    }
-    grouped
+    runtime.save_bootstrap(identity)
 }
 
 /// What the page posts. The person's browser made it; the authority checks every byte again.

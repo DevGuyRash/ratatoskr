@@ -32,6 +32,7 @@ impl Error {
     pub(crate) fn denied(context: &'static str) -> Self {
         Self::refused(Outcome::PolicyDenied, context)
     }
+    /// Why, in words that name no input.
     pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),

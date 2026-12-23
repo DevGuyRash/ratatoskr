@@ -10,8 +10,8 @@ use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn signed_requirements_cover_each_pair_without_granting_implementation_status() {
     let (report, postgres) = support::run([1; 32], 17).unwrap();
-    // 41 classes, excluding six same-capability SC pairs and three other same-axis pairs.
-    assert_eq!(report.manifest.pairs.len(), 41 * 40 / 2 - 9);
+    // 42 classes, excluding six same-capability SC pairs and three other same-axis pairs.
+    assert_eq!(report.manifest.pairs.len(), 42 * 41 / 2 - 9);
     assert!(report.manifest.pairs.iter().any(|p| {
         p.first.as_str() == "ceremony.cli"
             && p.second.as_str() == "identity.device-code"

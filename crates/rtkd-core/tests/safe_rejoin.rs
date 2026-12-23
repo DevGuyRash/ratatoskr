@@ -217,6 +217,11 @@ async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() 
     restored.context().lifecycle.shutdown.cancel();
     upkeep.await.unwrap();
     restored.close().await;
+
+    // Nor does a space it is no member of any more keep its daemon from its broker later.
+    restore::release(bob, &bob_dir).await;
+    let bob = std::sync::Arc::new(governance::open_runtime(&bob_dir).await);
+    bob.start_remote_broker(&address).await.unwrap();
     drop((a, alice, bob, members));
     broker.shutdown().await;
 }

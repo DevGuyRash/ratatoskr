@@ -33,12 +33,17 @@ pub enum IdentityDecision {
         key: rtk_proto::ControllerKeyId,
         proof: rtk_identity::BindingRevocationProof,
     },
+    /// Say that these entries, which key transparency lists under this principal and this device
+    /// did not add, are the principal's own (§7.6).
+    AcceptAlerts { alerts: Vec<rtk_kt::MonitorAlert> },
 }
 
 impl IdentityDecision {
     pub(crate) fn class(&self) -> CeremonyClass {
         match self {
-            Self::LinkDevice { .. } | Self::RotateDevice { .. } => CeremonyClass::DeviceLinking,
+            Self::LinkDevice { .. } | Self::RotateDevice { .. } | Self::AcceptAlerts { .. } => {
+                CeremonyClass::DeviceLinking
+            }
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
@@ -79,6 +84,16 @@ impl IdentityDecision {
                     binding.validity_start.as_millis(),
                     binding.expiry.as_millis()
                 )
+            }
+            Self::AcceptAlerts { alerts } => {
+                let mut text = format!(
+                    "Accept as added by principal {owner} what key transparency lists for it and this device did not add. If you did not add an entry yourself, do not confirm: somebody else may be acting as you.\n"
+                );
+                for alert in alerts {
+                    text.push_str(&crate::transparency::describe_alert(alert));
+                    text.push('\n');
+                }
+                text
             }
             Self::RevokeKey { principal, key, .. } => format!(
                 "Revoke key {key:?} for principal {principal} in its exact authority scope. Future controller statements using this binding are refused; already performed effects cannot be undone.\n"
@@ -173,7 +188,7 @@ impl Endpoint {
             }
             let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
             if !facts
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -222,7 +237,7 @@ impl Endpoint {
                     removal: removal.clone(),
                     signer: ctx.inner.keys().verifying_key(),
                 });
-                facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 ctx.tx
                     .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
                 crate::identity_journal::journal_device_set(
@@ -380,7 +395,7 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if !facts
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -404,7 +419,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let active: std::collections::BTreeSet<_> = set.active_devices().collect();
             Ok(facts
                 .chain
@@ -456,6 +471,13 @@ impl Endpoint {
                     key,
                     ..
                 } => *target == principal && crate::identity_bindings::is_bound(ctx, *key)?,
+                IdentityDecision::AcceptAlerts { alerts } => {
+                    let raised = crate::transparency::raised(ctx.tx)?;
+                    if alerts.is_empty() || alerts.iter().any(|alert| !raised.contains(alert)) {
+                        return Err(Outcome::NotFound.into());
+                    }
+                    true
+                }
             };
             if !authorized {
                 return Err(Outcome::PolicyDenied.into());

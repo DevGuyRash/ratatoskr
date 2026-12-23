@@ -28,6 +28,15 @@ use crate::space;
 /// state twice beside the MLS Welcome and has to fit the broker's frame.
 const MAX_STATE: usize = 256 * 1024;
 
+/// Whether the state of `space` still has room for one more member. An Add is no control, so its
+/// committer asks before it commits.
+pub(crate) fn require_room(ctx: &Ctx<'_>, space: rtk_types::SpaceId) -> Result<()> {
+    if crate::newcomer::state_size(ctx, space)? >= MAX_STATE {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(())
+}
+
 /// Whether `name` is a control whose effect is part of the state members agree on.
 fn is_named(name: &str) -> bool {
     [
@@ -42,6 +51,8 @@ fn is_named(name: &str) -> bool {
         crate::andon::ANDON_CONTROL,
         crate::andon::LEGACY_ANDON_CONTROL,
         crate::capability::CONTROL,
+        crate::join_link::CREATED_CONTROL,
+        crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
     ]
     .contains(&name)
@@ -164,7 +175,20 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
+    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let author = Author::of(&roster, header.statement.sender_device)?;
+    // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
+    // among what it does not send: whoever found a link's URL would otherwise settle what a
+    // newcomer holds, or halt the space, with a digest nobody can check.
+    if space::load(ctx.tx, space)?
+        .policy
+        .is_guest(author.principal)
+    {
+        crate::join_link::guest_says(&body.payload)?;
+    }
     let changes_rights = match name {
         crate::newcomer::ANCHOR_CONTROL => {
             return crate::newcomer::receive_anchor(ctx, space, &author, bytes);
@@ -181,7 +205,9 @@ pub(crate) fn apply(
         }
         crate::andon::ANDON_CONTROL
         | crate::andon::LEGACY_ANDON_CONTROL
-        | crate::capability::CONTROL => false,
+        | crate::capability::CONTROL
+        | crate::join_link::CREATED_CONTROL
+        | crate::join_link::ENDED_CONTROL => false,
         _ => true,
     };
     let before = crate::newcomer::state_size(ctx, space)?;
@@ -209,6 +235,13 @@ pub(crate) fn apply(
         }
         crate::space_management::CONTROL => {
             crate::space_management::apply(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::join_link::CREATED_CONTROL => {
+            crate::join_link::apply_created(ctx, space, &author, bytes)?
+        }
+        crate::join_link::ENDED_CONTROL => {
+            crate::join_link::apply_ended(ctx, space, &author, bytes)?;
             Effect::Bounded
         }
         crate::reporting::CONTROL => {

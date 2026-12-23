@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -50,13 +50,17 @@ pub struct Cli {
     /// State directory used when a daemon is started by this invocation.
     #[arg(long, global = true, env = "RTK_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Operate this service of the Linux system install (`endpoint` or `bridge-<platform>`) as
+    /// its operator: socket, credential and identities come from the installation.
+    #[arg(long, global = true, env = "RTK_SERVICE", conflicts_with_all = ["start_daemon", "api_token_stdin"])]
+    pub service: Option<String>,
     /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
     #[arg(
         long,
         global = true,
         env = "RTK_AGENT",
         value_name = "NAME",
-        conflicts_with = "api_token_stdin"
+        conflicts_with_all = ["api_token_stdin", "service"]
     )]
     pub agent: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
@@ -97,7 +101,10 @@ pub enum Command {
         command: Option<InboxCommand>,
     },
     #[command(args_conflicts_with_subcommands = true)]
+    /// Ask to join a listed space with `--args`, or redeem a join link: `rtk join <URL>`.
     Join {
+        #[command(flatten)]
+        link: JoinLinkArgs,
         #[command(flatten)]
         args: JsonArgs,
         #[command(subcommand)]
@@ -182,6 +189,21 @@ pub enum Command {
         #[command(subcommand)]
         command: OutboxCommand,
     },
+    /// Report a defect to the space's owner role (§11.8).
+    Defect {
+        #[command(subcommand)]
+        command: DefectCommand,
+    },
+    /// The files this machine's operator writes for its programs, as JSON.
+    Operator {
+        #[command(subcommand)]
+        command: OperatorCommand,
+    },
+    /// WASM extensions of this endpoint (§16).
+    Ext {
+        #[command(subcommand)]
+        command: ExtCommand,
+    },
     Introduction {
         #[command(subcommand)]
         command: IntroductionCommand,
@@ -243,8 +265,11 @@ pub enum Command {
     Approve(JsonArgs),
     /// Read a decision that waits for you, then confirm it with the code printed under it.
     Confirm(ConfirmArgs),
+    /// Resolve an effect whose outcome is unknown. Without `--args`, list every such effect.
     Reconcile(JsonArgs),
     Explain(ExplainArgs),
+    /// Answer one security question of PRD §20 from the endpoint's real state.
+    Security(SecurityArgs),
     Preflight(JsonArgs),
     Rehearse(RehearseArgs),
     /// What members of shared spaces see of declared availability.
@@ -345,17 +370,35 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
-    Andon(JsonArgs),
+    #[command(args_conflicts_with_subcommands = true)]
+    Andon {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<AndonCommand>,
+    },
     Burn(JsonArgs),
     Checkpoint(JsonArgs),
     Enroll(EnrollArgs),
+    /// Devices of a principal. Without a subcommand: what is gone if every device and the
+    /// recovery code are lost.
     Device {
         #[command(subcommand)]
-        command: DeviceCommand,
+        command: Option<DeviceCommand>,
     },
     Key {
         #[command(subcommand)]
         command: KeyCommand,
+    },
+    /// This endpoint's custodian key: read it, or rotate it.
+    Custodian {
+        #[command(subcommand)]
+        command: CustodianCommand,
+    },
+    /// The org's pinned root: read it, or follow a change `rtkd org-root` signed.
+    OrgRoot {
+        #[command(subcommand)]
+        command: OrgRootCommand,
     },
     Recover(JsonArgs),
     #[command(args_conflicts_with_subcommands = true)]
@@ -422,8 +465,96 @@ pub struct LinkCreateArgs {
     pub args: Option<String>,
 }
 
+/// A join link to redeem (§13.5). The URL goes to the daemon as a private transfer, and never into
+/// a request body.
+#[derive(Args, Debug)]
+pub struct JoinLinkArgs {
+    /// The join link's whole URL, with its fragment; `@FILE` reads it.
+    #[arg(conflicts_with = "args")]
+    pub url: Option<String>,
+    /// Read the passphrase of an L2 link from this file.
+    #[arg(long, requires = "url")]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// The steps of keeping and using a recovery code (§4.6). The code itself is shown and typed only
+/// in `rtkd recovery`, on a device that hosts no agent. `@FILE` reads a text from a file.
+#[derive(Args, Debug)]
+#[group(multiple = false, conflicts_with_all = ["approve_device_code", "device_code", "poll_device_code", "add_device", "admit_device", "new_device", "issue_ticket", "ticket", "args"])]
+pub struct RecoveryArgs {
+    /// Propose releasing this principal's recovery code to the client that shows this key
+    /// (`rtkd recovery save` on your second device).
+    #[arg(long, value_name = "KEY")]
+    pub recovery_setup: Option<String>,
+    /// Release the code, sealed, to the client that signed this confirmation.
+    #[arg(long, value_name = "CONFIRMATION")]
+    pub recovery_code: Option<String>,
+    /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub recover: Option<rtk_types::PrincipalId>,
+    /// On the new device: take part with what `rtkd recovery use` printed, and print the
+    /// admission for whoever enrolled the principal.
+    #[arg(long, value_name = "PROOF")]
+    pub recovery_proof: Option<String>,
+    /// Where the principal was enrolled: admit the new device and print its approval.
+    #[arg(long, value_name = "ADMISSION")]
+    pub admit_recovery: Option<String>,
+    /// On the new device: take on the identity this approval returns.
+    #[arg(long, value_name = "APPROVAL")]
+    pub recovered: Option<String>,
+}
+
+impl RecoveryArgs {
+    fn step(&self) -> Result<Option<rtk_api::dto::EnrollLink>, SurfaceError> {
+        use rtk_api::dto::{EnrollLink, Rce};
+        fn carried<T: serde::Serialize + serde::de::DeserializeOwned>(
+            text: &str,
+        ) -> Result<Rce<T>, SurfaceError> {
+            let text = match text.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
+                None => text.to_owned(),
+            };
+            serde_json::from_value(Value::String(text.trim().to_owned()))
+                .map_err(|_| SurfaceError::Malformed)
+        }
+        Ok(Some(if let Some(key) = &self.recovery_setup {
+            serde_json::from_value(serde_json::json!({
+                "step": "recovery-setup",
+                "recipient": key.trim(),
+            }))
+            .map_err(|_| SurfaceError::Malformed)?
+        } else if let Some(confirmation) = &self.recovery_code {
+            EnrollLink::RecoveryCode {
+                confirmation: carried(confirmation)?,
+            }
+        } else if let Some(principal) = self.recover {
+            EnrollLink::RecoverDevice { principal }
+        } else if let Some(proof) = &self.recovery_proof {
+            let proof: rtk_identity::RecoveryProof = carried(proof)?
+                .decode()
+                .map_err(|_| SurfaceError::Malformed)?;
+            EnrollLink::RecoverWithKey {
+                certificate: Rce::new(&proof.certificate).map_err(|_| SurfaceError::Malformed)?,
+                rotation: Rce::new(&proof.rotation).map_err(|_| SurfaceError::Malformed)?,
+            }
+        } else if let Some(admission) = &self.admit_recovery {
+            EnrollLink::AdmitRecovery {
+                admission: carried(admission)?,
+            }
+        } else if let Some(approval) = &self.recovered {
+            EnrollLink::Install {
+                approval: carried(approval)?,
+            }
+        } else {
+            return Ok(None);
+        }))
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
+    #[command(flatten)]
+    pub recovery: RecoveryArgs,
     /// Confirm the agent's public ticket on a separately enrolled human device.
     /// Supply the expected device and enrollment plan via --args @FILE.
     #[arg(long, value_name="TICKET", requires="args", conflicts_with_all=["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "api_token_stdin", "start_daemon", "socket"])]
@@ -434,6 +565,17 @@ pub struct EnrollArgs {
     /// Check approval and install this device using the public ticket from --device-code.
     #[arg(long, value_name="TICKET", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub poll_device_code: Option<String>,
+    /// Print the text to carry to a second device (`rtkd device join` there), which will hold this
+    /// principal's controller keys away from its agents (§12.9).
+    #[arg(long, conflicts_with_all = ["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub add_device: bool,
+    /// Link the second device that answered with this text (`@FILE` reads it) and move the
+    /// controllers to the keys it made. Needs the code it shows.
+    #[arg(long, value_name = "ANSWER", requires = "code", conflicts_with_all = ["add_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub admit_device: Option<String>,
+    /// With `--admit-device`: the code the second device shows.
+    #[arg(long, requires = "admit_device")]
+    pub code: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -458,6 +600,9 @@ pub struct EnrollArgs {
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// Cancel an invitation that nobody used yet (`@FILE` reads it).
+    #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub cancel_ticket: Option<String>,
     /// On the operator's daemon: redeem a claim that was carried here (`@FILE` reads it), and
     /// print the approval to carry back.
     #[arg(long, value_name = "CLAIM", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
@@ -465,6 +610,13 @@ pub struct EnrollArgs {
     /// On the enrolling machine: take on the identity a carried approval grants (`@FILE` reads it).
     #[arg(long, value_name = "APPROVAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "redeem", "args"])]
     pub accept: Option<String>,
+    /// Redeem an enrollment link as this device's new identity (`@FILE` reads the URL). Compare
+    /// the code it shows with the link's creator, then run it again to finish.
+    #[arg(long, value_name = "URL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "device_code", "poll_device_code"])]
+    pub link: Option<String>,
+    /// With `--link`: read the passphrase of an L2 link from this file.
+    #[arg(long, requires = "link")]
+    pub passphrase_file: Option<PathBuf>,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -485,10 +637,28 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
+    /// Install, upgrade or remove the Linux system install, as root. The options after it are
+    /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
+    /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
+    /// Install the executable only, and register no service that starts at login.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    pub no_service: bool,
+    /// Stop and remove this user's service and installed executables. The state directory keeps
+    /// the identity, its keys and its messages.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        requires = "system",
+        value_name = "INSTALLER OPTIONS"
+    )]
+    pub installer: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args, Debug)]
@@ -533,6 +703,21 @@ pub struct ExplainArgs {
     #[arg(long)]
     pub diagram: bool,
     #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SecurityArgs {
+    /// device-origin, growth, readers, two-person, visibility, disclosures, link, secret,
+    /// consent, consent-loosening, controller, keys, verification, burn, revocation,
+    /// recovery-loss, outcome-unknown or guarantee.
+    pub question: Option<String>,
+    /// The device, space, message, link, secret or revocation the question is about.
+    pub id: Option<String>,
+    /// With `guarantee`: only this one, by its catalog ID.
+    #[arg(long)]
+    pub guarantee: Option<String>,
+    #[arg(long = "args", conflicts_with_all = ["question", "id", "guarantee"])]
     pub args: Option<String>,
 }
 
@@ -658,10 +843,10 @@ pub enum Shell {
 
 // Each JSON subcommand has one operation for its arguments, help and error envelopes.
 macro_rules! simple_group {
-    ($name:ident { $($variant:ident => $op:ident),+ $(,)? }) => {
+    ($name:ident { $($variant:ident $(($alias:literal))? => $op:ident),+ $(,)? }) => {
         #[derive(Subcommand, Debug)]
         pub enum $name {
-            $(#[command(about = OperationId::$op.spec().description)] $variant(JsonArgs),)+
+            $(#[command(about = OperationId::$op.spec().description $(, visible_alias = $alias)?)] $variant(JsonArgs),)+
         }
         impl $name {
             fn request(&self) -> (OperationId, &JsonArgs) {
@@ -671,7 +856,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -699,7 +884,7 @@ impl ConsentCommand {
         }
     }
 }
-simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -709,13 +894,16 @@ simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
+simple_group!(AndonCommand { List ("ls") => AndonList });
 simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
 simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
 simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
-simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
+simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
+simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
+simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
@@ -725,7 +913,7 @@ simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cance
 simple_group!(DirectoryCommand { Search => DirectorySearch, Card => DirectoryCard, List => DirectoryList, Edit => DirectoryEdit, Unlist => DirectoryUnlist });
 simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => AvailabilityList });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
-simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
+simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Moderate => MessageModerate, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
 simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
@@ -737,6 +925,160 @@ simple_group!(BudgetCommand { Apply => BudgetApply, Get => BudgetGet, Binding =>
 simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
 simple_group!(OutboxCommand { Redrive => OutboxRedrive });
+simple_group!(DefectCommand { Report => DefectReport });
+simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap });
+
+#[derive(Subcommand, Debug)]
+pub enum OperatorCommand {
+    /// Print a file as JSON, in which a byte string is `base64:…`.
+    Show(OperatorFileArgs),
+    /// Replace a file with JSON, once the program that reads it accepts it; restart that program
+    /// to use it.
+    Write {
+        #[command(flatten)]
+        target: OperatorFileArgs,
+        /// The JSON to write; standard input when omitted.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct OperatorFileArgs {
+    pub kind: OperatorFileKind,
+    /// The file itself, when it is not in the state directory under its usual name. An identity
+    /// authority and a broker keep theirs in their own directories.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum OperatorFileKind {
+    KtTrust,
+    Monitoring,
+    PublicFetch,
+    PublicFetchProof,
+    MonitorNetwork,
+    Extensions,
+    MetadataExtension,
+    CustodianNetwork,
+    JournalWitnessing,
+}
+
+/// Why an act on this machine's own files was refused.
+struct LocalRefusal(Outcome, Option<&'static str>);
+impl From<Outcome> for LocalRefusal {
+    fn from(outcome: Outcome) -> Self {
+        Self(outcome, None)
+    }
+}
+impl From<rtkd_core::Error> for LocalRefusal {
+    fn from(error: rtkd_core::Error) -> Self {
+        Self(error.outcome(), error.context())
+    }
+}
+
+/// `rtk operator`: an operator's act on this machine's own files, never an API operation.
+fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, LocalRefusal> {
+    use rtkd_core::operator_files::OperatorFile;
+    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command;
+    let file = match target.kind {
+        OperatorFileKind::KtTrust => OperatorFile::KtTrust,
+        OperatorFileKind::Monitoring => OperatorFile::Monitoring,
+        OperatorFileKind::PublicFetch => OperatorFile::PublicFetch,
+        OperatorFileKind::PublicFetchProof => OperatorFile::PublicFetchProof,
+        OperatorFileKind::MonitorNetwork => OperatorFile::MonitorNetwork,
+        OperatorFileKind::Extensions => OperatorFile::Extensions,
+        OperatorFileKind::MetadataExtension => OperatorFile::MetadataExtension,
+        OperatorFileKind::CustodianNetwork => OperatorFile::CustodianNetwork,
+        OperatorFileKind::JournalWitnessing => OperatorFile::JournalWitnessing,
+    };
+    let path = match &target.file {
+        Some(path) => path.clone(),
+        None => {
+            rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::PolicyDenied)?;
+            file.path(state)
+        }
+    };
+    if let OperatorCommand::Write { from, .. } = command {
+        let mut text = Vec::new();
+        match from {
+            Some(from) => std::fs::File::open(from)
+                .and_then(|f| f.take(MAX_OPERATOR_JSON).read_to_end(&mut text)),
+            None => io::stdin()
+                .lock()
+                .take(MAX_OPERATOR_JSON)
+                .read_to_end(&mut text),
+        }
+        .map_err(|_| Outcome::TargetUnavailable)?;
+        let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
+        file.write(&path, value)?;
+    }
+    Ok(file.show(&path)?)
+}
+/// A 1 MiB file, all of it bytes, as JSON.
+const MAX_OPERATOR_JSON: u64 = 8 * 1024 * 1024;
+
+#[derive(Subcommand, Debug)]
+pub enum ExtCommand {
+    /// Add a module to this machine's catalog as its operator; restart the daemon to load it.
+    Provision(ExtProvisionArgs),
+    #[command(flatten)]
+    Operation(ExtOperation),
+}
+
+#[derive(Args, Debug)]
+pub struct ExtProvisionArgs {
+    /// A module that ships with Ratatoskr.
+    #[arg(long, required_unless_present = "module", conflicts_with_all = ["module", "manifest"])]
+    pub template: Option<ExtTemplate>,
+    /// The module's WASM file.
+    #[arg(long, requires = "manifest")]
+    pub module: Option<PathBuf>,
+    /// The module's manifest as JSON.
+    #[arg(long, requires = "module")]
+    pub manifest: Option<PathBuf>,
+    /// Make the module this machine's broker policy instead: a JSON file with the `operation`
+    /// that decides, the `principal` it acts as and the `spaces` whose headers it may see.
+    #[arg(long, requires = "module")]
+    pub broker_policy: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExtTemplate {
+    /// Fingerprints errors, reports new ones to the owner role and escalates recurring ones.
+    ErrorWatcher,
+}
+
+/// `rtk ext provision`: an operator's act on this machine's own files, never an API operation.
+fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, LocalRefusal> {
+    let read = |path: &Path| std::fs::read(path).map_err(|_| Outcome::TargetUnavailable);
+    let (manifest, wasm) = match (&args.template, &args.module, &args.manifest) {
+        (Some(ExtTemplate::ErrorWatcher), None, None) => (
+            rtkd_core::extension::error_watcher()?,
+            rtkd_core::extension::ERROR_WATCHER_MODULE.to_vec(),
+        ),
+        (None, Some(module), Some(manifest)) => (
+            serde_json::from_slice(&read(manifest)?).map_err(|_| Outcome::Malformed)?,
+            read(module)?,
+        ),
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    let namespace = manifest.namespace.clone();
+    let hash = match &args.broker_policy {
+        None => rtkd_core::extension::provision(state, manifest, wasm),
+        Some(policy) => rtkd_core::extension::provision_broker_policy(
+            &state.join("broker"),
+            manifest,
+            wasm,
+            serde_json::from_slice(&read(policy)?).map_err(|_| Outcome::Malformed)?,
+        ),
+    }?;
+    Ok(serde_json::json!({
+        "namespace": namespace,
+        "module_hash": data_encoding::BASE64.encode(&hash),
+    }))
+}
 simple_group!(IntroductionCommand { Send => IntroductionSend });
 simple_group!(AirlockCommand { List => AirlockList, Decline => AirlockDecline });
 simple_group!(ArchiveCommand { Read => ArchiveRead, Rotate => ArchiveRotate });
@@ -1010,15 +1352,28 @@ fn generated_request_id() -> RequestId {
     RequestId::from_bytes(bytes)
 }
 
-/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
-/// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
+/// A step of the caller's person about its consent, which the daemon takes in its own shell path.
 fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
     let mut invocation = Invocation::new(operation, Vec::new());
     invocation.decision = Some(crate::session::Decision::Consent(step));
     invocation
 }
 
+/// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
+/// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(invitation) = &args.cancel_ticket {
+        let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
+        let request = serde_json::json!({
+            "new_device": false,
+            "display_name": "",
+            "link": { "step": "cancel-ticket", "ticket": ticket },
+        });
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            request.to_string().into_bytes(),
+        ));
+    }
     let carried = [
         (&args.redeem, "redeem-ticket", "claim"),
         (&args.accept, "install", "approval"),
@@ -1040,14 +1395,47 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         ));
     }
     let bytes = json_arguments(args.args.as_deref())?;
+    if let Some(url) = &args.link {
+        // `--args` carries what a human's first device adds: the recipient of its recovery code,
+        // and the ceremony's confirmation and authentication.
+        let mut step: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref())?;
+        step.insert("step".into(), "redeem-link".into());
+        step.insert(
+            "link".into(),
+            serde_json::to_value(link).map_err(|_| SurfaceError::Malformed)?,
+        );
+        let request = serde_json::json!({
+            "new_device": false, "principal": null, "display_name": "", "org": null, "link": step,
+        });
+        let mut invocation = Invocation::new(
+            OperationId::Enroll,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        );
+        invocation.uploads = uploads;
+        return Ok(invocation);
+    }
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
-        let link = match &args.poll_device_code {
-            Some(ticket) => EnrollLink::PollDeviceCode {
+        let recovery = args.recovery.step()?;
+        let link = match (&args.poll_device_code, &args.admit_device) {
+            _ if recovery.is_some() => recovery.ok_or(SurfaceError::Malformed)?,
+            (Some(ticket), _) => EnrollLink::PollDeviceCode {
                 ticket: ticket.clone(),
             },
-            None => EnrollLink::DeviceCode,
+            (None, Some(answer)) => EnrollLink::AdmitDevice {
+                answer: match answer.strip_prefix('@') {
+                    Some(path) => {
+                        std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?
+                    }
+                    None => answer.clone(),
+                },
+                code: args.code.clone().ok_or(SurfaceError::Malformed)?,
+            },
+            (None, None) if args.add_device => EnrollLink::InviteDevice,
+            (None, None) => EnrollLink::DeviceCode,
         };
         let request = EnrollRequest {
             new_device: false,
@@ -1251,6 +1639,77 @@ fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 
+fn security_question(question: &SecurityQuestion) -> Result<Invocation, SurfaceError> {
+    Ok(Invocation::new(
+        OperationId::SecurityAnswer,
+        serde_json::to_vec(question).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn security_invocation(args: &SecurityArgs) -> Result<Invocation, SurfaceError> {
+    if args.args.is_some() {
+        return Ok(Invocation::new(
+            OperationId::SecurityAnswer,
+            json_arguments(args.args.as_deref())?,
+        ));
+    }
+    let id = || args.id.as_deref().ok_or(SurfaceError::Malformed);
+    let question = args.question.as_deref().ok_or(SurfaceError::Malformed)?;
+    if args.guarantee.is_some() && question != "guarantee" {
+        return Err(SurfaceError::Malformed);
+    }
+    let question = match question {
+        "device-origin" => SecurityQuestion::DeviceOrigin {
+            device: parse_id(id()?)?,
+        },
+        "growth" => SecurityQuestion::Growth {
+            space: parse_id(id()?)?,
+        },
+        "readers" => SecurityQuestion::Readers {
+            space: parse_id(id()?)?,
+        },
+        "two-person" => SecurityQuestion::TwoPerson {
+            space: parse_id(id()?)?,
+        },
+        "visibility" => SecurityQuestion::Visibility {
+            space: args.id.as_deref().map(parse_id).transpose()?,
+        },
+        "disclosures" => SecurityQuestion::Disclosures {
+            message: parse_value(id()?)?,
+        },
+        "link" => SecurityQuestion::Link {
+            link: parse_id(id()?)?,
+        },
+        "secret" => SecurityQuestion::Secret {
+            handle: parse_id(id()?)?,
+        },
+        "verification" => SecurityQuestion::Verification {
+            space: parse_id(id()?)?,
+        },
+        "burn" => SecurityQuestion::Burn {
+            message: parse_value(id()?)?,
+        },
+        "revocation" => SecurityQuestion::Revocation {
+            revocation: parse_json_id(id()?)?,
+        },
+        "guarantee" => SecurityQuestion::Guarantee {
+            space: parse_id(id()?)?,
+            guarantee: args.guarantee.clone(),
+        },
+        "outcome-unknown" => SecurityQuestion::OutcomeUnknown {
+            space: args.id.as_deref().map(parse_id).transpose()?,
+        },
+        _ if args.id.is_some() => return Err(SurfaceError::Malformed),
+        "consent" => SecurityQuestion::Consent {},
+        "consent-loosening" => SecurityQuestion::ConsentLoosening {},
+        "controller" => SecurityQuestion::Controller {},
+        "keys" => SecurityQuestion::Keys {},
+        "recovery-loss" => SecurityQuestion::RecoveryLoss {},
+        _ => return Err(SurfaceError::Malformed),
+    };
+    security_question(&question)
+}
+
 fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = args.args.as_deref() {
         if args.target.is_some() || args.new || args.from_bridged.is_some() || args.note.is_some() {
@@ -1398,6 +1857,72 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
     Ok(invocation)
 }
 
+/// A link to redeem: its URL and passphrase travel as private transfers.
+fn redeemed_link(
+    url: &str,
+    passphrase_file: Option<&Path>,
+) -> Result<(JoinLinkInput, Vec<crate::transfer::Upload>), SurfaceError> {
+    let url = match url.strip_prefix('@') {
+        Some(path) => {
+            Zeroizing::new(std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?)
+        }
+        None => Zeroizing::new(url.to_owned()),
+    };
+    let parsed =
+        rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
+    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+        .map_err(|_| SurfaceError::Malformed)?;
+    let mut uploads = Vec::new();
+    let mut upload = |bytes: Zeroizing<Vec<u8>>| {
+        let id = crate::transfer::transfer_id();
+        uploads.push(crate::transfer::Upload {
+            id,
+            source: crate::transfer::Source::Bytes(bytes),
+        });
+        id
+    };
+    let credential_transfer = upload(Zeroizing::new(url.trim().as_bytes().to_vec()));
+    let passphrase_transfer = match passphrase_file {
+        None => None,
+        Some(path) => {
+            let mut bytes = read_secret_value_with_capacity(Some(path), Some(4096))?;
+            while bytes
+                .last()
+                .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+            {
+                bytes.pop();
+            }
+            Some(upload(Zeroizing::new(bytes.to_vec())))
+        }
+    };
+    let link = JoinLinkInput {
+        link: public.id(),
+        credential_transfer,
+        passphrase_transfer,
+    };
+    Ok((link, uploads))
+}
+
+/// `rtk join <URL>` (§13.5).
+fn join_link_invocation(
+    url: &str,
+    passphrase_file: Option<&Path>,
+) -> Result<Invocation, SurfaceError> {
+    let (link, uploads) = redeemed_link(url, passphrase_file)?;
+    let request = JoinRequest {
+        space: None,
+        link: Some(link),
+        note: String::new(),
+        introduction: None,
+    };
+    let mut invocation = Invocation::new(
+        OperationId::Join,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.uploads = uploads;
+    Ok(invocation)
+}
+
 /// `rtk paste [--once] [--passphrase] [--expire 1d] < file` (§13.10).
 fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     use std::io::Read;
@@ -1506,6 +2031,119 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
     read_trust_bundle(&path)
+}
+
+/// The user install's service in `state` (PRD §17.5): registered and started once the daemon has
+/// put the verified executable in place, or removed with it.
+async fn install_service(state: &Path, remove: bool) -> Value {
+    let done = async {
+        let service = rtkd_core::user_service::UserService::new(state)?;
+        if remove {
+            service.remove().await
+        } else {
+            service.register()?;
+            service.start().await
+        }
+    };
+    match done.await {
+        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            }),
+        Err(error) => {
+            // The error's own text begins with its outcome.
+            let text = error.to_string();
+            let outcome = error.outcome();
+            let reason = text
+                .strip_prefix(&format!("{outcome}: "))
+                .unwrap_or(&text)
+                .to_owned();
+            reported(OperationId::Install, outcome, Some(&reason))
+        }
+    }
+}
+
+/// How this account operates a service of the Linux system install (§17.5).
+#[cfg(target_os = "linux")]
+use rtkd_core::service::Access;
+#[cfg(not(target_os = "linux"))]
+struct Access {
+    socket: PathBuf,
+    server_uid: u32,
+    custodian_uid: u32,
+    authorization: Zeroizing<String>,
+}
+fn installed_service(name: &str) -> rtkd_core::Result<Access> {
+    #[cfg(target_os = "linux")]
+    {
+        Access::load(rtkd_core::service::Service::parse(name)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        Err(rtkd_core::Error::refused(
+            Outcome::CapabilityAbsent,
+            "system service installation on this platform",
+        ))
+    }
+}
+
+/// `rtk install --system` is the native installer in `rtkd`, run here by the same user with the
+/// same options: root installs, anyone else is refused before anything changes.
+#[cfg(target_os = "linux")]
+async fn install_system(options: &[std::ffi::OsString]) -> Value {
+    let run = tokio::process::Command::new(crate::daemon_binary())
+        .args(["install", "--system"])
+        .args(options)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+    let Ok(output) = run else {
+        return reported(
+            OperationId::Install,
+            Outcome::TargetUnavailable,
+            Some("rtkd is not beside this command"),
+        );
+    };
+    if output.status.success() {
+        return ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            });
+    }
+    // The installer ends with `outcome: reason`; anything a system tool said comes before it.
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let last = diagnostics.trim_end().lines().last().unwrap_or_default();
+    match last.split_once(": ") {
+        Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
+            if let Some((before, _)) = diagnostics.trim_end().rsplit_once('\n') {
+                eprintln!("{before}");
+            }
+            reported(
+                OperationId::Install,
+                outcome.parse().unwrap_or(Outcome::Failed),
+                Some(reason),
+            )
+        }
+        _ => {
+            eprint!("{diagnostics}");
+            reported(OperationId::Install, Outcome::Failed, Some("installer"))
+        }
+    }
 }
 
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
@@ -1925,7 +2563,13 @@ fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, Sur
 /// Convert the complete command grammar to one typed operation request.
 pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
     let operation = match &command {
-        Command::Completion(_) | Command::Rehearse(_) | Command::Connect(_) => return Ok(None),
+        Command::Completion(_)
+        | Command::Rehearse(_)
+        | Command::Connect(_)
+        | Command::Operator { .. }
+        | Command::Ext {
+            command: ExtCommand::Provision(_),
+        } => return Ok(None),
         _ => operation_hint(&command),
     };
     let result = match command {
@@ -1963,7 +2607,15 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 .map_err(|_| SurfaceError::Malformed)
             }
         }
-        Command::Join { args, command } => {
+        Command::Join {
+            link:
+                JoinLinkArgs {
+                    url: Some(url),
+                    passphrase_file,
+                },
+            ..
+        } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
+        Command::Join { args, command, .. } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
         Command::Interrupt { args, command } => {
@@ -1987,6 +2639,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Progress { command } => generic(operation, command.request().1).map(Some),
         Command::Reaction { command } => generic(operation, command.request().1).map(Some),
         Command::Outbox { command } => generic(operation, command.request().1).map(Some),
+        Command::Defect { command } => generic(operation, command.request().1).map(Some),
+        Command::Ext {
+            command: ExtCommand::Operation(command),
+        } => generic(operation, command.request().1).map(Some),
         Command::Introduction { command } => generic(operation, command.request().1).map(Some),
         Command::Airlock { command } => generic(operation, command.request().1).map(Some),
         Command::Archive { command } => generic(operation, command.request().1).map(Some),
@@ -2020,8 +2676,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             }
             None => generic(OperationId::Confirm, &JsonArgs { args: args.args }).map(Some),
         },
+        Command::Reconcile(args) if args.args.is_none() => {
+            security_question(&SecurityQuestion::OutcomeUnknown { space: None }).map(Some)
+        }
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
+        Command::Security(args) => security_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
@@ -2107,12 +2767,25 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Bundle { command } => bundle_invocation(command).map(Some),
         Command::Notice { command } => generic(operation, command.request().1).map(Some),
         Command::Reminder { command } => generic(operation, command.request().1).map(Some),
-        Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
+        Command::Andon { args, command } => generic(
+            operation,
+            command
+                .as_ref()
+                .map_or(&args, |command| command.request().1),
+        )
+        .map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
-        Command::Device { command } => generic(operation, command.request().1).map(Some),
+        Command::Device { command: None } => {
+            security_question(&SecurityQuestion::RecoveryLoss {}).map(Some)
+        }
+        Command::Device {
+            command: Some(command),
+        } => generic(operation, command.request().1).map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
+        Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
+        Command::Custodian { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
@@ -2125,7 +2798,13 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Run(args) => run_invocation(&args).map(Some),
-        Command::Rehearse(_) | Command::Completion(_) | Command::Connect(_) => unreachable!(),
+        Command::Rehearse(_)
+        | Command::Completion(_)
+        | Command::Connect(_)
+        | Command::Operator { .. }
+        | Command::Ext {
+            command: ExtCommand::Provision(_),
+        } => unreachable!(),
     };
     result.map_err(|error| (operation, error))
 }
@@ -2166,6 +2845,14 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Progress { command } => command.request().0,
         Command::Reaction { command } => command.request().0,
         Command::Outbox { command } => command.request().0,
+        Command::Defect { command } => command.request().0,
+        // A local act with no operation of its own, as below.
+        Command::Operator { .. } => OperationId::Install,
+        Command::Ext { command } => match command {
+            // A local act with no operation of its own; its errors are reported as an install's.
+            ExtCommand::Provision(_) => OperationId::ExtInstall,
+            ExtCommand::Operation(command) => command.request().0,
+        },
         Command::Introduction { command } => command.request().0,
         Command::Airlock { command } => command.request().0,
         Command::Archive { command } => command.request().0,
@@ -2190,7 +2877,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
         Command::Confirm(_) => OperationId::Confirm,
+        Command::Reconcile(args) if args.args.is_none() => OperationId::SecurityAnswer,
         Command::Reconcile(_) => OperationId::Reconcile,
+        Command::Security(_) => OperationId::SecurityAnswer,
         Command::Explain(_) => OperationId::Explain,
         Command::Preflight(_) => OperationId::Preflight,
         Command::Rehearse(_) => OperationId::Rehearse,
@@ -2259,12 +2948,18 @@ fn operation_hint(command: &Command) -> OperationId {
         },
         Command::Notice { command } => command.request().0,
         Command::Reminder { command } => command.request().0,
-        Command::Andon(_) => OperationId::Andon,
+        Command::Andon { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Andon, |command| command.request().0),
         Command::Burn(_) => OperationId::Burn,
         Command::Checkpoint(_) => OperationId::Checkpoint,
         Command::Enroll(_) => OperationId::Enroll,
-        Command::Device { command } => command.request().0,
+        Command::Device { command } => command
+            .as_ref()
+            .map_or(OperationId::SecurityAnswer, |c| c.request().0),
         Command::Key { command } => command.request().0,
+        Command::OrgRoot { command } => command.request().0,
+        Command::Custodian { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
         Command::Report { command, .. } => command
             .as_ref()
@@ -2630,6 +3325,7 @@ async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
     route: &str,
+    installed_custodian: Option<u32>,
 ) -> Result<IngestAnswer, SurfaceError> {
     // Explicit operator provisioning remains authoritative. Otherwise the authenticated
     // daemon's direct-custodian plan uses its one-shot, owner-only token handoff.
@@ -2664,8 +3360,17 @@ async fn stream_secret_plan(
         .open(&token_path)
         .map_err(|_| SurfaceError::Authentication)?;
     let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
+    // An installed custodian leaves the token in a directory of its own, which this account can
+    // neither list nor write; its socket admits this account alone.
     #[cfg(unix)]
-    if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o777 != 0o600 {
+    let handed = match installed_custodian {
+        Some(custodian) => metadata.uid() == custodian && metadata.mode() & 0o022 == 0,
+        None => {
+            metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o777 == 0o600
+        }
+    };
+    #[cfg(unix)]
+    if !handed {
         return Err(SurfaceError::Authentication);
     }
     if !metadata.is_file() || metadata.len() > 4096 {
@@ -2675,14 +3380,16 @@ async fn stream_secret_plan(
     file.take(4096)
         .read_to_string(&mut token)
         .map_err(|_| SurfaceError::Authentication)?;
-    std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    if installed_custodian.is_none() {
+        std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    }
     stream_secret_plan_to(
         value,
         plan,
         route,
         &token,
         &trusted_socket,
-        expected_uid_from_environment(),
+        installed_custodian.unwrap_or_else(expected_uid_from_environment),
     )
     .await
 }
@@ -2871,6 +3578,35 @@ where
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
     }
+    let local = match &cli.command {
+        Command::Ext {
+            command: ExtCommand::Provision(args),
+        } => {
+            let state = cli.state_dir.clone();
+            let state = state.unwrap_or_else(crate::default_state_dir);
+            Some((provision_extension(args, &state), "extension provisioning"))
+        }
+        Command::Operator { command } => {
+            let state = cli.state_dir.clone();
+            let state = state.unwrap_or_else(crate::default_state_dir);
+            Some((operator_file(command, &state), "operator file"))
+        }
+        _ => None,
+    };
+    if let Some((result, reason)) = local {
+        return match result {
+            Ok(value) => {
+                emit_line(format!("{value:#}"));
+                0
+            }
+            Err(LocalRefusal(outcome, why)) => {
+                let reason = Some(why.unwrap_or(reason));
+                let value = reported(operation_hint(&cli.command), outcome, reason);
+                emit_line(render(&value, cli.json));
+                response_exit_code(&value)
+            }
+        };
+    }
     if let Command::Rehearse(args) = &cli.command {
         let args = args.clone();
         let json_mode = cli.json;
@@ -2904,6 +3640,15 @@ where
             Outcome::Malformed,
             Some("secret value and API token cannot share stdin"),
         );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
+    #[cfg(target_os = "linux")]
+    if let Command::Install(args) = &cli.command
+        && args.system
+        && args.args.is_none()
+    {
+        let value = install_system(&args.installer).await;
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
@@ -2961,6 +3706,20 @@ where
         }
         other => other.and_then(Result::ok),
     };
+    let mut registers_service = false;
+    if let Command::Install(args) = &cli.command {
+        if args.remove {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = install_service(&state, true).await;
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service = cli.service.is_none()
+            && !args.system
+            && !args.no_service
+            && args.args.is_none()
+            && args.kt_trust.is_none();
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -2975,10 +3734,24 @@ where
         }
     };
     let operation = invocation.operation;
-    let socket = cli
-        .socket
-        .clone()
-        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let installed = match cli.service.as_deref().map(installed_service).transpose() {
+        Ok(installed) => installed,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    let socket = match (&installed, &cli.socket) {
+        (Some(installed), _) => installed.socket.clone(),
+        (None, Some(socket)) => socket.clone(),
+        (None, None) => socket_from_environment(cli.state_dir.as_deref()),
+    };
+    let server_uid = installed
+        .as_ref()
+        .map_or_else(expected_uid_from_environment, |installed| {
+            installed.server_uid
+        });
     // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
     // workspace as a new device proceeds on a machine it is not bound to, and the workspace
     // acts only through the daemon of the device it refers to.
@@ -3112,7 +3885,9 @@ where
             }
         };
     }
-    let authorization = if cli.api_token_stdin {
+    let authorization = if let Some(installed) = &installed {
+        Some(installed.authorization.clone())
+    } else if cli.api_token_stdin {
         match auth_from_stdin() {
             Ok(value) => Some(value),
             Err(error) => {
@@ -3125,7 +3900,11 @@ where
         None
     };
     let configured = match &authorization {
-        Some(authorization) => SurfaceClient::with_token(&socket, authorization).map(Some),
+        Some(authorization) => Ok(Some(SurfaceClient::new(
+            &socket,
+            server_uid,
+            authorization.as_str(),
+        ))),
         None => SurfaceClient::from_environment(&socket),
     };
     let configured = match configured {
@@ -3136,6 +3915,7 @@ where
             return response_exit_code(&value);
         }
     };
+    let service_socket = socket.clone();
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(client) = configured {
@@ -3150,7 +3930,7 @@ where
         }
         client
     } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+        SurfaceClient::new(socket, server_uid, "")
     } else {
         let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
             name,
@@ -3339,7 +4119,8 @@ where
             } else {
                 "imports"
             };
-            match stream_secret_plan(secret_value, &plan, route).await {
+            let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
+            match stream_secret_plan(secret_value, &plan, route, custodian).await {
                 Ok(answer) => {
                     if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
                         value = reported(operation, error.outcome(), Some("custodian ingestion"));
@@ -3437,6 +4218,21 @@ where
         {
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
+        }
+        if registers_service && value["reply"]["status"] == "completed" {
+            // The service takes the state over from the daemon this command started.
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
+            }
+            let state = daemon_state_for_socket(&service_socket, cli.state_dir.as_deref(), false);
+            value = match state {
+                Ok(state) => install_service(&state, false).await,
+                Err(error) => reported(
+                    operation,
+                    error.outcome(),
+                    Some("the service's state directory"),
+                ),
+            };
         }
         if !shown {
             emit_line(render(&value, cli.json));
@@ -3629,7 +4425,10 @@ mod tests {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
             system: false,
+            no_service: false,
+            remove: false,
             args: None,
+            installer: Vec::new(),
         })
         .unwrap();
         assert_eq!(invocation.operation, OperationId::Install);

@@ -299,6 +299,7 @@ impl RemoteCustodian {
             custodian_key: rtk_crypto::X25519Public::from_bytes(key(&self.custodian_key)?),
             statement_key: rtk_crypto::VerifyingKey::from_bytes(&key(&self.statement_key)?)
                 .map_err(|_| Error::malformed("remote custodian statement key"))?,
+            earlier: Vec::new(),
         })
     }
 }
@@ -452,12 +453,12 @@ impl DaemonConfig {
         raw.try_into()
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
-        let input =
-            std::str::from_utf8(&bytes).map_err(|_| Error::malformed("configuration UTF-8"))?;
-        Self::from_toml(input)
+        Self::from_bytes(&bounded(std::fs::File::open(path)?)?)
+    }
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_toml(
+            std::str::from_utf8(bytes).map_err(|_| Error::malformed("configuration UTF-8"))?,
+        )
     }
     pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
@@ -495,6 +496,41 @@ impl DaemonConfig {
     }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
+    }
+    /// Refuse what an installed service takes from its administrator alone (§17.5): which
+    /// custodian it uses, whose releases it trusts, where it listens and what it attaches to. Its
+    /// own configuration is written through its local API, which the operator's agents can call.
+    pub fn require_installed(&self) -> Result<()> {
+        for (named, setting) in [
+            (self.0.custodian.is_some(), "custodian"),
+            (!self.0.trust.release_signers.is_empty(), "trust"),
+            (self.0.socket_directory.is_some(), "socket_directory"),
+            (self.0.broker_endpoint.is_some(), "broker_endpoint"),
+            (self.0.loopback.enabled, "loopback"),
+        ] {
+            if named {
+                tracing::warn!(target: "rtk_service", setting, "refused a setting that is the administrator's");
+                return Err(Error::denied(
+                    "on a system install the custodian, trust, socket, broker and loopback settings are the administrator's, through the installer",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Refuse a new configuration, written through an installed service's local API, that changes
+    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
+    /// call that API. The administrator writes those sections in the service's own file.
+    pub fn require_reach_of(&self, current: &Self) -> Result<()> {
+        let reach = |config: &Self| {
+            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
+                .map_err(|_| Error::malformed("daemon configuration"))
+        };
+        if reach(self)? != reach(current)? {
+            return Err(Error::denied(
+                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+            ));
+        }
+        Ok(())
     }
     /// The remote custodian this daemon uses instead of its own, if one is configured.
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
@@ -769,14 +805,33 @@ fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
 
 /// Persistent configuration shared by file and API callers (§17.5). Replacement is atomic and
 /// durable; listener/process settings are applied at restart, never half-applied to a live role.
+fn bounded(file: std::fs::File) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+fn read_config(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    match std::fs::File::open(path) {
+        Ok(file) => bounded(file).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Clone)]
 pub struct ConfigStore {
     path: PathBuf,
     active: String,
     active_operational: rtk_types::OperationalDefaults,
     active_consent: ConsentConfig,
-    current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
+    current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
+}
+/// The configuration as this daemon last read or wrote it.
+struct Current {
+    config: DaemonConfig,
+    /// The file it stands for, byte for byte; `None` while there was no file.
+    file: Option<Zeroizing<Vec<u8>>>,
 }
 impl ConfigStore {
     pub fn open(
@@ -784,17 +839,17 @@ impl ConfigStore {
         active: DaemonConfig,
         pool: std::sync::Arc<rtk_crypto::ComputePool>,
     ) -> Result<Self> {
-        let current = if path.try_exists()? {
-            DaemonConfig::load(&path)?
-        } else {
-            active.clone()
+        let file = read_config(&path)?;
+        let config = match &file {
+            Some(bytes) => DaemonConfig::from_bytes(bytes)?,
+            None => active.clone(),
         };
         Ok(Self {
             path,
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
             active_consent: active.consent().clone(),
-            current: std::sync::Arc::new(std::sync::Mutex::new(current)),
+            current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
         })
     }
@@ -805,6 +860,7 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .config
             .webhooks()
             .clone())
     }
@@ -825,7 +881,7 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?;
-        let toml = current.to_toml()?;
+        let toml = current.config.to_toml()?;
         Ok(rtk_api::dto::ConfigResult {
             restart_required: toml != self.active,
             toml,
@@ -923,7 +979,7 @@ impl ConfigStore {
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
-                if next.consent() != current.consent() {
+                if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
                     ));
@@ -941,9 +997,21 @@ impl ConfigStore {
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;
                 file.as_file().sync_all()?;
+                // The file is the operator's. What was typed into it since this daemon read it is
+                // in no document a caller could have started from, so nothing is written over it. Compared last,
+                // so that what is typed while this runs is not lost either.
+                if read_config(&this.path)? != current.file {
+                    return Err(Error::refused(
+                        rtk_types::Outcome::CasConflict,
+                        "daemon.toml changed since this daemon read it; restart the daemon first",
+                    ));
+                }
                 file.persist(&this.path)
                     .map_err(|error| Error::from(error.error))?;
-                *current = next;
+                *current = Current {
+                    config: next,
+                    file: Some(Zeroizing::new(toml.clone().into_bytes())),
+                };
                 rtk_crypto::private_fs::sync_directory(parent).map_err(|_| {
                     Error::refused(
                         rtk_types::Outcome::OutcomeUnknown { reason: None },

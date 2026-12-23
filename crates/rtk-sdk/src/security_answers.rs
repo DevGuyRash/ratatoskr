@@ -1,0 +1,412 @@
+//! The endpoint's own facts behind the security answers of PRD §20: how a device came to be,
+//! what grew before the next send, who reads a space, what a burn or a lost recovery code
+//! destroys. Each is read from the records execution uses, and none of them changes state
+//! except to keep the ceremony proposal an answer names.
+use crate::endpoint::Ctx;
+use crate::space::{self, SpaceKind, SpaceState};
+use crate::store::kind;
+use crate::{Endpoint, Result, SdkError};
+use rtk_labels::ux::*;
+use rtk_proto::Admitter;
+use rtk_types::{DeviceId, Discoverability, HasOutcome, MessageRef, Outcome, Seq, SpaceId};
+
+/// A space's visibility as this endpoint holds it. The live L0 handles of an Unlisted space are
+/// the broker's to list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldVisibility {
+    Private,
+    Unlisted,
+    Listed(Box<rtk_proto::Card>),
+    /// Listed by the space's policy, with no card published yet that carries its current key.
+    ListingPending,
+}
+
+impl Endpoint {
+    /// How `device` came to act for its principal, from the principal's authenticated device-set
+    /// chain and the recovery events of its journal (§4.6). Visible to its own principal and to
+    /// members of a space with it.
+    pub async fn device_origin(&self, device: DeviceId) -> Result<MembershipAnswer> {
+        self.run(move |ctx| {
+            let principal = crate::diagnostics::visible_device(ctx, device)?;
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let entry = facts
+                .entry(device)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let certificate = &entry.certificate.statement;
+            let first = facts
+                .chain
+                .first()
+                .is_some_and(|first| first.certificate.statement.device == device);
+            let reissued = crate::identity_journal::held_recoveries(
+                ctx.tx,
+                &ctx.inner.trust,
+                ctx.now,
+                principal,
+            )?
+            .iter()
+            .any(|record| {
+                let announced = &record.announcement.statement;
+                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                    && announced.device == Some(device)
+            });
+            let event = match certificate.admitted_by {
+                _ if reissued => MembershipEvent::IdentityReissued {
+                    org: facts.credential.statement.org,
+                },
+                Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
+                Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
+                    approved_by: approver,
+                },
+                Admitter::Device(_) | Admitter::OrgEnrollment(_) => MembershipEvent::NewPrincipal,
+            };
+            Ok(MembershipAnswer {
+                principal,
+                device,
+                event,
+                at: certificate.issued_at,
+            })
+        })
+        .await
+    }
+
+    /// What grew in `space` since this endpoint last acknowledged it or sent there (§4.3, §7.5),
+    /// without acknowledging anything.
+    pub async fn growth_since_last_send(&self, space: SpaceId) -> Result<PreSendAnswer> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let mut answer = PreSendAnswer {
+                space,
+                changes: Vec::new(),
+                paused: false,
+                proposals: Vec::new(),
+                bridges: Vec::new(),
+            };
+            let membership = space::changes(ctx, &record)?;
+            if !membership.added.is_empty() || !membership.removed.is_empty() {
+                answer.changes.push(membership.rendered);
+            }
+            let human =
+                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+            if human {
+                if let Some(proposal) = membership.proposal {
+                    crate::ceremony::keep(ctx.tx, &proposal)?;
+                    answer.proposals.push(proposal.id);
+                }
+            } else if record.membership_generation > record.acknowledged_generation {
+                // An agent's own policy decides a growth; a refused one holds its sends.
+                answer.paused = !space::agent_policy_validates(ctx, &record)?;
+            }
+            for growth in unseen_growth(ctx, space)? {
+                for destination in growth.added.values() {
+                    let name = destination.display_name();
+                    answer.changes.push(format!(
+                        "Member {} on device {} now sends content of this space to {name}.",
+                        growth.member, growth.device
+                    ));
+                    if matches!(
+                        destination.kind,
+                        rtk_labels::inventory::DestinationKind::Bridge { .. }
+                    ) {
+                        answer.bridges.push(name);
+                    }
+                }
+            }
+            if let Some(proposal) = crate::egress::hold(ctx, space)? {
+                answer.proposals.push(proposal);
+            }
+            answer.paused |= !answer.proposals.is_empty();
+            Ok(answer)
+        })
+        .await
+    }
+
+    /// Whether `space` is locked to two people, from its authenticated membership lock (§6.11).
+    pub async fn conversation(&self, space: SpaceId) -> Result<ConversationAnswer> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            Ok(match &record.policy.kind {
+                SpaceKind::Direct { .. } => ConversationAnswer::Direct {
+                    peer: space::direct_peer(&record, me)
+                        .ok_or_else(|| crate::store::corrupt("direct space lock"))?,
+                },
+                SpaceKind::Solo => ConversationAnswer::NoteToSelf,
+                SpaceKind::BridgedPair {
+                    bridge,
+                    platform,
+                    platform_user,
+                    ..
+                } => ConversationAnswer::BridgedPair {
+                    user: platform_user.clone(),
+                    bridge: *bridge,
+                    platform: platform.clone(),
+                },
+                SpaceKind::Group => ConversationAnswer::Group {
+                    members: space::info(ctx, space)?.members.len(),
+                },
+            })
+        })
+        .await
+    }
+
+    /// Where `space` can be found, with its card exactly as the broker publishes it (§13.9).
+    pub async fn space_visibility(&self, space: SpaceId) -> Result<HeldVisibility> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let published: Option<rtk_broker::SpacePolicy> =
+                ctx.tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+            Ok(match record.policy.policy.discoverability {
+                Discoverability::Private => HeldVisibility::Private,
+                Discoverability::Unlisted => HeldVisibility::Unlisted,
+                Discoverability::Listed => published
+                    .filter(|policy| policy.visibility == Discoverability::Listed)
+                    .and_then(|policy| policy.card)
+                    .map_or(HeldVisibility::ListingPending, |card| {
+                        HeldVisibility::Listed(Box::new(card.statement))
+                    }),
+            })
+        })
+        .await
+    }
+
+    /// Every ledger entry of `message`'s space that took the message out of the group: the
+    /// message itself, a range of its thread that includes it, or the whole space (§7.10).
+    pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
+        self.message_trace(message).await?;
+        self.run(move |ctx| {
+            let held = crate::receive::held(ctx.tx, message)?;
+            let thread = held.header.statement.thread;
+            let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
+            let ids: Vec<_> = ledger
+                .entries()
+                .map(|entry| entry.intent())
+                .filter(|intent| match &intent.object {
+                    rtk_proto::DisclosedObject::Message(target) => *target == message,
+                    rtk_proto::DisclosedObject::ThreadRange {
+                        thread: range,
+                        from,
+                        to,
+                    } => *range == thread && (*from..=*to).contains(&message.seq),
+                    rtk_proto::DisclosedObject::Space => true,
+                })
+                .map(|intent| intent.ledger_id)
+                .collect();
+            let entries = ids
+                .into_iter()
+                .map(|id| {
+                    ledger
+                        .visible_entry(
+                            id,
+                            rtk_labels::ledger::DisclosureAccess {
+                                member: true,
+                                object_visible: true,
+                                inspect_disclosure: false,
+                            },
+                        )
+                        .map_err(|error| SdkError::Outcome(error.outcome()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(DisclosureAnswer::new(
+                &entries,
+                ledger.broker_observation_views(),
+            ))
+        })
+        .await
+    }
+
+    /// Where this principal's controller keys are held, as its org attested; `None` for a key
+    /// nobody attested, which a report must not present as separated (§12.9). Empty for a principal
+    /// without a controller set.
+    pub async fn controller_separation(
+        &self,
+    ) -> Result<
+        Vec<(
+            rtk_proto::KeyMaterial,
+            Option<rtk_types::ControllerSeparation>,
+        )>,
+    > {
+        self.run(|ctx| {
+            let set = crate::identity_journal::settle(ctx)?.controller_set;
+            let posture =
+                crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?;
+            Ok(set
+                .iter()
+                .flat_map(|set| set.keys())
+                .map(|key| {
+                    let location = posture.as_ref().and_then(|posture| {
+                        posture
+                            .controllers
+                            .iter()
+                            .find(|location| location.key == *key)
+                    });
+                    (key.clone(), location.map(|location| location.separation))
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Whether verification of `space` is missing, stale or contradicted, and what that stops
+    /// here (§7.7, §20).
+    pub async fn verification_answer(&self, space: SpaceId) -> Result<VerificationAnswer> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let contradicted = record.state == SpaceState::Contradicted;
+            let (state, last_verified) = match crate::verification::state(ctx, space) {
+                _ if contradicted => (VerificationState::Contradicted, None),
+                Ok(rtk_kt::VerificationState::Verified { at }) => {
+                    (VerificationState::Verified, Some(at))
+                }
+                Ok(rtk_kt::VerificationState::Stale { last_verified }) => {
+                    (VerificationState::Stale, last_verified)
+                }
+                Ok(rtk_kt::VerificationState::Contradicted { .. }) => {
+                    (VerificationState::Contradicted, None)
+                }
+                Ok(rtk_kt::VerificationState::Unchecked) => (VerificationState::Missing, None),
+                Err(error) => return Err(error),
+            };
+            Ok(VerificationAnswer {
+                state,
+                last_verified,
+                sending_stopped: record.state != SpaceState::Active,
+                automation_paused: crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?,
+            })
+        })
+        .await
+    }
+
+    /// What burning `message` now would do, and which requests it is evidence for (§8.3, §8.4).
+    pub async fn burn_consequences(&self, message: MessageRef) -> Result<BurnAnswer> {
+        self.message_trace(message).await?;
+        self.run(move |ctx| {
+            let outcome = crate::receive::verdict(crate::ops::check_burn(ctx, message))?.err();
+            Ok(BurnAnswer {
+                permitted: outcome.is_none(),
+                outcome,
+                evidence_lost: crate::acceptance::evidence_in(ctx, message)?,
+            })
+        })
+        .await
+    }
+
+    /// The conditions of the assurance catalog this endpoint can check in `space`, each with
+    /// whether it holds now (§3.9, §7.6, §8.5). A condition not named here is not checked.
+    pub async fn checked_conditions(
+        &self,
+        space: SpaceId,
+    ) -> Result<std::collections::BTreeMap<String, bool>> {
+        self.run(move |ctx| {
+            let policy = space::load(ctx.tx, space)?.policy;
+            let marks = crate::facts::marks(ctx.tx)?;
+            let fresh = |at: Option<rtk_types::Timestamp>, bound| {
+                at.is_some_and(|at| at <= ctx.now && ctx.now.saturating_since(at) <= bound)
+            };
+            Ok([
+                ("fresh KT head", fresh(marks.kt_at, policy.kt_max_staleness)),
+                (
+                    "k independent witnesses",
+                    marks.kt_witnesses >= policy.witness_k,
+                ),
+                (
+                    "endpoints sync within the configured freshness bound",
+                    fresh(
+                        marks.burn.map(|(_, at)| at),
+                        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+                    ),
+                ),
+            ]
+            .into_iter()
+            .map(|(name, holds)| (name.to_owned(), holds))
+            .collect())
+        })
+        .await
+    }
+
+    /// What losing every device and the recovery code destroys for this principal (§4.6), as
+    /// far as this endpoint holds it.
+    pub async fn recovery_loss(&self) -> Result<LossAnswer> {
+        self.run(|ctx| {
+            let principal = ctx.principal()?;
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            let live_devices = facts
+                .chain
+                .iter()
+                .map(|entry| entry.certificate.statement.device)
+                .filter(|device| set.device(*device).is_some_and(|device| device.is_active()))
+                .collect();
+            let (mut solo, mut direct, mut other) = (0_usize, 0_usize, 0_usize);
+            for (_, record) in ctx.tx.scan::<space::SpaceRecord>(kind::SPACE, &[])? {
+                if record.state == SpaceState::Removed {
+                    continue;
+                }
+                match record.policy.kind {
+                    SpaceKind::Solo => solo += 1,
+                    SpaceKind::Direct { .. } => direct += 1,
+                    _ => other += 1,
+                }
+            }
+            let mut lost = vec![format!(
+                "The identity {principal}: only {} can issue a new one, marked \"reissued — no continuity\", which every space treats as a new principal.",
+                facts.credential.statement.org
+            )];
+            let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+            if solo > 0 {
+                lost.push(format!(
+                    "{} with everything in them: nobody else can readmit you.",
+                    count(solo, "note-to-self space")
+                ));
+            }
+            if direct > 0 {
+                lost.push(format!(
+                    "{}: they are not reopened, a new one is created instead.",
+                    count(direct, "direct conversation")
+                ));
+            }
+            if other > 0 {
+                lost.push(format!(
+                    "Membership of {}: a member holding invite must readmit you, and only what members re-share comes back.",
+                    count(other, "other space")
+                ));
+            }
+            Ok(LossAnswer {
+                recovery_signer: set
+                    .recovery_key()
+                    .map(|key| data_encoding::HEXLOWER.encode(&key.to_bytes())),
+                code_unreleased: crate::recovery_handoff::unreleased(ctx, principal)?,
+                live_devices,
+                lost,
+            })
+        })
+        .await
+    }
+}
+
+/// The declared destinations added since this endpoint last sent content into `space`.
+fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowth>> {
+    let mut growth: Vec<crate::EgressGrowth> = ctx
+        .tx
+        .scan("egress-growth-notification", space.as_bytes())?
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
+    let Some(first) = growth.iter().map(|event| event.sequence).min() else {
+        return Ok(growth);
+    };
+    // Newest first, and no further back than the oldest growth: a send hides all before it.
+    let mut seq = space::load(ctx.tx, space)?.cursor;
+    while seq > first {
+        if let Some(message) = crate::receive::message(ctx.tx, space, seq)?
+            && message.header.statement.sender_device == ctx.inner.device
+            && message.header.statement.kind != rtk_types::Kind::Control
+        {
+            growth.retain(|event| event.sequence > seq);
+            break;
+        }
+        seq = Seq(seq.0 - 1);
+    }
+    Ok(growth)
+}

@@ -36,10 +36,20 @@ pub(super) async fn dispatch(
             ),
         ),
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateApply, Request::TemplateApply(input)) => {
-            create(operation, input.create, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input.create, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
             let templates = [
@@ -244,6 +254,9 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
+            search(operation, input, &endpoint).await
+        }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
             remove(operation, input.space, input.principal, &endpoint).await
         }
@@ -394,20 +407,85 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
             .id()
             .parse()
             .map_err(|_| Error::malformed("template id"))?,
-        description: template.template.id().to_owned(),
+        description: template.template.description().to_owned(),
         confidentiality: template.policy.confidentiality,
         discoverability: template.policy.discoverability,
-        required_capabilities: if template.template == SpaceTemplate::Direct {
-            vec![
-                "space.direct"
-                    .parse()
-                    .map_err(|_| Error::malformed("direct capability"))?,
-            ]
-        } else {
-            Vec::new()
-        },
+        required_capabilities: match template.template {
+            SpaceTemplate::Direct => Some("space.direct"),
+            _ if template.policy.confidentiality == rtk_types::Confidentiality::Transparent => {
+                Some(rtk_types::capabilities::SPACE_TRANSPARENT)
+            }
+            _ => None,
+        }
+        .map(|id| {
+            id.parse()
+                .map_err(|_| Error::malformed("template capability"))
+        })
+        .into_iter()
+        .collect::<Result<_>>()?,
         document: rtk_api::dto::Rce::new(template).map_err(|_| Error::malformed("template"))?,
     })
+}
+
+/// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
+async fn search(
+    operation: OperationId,
+    input: rtk_api::dto::SpaceSearchRequest,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    use rtk_api::dto::{PostOrderView, PostView};
+    if !(1..=50).contains(&input.limit) {
+        return Err(Error::malformed("search limit"));
+    }
+    let before = input
+        .cursor
+        .map(|cursor| cursor.parse().map(rtk_types::Seq))
+        .transpose()
+        .map_err(|_| Error::malformed("search cursor"))?;
+    let found = endpoint
+        .sequencer()
+        .await?
+        .search_posts(
+            input.space,
+            input.query,
+            match input.order {
+                PostOrderView::Newest => rtk_sdk::PostOrder::Newest,
+                PostOrderView::Reactions => rtk_sdk::PostOrder::Reactions,
+            },
+            before,
+            input.limit,
+        )
+        .await
+        .map_err(domain)?;
+    let items = found
+        .posts
+        .into_iter()
+        .map(|post| {
+            Ok(PostView {
+                message: post.message,
+                thread: post.thread,
+                device: post.device,
+                author: post.author,
+                text: post.text,
+                at: post.at,
+                reactions: post
+                    .reactions
+                    .into_iter()
+                    .map(|(token, count)| match serde_json::to_value(token) {
+                        Ok(Value::String(name)) => Ok((name, count)),
+                        _ => Err(Error::malformed("reaction token")),
+                    })
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Page {
+            items,
+            next_cursor: found.continue_before.map(|seq| seq.0.to_string()),
+        },
+    )
 }
 
 async fn create(
@@ -456,6 +534,35 @@ async fn create(
                 .map_err(domain)?,
         ),
     )
+}
+
+/// A space refused for where this principal's controller keys are (§12.9, §25 F1) says where they
+/// are and what a person can do about it.
+pub(super) async fn guided(
+    operation: OperationId,
+    result: Result<Value>,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let Err(error) = result else { return result };
+    if error.outcome() != Outcome::SeparationRequired {
+        return Err(error);
+    }
+    let mut reason = "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.".to_owned();
+    if let Ok(custody) = endpoint
+        .endpoint()
+        .controller_custody(endpoint.principal(), endpoint.device())
+        .await
+    {
+        for key in custody
+            .iter()
+            .filter(|key| key.basis.separation() == rtk_types::ControllerSeparation::Cc3)
+        {
+            reason.push_str(" A controller key is ");
+            reason.push_str(&key.basis.label());
+            reason.push('.');
+        }
+    }
+    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
 }
 
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {

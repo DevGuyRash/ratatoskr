@@ -228,6 +228,28 @@ fn issue(
     custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
+    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, custody, lifetime)?;
+    let sealed_token = rtk_crypto::hpke_seal(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &ticket.id.0,
+        token.expose(),
+    )?;
+    Ok(TicketGrant {
+        ticket,
+        claim_key,
+        sealed_token,
+    })
+}
+
+/// Issue and record such a ticket, with the key its token is sealed back to. The caller sees to
+/// it that the token leaves only sealed: to a native client, or in a link's box.
+pub(crate) fn issue_bearer(
+    ctx: &mut Ctx<'_>,
+    principal_kind: PrincipalKind,
+    custody: KeyCustody,
+    lifetime: Option<DurationMs>,
+) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;
     // A service is always operated by somebody, and nobody else is: the credential's kind follows
     // from the custody when the ticket is redeemed.
@@ -256,18 +278,8 @@ fn issue(
         None => ticket,
     };
     let claim_key = claim_key(ctx)?.public_key();
-    let sealed_token = rtk_crypto::hpke_seal(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &ticket.id.0,
-        token.expose(),
-    )?;
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
-    Ok(TicketGrant {
-        ticket,
-        claim_key,
-        sealed_token,
-    })
+    Ok((ticket, token, claim_key))
 }
 
 impl Endpoint {
@@ -392,6 +404,29 @@ impl Endpoint {
                 &presentation,
             )?;
             Ok(TicketPresented::Presentation(Box::new(presentation)))
+        })
+        .await
+    }
+
+    /// On the issuing device: cancel the ticket `id`, so that nobody can enroll with it. Returns
+    /// the principal that already did, whom this no longer touches. A ticket this device did not
+    /// issue is `not-found`.
+    pub async fn cancel_enrollment_ticket(
+        &self,
+        id: EnrollmentTicketId,
+    ) -> Result<Option<PrincipalId>> {
+        self.run_changed(move |ctx| {
+            if let Some((_, approval)) = ctx
+                .tx
+                .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
+            {
+                return Ok(Some(approval.certificate.statement.principal));
+            }
+            if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
+                return Err(Outcome::NotFound.into());
+            }
+            ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
+            Ok(None)
         })
         .await
     }

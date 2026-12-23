@@ -214,6 +214,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                 || !input.attachments.is_empty()
                 || !input.refs.is_empty()
                 || !input.mentions.is_empty()
+                || !input.role_mentions.is_empty()
                 || input.burn.is_some()
                 || input.retention.is_some()
                 || input.derivative_policy.is_some()
@@ -273,8 +274,9 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                     "a delegate submits plain requests under its own capability",
                 ));
             }
-            let args = rtk_codec::to_vec(&input.args)
-                .map_err(|_| Error::malformed("request arguments"))?;
+            let args = sdk
+                .encode_arguments(&input.operation, &input.args)
+                .map_err(domain)?;
             let (id, request) = acting(live, input.idempotency_key)
                 .await?
                 .request(
@@ -300,7 +302,20 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
         Request::RequestGet(input) => {
             space(input.space)?;
             request_thread(live, input.request).await?;
-            crate::api::completed(operation, request_view(live, input.request).await?)
+            let snapshot = snapshot(live, input.request).await?;
+            let request = Some(readable(live, snapshot.message).await?);
+            let result = match &snapshot.result {
+                Some((_, message)) => Some(readable(live, *message).await?),
+                None => None,
+            };
+            crate::api::completed(
+                operation,
+                dto::RequestDetail {
+                    status: super::request::view(snapshot),
+                    request,
+                    result,
+                },
+            )
         }
         Request::Claim(input) => {
             space(input.space)?;
@@ -386,8 +401,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
             if held_generation(live, request, None).await? != input.generation {
                 return Err(Error::refused(Outcome::Fenced, "result claim generation"));
             }
-            let output = rtk_codec::to_vec(&input.result.output)
-                .map_err(|_| Error::malformed("request result"))?;
+            let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let id = acting(live, request)
                 .await?
                 .result(scope.space, thread, request, input.result.status, output)
@@ -477,6 +491,24 @@ async fn read(live: &Live, message: rtk_types::MessageRef) -> Result<dto::Messag
         .await
         .map_err(domain)
         .map_err(unseen)
+}
+
+/// A message a request's record names, or why it cannot be shown (§8.7).
+async fn readable(live: &Live, message: rtk_types::MessageRef) -> Result<dto::ReadableMessage> {
+    match read(live, message).await {
+        Ok(view) => Ok(dto::ReadableMessage::Readable {
+            message: Box::new(view),
+        }),
+        Err(error)
+            if super::message::hidden(&error.outcome()) || error.outcome() == Outcome::NotFound =>
+        {
+            Ok(dto::ReadableMessage::Unavailable {
+                message,
+                outcome: error.outcome(),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The messages others wrote in the delegate's threads. The cursor is a position in the space.

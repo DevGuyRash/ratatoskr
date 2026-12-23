@@ -1,0 +1,56 @@
+//! This endpoint's custodian key (PRD §4.5, §7.4): reading it, and rotating it to end every
+//! envelope sealed to it so far.
+use super::*;
+
+pub(super) async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let runtime = context.endpoint()?;
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian"))?;
+    let hex = |key: &rtk_crypto::X25519Public| data_encoding::HEXLOWER.encode(&key.to_bytes());
+    let mut info = custodian.describe().await?;
+    match request {
+        Request::CustodianGet(_) => {}
+        Request::CustodianRotate(input) => {
+            let present = hex(&info.identity.custodian_key);
+            let replace = input.replace.unwrap_or_else(|| present.clone());
+            if replace == present {
+                info = custodian.rotate(runtime.endpoint()).await?;
+            } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "this custodian never had the key to replace",
+                ));
+            }
+            // Others seal to what KT carries: until it carries the new key, what they seal is
+            // refused here and has to be sent again.
+            #[cfg(target_os = "linux")]
+            if runtime.installed_custodian().is_some()
+                && let Err(error) = crate::identity::maintain(&runtime).await
+            {
+                tracing::warn!(target: "rtk_service", %error, "the new custodian key waits for the next publication");
+            }
+        }
+        _ => return Err(Error::malformed("custodian operation mismatch")),
+    }
+    #[cfg(target_os = "linux")]
+    let published = runtime
+        .installed_custodian()
+        .map(|custodian| custodian.carries(info.identity.custodian_key));
+    #[cfg(not(target_os = "linux"))]
+    let published = None;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::CustodianKeyView {
+            key: hex(&info.identity.custodian_key),
+            statement_key: data_encoding::HEXLOWER.encode(&info.identity.statement_key.to_bytes()),
+            earlier: info.identity.earlier.iter().map(hex).collect(),
+            published,
+        },
+    )
+}

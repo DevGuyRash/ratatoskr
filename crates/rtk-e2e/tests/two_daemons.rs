@@ -66,6 +66,8 @@ async fn pair() -> Pair {
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
     policy.discoverability = Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    // A host-confidential space takes a request only once both sides compared a code.
+    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = SpaceCreateRequest {
         name: "team".into(),
         template: "template.community".parse().unwrap(),
@@ -97,7 +99,8 @@ impl Pair {
     /// Bob asks to join, Alice approves, and Bob's daemon is a member.
     async fn bob_joins(&self) {
         let ask = JoinRequest {
-            space: self.space,
+            space: Some(self.space),
+            link: None,
             note: "it is Bob".into(),
             introduction: None,
         };
