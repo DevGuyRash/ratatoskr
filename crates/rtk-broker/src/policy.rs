@@ -62,6 +62,10 @@ pub mod rights {
     /// Attach a mirror or relay-sealed bridge (§17.6). A floor right no template hands out; it
     /// is delegated on its own, without administering the space.
     pub const BRIDGE_ATTACH: &str = "bridge:attach";
+    /// Register a webhook of each kind (§17.3). Floor rights too, each delegated on its own.
+    pub const WEBHOOK_PING: &str = "webhook:register:ping";
+    pub const WEBHOOK_EGRESS: &str = "webhook:register:egress";
+    pub const WEBHOOK_INGEST: &str = "webhook:register:ingest";
     /// Record reconciler resolutions (§10.2).
     pub const RECONCILE: &str = "reconcile";
     /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
@@ -70,7 +74,7 @@ pub mod rights {
     pub const REPORT: &str = "report";
 
     /// Every right in this module.
-    pub const ALL: [&str; 19] = [
+    pub const ALL: [&str; 22] = [
         SEND,
         READ,
         SPEND,
@@ -87,6 +91,9 @@ pub mod rights {
         LIST,
         ADMIN,
         BRIDGE_ATTACH,
+        WEBHOOK_PING,
+        WEBHOOK_EGRESS,
+        WEBHOOK_INGEST,
         RECONCILE,
         ROLE_EDIT,
         REPORT,

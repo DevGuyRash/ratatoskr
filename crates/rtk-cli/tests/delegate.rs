@@ -554,6 +554,85 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
     );
 }
 
+/// Several agents share a daemon (§4.9). Each delegates its own authority only, and its delegates
+/// go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_delegates_are_its_own_and_end_with_it() {
+    let parent = Parent::start().await;
+    let socket = parent.socket();
+    let uid = rtk_ipc::current_user_id();
+    let agent = rtkd_core::api::named_local_agent(
+        &socket,
+        uid,
+        &parent.daemon.authorization,
+        "helper",
+        true,
+    )
+    .await
+    .unwrap();
+    let as_agent = async |args: &[&str]| {
+        let mut command = parent.command(args);
+        command.env("RTK_API_TOKEN", agent.authorization.as_str());
+        answer(command.output().await.unwrap()).0
+    };
+    // The owner's space is nothing the agent could hand on.
+    let owners = parent.scope("create", &["read"], "10m");
+    let owners: Vec<&str> = owners.iter().map(String::as_str).collect();
+    let refused = as_agent(&owners).await;
+    assert_eq!(refused["reply"]["status"], "reported", "{refused}");
+
+    let space = as_agent(&[
+        "space",
+        "create",
+        "--args",
+        &serde_json::to_string(&support::solo()).unwrap(),
+    ])
+    .await["reply"]["result"]["space"]
+        .clone();
+    let space = space.as_str().unwrap();
+    let thread = as_agent(&[
+        "thread",
+        "create",
+        "--args",
+        &json!({"space": space, "title": "work", "retention": null}).to_string(),
+    ])
+    .await["reply"]["result"]["thread"]
+        .clone();
+    let created = as_agent(&[
+        "delegate",
+        "create",
+        "--space",
+        space,
+        "--thread",
+        thread.as_str().unwrap(),
+        "--allow",
+        "send",
+    ])
+    .await;
+    assert_eq!(created["reply"]["status"], "completed", "{created}");
+    let view: DelegateView = serde_json::from_value(created["reply"]["result"].clone()).unwrap();
+    let file = PathBuf::from(view.credential_file.unwrap());
+    let kept = parent.daemon.state.path().join("kept.json");
+    std::io::Write::write_all(
+        &mut rtk_crypto::private_fs::create(&kept).unwrap(),
+        &std::fs::read(&file).unwrap(),
+    )
+    .unwrap();
+    let (own, _) = as_delegate(&kept, &["delegate", "list"]).await;
+    assert_eq!(outcome(&own), "completed");
+
+    let principal = view.principal.to_string();
+    let (others, _) = parent.rtk(&["delegate", "revoke", &principal]).await;
+    assert_eq!(others["reply"]["status"], "reported", "{others}");
+    assert!(file.exists());
+    rtkd_core::api::revoke_local_agent(&socket, uid, &parent.daemon.authorization, agent.principal)
+        .await
+        .unwrap();
+    let (refused, _) = as_delegate(&kept, &["delegate", "list"]).await;
+    assert_eq!(outcome(&refused), "policy-denied");
+    assert!(!file.exists());
+}
+
 /// AT-T7-1: where the sandbox cannot be built, a delegate asked for as D1 still runs, says that
 /// it is D2 and why, and is declared as D2.
 #[test]

@@ -530,11 +530,12 @@ fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     let descriptor = ctx.inner.registry.resolve(op);
-    let world = rtk_policy::ConsentWorld {
+    let mut world = rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread: Some(header.thread),
         operation: Some(op.to_owned()),
@@ -545,14 +546,20 @@ fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
-    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
-    // principal's own that denies it still does.
-    if sender == ctx.principal()? && crate::links::is_creation(op) {
-        policy
-            .get_or_insert_with(Default::default)
-            .operation_allow_list
-            .insert(op.to_owned());
+    // Creating, shortening and unshortening a link are the creator's own acts on its own
+    // endpoint, which is also the executor: the operator's allow-list for dispatch (§12.9)
+    // includes them, while a published rule of the principal's own that denies them still does.
+    if sender == ctx.principal()?
+        && (crate::links::is_creation(op)
+            || matches!(op, crate::links::SHORTEN | crate::links::UNSHORTEN))
+    {
+        // The principal is its own org, whether or not an agent policy names one: an
+        // external (E3) act of its own is not another org's.
+        let own = identity.credential.statement.org;
+        let policy = policy.get_or_insert_with(Default::default);
+        policy.operation_allow_list.insert(op.to_owned());
+        policy.own_org = Some(own);
+        world.sender_org = Some(own);
     }
     Ok(rtk_policy::evaluate_private_consent(
         ctx.now,
@@ -1795,16 +1802,18 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
+                    let at = annotation.statement.delivered_at;
                     let consents = space::process_commit(
                         tx,
-                        (now, annotation.statement.delivered_at),
+                        (now, at),
                         &inner.trust,
                         record,
                         header.statement.policy_generation,
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
+                    let v = rtk_mls::Validation { now: at, ..*v };
+                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }
@@ -2080,14 +2089,15 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     {
         burn_copy(ctx, notice.space, notice.seq)?;
     }
-    crate::burn::redact_quotes_of(
-        ctx.tx,
-        MessageRef {
-            space: notice.space,
-            seq: notice.seq,
-            header_digest: notice.header_digest,
-        },
-    )
+    let message = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    // An archived copy of a message sent before this endpoint joined has no row of its own.
+    crate::archive::burn(ctx.tx, message)?;
+    crate::backup::burn(ctx.tx, message)?;
+    crate::burn::redact_quotes_of(ctx.tx, message)
 }
 
 /// How a held message stands in this endpoint's history.

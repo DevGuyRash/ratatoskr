@@ -180,6 +180,10 @@ pub enum DmRequest {
         target: PrincipalTarget,
         #[serde(default)]
         new: bool,
+        /// A short note for the recipient, shown to its controller as untrusted text (§12.9).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(length(max = 4096))]
+        note: Option<String>,
     },
     FromBridged {
         #[schemars(with = "Via<SpaceId>")]
@@ -284,6 +288,9 @@ pub struct MessageView {
     #[schemars(with = "Via<Kind>")]
     pub kind: Kind,
     pub text: Option<String>,
+    /// For content from outside the space, who vouches for it and who could have made it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
     #[schemars(
         description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
     )]

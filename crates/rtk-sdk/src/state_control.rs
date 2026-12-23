@@ -39,7 +39,6 @@ fn is_named(name: &str) -> bool {
         crate::governance::GRANT_REVOKE_CONTROL,
         crate::space_management::CONTROL,
         crate::space_management::LEAVE_CONTROL,
-        crate::rejoin::READMISSION_CONTROL,
         crate::andon::ANDON_CONTROL,
         crate::andon::LEGACY_ANDON_CONTROL,
         crate::capability::CONTROL,
@@ -162,9 +161,6 @@ pub(crate) fn apply(
         }
         crate::space_management::LEAVE_CONTROL => {
             return crate::space_management::apply_leave(ctx, space, &roster, &author, bytes);
-        }
-        crate::rejoin::READMISSION_CONTROL => {
-            return crate::rejoin::record_readmission(ctx, space, &roster, &author, bytes);
         }
         #[cfg(feature = "calls")]
         crate::calls::CONTROL => {

@@ -71,21 +71,7 @@ pub struct ScopeArgs {
 }
 
 fn duration(text: &str) -> Result<DurationMs, String> {
-    let split = text.len().saturating_sub(1);
-    let unit = match text.get(split..) {
-        Some("s") => 1000,
-        Some("m") => 60 * 1000,
-        Some("h") => 60 * 60 * 1000,
-        Some("d") => 24 * 60 * 60 * 1000,
-        _ => return Err("a number with s, m, h or d".into()),
-    };
-    text[..split]
-        .parse::<u64>()
-        .ok()
-        .filter(|count| *count > 0)
-        .and_then(|count| count.checked_mul(unit))
-        .map(DurationMs::from_millis)
-        .ok_or_else(|| "a number with s, m, h or d".into())
+    crate::link::parse_expiry(text).ok_or_else(|| "a number with s, m, h or d".into())
 }
 
 impl DelegateCommand {

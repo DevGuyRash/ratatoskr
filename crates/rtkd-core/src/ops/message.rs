@@ -221,6 +221,43 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            // The request's typed arguments decide what the human is shown; the ask itself may
+            // have been written by anyone in the space.
+            let ask = endpoint
+                .endpoint()
+                .approval_ask(input.message)
+                .await
+                .map_err(domain)?;
+            let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_mins(10));
+            match endpoint
+                .endpoint()
+                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
+                .await
+            {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                    let held = endpoint
+                        .endpoint()
+                        .proposal(proposal)
+                        .await
+                        .map_err(domain)?;
+                    crate::api::completed(
+                        operation,
+                        rtk_api::dto::ProposalView {
+                            proposal: rtk_api::dto::Rce::new(&held.proposal)
+                                .map_err(|_| Error::malformed("proposal"))?,
+                        },
+                    )
+                }
+                Err(error) => Err(domain(error)),
+                // An operation no human must decide is approved by asking for it.
+                Ok(_) => Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "this request needs no human decision",
+                )),
+            }
+        }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
             let client = endpoint.sequencer().await?;
             let stopped = endpoint
@@ -771,13 +808,22 @@ pub(super) async fn read_endpoint(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    let mut view = message_view(&entry, body)?;
-    view.on_behalf_of = endpoint
+    let mut shown = view(
+        Shown {
+            message: entry.message,
+            author: entry.sender,
+            thread: entry.thread,
+            kind: entry.kind,
+            at: entry.at,
+        },
+        body,
+    )?;
+    shown.on_behalf_of = endpoint
         .delegate_attribution(message)
         .await
         .map_err(domain)?
         .map(|attribution| attribution.principal);
-    Ok(view)
+    Ok(shown)
 }
 
 async fn inbox_page(
@@ -912,10 +958,50 @@ async fn search(
     )
 }
 
-pub(super) fn message_view(
-    entry: &HistoryEntry,
-    body: SealedBodyView,
-) -> Result<rtk_api::dto::MessageView> {
+/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
+/// mode", §17.6). `None` is content this build cannot read.
+pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
+    if rtk_webhooks::ingest::Sender::records(&external.source) {
+        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
+        let statement = sealed.statement();
+        return Some((sealed.body, statement));
+    }
+    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
+    // word.
+    if rtk_links::dropbox::deposited(&external.source) {
+        return Some((
+            external.content.clone(),
+            "left in a drop box by whoever held its link, not by a member".into(),
+        ));
+    }
+    // A bridge seals what someone wrote with the account it came from.
+    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
+        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
+        && let Some(user) = said
+            .pointer("/account/user")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some((
+            text.as_bytes().to_vec(),
+            format!("asserted by its bridge: {user} on {}", external.source),
+        ));
+    }
+    Some((
+        external.content.clone(),
+        "asserted by the member that brought it in, not by its author".into(),
+    ))
+}
+
+/// The public facts of a message a read shows beside its content.
+pub(super) struct Shown {
+    pub message: rtk_types::MessageRef,
+    pub author: rtk_types::PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub at: rtk_types::Timestamp,
+}
+
+pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
         reply_to,
@@ -923,6 +1009,7 @@ pub(super) fn message_view(
         attachments,
         ..
     } = body;
+    let mut provenance = None;
     let (text, secret) = match payload {
         Payload::Text(text) => (Some(text.text), None),
         Payload::Notice(notice) => (Some(notice.text), None),
@@ -931,6 +1018,13 @@ pub(super) fn message_view(
             let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
                 .map_err(|_| Error::malformed("derived content"))?;
             (content.text().map_err(domain)?, None)
+        }
+        Payload::External(value) => {
+            let text = outside(&value).and_then(|(content, statement)| {
+                provenance = Some(statement);
+                String::from_utf8(content).ok()
+            });
+            (text, None)
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>
@@ -976,12 +1070,13 @@ pub(super) fn message_view(
         _ => (None, None),
     };
     Ok(rtk_api::dto::MessageView {
-        message: entry.message,
-        author: entry.sender,
+        message: shown.message,
+        author: shown.author,
         on_behalf_of: None,
-        thread: entry.thread,
-        kind: entry.kind.clone(),
+        thread: shown.thread,
+        kind: shown.kind,
         text,
+        provenance,
         secret,
         reply_to,
         refs: refs
@@ -1000,6 +1095,6 @@ pub(super) fn message_view(
                 size: attachment.size,
             })
             .collect(),
-        at: entry.at,
+        at: shown.at,
     })
 }

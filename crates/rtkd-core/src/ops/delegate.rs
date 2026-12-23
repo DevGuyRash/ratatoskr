@@ -458,7 +458,16 @@ async fn read(live: &Live, message: rtk_types::MessageRef) -> Result<dto::Messag
         .await
         .map_err(domain)
         .map_err(unseen)?;
-    let mut view = super::message::message_view(&entry, body)?;
+    let mut view = super::message::view(
+        super::message::Shown {
+            message: entry.message,
+            author: entry.sender,
+            thread: entry.thread,
+            kind: entry.kind,
+            at: entry.at,
+        },
+        body,
+    )?;
     view.on_behalf_of = live
         .endpoint
         .endpoint()
