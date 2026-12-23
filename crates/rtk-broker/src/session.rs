@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | "endpoint.feeds"
                 | "burn.sync"
+                | crate::read_claim::READ_CLAIM
                 | "retention.policy"
                 | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
@@ -1706,6 +1707,9 @@ where
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
+            crate::read_claim::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -2375,10 +2379,11 @@ where
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
             use rtk_proto::RegistrationKind;
-            let (input, kind) = if op == wire::ops::WEBHOOK_GET {
+            let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
                     space,
                     registration,
+                    after,
                 } = frame.open()?;
                 (
                     wire::NotifyGet {
@@ -2386,9 +2391,10 @@ where
                         registration,
                     },
                     RegistrationKind::Webhook,
+                    Some(after),
                 )
             } else {
-                (frame.open()?, RegistrationKind::Notify)
+                (frame.open()?, RegistrationKind::Notify, None)
             };
             member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2406,6 +2412,10 @@ where
                         .registration_removed(input.space, input.registration)
                         .await?
                         .is_some(),
+                    through: match after {
+                        Some(after) => crate::ping_hook::tail(shared, input.space, after).await?,
+                        None => rtk_types::Seq(0),
+                    },
                 },
             )?])
         }
@@ -2729,6 +2739,9 @@ where
         }
         (caps::SIGNATURE_BINDING, "quorum.watch") => {
             frame.open::<crate::quorum::QuorumWatch>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
+            crate::read_claim::target(frame)?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame

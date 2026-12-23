@@ -1498,12 +1498,6 @@ pub(crate) fn sendable(
         {
             continue;
         }
-        // A screened drop-box deposit waits for the broker's receipt (§13.5).
-        if let Some(entry) = &next
-            && crate::links::holds_deposit(ctx, entry.id)?
-        {
-            continue;
-        }
         if let Some(entry) = next {
             let id = entry.id;
             let Some(message) = for_release(ctx, entry)? else {

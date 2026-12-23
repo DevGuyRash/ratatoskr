@@ -285,14 +285,14 @@ impl Sender {
     pub fn source(self, registration: rtk_types::RegistrationId) -> String {
         format!("{}/{registration}", self.name())
     }
-    /// Whether `source` is that of an ingest registration, whose content [`Sealed::open`] reads.
-    pub fn records(source: &str) -> bool {
-        source.split_once('/').is_some_and(|(name, id)| {
-            [Self::Standard, Self::Github, Self::Telnyx]
-                .iter()
-                .any(|sender| sender.name() == name)
-                && id.parse::<rtk_types::RegistrationId>().is_ok()
-        })
+    /// The ingest registration `source` is that of, whose content [`Sealed::open`] reads.
+    pub fn registration(source: &str) -> Option<rtk_types::RegistrationId> {
+        let (name, id) = source.split_once('/')?;
+        [Self::Standard, Self::Github, Self::Telnyx]
+            .iter()
+            .any(|sender| sender.name() == name)
+            .then(|| id.parse().ok())
+            .flatten()
     }
     pub fn profile(self, source: String) -> Result<VerifiedProfile> {
         match self {
@@ -326,7 +326,8 @@ pub enum Forgeability {
     Host,
 }
 impl Forgeability {
-    const fn statement(self) -> &'static str {
+    /// How a person is told who could have made a message up.
+    pub const fn statement(self) -> &'static str {
         match self {
             Self::SourceKeyHolder => "forgeable only by the source's key holder",
             Self::SourceAndMember => "forgeable by the source and the member",
@@ -762,17 +763,6 @@ impl Sealed {
             forgeability: body.forgeability,
             body: body.body,
         })
-    }
-    /// How a person is told who vouches for it, and who could have made it up.
-    pub fn statement(&self) -> String {
-        format!(
-            "{}; {}",
-            match self.provenance {
-                Provenance::MemberVerified => "verified by a member",
-                Provenance::HostAsserted => "verified by the host, not by a member",
-            },
-            self.forgeability.statement()
-        )
     }
 }
 #[derive(Serialize, Deserialize)]

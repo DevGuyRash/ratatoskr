@@ -778,6 +778,7 @@ impl Endpoint {
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
+                policy.webhooks = record.policy.policy.webhooks_allowed;
                 let departures = crate::local_broker::departures(ctx, &record)?;
                 let mut policy = policy.with_departures(&departures);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
@@ -1046,7 +1047,7 @@ pub(crate) fn replace_pending(
 
 /// A policy change replaces the policy bundle, never what changes only by its own sequenced,
 /// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
-/// revocations, replacement authority and issuer keys. Its author's copy of those says nothing.
+/// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
@@ -1064,6 +1065,7 @@ fn keep_governance(
     next.unsequenced = current.unsequenced.clone();
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
+    next.reporting = current.reporting.clone();
     next
 }
 pub(crate) fn check_commit(

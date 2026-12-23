@@ -114,13 +114,13 @@ fn requests(space: SpaceId) -> Value {
 
 async fn admitted(daemon: &Daemon, space: SpaceId, request: rtk_types::RequestId) {
     eventually(async || {
-        let view: RequestView = done(
+        let view: RequestDetail = done(
             daemon,
             &["request", "get"],
             json!({"space": space, "request": request}),
         )
         .await;
-        view.accepted.then_some(())
+        view.status.accepted.then_some(())
     })
     .await;
 }

@@ -149,6 +149,8 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
+    /// The message that carries the request.
+    pub message: MessageRef,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
@@ -374,6 +376,8 @@ pub(crate) fn apply_sequenced(
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         crate::mention::record_sent(ctx, record, &header.statement, &body.mentions, message)?;
+    } else {
+        crate::mention::record_unresolved(ctx, message, &body.mentions)?;
     }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
@@ -448,6 +452,12 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
+            crate::bridge_approval::ATTACHMENT => {
+                crate::bridge_approval::record_announcement(ctx, record, sender, at, bytes)?;
+            }
+            crate::external::INGEST_DECLARED => {
+                crate::external::record_ingest(ctx, record, sender, bytes)?;
+            }
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
                     crate::links::receive_revocation(ctx, record.space, sender, bytes)
@@ -503,8 +513,8 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::reporting::CONTROL if !history_only => {
-                crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            crate::reporting::OFFER_CONTROL if !history_only => {
+                crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
             }
             crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
                 crate::space_archive::receive_request(
@@ -994,6 +1004,21 @@ fn approval_statement(
         decision,
         not_before: ctx.now,
         expiry,
+    })
+}
+
+/// The human's decision on `request`, as a ceremony shows it.
+pub(crate) fn human_approval(
+    ctx: &Ctx<'_>,
+    request: &ApprovalRequest,
+    decision: ApprovalDecision,
+    expiry: Timestamp,
+) -> Result<crate::ceremony::HumanApprovalDecision> {
+    Ok(crate::ceremony::HumanApprovalDecision {
+        approval: approval_statement(ctx, request, decision, expiry)?,
+        schema: ctx.inner.registry.resolve(&request.op).args_schema_id,
+        args: request.args.clone(),
+        scope: request.scope.clone(),
     })
 }
 
@@ -1727,6 +1752,7 @@ impl Endpoint {
             };
             Ok(Some(RequestSnapshot {
                 space: record.space,
+                message: record.message(),
                 request: record.request_id(),
                 thread: record.header.statement.thread,
                 deadline: record.deadline,
@@ -1932,23 +1958,16 @@ impl Endpoint {
         expiry: Timestamp,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let approval = approval_statement(ctx, &request, decision, expiry)?;
-            let descriptor = ctx.inner.registry.resolve(&request.op);
-            if descriptor.ceremony_required {
+            if ctx.inner.registry.resolve(&request.op).ceremony_required {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
+                let value = human_approval(ctx, &request, decision, expiry)?;
                 return Ok(Err(crate::ceremony::require(
                     ctx,
-                    crate::ceremony::TypedDecision::HumanApproval(
-                        crate::ceremony::HumanApprovalDecision {
-                            approval,
-                            schema: descriptor.args_schema_id,
-                            args: request.args.clone(),
-                            scope: request.scope.clone(),
-                        },
-                    ),
+                    crate::ceremony::TypedDecision::HumanApproval(value),
                     expiry.saturating_since(ctx.now),
                 )?));
             }
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             Ok(Ok(outbox::queue(
                 ctx,
@@ -3008,6 +3027,11 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
                 ReplyState::TargetUnavailable(Some(Quoted::Hidden(outcome)))
             }
         }
+        // The target arrived after the reply and does not bear the quote out: the quote is dropped
+        // and the reply stays readable (§6.7 rule 8).
+        Err(rtk_retention::Error::Refused(
+            outcome @ (Outcome::QuoteNotInTarget | Outcome::QuoteWeakensClass),
+        )) => ReplyState::Resolved(Some(Quoted::Hidden(outcome))),
         Err(error) => return Err(error.into()),
     })
 }

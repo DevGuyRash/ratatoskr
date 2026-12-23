@@ -136,8 +136,8 @@ impl Pair {
         };
         until("Bob is admitted", || async {
             let progress = completed(self.bob.call::<ops::RequestGet>(&asked).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     }
@@ -150,6 +150,8 @@ impl Pair {
     /// Alice's daemon seals `text`, or says why it does not.
     async fn alice_says(&self, text: &str, key: u8) -> Outcome {
         let message = MessageSendRequest {
+            automatic: None,
+            role_mentions: Vec::new(),
             space: self.space,
             thread: None,
             text: text.into(),

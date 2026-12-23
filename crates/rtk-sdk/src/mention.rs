@@ -63,6 +63,21 @@ pub(crate) fn keep_holders(
     )
 }
 
+/// Who held `role` at the version `epoch`, as far as this endpoint knows.
+fn holders_at(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    role: &str,
+    epoch: u64,
+) -> Result<BTreeSet<PrincipalId>> {
+    match current_holders(&record.policy, role) {
+        Some((version, holders)) if version == epoch => Ok(holders),
+        _ => Ok(tx
+            .get(EARLIER_HOLDERS, &holders_key(record.space, role, epoch)?)?
+            .unwrap_or_default()),
+    }
+}
+
 /// The members a mention addresses, as of the epoch it records. This endpoint takes items in
 /// order, so while it processes a message the roster is the one the message was sent under.
 pub(crate) fn members(
@@ -78,16 +93,7 @@ pub(crate) fn members(
         MentionTarget::Role {
             role,
             membership_epoch,
-        } => match current_holders(&record.policy, role) {
-            Some((version, holders)) if version == *membership_epoch => holders,
-            _ => ctx
-                .tx
-                .get(
-                    EARLIER_HOLDERS,
-                    &holders_key(record.space, role, *membership_epoch)?,
-                )?
-                .unwrap_or_default(),
-        },
+        } => holders_at(ctx.tx, record, role, *membership_epoch)?,
     };
     let roster = roster(ctx, record.space)?;
     named.retain(|principal| roster.contains(principal));
@@ -184,7 +190,7 @@ pub(crate) fn record_sent(
         if let MentionTarget::Principal(principal) = mention.target
             && !members.contains(&principal)
         {
-            put_result(ctx.tx, message, principal, MentionResult::Unresolved)?;
+            record_result(ctx.tx, message, principal, MentionResult::Unresolved)?;
         }
         for target in members {
             if target == me && !matches!(mention.target, MentionTarget::Principal(_)) {
@@ -201,13 +207,69 @@ pub(crate) fn record_sent(
             } else {
                 MentionResult::ValidNotDelivered
             };
-            put_result(ctx.tx, message, target, result)?;
+            record_result(ctx.tx, message, target, result)?;
         }
     }
     Ok(())
 }
 
-fn put_result(
+/// Record, while the roster is the one the message was sent under, which principals another
+/// member mentioned are outside it: those mentions are plain text for good (§6.8). The entries
+/// burn with the message.
+pub(crate) fn record_unresolved(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    mentions: &[Mention],
+) -> Result<()> {
+    let mut named: BTreeSet<PrincipalId> = mentions
+        .iter()
+        .filter_map(|mention| match mention.target {
+            MentionTarget::Principal(principal) => Some(principal),
+            MentionTarget::Role { .. } => None,
+        })
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    for member in roster(ctx, message.space)? {
+        named.remove(&member);
+    }
+    for outsider in named {
+        record_result(ctx.tx, message, outsider, MentionResult::Unresolved)?;
+    }
+    Ok(())
+}
+
+/// What this endpoint knows of one mention in a message it holds: its own result where one was
+/// recorded, else valid for a member, and for a role whose holders at that version are known.
+pub(crate) fn held_result(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    target: &MentionTarget,
+) -> Result<MentionResult> {
+    let known = match target {
+        MentionTarget::Principal(principal) => {
+            return Ok(tx
+                .get(kind::MENTION_RESULT, &result_key(message, *principal))?
+                .unwrap_or(MentionResult::Valid));
+        }
+        MentionTarget::Role { role, .. } if role == ALL_MEMBERS_ROLE => true,
+        MentionTarget::Role {
+            role,
+            membership_epoch,
+        } => {
+            let record = space::load(tx, message.space)?;
+            !holders_at(tx, &record, role, *membership_epoch)?.is_empty()
+        }
+    };
+    Ok(if known {
+        MentionResult::Valid
+    } else {
+        MentionResult::Unresolved
+    })
+}
+
+pub(crate) fn record_result(
     tx: &Tx<'_>,
     message: MessageRef,
     target: PrincipalId,
@@ -235,7 +297,7 @@ pub(crate) fn record_report(
             .tx
             .exists(kind::MENTION_RESULT, &result_key(message, reporter))?
     {
-        put_result(ctx.tx, message, reporter, result)?;
+        record_result(ctx.tx, message, reporter, result)?;
     }
     Ok(())
 }

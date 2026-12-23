@@ -298,7 +298,8 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
-    #[cfg(feature = "calls")]
+    // The media processes a call needs exist only on Unix.
+    #[cfg(all(unix, feature = "calls"))]
     if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }
@@ -489,6 +490,10 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
+        let regressed = endpoint
+            .run(|ctx| crate::contradiction::held(ctx.tx))
+            .await?;
+        endpoint.set_regressed(regressed);
         endpoint.recover_monetary_budgets().await?;
         endpoint.run_changed(crate::handling::recover).await?;
         Ok(endpoint)

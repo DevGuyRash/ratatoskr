@@ -92,7 +92,15 @@ impl LanService {
         let network = rtk_net::Network::new(peer.policy, dns, tls);
         let client = rtk_sdk::BrokerClient::start_bootstrap(
             endpoint.clone(),
-            rtk_sdk::WssConnector::new(network, peer.destination, rtk_net::Limits::default()),
+            rtk_sdk::WssConnector::new(
+                network,
+                peer.destination,
+                rtk_net::Limits {
+                    request_bytes: rtk_proto::MAX_FRAME_LEN,
+                    response_bytes: rtk_proto::MAX_FRAME_LEN,
+                    ..Default::default()
+                },
+            ),
         );
         client
             .connected(Duration::from_secs(10))

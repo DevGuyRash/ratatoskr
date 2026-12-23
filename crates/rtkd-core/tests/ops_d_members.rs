@@ -52,6 +52,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     let (a, b) = team.sockets().await;
     let request = ReportRequest {
         messages: vec![source],
+        context: vec![],
         moderator: team.bob.principal,
         reason: "review this message".into(),
     };
@@ -93,8 +94,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .endpoint
         .declare_reporting(rtk_sdk::ReportingPolicy {
             space: team.space,
-            recipient,
-            enabled: true,
+            recipient: Some(recipient),
         })
         .await
         .unwrap();
@@ -128,8 +128,12 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .windows(b"franked source text".len())
             .any(|window| window == b"franked source text")
     );
-    let (reason, packets): (String, Vec<rtk_sdk::EncryptedReport>) =
-        rtk_codec::from_slice(&bytes).unwrap();
+    let rtk_sdk::ReportBundle {
+        reason,
+        reported: packets,
+        context,
+    } = rtk_codec::from_slice(&bytes).unwrap();
+    assert!(context.is_empty());
     assert_eq!(reason, request.reason);
     assert_eq!(packets.len(), 1);
     use rtk_types::HasOutcome;
@@ -146,8 +150,11 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
                 .send_report_packets(
                     team.space,
                     team.bob.principal,
-                    vec![packet],
-                    "rejected packet".into(),
+                    rtk_sdk::ReportBundle {
+                        reason: "rejected packet".into(),
+                        reported: vec![packet],
+                        context: vec![],
+                    },
                     RequestId::from_bytes([ordinal as u8 + 19; 16]),
                     [ordinal as u8 + 19; 32]
                 )
@@ -183,6 +190,29 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     )
     .unwrap();
     assert_eq!(verified.message, source);
+    // The moderator reads the reported content itself, checked. The reporter, who holds no
+    // moderator key, is told that its packet proves nothing here.
+    let shown = team.bob.endpoint.message_view(sent.message).await.unwrap();
+    assert_eq!(shown.text.as_deref(), Some(request.reason.as_str()));
+    let Some(MessageContent::Report { reported }) = shown.content else {
+        panic!("report content");
+    };
+    assert!(matches!(
+        reported.as_slice(),
+        [ReportedMessage::Verified { source: reported, sender, text: Some(text), .. }]
+            if *reported == source && *sender == team.bob.device && text == "franked source text"
+    ));
+    let sent_view = team
+        .alice
+        .endpoint
+        .message_view(sent.message)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sent_view.content,
+        Some(MessageContent::Report { reported }) if reported
+            == [ReportedMessage::Unverified { source, outcome: Outcome::NotVisible }]
+    ));
     assert_eq!(
         team.alice
             .endpoint
@@ -2245,6 +2275,8 @@ async fn publish_member_webhook(team: &Team) -> rtk_webhooks::records::Declared 
             registrant: team.alice.principal,
             device: team.alice.device,
             space: team.space,
+            operator: None,
+            infrastructure: None,
             space_handle: "diagnostics fixture".into(),
             sink_url: "https://example.org/member-delivery".into(),
             sink_generation: Generation(1),
@@ -2364,6 +2396,8 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
     for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
         let request = WebhookRegisterRequest {
             include: Vec::new(),
+            operator: None,
+            infrastructure: None,
             signing_handle: None,
             space: team.space,
             kind,
@@ -2424,6 +2458,8 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     let (a, b) = team.sockets().await;
     let mut request = WebhookRegisterRequest {
         include: Vec::new(),
+        operator: None,
+        infrastructure: None,
         signing_handle: None,
         space: team.space,
         kind: WebhookKind::MemberDelivery,

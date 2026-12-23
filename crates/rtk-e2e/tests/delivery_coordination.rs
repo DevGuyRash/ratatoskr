@@ -172,7 +172,9 @@ async fn lifecycle_acceptance_and_dispute_are_durable_and_guarded() {
             .await,
     );
     assert_eq!(
-        completed(daemon.call::<ops::RequestGet>(&reference).await).state,
+        completed(daemon.call::<ops::RequestGet>(&reference).await)
+            .status
+            .state,
         RequestStateView::Accepted
     );
     let dispute = DisputeRequest {
@@ -508,7 +510,9 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
         report
     );
     assert_eq!(
-        completed(daemon.call::<ops::RequestGet>(&reference).await).state,
+        completed(daemon.call::<ops::RequestGet>(&reference).await)
+            .status
+            .state,
         RequestStateView::OperationallyClosed
     );
 }
@@ -742,7 +746,10 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
     );
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: source })
+            .call::<ops::Burn>(&BurnRequest {
+                message: source,
+                preserve_for_report: None,
+            })
             .await,
     );
     tokio::time::timeout(support::WAIT, async {
