@@ -730,6 +730,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             // Authority or consent that held at delivery no longer holds at dispatch: the
             // message is not injected, and its sender is told why (§6.4).
             receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
+            crate::reputation::bounced(ctx, entry.message, &outcome)?;
             return Ok(Gate::Settled(InboxState::Held(outcome)));
         }
     };
@@ -878,6 +879,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    let mut looped = false;
     if level != WakeLevel::None && !handling_retry {
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
@@ -892,9 +894,13 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         {
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
+            looped = true;
         }
     }
     drop(wake);
+    if looped {
+        crate::reputation::quarantined(ctx, message)?;
+    }
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         return Ok(Gate::Settled(InboxState::InboxOnly));

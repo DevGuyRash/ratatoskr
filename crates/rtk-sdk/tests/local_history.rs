@@ -96,80 +96,72 @@ where
             .await;
         }
     }
-    let signal = bob
+    // Bob reports a defect in what Alice owns: his endpoint derives a signal about her from the
+    // report itself, and shows it to her (§13.3).
+    let id = bob
         .endpoint
-        .observe_reputation(alice.principal, message, DurationMs::from_hours(1))
+        .report_defect(
+            space,
+            thread,
+            alice.principal,
+            rtk_proto::DefectReport {
+                target: "engine".into(),
+                steps: vec!["start it".into()],
+                observed: "it stalls".into(),
+                expected: "it runs".into(),
+                severity: rtk_proto::Severity::High,
+                fingerprint: "stall-1".into(),
+            },
+        )
         .await
         .unwrap();
-    let inputs = bob
-        .endpoint
-        .reputation_inputs(alice.principal, None, 128)
-        .await
-        .unwrap();
-    assert_eq!(inputs.len(), 1);
-    let input = alice
-        .endpoint
-        .inspect_reputation_input(inputs[0].clone())
-        .await
-        .unwrap();
-    assert_eq!(input.signal.id, signal);
-    assert_eq!(input.signal.evidence, message);
-    assert_eq!(input.signal.observer, bob.device);
-    assert!(!input.evidence_unavailable);
-    let mut altered = inputs[0].clone();
-    altered.statement.kind = rtk_sdk::SignalKind::DefectReport;
-    assert!(
-        alice
-            .endpoint
-            .inspect_reputation_input(altered)
-            .await
-            .is_err()
-    );
-    assert!(
-        bob.endpoint
-            .inspect_reputation_input(inputs[0].clone())
-            .await
-            .is_err(),
-        "only the subject accepts the exported inputs"
-    );
-    let bad = bob
-        .endpoint
-        .respond_reputation(signal, "not my signal".into())
-        .await
-        .unwrap();
-    assert!(bob.endpoint.attach_reputation_response(bad).await.is_err());
-    let response = alice
-        .endpoint
-        .respond_reputation(signal, "The observation has additional context.".into())
-        .await
-        .unwrap();
-    bob.endpoint
-        .attach_reputation_response(response)
-        .await
-        .unwrap();
-    let before = bob.endpoint.reputation(alice.principal).await.unwrap();
-    assert_eq!(before[0].half_lives, 0);
-    assert!(!before[0].evidence_unavailable);
-    assert!(before[0].signal.response.is_some());
-    let answered = bob
-        .endpoint
-        .reputation_inputs(alice.principal, None, 128)
-        .await
-        .unwrap();
-    assert!(
-        alice
-            .endpoint
-            .inspect_reputation_input(answered[0].clone())
-            .await
-            .unwrap()
-            .signal
-            .response
-            .is_some()
-    );
-    clock.advance(DurationMs::from_hours(2));
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let report = bob.endpoint.sent_ref(id).await.unwrap();
+    let signals = async |endpoint: &rtk_sdk::Endpoint| {
+        endpoint.reputation_observations(Some(space)).await.unwrap()
+    };
+    let observed = signals(&bob.endpoint).await;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].signal.subject, alice.principal);
+    assert_eq!(observed[0].signal.observer, bob.device);
+    assert_eq!(observed[0].signal.kind, rtk_sdk::SignalKind::DefectReport);
+    assert_eq!(observed[0].signal.evidence, report);
+    assert_eq!(observed[0].half_lives, 0);
+    assert!(!observed[0].evidence_unavailable);
+    eventually(&alice.endpoint, || async {
+        !signals(&alice.endpoint).await.is_empty()
+    })
+    .await;
+    assert_eq!(signals(&alice.endpoint).await[0].signal, observed[0].signal);
+    // Only the subject can answer, and the answer reaches the observer.
     assert_eq!(
-        bob.endpoint.reputation(alice.principal).await.unwrap()[0].half_lives,
-        2
+        rtk_types::HasOutcome::outcome(
+            &bob.endpoint
+                .respond_reputation_evidence(report, "not about me".into())
+                .await
+                .unwrap_err()
+        ),
+        rtk_types::Outcome::NotFound
+    );
+    alice
+        .endpoint
+        .respond_reputation_evidence(report, "Fixed in the next build.".into())
+        .await
+        .unwrap();
+    a.flush();
+    eventually(&bob.endpoint, || async {
+        signals(&bob.endpoint).await[0]
+            .response
+            .as_ref()
+            .is_some_and(|answer| answer.statement.text == "Fixed in the next build.")
+    })
+    .await;
+    assert!(signals(&alice.endpoint).await[0].response.is_some());
+    bob.endpoint.burn_local(report).await.unwrap();
+    assert!(signals(&bob.endpoint).await[0].evidence_unavailable);
+    assert!(
+        !signals(&alice.endpoint).await[0].evidence_unavailable,
+        "Alice still holds the report she was sent"
     );
     bob.endpoint.burn_local(message).await.unwrap();
     assert!(
@@ -179,7 +171,6 @@ where
             .unwrap()
             .is_empty()
     );
-    assert!(bob.endpoint.reputation(alice.principal).await.unwrap()[0].evidence_unavailable);
     assert_eq!(
         alice
             .endpoint
@@ -189,6 +180,13 @@ where
         vec![message],
         "local burn does not erase another principal's copy"
     );
+    clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
+    clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
+    assert_eq!(signals(&bob.endpoint).await[0].half_lives, 2);
+    for _ in 0..8 {
+        clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
+    }
+    assert!(signals(&bob.endpoint).await.is_empty(), "it has faded");
     a.close().await;
     b.close().await;
 }

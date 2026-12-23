@@ -422,6 +422,8 @@ pub struct RateLimits {
     pub card_creation: Rate,
     /// Join requests, per identity and per org.
     pub join_requests: Rate,
+    /// Joins, per joining identity and per org.
+    pub joins: Rate,
     /// Introductions to a principal, per identity and per org.
     pub introductions: Rate,
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
@@ -457,6 +459,7 @@ impl Default for RateLimits {
             space_creation: Rate::new(30, 60_000),
             card_creation: Rate::new(5, 3_600_000),
             join_requests: Rate::new(10, 3_600_000),
+            joins: Rate::new(120, 3_600_000),
             introductions: Rate::new(20, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
