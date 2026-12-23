@@ -1,5 +1,5 @@
-//! A space sequenced by one broker, used by a member homed at a peer (PRD §18.1, §18.7), through
-//! the client every shipped daemon runs and two real brokers.
+//! Members of two orgs, through the client every shipped daemon runs and real brokers (PRD §18.1):
+//! at one broker they share a space, and across two peering brokers the invitation is refused.
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
@@ -11,7 +11,7 @@ use common::{Backend, Env, Start};
 use rtk_broker::TrustAnchor;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_sdk::{BrokerClient, SpaceKind};
-use rtk_types::SpaceId;
+use rtk_types::{HasOutcome, Outcome, SpaceId};
 
 /// The signing key a broker derives from `seed`, for the fixture that signs feeds as the broker.
 fn broker_key(seed: &[u8; 32]) -> SigningKey {
@@ -133,6 +133,16 @@ impl World {
     fn bobs(&self) -> &common::TestBroker {
         self.b.as_ref().unwrap_or(&self.a)
     }
+
+    async fn close(self, seats: [Seat; 2]) {
+        for seat in seats {
+            seat.client.close().await;
+        }
+        self.a.stop().await;
+        if let Some(b) = self.b {
+            b.stop().await;
+        }
+    }
 }
 
 fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
@@ -142,8 +152,8 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
     }
 }
 
-/// Bob joins Alice's direct space, and each reads what the other writes.
-async fn talk(world: World) {
+/// Alice's direct space for Bob, live at A's broker, and both of them connected.
+async fn invited(world: &World) -> (Seat, Seat, SpaceId) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
     // A person: an agent accepts no inviter of another org, whatever its manifest allows.
     let bob = sdk::Member::enroll(&world.b_pki, 9102, rtk_proto::PrincipalKind::Human).await;
@@ -180,21 +190,22 @@ async fn talk(world: World) {
         .publish_space(&alice_client, space)
         .await
         .unwrap();
-    sdk::join(&world.a_pki, &alice, &alice_client, &bob, space).await;
-    say(&alice, &alice_client, space, "from the sequencer's side").await;
-    say(&bob, &bob_client, space, "from the peer's side").await;
-    for member in [&alice, &bob] {
-        sdk::eventually(&member.endpoint, || async {
-            texts(member, space).await == ["from the sequencer's side", "from the peer's side"]
-        })
-        .await;
-    }
-    alice_client.close().await;
-    bob_client.close().await;
-    world.a.stop().await;
-    if let Some(b) = world.b {
-        b.stop().await;
-    }
+    (
+        Seat {
+            member: alice,
+            client: alice_client,
+        },
+        Seat {
+            member: bob,
+            client: bob_client,
+        },
+        space,
+    )
+}
+
+struct Seat {
+    member: sdk::Member,
+    client: BrokerClient,
 }
 
 async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
@@ -210,14 +221,44 @@ async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
     texts
 }
 
+/// What the two do where one broker serves both orgs: the fixture of the test below is sound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_at_one_broker() {
     logged();
-    talk(World::shared().await).await;
+    let world = World::shared().await;
+    let (alice, bob, space) = invited(&world).await;
+    sdk::join(
+        &world.a_pki,
+        &alice.member,
+        &alice.client,
+        &bob.member,
+        space,
+    )
+    .await;
+    say(&alice.member, &alice.client, space, "from one org").await;
+    say(&bob.member, &bob.client, space, "from the other").await;
+    for seat in [&alice, &bob] {
+        sdk::eventually(&seat.member.endpoint, || async {
+            texts(&seat.member, space).await == ["from one org", "from the other"]
+        })
+        .await;
+    }
+    world.close([alice, bob]).await;
 }
 
+/// An endpoint whose own broker does not sequence the space refuses the invitation before its
+/// person is asked and before it signs anything (§18.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_homed_at_a_peer_uses_the_space() {
+async fn an_invitation_to_a_space_at_another_broker_is_refused_before_any_consent() {
     logged();
-    talk(World::peered().await).await;
+    let world = World::peered().await;
+    let (alice, bob, space) = invited(&world).await;
+    let endpoint = &alice.member.endpoint;
+    let invitation = endpoint.invite(space, bob.member.principal).await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let refused = endpoint.consider_invitation(invitation).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    assert!(endpoint.airlock().await.unwrap().is_empty());
+    assert!(endpoint.spaces().await.unwrap().is_empty());
+    world.close([alice, bob]).await;
 }

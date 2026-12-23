@@ -892,17 +892,6 @@ async fn narrow_manifest(
     })
 }
 
-/// Why a space cannot be joined, in words for the person that asked (§18.1).
-const ANOTHER_SERVER: &str =
-    "this space is run by another organization's server, and this version cannot join it";
-
-fn unjoinable(error: rtk_sdk::SdkError) -> Error {
-    match rtk_types::HasOutcome::outcome(&error) {
-        Outcome::CapabilityAbsent => Error::absent(ANOTHER_SERVER),
-        _ => domain(error),
-    }
-}
-
 async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest) -> Result<Value> {
     let mut bytes = [0; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
@@ -915,7 +904,13 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
             endpoint.kt_reader().await.ok().as_ref(),
         )
         .await
-        .map_err(unjoinable)?;
+        .map_err(|error| match rtk_types::HasOutcome::outcome(&error) {
+            // Said by the person's own broker of a space that a peer sequences (§18.1).
+            Outcome::CapabilityAbsent => Error::absent(
+                "this space is run by another organization's server, and this version cannot join it",
+            ),
+            _ => domain(error),
+        })?;
     let sealed = endpoint
         .endpoint()
         .prepare_join_request_with_key(input.space, request, key, input.note)
@@ -1009,9 +1004,6 @@ pub async fn join_read(
     if progress.space != input.space {
         return Err(Error::refused(Outcome::NotFound, "join request scope"));
     }
-    if progress.status == rtk_sdk::JoinStatus::Failed(Outcome::CapabilityAbsent) {
-        return Err(Error::absent(ANOTHER_SERVER));
-    }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
         rtk_api::dto::RequestDetail {
@@ -1065,7 +1057,7 @@ async fn accept_invitation(
     match sdk
         .accept_from_airlock(space, confirmation)
         .await
-        .map_err(unjoinable)?
+        .map_err(domain)?
     {
         rtk_sdk::JoinDecision::Offer(_) => {
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)

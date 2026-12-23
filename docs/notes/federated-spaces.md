@@ -10,7 +10,7 @@ Brokers of different orgs peer over mutually authenticated TLS, with each other'
 
 - `rtk join` for a space that a peer sequences answers `capability-absent`: "this space is run by another organization's server, and this version cannot join it". A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9).
 - `rtk dm` to somebody the inviter's own broker does not serve answers `not-found` and names this limit, instead of looking like an invitation that waits for its recipient. The broker cannot tell a stranger from a person at another broker, so the answer covers both.
-- An endpoint refuses an invitation that names another sequencer than its own broker with `capability-absent`, before anything is consented to (`space::require_own_sequencer`). In a join exchange the inviter is told as well.
+- An endpoint refuses an invitation that names another sequencer than its own broker with `capability-absent`, before anything is consented to (`space::require_own_sequencer`). With the shipped programs no such invitation arrives, because of gap 2; a client built on the SDK can be handed one.
 
 `rtk-e2e/tests/across_brokers.rs` shows the first two with shipped daemons and two peering brokers, and `rtk-e2e/tests/federated_space.rs` the third.
 
