@@ -556,7 +556,7 @@ fn messaging_defaults_and_attachment_ranges_are_usable() {
 #[test]
 fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
     let device = DeviceId::from_bytes([3; 16]);
-    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"participants":[device],"muted":[device],"recorders":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"timed-out"});
+    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"participants":[device],"muted":[device],"recorders":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"durably-queued"});
     let decoded: rtk_api::dto::CallView = serde_json::from_value(view.clone()).unwrap();
     assert_eq!(json!(decoded), view);
     let descriptions: std::collections::BTreeSet<_> = rtk_api::mcp_tools()

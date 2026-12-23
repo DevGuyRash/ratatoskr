@@ -1,7 +1,9 @@
 //! The SDP a call admits (PRD §6.14, §25 B4): bounded wherever it comes from, and made for the
 //! epoch the call is in.
 use proptest::prelude::*;
-use rtk_calls::{Error, signaling::*};
+#[cfg(feature = "test-support")]
+use rtk_calls::Error;
+use rtk_calls::signaling::*;
 
 #[cfg(feature = "test-support")]
 mod common;

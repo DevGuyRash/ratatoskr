@@ -78,7 +78,7 @@ fn mode(hidden: bool) -> SpeakingMode {
 
 /// One step of an operation inside the actor.
 enum Act {
-    Begin(Request),
+    Begin(Box<Request>),
     /// The sequencer answered, or did not in time.
     Settled {
         then: Then,
@@ -176,7 +176,7 @@ impl CallDriver {
         })
     }
     pub async fn dispatch(&self, op: OperationId, request: Request) -> Result<Value> {
-        let mut act = Act::Begin(request);
+        let mut act = Act::Begin(Box::new(request));
         loop {
             let (response, turn) = oneshot::channel();
             self.sender
@@ -443,7 +443,7 @@ impl Worker {
             Act::Begin(request) if op != request.operation() => {
                 Err(Error::malformed("call operation mismatch"))
             }
-            Act::Begin(request) => self.begin(op, request).await,
+            Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
         }
     }
@@ -1021,10 +1021,8 @@ impl Worker {
             if !shown {
                 let _ = self.tell(&mut live.mute, &state, command).await;
             }
-            Ok(match live.mute.as_ref().and_then(|tell| tell.id) {
-                Some(id) => Some((id, Then::Local(announcement))),
-                None => None,
-            })
+            let told = live.mute.as_ref().and_then(|tell| tell.id);
+            Ok(told.map(|id| (id, Then::Local(announcement))))
         } else {
             let told = live.mute.take().is_some();
             live.quiet = false;
