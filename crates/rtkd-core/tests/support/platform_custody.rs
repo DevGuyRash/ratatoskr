@@ -30,11 +30,7 @@ use rtk_types::{
     CustodianClass, DurationMs, EffectClass, Generation, LineageId, MraClass, SecretHandleId,
     SecretKind, SpaceId, UseClass,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use zeroize::Zeroizing;
 
 /// The routing a credential's creator fixes for one use of it (PRD §7.11).
@@ -111,9 +107,9 @@ impl Custody {
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             // Listed as reviewed so that the credential's class is MRA-3. A shipped custodian lists
             // no such review, and its creator accepts the use as reveal-equivalent instead.
-            reviewed_adapters: BTreeSet::from([rtk_custodian::adapter::review_identity(
-                "bridge-platform",
-            )]),
+            reviewed_adapters: ["bridge-platform", "webhook-v1", "webhook-verify"]
+                .map(rtk_custodian::adapter::review_identity)
+                .into(),
         })
         .await
         .unwrap();
@@ -165,6 +161,20 @@ impl Custody {
         value: &[u8],
         uses: &[Use],
     ) -> SecretHandleId {
+        let clauses = uses.iter().map(clause).collect();
+        self.secret(state, owner, space, SecretKind::Token, value, clauses)
+            .await
+    }
+    /// A secret of `kind` under `clauses`, imported the same way.
+    pub async fn secret(
+        &self,
+        state: &Path,
+        owner: &super::sdk::Member,
+        space: SpaceId,
+        kind: SecretKind,
+        value: &[u8],
+        clauses: Vec<UseClause>,
+    ) -> SecretHandleId {
         let now = rtk_env::Clock::now(&rtk_env::SystemClock);
         let identity = self.custodian.identity();
         let random = || {
@@ -178,7 +188,7 @@ impl Custody {
             creator: owner.principal,
             generation: Generation(1),
             evidence: CapabilityEvidence {
-                kind: SecretKind::Token,
+                kind,
                 recognized_kind: None,
                 policy_decrypts: false,
                 policy_mints: false,
@@ -192,7 +202,7 @@ impl Custody {
                 agent: false,
                 custodian: identity.custodian_key.into(),
             }],
-            uses: uses.iter().map(clause).collect(),
+            uses: clauses,
             relay: None,
             depth: 0,
             budget: BudgetPolicy {
@@ -241,7 +251,7 @@ impl Custody {
                 IngestRequest {
                     space,
                     display_name: "platform credential".into(),
-                    kind: SecretKind::Token,
+                    kind,
                     origin: IngestOrigin::Import,
                     declared_entropy_bits: Some(128),
                     policy: PolicyBundle {
