@@ -303,6 +303,8 @@ async fn binary_backs_up_restores_and_reads_history() {
                 retention: None,
                 burn: None,
                 derivative_policy: None,
+                automatic: None,
+                role_mentions: Vec::new(),
             })
             .await,
         rtk_types::Outcome::DurablyQueued,
