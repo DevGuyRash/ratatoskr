@@ -306,7 +306,7 @@ async fn each_kind_is_shown_with_its_typed_content() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupt_is_shown_with_its_reason_and_deadline() {
     let mut w = World::new(9531, PrincipalKind::Human).await;
-    w.into_team(false).await;
+    w.move_into_team(false).await;
     w.alice_may(&["interrupt"]).await;
     let deadline = w
         .alice
