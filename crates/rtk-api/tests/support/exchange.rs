@@ -62,6 +62,7 @@ pub fn exchange(
         Request::CallSetSpeakingMode(args) => {
             Box::pin(unary::<ops::CallSetSpeakingMode>(client, args))
         }
+        Request::ApprovalPropose(args) => Box::pin(unary::<ops::ApprovalPropose>(client, args)),
         Request::ApprovalRevoke(args) => Box::pin(unary::<ops::ApprovalRevoke>(client, args)),
         Request::SubscriptionRequest(args) => {
             Box::pin(unary::<ops::SubscriptionRequest>(client, args))

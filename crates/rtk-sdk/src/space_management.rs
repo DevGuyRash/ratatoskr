@@ -679,7 +679,7 @@ impl Endpoint {
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
-                crate::local_broker::bridge_attachers(&record, &mut policy);
+                crate::local_broker::delegated_rights(&record, &mut policy);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.

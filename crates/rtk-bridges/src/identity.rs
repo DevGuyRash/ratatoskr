@@ -44,6 +44,14 @@ impl Account {
             counterpart,
         })
     }
+    /// How a delivery addresses this user alone. Discord and Teams have no address for a user,
+    /// only for a conversation with one, which the custodian opens for `@workspace/user`.
+    pub fn direct_target(&self) -> String {
+        match self.platform {
+            Platform::Discord | Platform::Teams => format!("@{}/{}", self.workspace, self.user),
+            _ => self.user.clone(),
+        }
+    }
     pub fn asserted_name(&self) -> String {
         format!(
             "bridge-asserted: {}:{}/{}",

@@ -1503,6 +1503,74 @@
     }
   },
   {
+    "name": "approval_propose",
+    "description": "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.propose/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "approval_revoke",
     "description": "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.",
     "inputSchema": {
@@ -5842,7 +5910,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6138,7 +6206,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -6355,7 +6423,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -6458,7 +6526,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -11137,6 +11205,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -11606,6 +11685,21 @@
             "space_alias"
           ],
           "type": "object"
+        },
+        "PingField": {
+          "description": "Metadata a registrant can add to its pings (§17.3 \"Ping webhook\").",
+          "oneOf": [
+            {
+              "const": "kind",
+              "description": "The kind of the last message it stands for. Never sent about burn-classed messages.",
+              "type": "string"
+            },
+            {
+              "const": "wake-granted",
+              "description": "The highest wake level the broker granted for what it stands for.",
+              "type": "string"
+            }
+          ]
         },
         "Platform": {
           "enum": [
@@ -13045,6 +13139,29 @@
           ],
           "type": "string"
         },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
           "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -13085,6 +13202,13 @@
                 }
               ]
             },
+            "include": {
+              "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+              "items": {
+                "$ref": "#/$defs/PingField"
+              },
+              "type": "array"
+            },
             "ingest": {
               "anyOf": [
                 {
@@ -13109,6 +13233,17 @@
             },
             "signing": {
               "$ref": "#/$defs/WebhookSigning"
+            },
+            "signing_handle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
             },
             "sink_url": {
               "type": [
@@ -16816,7 +16951,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -16935,7 +17070,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -17491,7 +17626,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/3:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -20320,6 +20455,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -20343,6 +20489,21 @@
             "domain"
           ],
           "type": "object"
+        },
+        "PingField": {
+          "description": "Metadata a registrant can add to its pings (§17.3 \"Ping webhook\").",
+          "oneOf": [
+            {
+              "const": "kind",
+              "description": "The kind of the last message it stands for. Never sent about burn-classed messages.",
+              "type": "string"
+            },
+            {
+              "const": "wake-granted",
+              "description": "The highest wake level the broker granted for what it stands for.",
+              "type": "string"
+            }
+          ]
         },
         "ProposalId": {
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
@@ -20370,6 +20531,29 @@
             "ingest"
           ],
           "type": "string"
+        },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
@@ -20411,6 +20595,13 @@
                 }
               ]
             },
+            "include": {
+              "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+              "items": {
+                "$ref": "#/$defs/PingField"
+              },
+              "type": "array"
+            },
             "ingest": {
               "anyOf": [
                 {
@@ -20435,6 +20626,17 @@
             },
             "signing": {
               "$ref": "#/$defs/WebhookSigning"
+            },
+            "signing_handle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
             },
             "sink_url": {
               "type": [
@@ -20514,7 +20716,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -20555,6 +20757,13 @@
             }
           ]
         },
+        "include": {
+          "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+          "items": {
+            "$ref": "#/$defs/PingField"
+          },
+          "type": "array"
+        },
         "ingest": {
           "anyOf": [
             {
@@ -20579,6 +20788,17 @@
         },
         "signing": {
           "$ref": "#/$defs/WebhookSigning"
+        },
+        "signing_handle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
         },
         "sink_url": {
           "type": [
@@ -20628,7 +20848,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -20687,7 +20907,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -20785,7 +21005,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -20872,7 +21092,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/4:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -23120,7 +23340,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

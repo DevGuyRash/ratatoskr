@@ -22,6 +22,8 @@ pub struct MessageFacts {
     /// `view-once` or `after-n-reads`: such content is never mirrored or relay-sealed, and a
     /// notice about it carries only `new-message` (PRD §17.6).
     pub view_limited: bool,
+    /// The burn class its sender chose.
+    pub burn: rtk_types::BurnClass,
     /// An MLS membership commit: it has no content to export or burn, and reports only that
     /// the roster changed.
     pub commit: bool,
@@ -60,6 +62,7 @@ impl Endpoint {
                 thread: held.header.statement.thread,
                 kind: held.header.statement.kind.clone(),
                 view_limited: held.header.statement.burn_class.is_per_principal(),
+                burn: held.header.statement.burn_class.triggers.clone(),
                 commit,
                 at: held.annotation.statement.delivered_at,
             })
@@ -83,6 +86,7 @@ impl Endpoint {
                 thread: held.header.statement.thread,
                 kind: held.header.statement.kind.clone(),
                 view_limited: held.header.statement.burn_class.is_per_principal(),
+                burn: held.header.statement.burn_class.triggers.clone(),
                 commit: false,
                 at: held.annotation.statement.delivered_at,
             };
@@ -159,6 +163,7 @@ impl Endpoint {
                             thread: record.header.statement.thread,
                             kind: record.header.statement.kind.clone(),
                             view_limited: record.header.statement.burn_class.is_per_principal(),
+                            burn: record.header.statement.burn_class.triggers.clone(),
                             commit: record.status == crate::receive::MessageStatus::Commit,
                             at: record.annotation.statement.delivered_at,
                         }),
@@ -428,6 +433,7 @@ impl Endpoint {
         if !matches!(
             destination.kind,
             rtk_labels::inventory::DestinationKind::Bridge { .. }
+                | rtk_labels::inventory::DestinationKind::EgressWebhook
         ) {
             return Err(Outcome::Malformed.into());
         }

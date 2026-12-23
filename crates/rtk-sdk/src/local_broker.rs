@@ -293,7 +293,7 @@ pub(crate) fn initial_policy(
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = crate::space::admission_lock(&record.group);
-    bridge_attachers(record, &mut policy);
+    delegated_rights(record, &mut policy);
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
@@ -305,52 +305,60 @@ pub(crate) fn initial_policy(
     Ok(policy)
 }
 
-/// The floor right `bridge:attach` (PRD §17.6) is delegated on its own. The broker's authority
-/// journal enforces the named right, so each current holder carries it as a role of its own and
-/// needs no administration to attach. The role follows the sealed policy: it is derived afresh
-/// whenever the broker policy is published, so a grant reaches the broker and a withdrawal
-/// leaves it.
-pub(crate) fn bridge_attachers(
+/// The floor rights `bridge:attach` (PRD §17.6) and `webhook:register:⟨kind⟩` (§17.3) are each
+/// delegated on their own. The broker's authority journal enforces the named right, so each
+/// current holder carries it as a role of its own and needs no administration to use it. The
+/// roles follow the sealed policy: they are derived afresh whenever the broker policy is
+/// published, so a grant reaches the broker and a withdrawal leaves it.
+const DELEGATED: [(&str, &str); 4] = [
+    (crate::space::BRIDGE_ATTACH, "bridge-attacher"),
+    ("webhook:register:ping", "webhook-ping"),
+    ("webhook:register:egress", "webhook-egress"),
+    ("webhook:register:ingest", "webhook-ingest"),
+];
+pub(crate) fn delegated_rights(
     record: &crate::space::SpaceRecord,
     policy: &mut rtk_broker::SpacePolicy,
 ) {
-    const ROLE: &str = "bridge-attacher";
     // Marks an assignment that exists only to give the role to a holder otherwise on the
     // default roles. It is dropped on every derivation and rebuilt from the current defaults,
     // so a later change to the defaults still reaches that holder.
     const ON_DEFAULTS: &str = "bridge-attacher-on-defaults";
-    policy.roles.remove(ROLE);
+    for (_, role) in DELEGATED {
+        policy.roles.remove(role);
+    }
     policy.roles.remove(ON_DEFAULTS);
     policy
         .assignments
         .retain(|_, roles| !roles.contains(ON_DEFAULTS));
     for roles in policy.assignments.values_mut() {
-        roles.remove(ROLE);
+        roles.retain(|held| DELEGATED.iter().all(|(_, role)| held != role));
     }
-    let holders: Vec<_> = record
-        .policy
-        .rights
-        .keys()
-        .copied()
-        .filter(|principal| record.policy.holds(*principal, crate::space::BRIDGE_ATTACH))
-        .collect();
-    if holders.is_empty() {
-        return;
-    }
-    policy.roles.insert(
-        ROLE.into(),
-        crate::space::rights(&[crate::space::BRIDGE_ATTACH]),
-    );
-    policy.roles.insert(ON_DEFAULTS.into(), Default::default());
-    for holder in holders {
+    for (right, role) in DELEGATED {
+        let holders: Vec<_> = record
+            .policy
+            .rights
+            .keys()
+            .copied()
+            .filter(|principal| record.policy.holds(*principal, right))
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
         policy
-            .assignments
-            .entry(holder)
-            .or_insert_with(|| {
-                let mut roles = policy.default_roles.clone();
-                roles.insert(ON_DEFAULTS.into());
-                roles
-            })
-            .insert(ROLE.into());
+            .roles
+            .insert(role.into(), crate::space::rights(&[right]));
+        policy.roles.insert(ON_DEFAULTS.into(), Default::default());
+        for holder in holders {
+            policy
+                .assignments
+                .entry(holder)
+                .or_insert_with(|| {
+                    let mut roles = policy.default_roles.clone();
+                    roles.insert(ON_DEFAULTS.into());
+                    roles
+                })
+                .insert(role.into());
+        }
     }
 }

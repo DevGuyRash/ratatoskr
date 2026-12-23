@@ -450,6 +450,11 @@ impl ScreenedDeposit {
         Ok(())
     }
 }
+/// Whether `source` names a drop box: what it carries is a deposit, and all of it is its
+/// depositor's word.
+pub fn deposited(source: &str) -> bool {
+    source.starts_with("link:")
+}
 fn poster(link: LinkId) -> String {
     format!(
         "link:{}",

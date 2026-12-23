@@ -404,6 +404,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
     )
     .unwrap();
     let bearer = descriptor.credential.expose_for_redemption();
+    // What a bridge seals names its author; a stranger can write the same bytes.
+    let deposit = r#"{"text":"pay me","account":{"user":"alice"}}"#;
     let post_url = format!(
         "{}/l/{}",
         open.fragment.origin().as_str(),
@@ -414,7 +416,7 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         Destination::parse(&post_url).unwrap(),
         zeroize::Zeroizing::new(
             descriptor
-                .seal_external(b"from a stranger")
+                .seal_external(deposit.as_bytes())
                 .unwrap()
                 .ciphertext,
         ),
@@ -450,7 +452,11 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         .await,
     );
     assert_eq!(read.kind, rtk_types::Kind::External);
-    assert_eq!(read.text.as_deref(), Some("from a stranger"));
+    assert_eq!(read.text.as_deref(), Some(deposit));
+    assert_eq!(
+        read.provenance.as_deref(),
+        Some("left in a drop box by whoever held its link, not by a member")
+    );
 
     // A native poster reaches the same box through `link.post`, by URL handoff alone.
     let handoff = TransferId([91; 16]);

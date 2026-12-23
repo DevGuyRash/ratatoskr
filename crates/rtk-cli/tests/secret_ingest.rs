@@ -10,6 +10,7 @@ use std::{io::Write, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 struct PlanExecutor {
+    value_len: u64,
     plan: SecretIngestPlan,
     changes: watch::Sender<u64>,
 }
@@ -22,7 +23,7 @@ impl ApiExecutor for PlanExecutor {
         let Request::SecretPut(input) = request else {
             panic!("metadata-only secret put")
         };
-        assert_eq!(input.metadata.value_len, 32);
+        assert_eq!(input.metadata.value_len, self.value_len);
         rtkd_core::api::completed(OperationId::SecretPut, self.plan.clone())
     }
     fn changes(&self) -> watch::Receiver<u64> {
@@ -31,6 +32,48 @@ impl ApiExecutor for PlanExecutor {
 }
 
 async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expected: Outcome) {
+    let mut value = zeroize::Zeroizing::new([0; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *value);
+    let (output, uploaded) = put(answer, Some(&value[..]), |metadata| {
+        metadata["value_len"] = 32.into();
+        32
+    })
+    .await;
+    assert_eq!(
+        uploaded.as_deref(),
+        Some(&value[..]),
+        "only the direct custodian receives the value"
+    );
+    refused_as(&output, &expected);
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!bytes.windows(value.len()).any(|part| part == *value));
+    }
+}
+fn refused_as(output: &std::process::Output, expected: &Outcome) -> serde_json::Value {
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(rtk_api::outcomes::exit_code(expected))),
+        "{response}"
+    );
+    assert_eq!(response["reply"]["outcome"], expected.to_string());
+    response
+}
+
+/// `rtk secret put` with `value` on its input, or with one the CLI makes, against a custodian that
+/// answers `answer`. Returns what the CLI said and what was uploaded. `adjust` returns the length
+/// the daemon must be told.
+async fn put(
+    answer: rtkd_core::ingest_http::IngestAnswer,
+    value: Option<&[u8]>,
+    adjust: impl FnOnce(&mut serde_json::Value) -> u64,
+) -> (std::process::Output, Option<Vec<u8>>) {
+    let fixture: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let mut metadata = fixture["secret.put"]["metadata"].clone();
+    let value_len = adjust(&mut metadata);
+    let uploaded = Arc::new(std::sync::Mutex::new(None));
+    let captured = uploaded.clone();
     let directory = rtk_testkit::private_tempdir().unwrap();
     let socket = directory.path().join("ingest.sock");
     let upload = rtk_ipc::PeerListener::bind(&socket, rtk_ipc::current_user_id())
@@ -50,6 +93,7 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
             hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                 let answer = answer.clone();
                 let tokens = tokens.clone();
+                let captured = captured.clone();
                 async move {
                     assert!(
                         tokens
@@ -60,11 +104,7 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
                     );
                     assert_eq!(request.method(), http::Method::PUT);
                     let body = request.into_body().collect().await.unwrap().to_bytes();
-                    assert_eq!(
-                        body.len(),
-                        32,
-                        "only the direct custodian receives the value"
-                    );
+                    *captured.lock().unwrap() = Some(body.to_vec());
                     Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
                         answer,
                     ))))
@@ -77,6 +117,7 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
     });
     let (changes, _) = watch::channel(0);
     let executor = Arc::new(PlanExecutor {
+        value_len,
         plan: SecretIngestPlan {
             custodian_socket: socket.to_string_lossy().into_owned(),
             request: RequestId::from_bytes([1; 16]),
@@ -104,12 +145,6 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
         .await
         .unwrap()
     });
-    let fixture: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
-    let mut metadata = fixture["secret.put"]["metadata"].clone();
-    metadata["value_len"] = 32.into();
-    let mut value = zeroize::Zeroizing::new([0; 32]);
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *value);
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
         .args([
             "--json",
@@ -118,6 +153,7 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
             "--metadata",
             &metadata.to_string(),
         ])
+        .args(value.is_none().then_some("--webhook-secret"))
         .env_clear()
         .env("RTK_API_SOCKET", &api_socket)
         .env("RTK_API_TOKEN", api_token.authorization_header().as_str())
@@ -132,22 +168,13 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
         .stdin
         .take()
         .unwrap()
-        .write_all(&*value)
+        .write_all(value.unwrap_or_default())
         .await
         .unwrap();
     let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(i32::from(rtk_api::outcomes::exit_code(&expected)))
-    );
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["reply"]["outcome"], expected.to_string());
-    for bytes in [&output.stdout, &output.stderr] {
-        assert!(!bytes.windows(value.len()).any(|part| part == *value));
-    }
     assert!(
         !socket.with_extension("token").exists(),
         "the one-use handoff is consumed"
@@ -158,6 +185,44 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
         .await
         .unwrap()
         .unwrap();
+    let uploaded = uploaded.lock().unwrap().take();
+    (output, uploaded)
+}
+
+/// PRD §17.3 `compat-hmac`: the CLI makes a Standard Webhooks secret, hands it to the custodian as
+/// any import, and shows it once the custodian has it. A refused one is never shown.
+#[tokio::test]
+async fn a_webhook_secret_is_shown_only_once_it_is_in_custody() {
+    use rtkd_core::ingest_http::IngestAnswer;
+    let mac_key = |metadata: &mut serde_json::Value| {
+        metadata["kind"] = "mac-key".into();
+        metadata["origin"] = "import".into();
+        metadata["value_len"] = 0.into();
+        50
+    };
+    let (output, uploaded) = put(
+        IngestAnswer::PendingActivation { exposure: vec![] },
+        None,
+        mac_key,
+    )
+    .await;
+    let response = refused_as(&output, &Outcome::ImportedPendingActivation);
+    let shown = response["reply"]["result"]["webhook_secret"]
+        .as_str()
+        .unwrap();
+    assert_eq!(uploaded.unwrap(), shown.as_bytes());
+    let encoded = shown
+        .strip_prefix(["whs", "ec_"].concat().as_str())
+        .unwrap();
+    let key = data_encoding::BASE64.decode(encoded.as_bytes()).unwrap();
+    assert_eq!(key.len(), 32);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(encoded));
+
+    let (output, uploaded) = put(IngestAnswer::Refused(Outcome::PolicyDenied), None, mac_key).await;
+    refused_as(&output, &Outcome::PolicyDenied);
+    let refused = String::from_utf8(uploaded.unwrap()).unwrap();
+    assert_ne!(refused, shown);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(&refused));
 }
 
 #[tokio::test]

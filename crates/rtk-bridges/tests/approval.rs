@@ -603,3 +603,18 @@ async fn a_retried_attachment_finishes_and_an_approval_is_spent_only_by_its_own(
         Outcome::PolicyDenied
     );
 }
+
+/// A GitHub mirror goes only into a private repository (PRD §25 E3). The attacher cannot see the
+/// repository, so its approved attachment is made and invited; the bridge, whose operator says
+/// whether it is private, adopts nothing for a public one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_attachment_is_adopted_only_for_a_private_repository() {
+    let _serial = SERIAL.lock().await;
+    // The world's bridge is provisioned for a repository its operator has not said is private.
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Github).await;
+    let verdict = world::until(&s.member.endpoint, || async {
+        s.bridge.adopt().await.unwrap().into_iter().next()
+    })
+    .await;
+    assert_eq!(verdict, Adoption::Rejected(s.id, Outcome::PolicyDenied));
+}
