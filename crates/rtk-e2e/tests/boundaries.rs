@@ -605,7 +605,6 @@ async fn an_expired_activation_proposal_activates_nothing_postgres() {
 /// of the space.
 #[cfg(target_os = "linux")]
 async fn revoke_then_run(backend: common::Backend, used_first: bool) {
-    use rtk_types::*;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let (handle, proposal) = fixture.import(&canary).await;
