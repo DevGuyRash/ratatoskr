@@ -87,12 +87,12 @@ where
 }
 
 /// A conforming Slack on a loopback origin, answering only the bearer it was given.
-struct Platform_ {
-    fake: PlatformFake,
-    token: Vec<u8>,
+pub struct Platform_ {
+    pub fake: PlatformFake,
+    pub token: Vec<u8>,
 }
 impl Platform_ {
-    async fn start(ca: &TestCa) -> Self {
+    pub async fn start(ca: &TestCa) -> Self {
         let token: Vec<u8> = {
             let mut bytes = [0u8; 24];
             rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
@@ -107,7 +107,7 @@ impl Platform_ {
         .await;
         Self { fake, token }
     }
-    fn texts(&self) -> Vec<String> {
+    pub fn texts(&self) -> Vec<String> {
         self.fake
             .posts()
             .iter()
@@ -120,7 +120,7 @@ impl Platform_ {
             .collect()
     }
     /// The channels the posts went to, in order.
-    fn channels(&self) -> Vec<String> {
+    pub fn channels(&self) -> Vec<String> {
         self.fake
             .posts()
             .iter()

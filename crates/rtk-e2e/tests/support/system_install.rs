@@ -4,6 +4,8 @@ use crate::{common, installed_workers, support::Process};
 #[path = "authority.rs"]
 #[allow(dead_code)]
 mod authority;
+#[path = "installed_journey.rs"]
+mod installed_journey;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -652,9 +654,20 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "workers", "removal"];
+pub const PARTS: [&str; 6] = [
+    "custody",
+    "upgrades",
+    "organization",
+    "workers",
+    "removal",
+    "journey",
+];
 
 async fn part(name: &str, report: &mut Report) {
+    // Everything in the journey is made by the people in it, from an empty machine on.
+    if name == "journey" {
+        return Box::pin(installed_journey::journey(report)).await;
+    }
     let world = World::restore().await;
     match name {
         "custody" => Box::pin(custody(&world, report)).await,
