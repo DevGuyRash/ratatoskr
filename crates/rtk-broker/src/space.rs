@@ -2146,7 +2146,8 @@ where
         let listed = self.policy.visibility == Discoverability::Listed;
         let mut member = None;
         if let Some(caller) = caller
-            && let Ok(entry) = self.reader(caller)
+            // One that left still catches up to where it left, and searches no more.
+            && let Ok(entry) = self.reader(caller, self.state.next_seq)
             && holds(&self.policy.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
