@@ -647,7 +647,7 @@ async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     assert!(entry.is_none_or(|entry| entry.credentials.iter().all(|held| held.expiry <= at_once)));
     for member in [&present, &away] {
         let status = member.done(&["daemon", "status"]);
-        assert_eq!(status["expiring"], serde_json::json!([]), "{status}");
+        assert!(status["expiring"].is_null(), "{status}");
     }
     running.stop().await;
 }
