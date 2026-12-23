@@ -235,8 +235,7 @@ pub async fn dispatch_with_caller(
                         .proposal(proposal)
                         .await
                         .map_err(domain)?;
-                    let decision: rtk_sdk::TypedDecision =
-                        rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                    let decision = rtk_sdk::proposal_decision(&pending.proposal).map_err(domain)?;
                     referenced_spaces(
                         &serde_json::to_value(decision)
                             .map_err(|_| Error::malformed("proposal decision"))?,

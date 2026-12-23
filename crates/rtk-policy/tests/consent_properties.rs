@@ -137,7 +137,8 @@ fn a_restored_ask_narrows_an_allow_in_force() {
             };
             let action = ConsentAction::Contact;
             let human = PrincipalKind::Human;
-            let result = evaluate_private_consent(now, Some(&restored), action, &world, human, None);
+            let result =
+                evaluate_private_consent(now, Some(&restored), action, &world, human, None);
             assert_eq!(result, expected);
         }
     }

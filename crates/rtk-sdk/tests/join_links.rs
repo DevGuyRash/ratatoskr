@@ -567,10 +567,19 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
-    assert_eq!((&waiting.code, waiting.device), (&seen.code, device.device()));
+    assert_eq!(
+        (&waiting.code, waiting.device),
+        (&seen.code, device.device())
+    );
     assert!(alice.approved_enrollments().await.unwrap().is_empty());
 
-    confirm(&world, waiting.proposal.unwrap(), &seen.code, CeremonyDecision::Confirm).await;
+    confirm(
+        &world,
+        waiting.proposal.unwrap(),
+        &seen.code,
+        CeremonyDecision::Confirm,
+    )
+    .await;
     let approved = alice.approved_enrollments().await.unwrap();
     let [approved] = <[_; 1]>::try_from(approved).ok().expect("one redeemer");
     let approval = alice
@@ -603,5 +612,67 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
         .open_enrollment_link(&url, None, &network)
         .await;
     assert_eq!(refused(late.map(drop)), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+/// A guest whose client was changed to forget what it is gets no further: the broker takes
+/// nothing of it outside the named threads, and what the broker cannot see, the members void. A
+/// false statement about the space's state would halt the space if a member made it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
+    #[derive(serde::Serialize)]
+    struct Anchor {
+        epoch: u64,
+        digest: [u8; 32],
+    }
+    let world = world().await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 373).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    admit(&world, link, &url, &carol, &carol_client).await;
+    carol.endpoint.forget_guest_role(space).await.unwrap();
+
+    let info = carol.endpoint.space_info(space).await.unwrap();
+    let sent = carol
+        .endpoint
+        .send(text(space, info.main_thread, "to everybody"))
+        .await
+        .unwrap();
+    let refusal = carol_client.wait_accepted(sent, WAIT).await;
+    assert_eq!(refused(refusal), Outcome::PolicyDenied);
+
+    let lie = Anchor {
+        epoch: info.epoch,
+        digest: [9; 32],
+    };
+    let lie = Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.state-anchor/1".into(),
+        body: rtk_codec::to_vec(&lie).unwrap(),
+    });
+    let sent = carol
+        .endpoint
+        .send(Compose::new(space, thread, lie))
+        .await
+        .unwrap();
+    let seq = carol_client.wait_accepted(sent, WAIT).await.unwrap();
+    for at in [&bob.endpoint, &world.alice.endpoint] {
+        eventually(at, || async {
+            at.space_position(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let info = at.space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+        assert_eq!(info.confirmation, rtk_sdk::StateConfirmation::Confirmed);
+    }
+    hears(
+        &bob,
+        &world.alice,
+        &world.client,
+        text(space, info.main_thread, "on we go"),
+    )
+    .await;
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
     shutdown(world).await;
 }

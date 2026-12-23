@@ -1,7 +1,8 @@
 //! Joining by link through the shipped `rtkd` and `rtk` (PRD §13.5, §13.8, §3.5). Two daemons of
 //! one org share a broker and know nothing of each other. The creator makes a link, the other
 //! side redeems the URL, both compare a code, and the newcomer is a guest: it sends in the named
-//! thread and nowhere else, until the link is revoked with its guests.
+//! thread and nowhere else, until the link is revoked with its guests. An enrollment link makes
+//! a machine without an identity a principal of the org.
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
@@ -55,6 +56,29 @@ fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> Mes
     }
 }
 
+/// A private team space of `host`'s.
+async fn team(host: &Daemon) -> SpaceId {
+    completed(
+        host.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            name: "workshop".into(),
+            template: "template.team".parse().unwrap(),
+            confidentiality: Confidentiality::Sealed,
+            discoverability: Discoverability::Private,
+            required_capabilities: vec![],
+            retention: None,
+            policy: None,
+            profile: CryptoProfile::Standard,
+            history_policy: HistoryPolicy::None,
+            archive_custodians: vec![],
+            witnesses: None,
+            kt_max_staleness: None,
+            verified_within: None,
+        })
+        .await,
+    )
+    .space
+}
+
 async fn inbox_has(daemon: &Daemon, space: SpaceId, text: &str) {
     until(text, async || {
         let found = daemon
@@ -94,25 +118,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
         };
         people.push(completed(daemon.call::<ops::Up>(&up).await));
     }
-    let space = completed(
-        host.call::<ops::SpaceCreate>(&SpaceCreateRequest {
-            name: "workshop".into(),
-            template: "template.team".parse().unwrap(),
-            confidentiality: Confidentiality::Sealed,
-            discoverability: Discoverability::Private,
-            required_capabilities: vec![],
-            retention: None,
-            policy: None,
-            profile: CryptoProfile::Standard,
-            history_policy: HistoryPolicy::None,
-            archive_custodians: vec![],
-            witnesses: None,
-            kt_max_staleness: None,
-            verified_within: None,
-        })
-        .await,
-    )
-    .space;
+    let space = team(&host).await;
     let thread = completed(
         host.call::<ops::ThreadCreate>(&ThreadCreateRequest {
             space,
@@ -156,36 +162,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert_eq!(waiting["code"], json!(code), "both sides show one code");
     assert_eq!(waiting["principal"], json!(people[1].principal));
 
-    // The creator's human confirms exactly what is rendered, on another device.
-    let proposal: ProposalId = serde_json::from_value(waiting["proposal"].clone()).unwrap();
-    let view = completed(
-        host.call::<ops::ProposalGet>(&ProposalRequest { proposal })
-            .await,
-    );
-    let view = view.proposal.decode().unwrap();
-    let rendered = rtk_sdk::render_proposal(&view).unwrap();
-    assert!(rendered.text.contains(&code), "{}", rendered.text);
-    let confirmation = rtk_proto::Signed::sign(
-        rtk_proto::CeremonyConfirmation {
-            proposal,
-            class: view.class,
-            decision: rtk_proto::CeremonyDecision::Confirm,
-            rendered: rendered.digest,
-            channel: rtk_proto::CeremonyChannel::SeparateDevice,
-            device: people[0].device,
-            confirmed_at: host_time(),
-        },
-        &key,
-    )
-    .unwrap();
-    let confirm = ConfirmRequest {
-        secret_grants: Vec::new(),
-        confirmation: Some(Rce::new(&confirmation).unwrap()),
-        proposal,
-    };
-    let confirm = serde_json::to_string(&confirm).unwrap();
-    let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
-    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+    confirm(&host, &key, people[0].device, &waiting).await;
     until("the guest is in the space", async || {
         let reply = guest
             .call::<ops::SpaceGet>(&SpaceRequest { space })
@@ -254,6 +231,116 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
             .then_some(())
     })
     .await;
+}
+
+/// The creator's human compares the code and confirms exactly what is rendered, on another
+/// device: `waiting` is the redeemer as `rtk link get` shows it.
+async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, waiting: &Value) {
+    let proposal: ProposalId = serde_json::from_value(waiting["proposal"].clone()).unwrap();
+    let view = completed(
+        host.call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let view = view.proposal.decode().unwrap();
+    let rendered = rtk_sdk::render_proposal(&view).unwrap();
+    let code = waiting["code"].as_str().unwrap();
+    assert!(rendered.text.contains(code), "{}", rendered.text);
+    let confirmation = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: view.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device,
+            confirmed_at: host_time(),
+        },
+        key,
+    )
+    .unwrap();
+    let confirm = ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(Rce::new(&confirmation).unwrap()),
+        proposal,
+    };
+    let confirm = serde_json::to_string(&confirm).unwrap();
+    let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
+    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+}
+
+/// A machine that holds nothing but the org's public trust becomes somebody by a link: it shows a
+/// code, the link's creator compares it, and the machine takes on the identity the link made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut daemons, _broker, remote) = provisioned_org(&env, &[""]).await;
+    let (host, key) = daemons.remove(0);
+    let up = UpRequest {
+        broker: Some(remote),
+        display_name: None,
+    };
+    let me = completed(host.call::<ops::Up>(&up).await);
+    let args = json!({
+        "space": me.solo.space, "level": "L1", "verb": "enroll", "mode": "once",
+        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
+        "expiry": host_time().saturating_add(DurationMs::from_mins(30)),
+        "enroll": {"principal": "agent", "approve_on_redeem": true},
+    });
+    // A note-to-self space is locked: no link lets anybody into anything from there (§6.11).
+    let (_, locked) = host
+        .cli(&["link", "create", "--args", &args.to_string()], None)
+        .await;
+    assert_eq!(locked["reply"]["outcome"], "policy-denied", "{locked}");
+    let space = team(&host).await;
+    let mut args = args;
+    args["space"] = json!(space);
+    let created = rtk(&host, &["link", "create", "--args", &args.to_string()]).await;
+    let link = created["link"].as_str().unwrap().to_owned();
+    let url = created["share_url"].as_str().unwrap().to_owned();
+
+    let state = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        host.state.path().join("remote-broker.rce"),
+        state.path().join("remote-broker.rce"),
+    )
+    .unwrap();
+    let mut machine = Daemon::resume(state).await;
+    let file = machine.state.path().join("captures/url");
+    support::private(&file, url.as_bytes());
+    let at = format!("@{}", file.display());
+    let seen = rtk(&machine, &["enroll", "--link", &at]).await;
+    assert_eq!(seen["credential"], json!(null));
+    machine.restart().await;
+    let waiting = until("the new machine reaches the creator", async || {
+        let view = rtk(
+            &host,
+            &["link", "get", "--args", &json!({"link": link}).to_string()],
+        )
+        .await;
+        view.get("enrolling").cloned()
+    })
+    .await;
+    assert_eq!(waiting["code"], seen["code"], "both sides show one code");
+    confirm(&host, &key, me.device, &waiting).await;
+    let credential: Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>> =
+        until("the link answers", async || {
+            let reply = rtk(&machine, &["enroll", "--link", &at]).await;
+            serde_json::from_value(reply["credential"].clone()).ok()
+        })
+        .await;
+    let credential = credential.decode().unwrap().statement;
+    assert_eq!(json!(credential.principal_id), waiting["principal"]);
+
+    // The machine starts again as that principal, in no space of its creator's.
+    machine.restart().await;
+    let mine = completed(machine.call::<ops::Up>(&up).await);
+    assert_eq!(mine.principal, credential.principal_id);
+    let members = completed(host.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let members = serde_json::to_string(&members).unwrap();
+    assert!(
+        !members.contains(&credential.principal_id.to_string()),
+        "{members}"
+    );
 }
 
 fn host_time() -> Timestamp {

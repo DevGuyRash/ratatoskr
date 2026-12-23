@@ -681,6 +681,23 @@ impl Endpoint {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl Endpoint {
+    /// Test support: forget here that this device is a guest of `space`, as a modified client
+    /// would. The space's other members and the broker know better.
+    pub async fn forget_guest_role(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            crate::join_link::departed(&mut record.policy, me);
+            let rights = space::expected_rights(&record.policy, me);
+            record.policy.rights.insert(me, rights);
+            space::store(ctx.tx, &record)
+        })
+        .await
+    }
+}
+
 /// Guests of a link that are on their way out, by space and link.
 const REMOVAL: &str = "join-link-removal";
 
