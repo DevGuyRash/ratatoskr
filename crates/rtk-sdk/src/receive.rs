@@ -2226,7 +2226,6 @@ fn foreign_delivery(
     // read of it. A commit is a control, which never is.
     let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
-    let mut oversteps = false;
     let tx = ctx.tx;
     let inner = ctx.inner;
     // MLS judges the item, and the devices in it, by the time the broker sequenced it (§4.3).
@@ -2267,7 +2266,6 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
-                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -2336,13 +2334,7 @@ fn foreign_delivery(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
-                        crate::contradiction::Breaks::Lock
-                    } else if oversteps {
-                        crate::contradiction::Breaks::Authority
-                    } else {
-                        crate::contradiction::Breaks::Nothing
-                    },
+                    matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)),
                 )?;
             }
             if !commit {
