@@ -14,7 +14,7 @@ use rtk_custodian::{
 use rtk_env::{Clock, SystemClock};
 use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
-use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId};
+use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 mod service;
@@ -611,6 +611,48 @@ impl CustodianPeer {
             )),
         }
     }
+    /// The class this custodian's KT entry states toward any caller, where no maintenance round
+    /// certifies it: SC-3 for one that runs as its agents' own user, and for a remote one whose
+    /// SC-1 is withheld (§17.5).
+    pub(crate) fn published_class(&self) -> Option<CustodianClass> {
+        match self {
+            Self::Local(_) => Some(CustodianClass::Sc3),
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => None,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) if remote.apart => Some(CustodianClass::Sc1),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Some(CustodianClass::Sc3),
+        }
+    }
+    /// Why this custodian's class is withheld although its statement earned it. A remote
+    /// custodian's SC-1 rests on its running on another machine than the agents (§17.5), which
+    /// its statement does not show and nothing checks yet.
+    pub(crate) fn withheld(&self) -> Option<&'static str> {
+        match self {
+            Self::Local(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => None,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) if remote.apart => None,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Some(
+                "SC-1 is not in force: nothing has checked that the remote custodian runs on another machine than this daemon",
+            ),
+        }
+    }
+    /// Whether this custodian seals a value to somebody else's custodian. An installed one does
+    /// not: it holds nothing it could check the other's key with itself, and this daemon's word
+    /// for it is what its separation exists not to rest on (`Custodian::seals_to_others`).
+    pub(crate) fn seals_to_others(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::Service(_)) {
+            return Err(Error::absent(
+                "an installed custodian cannot check another custodian's key itself, so it seals to no other",
+            ));
+        }
+        Ok(())
+    }
     /// One command to the custodian on this host, for what only it can do: ingest from a local
     /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
     async fn command(&self, frame: Vec<u8>) -> Result<Vec<u8>> {
@@ -911,6 +953,23 @@ impl CustodianPeer {
     pub async fn gate(&self, request: GateCall) -> Result<GateAnswer> {
         #[cfg(feature = "remote-custodian")]
         if let Self::Remote(remote) = self {
+            // Reading what it holds, and ending it, need no class. Everything else puts a value
+            // into its custody or uses one there.
+            let needs_class = !matches!(
+                request,
+                GateCall::Inventory { .. }
+                    | GateCall::Explain { .. }
+                    | GateCall::Ledger { .. }
+                    | GateCall::AdapterClasses { .. }
+                    | GateCall::Conformance
+                    | GateCall::ReserveStatus { .. }
+                    | GateCall::Revoke { .. }
+                    | GateCall::Burn { .. }
+                    | GateCall::DestroyCell { .. }
+            );
+            if needs_class && let Some(reason) = self.withheld() {
+                return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
+            }
             return remote.client.call(&request).await.map_err(domain);
         }
         match decode(
@@ -971,6 +1030,8 @@ impl CustodianPeer {
 pub struct RemoteCustodian {
     client: rtk_custodian::remote::RemoteClient,
     identity: CustodianIdentity,
+    /// Whether it is known to run on another machine than this daemon.
+    apart: bool,
 }
 #[cfg(feature = "remote-custodian")]
 impl RemoteCustodian {
@@ -1031,9 +1092,16 @@ impl RemoteCustodian {
         let remote = Self {
             client,
             identity: expected,
+            apart: false,
         };
         remote.describe().await?;
         Ok(remote)
+    }
+    /// Take it to run on another machine, as a test's fixture stands for one that does.
+    #[cfg(feature = "test-support")]
+    pub fn assume_apart(mut self) -> Self {
+        self.apart = true;
+        self
     }
     /// The custodian's identity and its verified SC-1 statement. Veiled cells run beside a
     /// custodian on the agent's host; this daemon has none.
@@ -1625,9 +1693,31 @@ impl Calls {
 }
 
 /// What a user install's custodian states: it runs as the agents' own user (§17.5).
-fn user_install(build_digest: [u8; 32]) -> ConformanceInput {
+/// When this build's statement was first made here: KT carries its digest, so a restart of the
+/// same build states the same thing.
+fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
+    let path = state.join("custodian").join("conformance-stated.rce");
+    let held = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| rtk_codec::from_slice::<([u8; 32], Timestamp)>(&bytes).ok());
+    if let Some((stated, at)) = held
+        && stated == build
+    {
+        return at;
+    }
+    let now = SystemClock.now();
+    let kept = rtk_codec::to_vec(&(build, now))
+        .map_err(domain)
+        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
+    if let Err(error) = kept {
+        tracing::warn!(%error, "this custodian's statement changes at its next start");
+    }
+    now
+}
+
+fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
     ConformanceInput {
-        issued_at: SystemClock.now(),
+        issued_at,
         facts: Conformance {
             claimed: CustodianClass::Sc3,
             signed_build_statement: true,
@@ -1653,7 +1743,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         custodian,
         info,
         restores,
-    } = open_role(&state, None, user_install, context.cancellation.clone()).await?;
+    } = open_role(
+        &state,
+        None,
+        |build| user_install(stated_at(&state, build), build),
+        context.cancellation.clone(),
+    )
+    .await?;
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

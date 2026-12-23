@@ -15,7 +15,6 @@ use crate::{
     notify_worker::{SecretUse, profile},
     ops::DispatchContext,
     process::BridgePlatform,
-    secret_state,
 };
 use rtk_bridges::{
     bridge::{Bridge, Provision},
@@ -339,8 +338,7 @@ async fn receiver<G: Gate + 'static>(
         return Err(Error::denied("a bridge callback on the broker's host"));
     }
     let verifying = |handle| -> Result<Transport<G>> {
-        let (profile, origin) =
-            profile(&secret_state::load(&context.state_dir, handle)?, "verify")?;
+        let (profile, origin) = profile(&crate::bound_use::usable(context, handle)?, "verify")?;
         Ok(rtk_bridges::transport::CustodianPlatform::with_gate(
             uses.gate.clone(),
             origin,
@@ -533,7 +531,7 @@ async fn round<G: Gate + 'static>(
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
     let handle = role.credential(context)?;
-    let record = secret_state::load(&context.state_dir, handle)?;
+    let record = crate::bound_use::usable(context, handle)?;
     let (profile, origin) = profile(&record, "send")?;
     let transport = Arc::new(CustodianPlatform::with_gate(
         uses.gate.clone(),

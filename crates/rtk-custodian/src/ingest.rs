@@ -472,22 +472,18 @@ impl Custodian {
         let statement = confirmation
             .verify(device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
-        // A pass-through use is granted at activation, so its confirmation must show the
-        // whole policy and the controller's grants; the bare activation digest covers neither
-        // the destinations, the uses nor the lifetime (§20.1 "what is shown is what is signed").
-        let pass_through = pending
-            .bundle
-            .policy
-            .uses
-            .iter()
-            .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4));
-        let ceremony = statement.decision == rtk_proto::CeremonyDecision::Confirm
-            && (statement.rendered == activation_grant_digest(&pending.bundle.policy, grants)
-                || !pass_through
-                    && statement.rendered
-                        == activation_digest(handle, pending.version, creator.principal))
-            && statement.channel != rtk_proto::CeremonyChannel::SharedShell
+        let ceremony = activates(statement, &pending.bundle.policy, grants)
             && pending.principal == creator.principal;
+        if pending.origin == IngestOrigin::ImportFromDevice {
+            // Registered where it will be used, never here.
+            if !ceremony {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "activation confirmation binding",
+                ));
+            }
+            return self.seal_pending(handle, None).await;
+        }
         let lineage = self
             .transact_v(
                 |state, _| {
@@ -752,28 +748,53 @@ impl Custodian {
                 "recipients differ from the policy's custodians",
             ));
         }
-        if request.origin == IngestOrigin::ImportFromDevice {
-            // Import from another device: this device seals the value straight to the recipient
-            // custodians named from KT. The receiving custodian registers it and makes it usable
-            // only after the creator's activation ceremony.
-            let payload = self
-                .seal_payload(
-                    &value,
-                    &bundle,
-                    &request.recipients,
-                    &request.display_name,
-                    request.origin,
-                    creator.principal,
-                )
-                .await?;
-            return Ok(IngestAnswer::Sealed {
-                payload,
-                exposure,
-                public: None,
-                twin: None,
-            });
+        let own = self.inner.keys.custodian_key();
+        if request.recipients.iter().any(|r| r.custodian_key != own) {
+            self.seals_to_others()?;
         }
         let version = version_id(policy.handle, policy.generation);
+        let pending = |staged| PendingImport {
+            version,
+            principal: creator.principal,
+            creator_root: creator.root,
+            display_name: request.display_name.clone(),
+            space: request.space,
+            kind: request.kind,
+            origin: request.origin,
+            bundle: bundle.clone(),
+            recipients: request.recipients.clone(),
+            staged,
+            exposure: exposure.clone(),
+        };
+        let staged = if matches!(
+            request.origin,
+            IngestOrigin::Import | IngestOrigin::ImportFromDevice
+        ) {
+            // Held sealed to this custodian alone until the activation ceremony.
+            Some(envelope::seal(
+                &value,
+                &staging(policy),
+                &CustodianRecipient {
+                    principal: creator.principal,
+                    device: rtk_types::DeviceId::from_bytes([0; 16]),
+                    custodian_key: self.inner.keys.custodian_key(),
+                },
+            )?)
+        } else {
+            None
+        };
+        if request.origin == IngestOrigin::ImportFromDevice {
+            // Import from another device: this device only passes the value on. Once its creator
+            // activates it, it is sealed to the recipient custodians named from KT, and each of
+            // those registers it and checks the same activation before it is usable there.
+            let staged = staged.ok_or_else(|| Error::failed("staged import"))?;
+            self.transact(|txn, _| {
+                txn.put_pending(policy.handle, pending(staged.clone()));
+                Ok(())
+            })
+            .await?;
+            return Ok(IngestAnswer::PendingActivation { exposure });
+        }
         let fingerprint = self.inner.keys.fingerprint(value.expose());
         let registration = Registration {
             version,
@@ -788,24 +809,6 @@ impl Custodian {
             issuer_expires,
             creator_authenticated: true,
             accept_unevidenced_recovery: policy.acknowledgments.accept_unevidenced_recovery,
-        };
-        let keys = &self.inner.keys;
-        let staged = if matches!(
-            request.origin,
-            IngestOrigin::Import | IngestOrigin::ImportFromDevice
-        ) {
-            // Held sealed to this custodian alone until the activation ceremony.
-            Some(envelope::seal(
-                &value,
-                &staging(policy),
-                &CustodianRecipient {
-                    principal: creator.principal,
-                    device: rtk_types::DeviceId::from_bytes([0; 16]),
-                    custodian_key: keys.custodian_key(),
-                },
-            )?)
-        } else {
-            None
         };
         let result = self
             .transact_v(
@@ -845,22 +848,7 @@ impl Custodian {
                     if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
                         (&result, &staged)
                     {
-                        txn.put_pending(
-                            policy.handle,
-                            PendingImport {
-                                version,
-                                principal: creator.principal,
-                                creator_root: creator.root,
-                                display_name: request.display_name.clone(),
-                                space: request.space,
-                                kind: request.kind,
-                                origin: request.origin,
-                                bundle: bundle.clone(),
-                                recipients: request.recipients.clone(),
-                                staged: staged.clone(),
-                                exposure: exposure.clone(),
-                            },
-                        );
+                        txn.put_pending(policy.handle, pending(staged.clone()));
                     }
                     Ok(result)
                 },
@@ -975,6 +963,32 @@ fn creation_handle(
         policy.expires,
         labels,
     )
+}
+
+/// Whether `confirmed` is the creator's separate ceremony over this exact import (CI-3′), where
+/// it was staged and at every custodian it is sealed to. A pass-through use is granted at
+/// activation, so its confirmation must show the whole policy and the controller's grants; the
+/// bare activation digest covers neither the destinations, the uses nor the lifetime (§20.1 "what
+/// is shown is what is signed").
+pub(crate) fn activates(
+    confirmed: &CeremonyConfirmation,
+    policy: &rtk_secrets::policy::UsePolicy,
+    grants: &[Signed<ControllerGrant>],
+) -> bool {
+    let pass_through = policy
+        .uses
+        .iter()
+        .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4));
+    confirmed.decision == rtk_proto::CeremonyDecision::Confirm
+        && confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
+        && (confirmed.rendered == activation_grant_digest(policy, grants)
+            || !pass_through
+                && confirmed.rendered
+                    == activation_digest(
+                        policy.handle,
+                        version_id(policy.handle, policy.generation),
+                        policy.creator,
+                    ))
 }
 
 /// The rendered-proposal digest an activation confirmation signs.

@@ -426,6 +426,7 @@ impl ServicePeer {
         endpoint
             .certify_custodian(
                 info.identity.custodian_key,
+                info.identity.statement_key,
                 class,
                 info.conformance.statement.digest().map_err(domain)?,
             )

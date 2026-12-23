@@ -65,6 +65,10 @@ pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
 #[cfg(any(unix, windows))]
+pub(crate) mod secret_reception;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_register;
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;

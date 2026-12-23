@@ -589,8 +589,9 @@ async fn a_certified_custodian_is_published_replaced_and_expected() {
     let before = endpoint.kt_entry(None, 10).await.unwrap().unwrap();
     assert!(before.custodian_keys.is_empty());
     let key = |seed: u8| rtk_crypto::X25519Public::from_bytes([seed; 32]);
+    let statement_key = alice.endpoint.device_key();
     endpoint
-        .certify_custodian(key(1), CustodianClass::Sc2, [1; 32])
+        .certify_custodian(key(1), statement_key, CustodianClass::Sc2, [1; 32])
         .await
         .unwrap();
     assert!(!endpoint.custodian_published(before.clone()).await.unwrap());
@@ -611,13 +612,15 @@ async fn a_certified_custodian_is_published_replaced_and_expected() {
     );
     let published = |seed: u8| KtAttribute::CustodianConformance {
         custodian_key: key(seed),
+        statement_key,
+        earlier: Vec::new(),
         digest: [seed; 32],
     };
     assert!(first.attributes.contains(&published(1)));
     assert!(endpoint.custodian_published(first.clone()).await.unwrap());
     // Certifying the same custodian again is not a change, whatever the time.
     endpoint
-        .certify_custodian(key(1), CustodianClass::Sc2, [1; 32])
+        .certify_custodian(key(1), statement_key, CustodianClass::Sc2, [1; 32])
         .await
         .unwrap();
     assert!(
@@ -639,7 +642,7 @@ async fn a_certified_custodian_is_published_replaced_and_expected() {
     current.custodian_keys.push(others.clone());
     current.attributes.push(published(8));
     endpoint
-        .certify_custodian(key(2), CustodianClass::Sc2, [2; 32])
+        .certify_custodian(key(2), statement_key, CustodianClass::Sc2, [2; 32])
         .await
         .unwrap();
     assert!(!endpoint.custodian_published(current.clone()).await.unwrap());

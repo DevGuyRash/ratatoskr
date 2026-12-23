@@ -621,6 +621,20 @@ impl EndpointRuntime {
         })
     }
 
+    /// The revoked identifiers among those a received secret descends from (§4.7).
+    pub(crate) async fn revoked_among(
+        &self,
+        sources: Vec<(PrincipalId, Option<DeviceId>)>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.endpoint
+            .revoked_among(sources, self.kt_reader().await.ok().as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "the secret's sources"))
+    }
+
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
         self.provisioned_operations.clone()
     }
