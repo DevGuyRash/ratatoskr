@@ -450,7 +450,7 @@ impl Endpoint {
             crate::ceremony::complete(
                 &proposal,
                 &confirmation,
-                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                 crate::ceremony::Separation::Required,
                 ctx.now,
             )?;

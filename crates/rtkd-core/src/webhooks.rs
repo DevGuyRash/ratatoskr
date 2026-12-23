@@ -341,7 +341,7 @@ impl Key {
         match (config.signing_mode, handle) {
             (SigningMode::Ed25519, None) => Self::generate(runtime, config.id, generation).await,
             (SigningMode::CompatHmac, Some(handle)) => {
-                shared_secret(context, config, handle)?;
+                shared_secret(context, config, handle).await?;
                 Ok(Self {
                     generation,
                     material: Material::Shared(handle),
@@ -389,7 +389,7 @@ fn delivery_use(stance: &Stance) -> &'static str {
 }
 /// A `compat-hmac` secret must be fit for its one purpose before anyone is asked to approve it:
 /// bound to this sink's origin and path, and never to be shown again (§17.3, §7.11).
-pub(crate) fn shared_secret(
+pub(crate) async fn shared_secret(
     context: &DispatchContext,
     config: &rtk_webhooks::registration::Config,
     handle: SecretHandleId,
@@ -412,13 +412,14 @@ pub(crate) fn shared_secret(
             "a webhook secret is shown once, when it is made: its policy must be reveal never",
         ));
     }
-    usable_custody(context)
+    usable_custody(context).await
 }
 /// This endpoint uses a webhook's secret itself, and a custodian it can drive refuses every such
 /// use (§7.11, §17.5): say so before anyone is told of a webhook that could never work.
-pub(crate) fn usable_custody(context: &DispatchContext) -> Result<()> {
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+pub(crate) async fn usable_custody(context: &DispatchContext) -> Result<()> {
+    let classes = context.current_classes().await;
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,

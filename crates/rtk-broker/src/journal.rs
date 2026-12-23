@@ -172,6 +172,15 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
+/// The authority event in an entry of a scope that also holds certified enrollment statuses, which
+/// are no events of their own: `None` for one of those.
+pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
+    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok() {
+        return Ok(None);
+    }
+    authority_record(body).map(Some)
+}
+
 #[cfg(test)]
 #[path = "journal_vectors.rs"]
 mod vectors;
@@ -1456,6 +1465,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             } => {
                 tx.put(registration_removed_key(*registration), store_encode(kind)?)
                     .await
+            }
+            AuthorityEvent::OrgRoot { org, statement } => {
+                crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())

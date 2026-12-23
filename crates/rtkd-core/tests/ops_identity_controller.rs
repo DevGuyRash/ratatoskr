@@ -437,6 +437,7 @@ impl Clocked {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &self.root,
                 )

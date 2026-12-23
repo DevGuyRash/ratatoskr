@@ -192,6 +192,7 @@ fn serialize_category<S: serde::Serializer>(
         rtk_proto::AuthorityCategory::Visibility => "visibility",
         rtk_proto::AuthorityCategory::SequencerGeneration => "sequencer-generation",
         rtk_proto::AuthorityCategory::KtHead => "kt-head",
+        rtk_proto::AuthorityCategory::OrgRoot => "org-root",
         rtk_proto::AuthorityCategory::LinkEnd => "link-end",
         rtk_proto::AuthorityCategory::RegistrationRemoval => "registration-removal",
         rtk_proto::AuthorityCategory::ConsentFilter => "consent-filter",

@@ -167,6 +167,19 @@ pub fn posture(
     controllers: &rtk_proto::ControllerSet,
     now: rtk_types::Timestamp,
 ) -> Signed<rtk_sdk::MemberPosture> {
+    let separated = rtk_types::ControllerSeparation::Cc1;
+    classified(f, principal, device, controllers, now, separated)
+}
+
+/// The org's classifier declares `device` and where its controller keys are.
+pub fn classified(
+    f: &Fixture,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+    controllers: &rtk_proto::ControllerSet,
+    now: rtk_types::Timestamp,
+    separation: rtk_types::ControllerSeparation,
+) -> Signed<rtk_sdk::MemberPosture> {
     let root = &f
         .shared_keys
         .iter()
@@ -177,11 +190,11 @@ pub fn posture(
         rtk_sdk::MemberPosture {
             principal,
             device,
-            generation: rtk_types::Generation(1),
+            generation: rtk_types::Generation(now.as_millis()),
             at: now,
             expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
             declaration: rtk_policy::MemberDeclaration {
-                controller_separation: rtk_types::ControllerSeparation::Cc1,
+                controller_separation: separation,
                 ..Default::default()
             },
             controllers: controllers
@@ -190,10 +203,11 @@ pub fn posture(
                 .cloned()
                 .map(|key| rtk_sdk::ControllerLocation {
                     key,
-                    separation: rtk_types::ControllerSeparation::Cc1,
-                    on_agent_host: false,
+                    separation,
+                    on_agent_host: separation == rtk_types::ControllerSeparation::Cc3,
                 })
                 .collect(),
+            issued: None,
         },
         root,
     )
