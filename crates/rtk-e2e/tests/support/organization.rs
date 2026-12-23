@@ -120,10 +120,22 @@ impl Organization {
         self.answer(&arguments(name, &input.to_string()))["reply"].take()
     }
 
+    /// A change that has happened, or that is on its way to the others.
+    pub fn change(&self, name: &str, input: &Value) {
+        let reply = self.reply(name, input);
+        assert!(
+            reply["status"] == "completed" || reply["outcome"] == "durably-queued",
+            "{name}: {reply}"
+        );
+    }
+
     pub fn decide_join(&self, request: &Value) {
         let input = json!({"request": request, "approve": true, "proposal": null}).to_string();
-        let answer = self.answer(&["join", "approve", "--args", &input]);
-        assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
+        let reply = self.answer(&["join", "approve", "--args", &input])["reply"].take();
+        assert!(
+            reply["status"] == "completed" || reply["outcome"] == "durably-queued",
+            "{reply}"
+        );
     }
 
     /// A space whose policy admits nothing the host could read.

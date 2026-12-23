@@ -219,7 +219,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         &["read"],
         DurationMs::from_mins(30),
     );
-    organization.operation(
+    organization.change(
         "space.remove",
         &json!({"space": space, "principal": principal}),
     );
@@ -352,7 +352,7 @@ async fn exercise(
         "result",
         authorization,
         &json!({"space": space, "generation": 1,
-                "result": {"request": request, "status": "succeeded",
+                "result": {"request": request, "status": "completed",
                            "output": {"summary": "All good"}}}),
     );
     assert_eq!(result["status"], "completed", "{result}");
