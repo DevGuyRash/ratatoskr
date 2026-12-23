@@ -147,7 +147,16 @@ where
     pub(crate) fn attach(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
         self.shared
             .set(Arc::downgrade(shared))
-            .map_err(|_| BrokerError::Failed("link handler already attached"))
+            .map_err(|_| BrokerError::Failed("link handler already attached"))?;
+        let sweep = self.posters.clone().sweep(Arc::downgrade(shared));
+        let cancel = shared.cancel.clone();
+        shared.tracker.spawn(async move {
+            tokio::select! {
+                () = sweep => {}
+                () = cancel.cancelled() => {}
+            }
+        });
+        Ok(())
     }
 
     fn shared(&self) -> BrokerResult<Arc<Shared<P, J>>> {

@@ -425,6 +425,10 @@ fn gateway_of(
     }
 }
 
+/// The most deposits of one box whose secrets are declared as strong as a generated key: strangers
+/// make them, and each uses up a twentieth of what this custodian imports in one epoch.
+const STRONG_USES: u32 = 5;
+
 /// A secret box's intake and the age recipient its custodian derives for it.
 async fn intake_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -440,6 +444,19 @@ async fn intake_of(
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     custodian.ingests_locally()?;
+    // Every import of a value as strong as a generated key counts against an allowance of the
+    // whole custodian (§7.11 T-IMPORT-ORACLE), which its creator's own imports need too.
+    if metadata.declared_entropy_bits.unwrap_or(0)
+        >= rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS
+        && input.uses.is_some_and(|uses| uses > STRONG_USES)
+    {
+        return Err(Error::refused(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NImport,
+            },
+            "a box for strong secrets takes at most five deposits",
+        ));
+    }
     crate::ops::secret::check_intake(metadata, endpoint, context).await?;
     // The same request names the same box, so a retried creation finds the same link.
     let drop_box = rtk_proto::tagged_digest(
