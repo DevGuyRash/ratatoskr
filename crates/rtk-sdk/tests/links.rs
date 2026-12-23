@@ -1485,7 +1485,7 @@ async fn a_depositor_whose_introduction_proves_nothing_is_refused_for_good() {
         ciphertext: sealed,
     };
     let certificate = bob.endpoint.identity().await.unwrap().certificate.statement;
-    let key = bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY).unwrap();
     let authorization = deposit.authorize(&certificate, &key.unwrap()).unwrap();
     let body = rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
         deposit,

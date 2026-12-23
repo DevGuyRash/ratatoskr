@@ -430,6 +430,7 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         .as_str()
         .to_owned();
     let network = holder_trusting(fixture.env.ca.cert_der().to_vec(), &origin);
+    let key = &fixture.keys.confirming_device;
     let post = |value: Vec<u8>| {
         let seal = move |descriptor: &rtk_links::dropbox::OpenedDropBox| {
             let recipient: age::x25519::Recipient =
@@ -441,9 +442,7 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
                 secret: true,
                 ciphertext: age::encrypt(&recipient, &value).unwrap(),
             };
-            let authorization = deposit
-                .authorize(depositor, &fixture.keys.confirming_device)
-                .unwrap();
+            let authorization = deposit.authorize(depositor, key).unwrap();
             rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
                 deposit,
                 authorization,
