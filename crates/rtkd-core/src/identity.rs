@@ -648,6 +648,9 @@ pub(crate) async fn confirm(
         // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
         crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
     }
+    if let IdentityOutcome::ExpulsionDecided(member) = outcome {
+        expel(runtime, &org_authority(runtime).await?, member).await?;
+    }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision.
     let _ = maintain(runtime).await;
@@ -663,6 +666,7 @@ pub(crate) async fn confirm(
         }
         IdentityOutcome::Linked(_)
         | IdentityOutcome::RemovalDecided(_)
+        | IdentityOutcome::ExpulsionDecided(_)
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
@@ -671,6 +675,63 @@ pub(crate) async fn confirm(
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }
+}
+
+/// Expel `principal` with the org's `authority`, for good (§4.7). Repeating it finishes one that was
+/// cut off.
+async fn expel(
+    runtime: &EndpointRuntime,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
+    let mut id = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+    let _: rtk_broker::wire::AuthorityAck = client
+        .request(
+            &rtk_broker::wire::MemberRevoke {
+                access: authority_access(endpoint, authority, principal).await?,
+                credential: facts.credential,
+                revocation: rtk_broker::wire::RevokeSubmit {
+                    id: rtk_proto::RevocationId::from_bytes(id),
+                    target: rtk_proto::RevocationTarget::Principal(principal),
+                    compromised_since: None,
+                    requested_at: endpoint.now(),
+                },
+            },
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(domain)?;
+    // The signed word on which the members of its spaces remove it, then the log. Whoever
+    // repeats a command that stopped in between finishes it.
+    let identity = endpoint.identity().await.map_err(domain)?;
+    let expulsion = Signed::sign(
+        rtk_identity::Expulsion {
+            principal,
+            org: identity.credential.statement.org,
+            at: endpoint.now(),
+        },
+        authority,
+    )
+    .map_err(domain)?;
+    endpoint
+        .authority_submit(
+            &client,
+            authority_access(endpoint, authority, principal).await?,
+            rtk_identity::IdentityRecord::Expulsion {
+                expulsion,
+                authority: identity.authority,
+            },
+        )
+        .await
+        .map_err(domain)?;
+    if let Err(error) = publish_principal(endpoint, &client, authority, principal, None).await {
+        tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
+    }
+    Ok(())
 }
 
 pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
@@ -1931,54 +1992,28 @@ pub(crate) async fn enroll_link(
                     "the operator's own identity runs this organization",
                 ));
             }
-            let client = runtime.sequencer().await?;
-            let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
-            let mut id = [0; 16];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
-            let _: rtk_broker::wire::AuthorityAck = client
-                .request(
-                    &rtk_broker::wire::MemberRevoke {
-                        access: authority_access(endpoint, &authority, principal).await?,
-                        credential: facts.credential,
-                        revocation: rtk_broker::wire::RevokeSubmit {
-                            id: rtk_proto::RevocationId::from_bytes(id),
-                            target: rtk_proto::RevocationTarget::Principal(principal),
-                            compromised_since: None,
-                            requested_at: endpoint.now(),
-                        },
-                    },
-                    REQUEST_TIMEOUT,
-                )
-                .await
-                .map_err(domain)?;
-            // The signed word on which the members of its spaces remove it, then the log. Whoever
-            // repeats a command that stopped in between finishes it.
-            let identity = endpoint.identity().await.map_err(domain)?;
-            let expulsion = Signed::sign(
-                rtk_identity::Expulsion {
-                    principal,
-                    org: identity.credential.statement.org,
-                    at: endpoint.now(),
-                },
-                &authority,
-            )
-            .map_err(domain)?;
-            endpoint
-                .authority_submit(
-                    &client,
-                    authority_access(endpoint, &authority, principal).await?,
-                    rtk_identity::IdentityRecord::Expulsion {
-                        expulsion,
-                        authority: identity.authority,
-                    },
-                )
-                .await
-                .map_err(domain)?;
-            if let Err(error) =
-                publish_principal(endpoint, &client, &authority, principal, None).await
+            if !crate::api::by_administrator()
+                && !endpoint
+                    .expulsion_decided(principal)
+                    .await
+                    .map_err(domain)?
             {
-                tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
+                let proposal = endpoint
+                    .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::Expel {
+                        member: principal,
+                    })
+                    .await
+                    .map_err(domain)?;
+                return reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(&format!(
+                        "Nobody is expelled yet. Read what will happen with `rtk confirm {proposal}` and confirm it with the code that prints. If a device of yours decides for this installation, confirm it there."
+                    )),
+                );
             }
+            expel(runtime, &authority, principal).await?;
             completed(
                 operation,
                 EnrollmentResult {

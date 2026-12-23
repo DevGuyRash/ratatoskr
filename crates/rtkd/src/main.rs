@@ -61,6 +61,16 @@ enum DeviceStep {
         #[arg(long)]
         device: rtk_types::DeviceId,
     },
+    /// On the daemon's machine, as root: expel a member of the organization an installed service
+    /// runs, for good. Everybody else has to confirm `rtk enroll --expel`.
+    #[cfg(target_os = "linux")]
+    Expel {
+        /// The installed service: `endpoint` or `bridge-<platform>`.
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        member: rtk_types::PrincipalId,
+    },
     /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
     /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
     #[cfg(target_os = "linux")]
@@ -681,6 +691,10 @@ fn entry() -> Result<()> {
                 #[cfg(target_os = "linux")]
                 DeviceStep::Revoke { service, device } => {
                     second_device::revoke_as_root(Service::parse(&service)?, device).await
+                }
+                #[cfg(target_os = "linux")]
+                DeviceStep::Expel { service, member } => {
+                    second_device::expel_as_root(Service::parse(&service)?, member).await
                 }
                 #[cfg(target_os = "linux")]
                 DeviceStep::Object { service, proposal } => {

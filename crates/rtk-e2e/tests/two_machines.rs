@@ -170,6 +170,25 @@ impl Machine {
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
     }
+    /// Expel `member` from the organization this machine runs, as its operator who read what that
+    /// does.
+    fn expel(&self, member: &str) -> Value {
+        let expel = ["enroll", "--expel", member];
+        let asked = self.rtk(&expel);
+        assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+        let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
+        let shown = self.rtk(&["confirm", proposal]);
+        let decision = shown["reply"]["reason"].as_str().unwrap();
+        assert!(decision.contains(member), "{decision}");
+        let (_, code) = decision.rsplit_once("Code: ").unwrap();
+        let confirmed = self.rtk(&["confirm", proposal, "--code", code]);
+        assert_eq!(
+            confirmed["reply"]["outcome"], "durably-queued",
+            "{confirmed}"
+        );
+        // Asked again, it finishes what might have been cut off.
+        self.done(&expel)
+    }
     /// Where this machine's owner keeps the invitation they were sent.
     fn invitation(&self) -> PathBuf {
         self.disk.path().join("invitation")
@@ -896,7 +915,11 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
         .as_str()
         .unwrap()
         .to_owned();
-    let expelled = server.machine.done(&["enroll", "--expel", &petra_id]);
+    let asked = server.machine.rtk(&["enroll", "--expel", &petra_id]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    say(&petra, &space, "nobody confirmed anything yet");
+    hears(&ada, "nobody confirmed anything yet");
+    let expelled = server.machine.expel(&petra_id);
     assert!(expelled["note"].as_str().unwrap().contains(&petra_id));
     petra.rtk(&["send", "--space", &space, "--text", "still here"]);
     std::thread::sleep(Duration::from_secs(20));

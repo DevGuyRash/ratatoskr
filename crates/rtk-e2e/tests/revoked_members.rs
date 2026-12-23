@@ -67,7 +67,7 @@ async fn removed(daemon: &Daemon, space: SpaceId, device: DeviceId) -> u64 {
 }
 
 async fn expel(organization: &Daemon, principal: PrincipalId) {
-    done(organization, &["enroll", "--expel", &principal.to_string()]).await;
+    organization.expel(&principal.to_string()).await;
 }
 
 /// Somebody nobody in `space` has met joins it, and the others are who they meet there.

@@ -638,7 +638,8 @@ pub struct EnrollArgs {
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
     /// Expel a member of the organization this installation runs. This cannot be taken back: to
-    /// return, they enroll anew with another invitation, as somebody new.
+    /// return, they enroll anew with another invitation, as somebody new. It is asked first, on the
+    /// device that decides for this installation or with `rtk confirm` here.
     #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub expel: Option<rtk_types::PrincipalId>,
     /// Cancel an invitation that nobody used yet (`@FILE` reads it).
