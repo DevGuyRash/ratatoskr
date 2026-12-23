@@ -1180,11 +1180,9 @@ async fn a_deposit_made_while_the_receiver_was_away_is_taken_when_posted_again()
     shutdown(world).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() {
-    let world = world().await;
-    let space = bare_space(&world).await;
-    let bob = Member::enroll(&world.pki, 312, PrincipalKind::Agent).await;
+/// Another principal, a member of `space`, with its own session.
+async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member, BrokerClient) {
+    let bob = Member::enroll(&world.pki, seed, PrincipalKind::Agent).await;
     let identity = bob.endpoint.identity().await.unwrap();
     world
         .broker
@@ -1202,7 +1200,7 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
         )
         .unwrap();
     let port = world.port;
-    let bob_client = BrokerClient::start(
+    let client = BrokerClient::start(
         bob.endpoint.clone(),
         WssConnector::new(
             loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
@@ -1210,9 +1208,17 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
             Limits::default(),
         ),
     );
-    bob_client.connected(WAIT).await.unwrap();
+    client.connected(WAIT).await.unwrap();
     common::introduce(&world.alice, &bob).await;
     common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
+    (bob, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 312).await;
 
     let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
     common::eventually(&bob.endpoint, || async {
@@ -1241,6 +1247,135 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
     shutdown(world).await;
 }
 
+/// Grant the creator `link:create:L3` at both layers that decide it, as the space's policy
+/// issuer.
+async fn grant_l3(world: &World, space: SpaceId) {
+    let update = world
+        .alice
+        .endpoint
+        .extend_authority(
+            &world.client,
+            space,
+            world.alice.principal,
+            [rtk_policy::Right::new("link:create:L3").unwrap()].into(),
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(update, WAIT).await.unwrap();
+}
+
+fn independent_gateway(principal: rtk_types::PrincipalId) -> rtk_sdk::links::NamedGateway {
+    rtk_sdk::links::NamedGateway {
+        principal,
+        origin: "https://gateway.example".into(),
+        declaration: rtk_policy::GatewayDeclaration {
+            operator: Some("gateway operator".into()),
+            infrastructure: Some("gateway account".into()),
+            host_independent: true,
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_l3_link_is_created_for_its_gateway_to_import_and_ends_when_revoked() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "read through a gateway").await;
+    // The gateway is another member of the space.
+    let (bob, bob_client) = second_member(&world, space, 313).await;
+    let mut input = view(space, vec![message], LinkLevel::L3, &world);
+    input.mode = rtk_links::RetrievalMode::Once;
+    let endpoint = world.alice.endpoint.clone();
+    let gateway = independent_gateway(bob.principal);
+    // The level's own right is needed (§13.8).
+    let refused = endpoint
+        .prepare_gateway_link(input.clone(), world.origin(), gateway.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    grant_l3(&world, space).await;
+    let prepared = std::sync::Mutex::new(None);
+    common::eventually(&endpoint, || async {
+        match endpoint
+            .prepare_gateway_link(input.clone(), world.origin(), gateway.clone())
+            .await
+        {
+            Ok(value) => {
+                *prepared.lock().unwrap() = Some(value);
+                true
+            }
+            Err(_) => false,
+        }
+    })
+    .await;
+    let prepared = prepared.into_inner().unwrap().unwrap();
+    let created = world.client.create_link(prepared.link).await.unwrap();
+    assert_eq!(created.summary.state, State::Live);
+    let handoff = endpoint.gateway_handoff(prepared.link).await.unwrap();
+    assert!(handoff.public_url.starts_with("https://gateway.example/l/"));
+    assert!(handoff.authorization.starts_with("Bearer "));
+    // The broker never serves an L3 link itself.
+    let path = handoff
+        .public_url
+        .replace("https://gateway.example", &world.origin());
+    let answer = world
+        .holder()
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::GET,
+                Destination::parse(&path).unwrap(),
+                zeroize::Zeroizing::new(Vec::new()),
+            ),
+            Limits::default(),
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 404);
+
+    // The named gateway imports exactly what was handed over.
+    #[cfg(feature = "gateway")]
+    {
+        // Only the named gateway imports the link, and only with the generated credential.
+        let imported = bob_client
+            .import_gateway_link(handoff.creation.clone(), handoff.authorization.clone())
+            .await
+            .unwrap();
+        assert_eq!(imported.declaration().link, prepared.link);
+        let wrong = zeroize::Zeroizing::new(format!("Bearer {}", "A".repeat(22)));
+        assert!(
+            bob_client
+                .import_gateway_link(handoff.creation.clone(), wrong)
+                .await
+                .is_err()
+        );
+    }
+    world
+        .client
+        .revoke_link(space, prepared.link)
+        .await
+        .unwrap();
+    assert_eq!(
+        world
+            .client
+            .link_get(space, prepared.link, world.origin())
+            .await
+            .unwrap()
+            .state,
+        State::Revoked
+    );
+    bob_client.stop().await.ok();
+    assert_eq!(
+        endpoint
+            .gateway_handoff(prepared.link)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotFound
+    );
+    shutdown(world).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_drop_box_takes_no_deposit() {
     let world = world().await;
@@ -1261,7 +1396,7 @@ async fn a_revoked_drop_box_takes_no_deposit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_secret_deposit_reaches_the_custodian_hand_off_authenticated_by_its_depositor() {
+async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its_depositor() {
     let world = world().await;
     let space = bare_space(&world).await;
     // The receiver's custodian prepared this key; the endpoint never holds the matching secret.
@@ -1297,47 +1432,27 @@ async fn a_secret_deposit_reaches_the_custodian_hand_off_authenticated_by_its_de
         rtk_types::RequestId::from_bytes([7; 16]),
         &network,
     );
-    // What the receiver's custodian does: take the task, learn who deposited, ingest the sealed
-    // ciphertext, and answer with a payload that names a handle and carries envelopes only.
+    // What the receiver's daemon does: take the task, learn who deposited, have the custodian
+    // import the sealed ciphertext, and screen the notice that it is held for activation.
+    let proposal = rtk_types::ProposalId::from_bytes([6; 16]);
     let custody = async {
         loop {
-            let tasks = world.client.poll_secret_deposits(space).await.unwrap();
+            let tasks = world.client.pending_secret_deposits().await.unwrap();
             if let Some(task) = tasks.into_iter().next() {
                 assert_eq!(task.deposit.ciphertext, sealed);
                 assert!(task.deposit.secret);
                 let certificate = world.client.secret_depositor(&task).await.unwrap();
                 assert_eq!(certificate.principal, world.alice.principal);
-                let mut rng = rtk_crypto::SeededRng::from_u64(9);
-                let key = rtk_crypto::X25519Secret::generate(&mut rng);
-                let envelope =
-                    rtk_crypto::hpke_seal(&key.public_key(), b"envelope", b"", b"value").unwrap();
-                let payload = rtk_proto::SecretPayload {
-                    handle: rtk_types::SecretHandle::new(
-                        rtk_types::SecretHandleId::from_bytes([5; 16]),
-                        "deposited token".into(),
-                        rtk_types::SecretKind::Token,
-                        Vec::new(),
-                        None,
-                        world.pki.now().saturating_add(DurationMs::from_days(1)),
-                        Vec::new(),
-                    ),
-                    envelopes: vec![rtk_proto::SecretEnvelope {
-                        device: world.alice.endpoint.device(),
-                        custodian_key: key.public_key(),
-                        envelope,
-                    }],
-                    policy: vec![1, 2, 3],
-                };
                 world
                     .client
-                    .land_secret_deposit(task, certificate, payload)
+                    .hold_secret_deposit(task, certificate, "deposited token".into(), proposal)
                     .await
                     .unwrap();
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        // The held message goes out once the broker commits the redemption.
+        // The notice goes out once the broker commits the redemption.
         loop {
             world.client.drive_deposits().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1347,13 +1462,21 @@ async fn a_secret_deposit_reaches_the_custodian_hand_off_authenticated_by_its_de
         annotation = post => annotation.unwrap(),
         () = custody => unreachable!("the custodian hand-off runs until the deposit is answered"),
     };
+    // The poster is told where its deposit is recorded; the room sees who deposited and what
+    // still has to happen, never the value.
     let visible = world
         .alice
         .endpoint
         .visible_message(annotation.statement.message_ref())
         .await
         .unwrap();
-    assert_eq!(visible.kind, rtk_types::Kind::Secret);
+    let rtk_proto::Payload::External(notice) = visible.payload else {
+        panic!("a held secret is announced, not delivered")
+    };
+    let notice = String::from_utf8(notice.content).unwrap();
+    assert!(notice.contains("deposited token") && notice.contains(&proposal.to_string()));
+    assert!(notice.contains(&world.alice.principal.to_string()));
+    assert!(!notice.contains("the sealed secret value"));
     assert_eq!(world.redemptions(&boxed).await, 1);
 
     // A custodian that will not import a deposit ends it: the poster learns at once that
@@ -1367,7 +1490,7 @@ async fn a_secret_deposit_reaches_the_custodian_hand_off_authenticated_by_its_de
     );
     let refusal = async {
         loop {
-            let tasks = world.client.poll_secret_deposits(space).await.unwrap();
+            let tasks = world.client.pending_secret_deposits().await.unwrap();
             if let Some(task) = tasks.into_iter().next() {
                 world
                     .client
@@ -1438,7 +1561,7 @@ async fn a_secret_deposit_from_a_depositor_the_endpoint_cannot_authenticate_is_n
     .unwrap();
     let probe = async {
         loop {
-            let tasks = world.client.poll_secret_deposits(space).await.unwrap();
+            let tasks = world.client.pending_secret_deposits().await.unwrap();
             if let Some(task) = tasks.into_iter().next() {
                 let error = world.client.secret_depositor(&task).await.unwrap_err();
                 assert_eq!(error.outcome(), Outcome::PolicyInputStale);
@@ -1856,10 +1979,11 @@ async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_ow
         secret_receiver: None,
     });
     assert_eq!(refuse(post_on_a_handle).await, Some(Outcome::PolicyDenied));
-    // Forms the PRD offers but this endpoint does not build are absent, not malformed.
+    // An L3 link without a named gateway is refused (§13.8).
     let mut gateway = handle_input(space, &world);
     gateway.level = LinkLevel::L3;
-    assert_eq!(refuse(gateway).await, Some(Outcome::CapabilityAbsent));
+    assert_eq!(refuse(gateway).await, Some(Outcome::PolicyDenied));
+    // Forms the PRD offers but this endpoint does not build are absent, not malformed.
     for verb in [rtk_links::LinkVerb::JoinGuest, rtk_links::LinkVerb::Enroll] {
         let mut ticket = drop_input(space, LinkLevel::L1, 1, &world);
         ticket.verb = verb;

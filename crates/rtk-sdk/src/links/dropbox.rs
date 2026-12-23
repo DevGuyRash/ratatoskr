@@ -7,8 +7,8 @@
 //! to the space's group. That message is held in the outbox until the broker reports the
 //! redemption committed (so a deposit never reaches the space without its receipt), then sent
 //! and reported back as landed. A secret deposit is never opened here: [`BrokerClient::
-//! poll_secret_deposits`] hands the task to the endpoint's custodian, whose result comes back
-//! through [`BrokerClient::land_secret_deposit`].
+//! pending_secret_deposits`] hands the task to the endpoint's custodian, and [`BrokerClient::
+//! hold_secret_deposit`] screens the notice of what the custodian now holds.
 use super::{
     Saved, mapped, open::DropBoxInfo, private_get, private_put, saved, semantic_declaration,
     serving_cause,
@@ -495,27 +495,40 @@ impl BrokerClient {
 }
 
 // The hand-off for secret deposits (PRD §13.5, §7.11). The endpoint never holds the value: it
-// is sealed to the receiver's custodian key and imported by the custodian, whose answer is the
-// handle-bearing `SecretPayload` below. The three steps, in order, are what a custodian drives:
+// is sealed to the receiver's custodian key and imported by the custodian. An import is usable
+// only after its creator's activation, so a deposit becomes the receiver's when the custodian
+// holds it: the room then gets a notice naming the pending activation, the poster gets the
+// redemption receipt, and the sealed secret itself follows from the activation. The steps, in
+// order, are what a custodian drives:
 //
-//   1. `poll_secret_deposits(space)`    the tasks waiting, each carrying the sealed deposit and
+//   1. `pending_secret_deposits()`      the tasks waiting, each carrying the sealed deposit and
 //                                       the depositor's signed authorization;
 //   2. `secret_depositor(&task)`        the depositor's current device certificate from this
 //                                       endpoint's own authenticated facts, for the custodian's
 //                                       import policy (never a certificate the poster sent);
-//   3. `land_secret_deposit(task, ..)`  once the custodian has ingested the ciphertext with
-//                                       `origin = import, importer = depositor` and returned
-//                                       the payload, hold, screen and land it as kind `secret`.
+//   3. `hold_secret_deposit(task, ..)`  once the custodian holds the import, screen the notice
+//                                       and offer it to the broker; or `reject_deposit`.
 impl BrokerClient {
-    /// The secret deposits waiting on this endpoint's boxes in `space` (at most
-    /// [`deposits::MAX_TASKS`]).
-    pub async fn poll_secret_deposits(&self, space: SpaceId) -> Result<Vec<deposits::DepositTask>> {
-        Ok(self
-            .poll_deposits(space)
+    /// The secret deposits waiting on this endpoint's live secret boxes (at most
+    /// [`deposits::MAX_TASKS`] in each space).
+    pub async fn pending_secret_deposits(&self) -> Result<Vec<deposits::DepositTask>> {
+        let spaces: std::collections::BTreeSet<_> = self
+            .live_links()
             .await?
             .into_iter()
-            .filter(|task| task.deposit.secret)
-            .collect())
+            .filter(|d| d.verb == LinkVerb::Post && d.receiver.as_ref().is_some_and(|r| r.secret))
+            .map(|d| d.space)
+            .collect();
+        let mut tasks = Vec::new();
+        for space in spaces {
+            tasks.extend(
+                self.poll_deposits(space)
+                    .await?
+                    .into_iter()
+                    .filter(|task| task.deposit.secret),
+            );
+        }
+        Ok(tasks)
     }
 
     /// The depositor's certificate, resolved from this endpoint's own facts: the task is for a
@@ -556,20 +569,22 @@ impl BrokerClient {
             .await
     }
 
-    /// Land the custodian's import of a secret deposit: the payload names the handle and
-    /// carries sealed envelopes, never the value. The held message is sent once the broker
-    /// commits the redemption; `drive_deposits` completes that.
-    pub async fn land_secret_deposit(
+    /// Screen a secret deposit the custodian now holds pending activation. The room's notice
+    /// names the depositor, the handle and the activation `proposal`, never the value; it is
+    /// sent once the broker commits the redemption, which `drive_deposits` completes.
+    pub async fn hold_secret_deposit(
         &self,
         task: deposits::DepositTask,
         certificate: rtk_proto::DeviceCertificate,
-        payload: rtk_proto::SecretPayload,
+        name: String,
+        proposal: rtk_types::ProposalId,
     ) -> Result<()> {
+        let refused = task.clone();
         let landing = self
             .endpoint
             .run_changed(move |ctx| {
                 if let Some(existing) = ctx.tx.get::<Landing>(LANDING, &task.id)? {
-                    return Ok(existing);
+                    return Ok(Ok(existing));
                 }
                 if ctx.tx.scan::<Landing>(LANDING, &[])?.len() >= MAX_LANDINGS {
                     return Err(Outcome::Overloaded.into());
@@ -578,15 +593,34 @@ impl BrokerClient {
                 creator_task(ctx, &task)?;
                 let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
                 verify_depositor(&task.deposit, authorization, &certificate)?;
-                if payload.handle.expiry() <= ctx.now {
-                    return Err(Outcome::TargetMismatch.into());
+                if let Err(error) = consents(ctx, &d, true) {
+                    return match error.outcome() {
+                        outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
+                            Ok(Err(outcome))
+                        }
+                        _ => Err(error),
+                    };
                 }
-                consents(ctx, &d, true)?;
                 let importer = task.deposit.depositor;
-                hold_message(ctx, task, Payload::Secret(payload), importer)
+                let digest = task.deposit.digest().map_err(mapped)?;
+                let text = format!(
+                    "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
+                     It is not usable until its creator activates it: proposal {proposal}.",
+                    certificate.principal
+                );
+                let payload = Payload::External(rtk_proto::ExternalPayload {
+                    source: poster(d.link),
+                    event_id: data_encoding::HEXLOWER.encode(&digest),
+                    content: text.into_bytes(),
+                    received_at: ctx.now,
+                });
+                hold_message(ctx, task, payload, importer).map(Ok)
             })
             .await?;
-        self.send_screened(&landing).await
+        match landing {
+            Ok(landing) => self.send_screened(&landing).await,
+            Err(outcome) => self.reject_deposit(&refused, outcome).await,
+        }
     }
 }
 

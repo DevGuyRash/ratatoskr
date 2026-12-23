@@ -37,6 +37,7 @@ pub use dropbox::MAX_CIPHERTEXT;
 pub(crate) use dropbox::holds_send as holds_deposit;
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
+pub use rtk_links::machine::NamedGateway;
 pub(crate) use shortener::register_operations;
 pub use shortener::{
     MAX_TAG_BYTES, MAX_TAGS, SHORTEN, ShortReleased, ShortUrl, ShortenArgs, ShortenSpec, UNSHORTEN,
@@ -54,6 +55,9 @@ const PASTE: &str = "link-paste";
 const PASTE_CONSENT: &str = "link-paste-consent";
 /// What a `link-created` control told this device of a link, its own or another member's.
 const DECLARED: &str = "link-declared";
+/// The gateway an L3 link of this endpoint is served through.
+const GATEWAY: &str = "link-gateway";
+const GATEWAY_SECRET: &str = "rtk-link-gateway/1";
 /// The sealed control that tells the room a link stopped serving.
 pub(crate) const REVOKED_CONTROL: &str = "link-revoked";
 const WRAP_INFO: &[u8] = b"ratatoskr.sdk.link-credential/1";
@@ -107,13 +111,21 @@ struct Extras {
 /// PRD offers that is not built here (join and enrollment tickets, the gateway's L3) is
 /// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
 /// machine's typed verdict (§13.5), so that the refusal is the policy's own.
-fn check_shape(input: &LinkCreate) -> Result<()> {
+fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     // A ticket is never shortened (§13.7), whether or not tickets are built here.
     if let Some(shortener) = &input.shortener {
         shortener.check(input.level, input.verb)?;
     }
-    if input.level == LinkLevel::L3 || matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
-    {
+    if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    // An L3 link is served by the gateway its creator names, and only an L3 link is (§13.8).
+    // A gateway drop box takes its deposits through the gateway, which holds no receiver key
+    // of this endpoint's, so it is made with the gateway's own descriptor.
+    if (input.level == LinkLevel::L3) != gateway {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if input.level == LinkLevel::L3 && input.verb != LinkVerb::View {
         return Err(Outcome::CapabilityAbsent.into());
     }
     let plain =
@@ -152,6 +164,14 @@ pub struct LinkPrepared {
     pub link: LinkId,
     pub request: RequestId,
     pub declaration: Declaration,
+}
+
+/// What the gateway operator and the readers of a new L3 link need: the signed creation the
+/// gateway imports, and the generated `Authorization` value. Never `Debug` or `Serialize`.
+pub struct GatewayHandoff {
+    pub public_url: String,
+    pub authorization: Zeroizing<String>,
+    pub creation: Signed<rtk_links::wire::CreateRequest>,
 }
 
 /// A live link and, for its creator only, the private factor that opens it.
@@ -413,6 +433,12 @@ impl LinkCredential {
     /// The shareable URL.
     pub fn share_url(&self) -> Result<Zeroizing<String>> {
         self.fragment.share(&self.public_url).map_err(mapped)
+    }
+
+    /// The URL to share for a link a shortener released `short` for: the fragment is appended to
+    /// the short URL, which redirects to this link's origin.
+    pub fn share_url_at(&self, short: &str) -> Result<Zeroizing<String>> {
+        self.fragment.share(short).map_err(mapped)
     }
 }
 
@@ -741,6 +767,8 @@ fn plan(
     let creator_revocation_ids = token.revocation_ids(record.policy.capability_root)?;
     let resolved = resolve_sources(ctx, input)?;
     let info = crate::space::info(ctx, input.space)?;
+    let gateway: Option<rtk_links::machine::NamedGateway> = ctx.tx.get(GATEWAY, link.as_bytes())?;
+    let gateway_accepted = gateway.is_some();
     let spec = rtk_links::machine::CreateSpec {
         id: link,
         creator: ctx.principal()?,
@@ -753,7 +781,7 @@ fn plan(
         expiry: Some(input.expiry),
         uses: input.drop.as_ref().map(|drop| drop.uses),
         sources: resolved.sources,
-        gateway: None,
+        gateway,
         shortener: input.shortener.as_ref().map(|spec| spec.origin.clone()),
         approve_on_redeem: false,
         join_target: None,
@@ -774,8 +802,9 @@ fn plan(
             .retention_ceiling
             .map(|duration| created_at.saturating_add(duration)),
         locked: info.kind != crate::SpaceKind::Group,
-        gateway_accepted: false,
-        approval_required: false,
+        // Naming a gateway is the creator accepting its operator as a plaintext recipient.
+        gateway_accepted,
+        approval_required: input.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3,
         approved_scope: None,
         confirmed_scope: None,
     };
@@ -963,6 +992,50 @@ impl Endpoint {
         origin: String,
         pass: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<LinkPrepared> {
+        self.prepare_link_through(input, origin, pass, None).await
+    }
+
+    /// Plan an L3 link served through `gateway` (§13.5), as [`Endpoint::prepare_link`] plans
+    /// any other. The gateway and its declaration are part of what is journaled and declared.
+    pub async fn prepare_gateway_link(
+        &self,
+        input: LinkCreate,
+        origin: String,
+        gateway: rtk_links::machine::NamedGateway,
+    ) -> Result<LinkPrepared> {
+        self.prepare_link_through(input, origin, None, Some(gateway))
+            .await
+    }
+
+    /// The handoff of an L3 link this endpoint created, while it is live.
+    pub async fn gateway_handoff(&self, link: LinkId) -> Result<GatewayHandoff> {
+        self.run(move |ctx| {
+            let state = saved(ctx, link)?;
+            let secret = private_get(ctx, SECRET, link)?.ok_or(Outcome::NotFound)?;
+            let mut lines = std::str::from_utf8(&secret)
+                .map_err(|_| SdkError::from(Outcome::Malformed))?
+                .split('\n');
+            if lines.next() != Some(GATEWAY_SECRET) {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let public_url = lines.next().ok_or(Outcome::Malformed)?.to_owned();
+            let authorization = Zeroizing::new(lines.next().ok_or(Outcome::Malformed)?.to_owned());
+            Ok(GatewayHandoff {
+                public_url,
+                authorization,
+                creation: state.creation.ok_or(Outcome::JournalUnavailable)?,
+            })
+        })
+        .await
+    }
+
+    async fn prepare_link_through(
+        &self,
+        input: LinkCreate,
+        origin: String,
+        pass: Option<Zeroizing<Vec<u8>>>,
+        gateway: Option<rtk_links::machine::NamedGateway>,
+    ) -> Result<LinkPrepared> {
         // A space handle advertises the space's current admission key (§13.9).
         let admission_key = if input.level == LinkLevel::L0 {
             self.require_visible_space(input.space).await?;
@@ -985,12 +1058,18 @@ impl Endpoint {
             {
                 return Err(Outcome::Malformed.into());
             }
-            check_shape(&input)?;
+            check_shape(&input, gateway.is_some())?;
             let origin = rtk_net::Origin::parse(&origin)?.as_str().to_owned();
-            let digest = rtk_proto::tagged_digest(
-                "ratatoskr.sdk.link-create-intent/1",
-                &(ctx.inner.device, &input, &origin),
-            )?;
+            let digest = match &gateway {
+                None => rtk_proto::tagged_digest(
+                    "ratatoskr.sdk.link-create-intent/1",
+                    &(ctx.inner.device, &input, &origin),
+                )?,
+                Some(gateway) => rtk_proto::tagged_digest(
+                    "ratatoskr.sdk.gateway-link-create-intent/1",
+                    &(ctx.inner.device, &input, &origin, gateway),
+                )?,
+            };
             if let Some(link) = ctx.tx.get::<LinkId>(CREATE_INTENT, &digest)?
                 && let Some(old) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?
             {
@@ -1037,6 +1116,9 @@ impl Endpoint {
                 receiver,
                 admission_key,
             };
+            if let Some(gateway) = &gateway {
+                ctx.tx.put(GATEWAY, link.as_bytes(), gateway)?;
+            }
             let (creation, _) = plan(
                 ctx,
                 &input,
@@ -1300,7 +1382,17 @@ impl CreationSystem<'_> {
                     .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
                 let fragment =
                     rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
+                // An L3 link's factor is a generated credential the gateway checks; no box is
+                // stored at the broker (§13.5).
+                let bearer = (declaration.level == LinkLevel::L3)
+                    .then(|| rtk_links::machine::GatewayCredential::generate(ctx.rng));
                 let row = match (declaration.level, declaration.verb) {
+                    (LinkLevel::L3, _) => rtk_links::machine::NewLink::new(
+                        active,
+                        None,
+                        bearer.as_ref().map(|bearer| bearer.verifier()),
+                    )
+                    .map_err(mapped)?,
                     // A space handle serves instructions only: no box, no key (§13.5).
                     (LinkLevel::L0, _) => {
                         rtk_links::machine::NewLink::new(active, None, None).map_err(mapped)?
@@ -1342,7 +1434,17 @@ impl CreationSystem<'_> {
                             .map_err(mapped)?
                     }
                 };
-                if declaration.level != LinkLevel::L0 {
+                if let Some(bearer) = &bearer {
+                    let handoff = Zeroizing::new(
+                        format!(
+                            "{GATEWAY_SECRET}\n{}\n{}",
+                            public_url(&declaration, &state.origin)?,
+                            bearer.authorization().as_str()
+                        )
+                        .into_bytes(),
+                    );
+                    private_put(ctx, SECRET, link, &handoff)?;
+                } else if declaration.level != LinkLevel::L0 {
                     let credential = LinkCredential {
                         space: declaration.space,
                         link,
@@ -1384,6 +1486,7 @@ impl CreationSystem<'_> {
             .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
         // Every byte beyond this point is ciphertext or public metadata. A transport failure
         // is ambiguous: the runner queries the durable link ID before any retry.
+        // Under `link.l3` the same operation is served by the broker's gateway handler.
         let frame = self
             .client
             .domain_request(
