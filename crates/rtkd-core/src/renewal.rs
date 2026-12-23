@@ -4,7 +4,8 @@
 //! authority's certificate and its own credential when it opens, before it attaches to a broker,
 //! and again in every maintenance round; there it also renews the principals it certified, its
 //! further agents among them. A daemon that belongs to another org renews nothing: it reads what
-//! that org's authority journals for it.
+//! that org's authority journals for it, and asks where the org runs an authority service, which
+//! journals nothing.
 
 use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
@@ -39,6 +40,24 @@ pub async fn renew_own(runtime: &EndpointRuntime) -> Result<bool> {
         runtime.save_bootstrap(runtime.endpoint().identity().await.map_err(domain)?)?;
     }
     Ok(renewed)
+}
+
+/// Ask the org's authority service for this daemon's credential when it is due. It needs no broker
+/// session, so a daemon that was off until its credential lapsed gets back in by itself.
+pub(crate) async fn ask(runtime: &EndpointRuntime) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let Ok(expiry) = endpoint.credential_expiry().await else {
+        return Ok(());
+    };
+    if !rtk_identity::renewal_due(expiry, endpoint.now()) || founded_here(runtime).await {
+        return Ok(());
+    }
+    if let Some(renewal) = crate::roles::enrollment::credential(runtime).await?
+        && endpoint.take_renewal(renewal).await.map_err(domain)?
+    {
+        runtime.save_bootstrap(endpoint.identity().await.map_err(domain)?)?;
+    }
+    Ok(())
 }
 
 /// Take on the renewal the org's authority journaled for this daemon's principal while it was

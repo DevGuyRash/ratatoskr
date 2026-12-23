@@ -104,7 +104,7 @@ The root key and the keys of the signers who must agree to change it stay offlin
 3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `rotate_before`. **Keep the `trust` line: every later step needs the newest one.**
 4. On the authority's host, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the `trust` line, where `ANCHOR` is the file the broker's configuration names under `[trust] anchors`. Start both.
 
-The authority's certificate lasts a year. **On the date `rotate_before`, nobody in the org can connect any more unless the root was rotated before.** The authority warns in its log from 60 days before. Members' own credentials end with the certificate they were issued under at the latest, and nothing renews those yet (`docs/FOLLOWUPS.md`).
+The authority's certificate lasts a year. **On the date `rotate_before`, nobody in the org can connect any more unless the root was rotated before.** The authority warns in its log from 60 days before. Members' own credentials last 30 days at most from their first renewal, and never longer than that certificate. Each member's daemon asks the authority for a new one from 10 days before, and gets it unless the member was revoked.
 
 ### Rotating the root
 

@@ -1384,6 +1384,10 @@ impl EndpointRuntime {
                 }
             }
         }
+        // The broker refuses a lapsed credential, so a due one is asked for before.
+        if let Err(error) = crate::renewal::ask(self).await {
+            tracing::warn!(outcome = %error.outcome(), "the organization's authority gave no renewed credential");
+        }
         let connector = routed_connector(&route)?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),

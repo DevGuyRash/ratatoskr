@@ -1172,6 +1172,33 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )));
         self.commit_kt(tx).await
     }
+    /// The record of `principal` with its credential renewed, if that is due (§4.1, §4.7). It is
+    /// decided from this authority's own record: whoever is revoked, or has no device left, is
+    /// refused and nothing is signed. Whoever asks gets nothing by it that KT does not show.
+    pub async fn renew_credential(&self, principal: PrincipalId) -> Result<PrincipalRecord> {
+        let record = self.principal(principal).await?;
+        let active = |device: &Signed<DeviceCertificate>| {
+            !record.revoked_devices.contains(&device.statement.device)
+        };
+        if record.revoked || !record.devices.iter().any(active) {
+            return Err(missing());
+        }
+        let now = self.clock.now();
+        let held = &record.enrollment.credential.statement;
+        if !rtk_identity::renewal_due(held.expiry, now) {
+            return Ok(record);
+        }
+        let authority = &self.config.authority;
+        let Some(next) = rtk_identity::CredentialRenewal::next(held, authority, now) else {
+            return Ok(record);
+        };
+        self.record_renewal(rtk_identity::CredentialRenewal {
+            credential: self.sign(next).await?,
+            authority: authority.clone(),
+        })
+        .await?;
+        self.principal(principal).await
+    }
     /// Take on a credential this authority's key renewed for a principal it holds (§4.1). A
     /// revoked principal keeps the one it had, which lapses.
     pub async fn record_renewal(&self, renewal: rtk_identity::CredentialRenewal) -> Result<()> {

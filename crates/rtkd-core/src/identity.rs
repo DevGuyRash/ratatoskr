@@ -550,6 +550,9 @@ pub async fn maintenance_round(
     if let Err(error) = crate::renewal::renew_own(runtime).await {
         tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
     }
+    if let Err(error) = crate::renewal::ask(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization's authority gave no renewed credential");
+    }
     let maintained = maintain(runtime).await.map(drop);
     let erased = runtime.endpoint().erase_ended_key_packages().await;
     let consented = crate::consent::apply(runtime, founder, consent).await;
