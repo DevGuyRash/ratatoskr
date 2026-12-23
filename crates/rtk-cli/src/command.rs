@@ -392,20 +392,15 @@ impl RecoveryArgs {
                 Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
                 None => text.to_owned(),
             };
-            data_encoding::BASE64
-                .decode(text.trim().as_bytes())
-                .ok()
-                .and_then(|bytes| Rce::from_bytes(bytes).ok())
-                .ok_or(SurfaceError::Malformed)
+            serde_json::from_value(Value::String(text.trim().to_owned()))
+                .map_err(|_| SurfaceError::Malformed)
         }
         Ok(Some(if let Some(key) = &self.recovery_setup {
-            EnrollLink::RecoverySetup {
-                recipient: data_encoding::HEXLOWER_PERMISSIVE
-                    .decode(key.trim().as_bytes())
-                    .ok()
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(SurfaceError::Malformed)?,
-            }
+            serde_json::from_value(serde_json::json!({
+                "step": "recovery-setup",
+                "recipient": key.trim(),
+            }))
+            .map_err(|_| SurfaceError::Malformed)?
         } else if let Some(confirmation) = &self.recovery_code {
             EnrollLink::RecoveryCode {
                 confirmation: carried(confirmation)?,

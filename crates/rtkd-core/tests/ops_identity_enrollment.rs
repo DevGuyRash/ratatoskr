@@ -642,6 +642,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     };
     let admission = api::completed(
         n.call::<ops::Enroll>(&enroll(EnrollLink::RecoverWithKey {
+            succession: None,
             certificate: Rce::new(&Signed {
                 signature: code.sign(&recovered).unwrap(),
                 statement: recovered.clone(),
@@ -682,6 +683,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
             admission: Rce::new(&rtk_identity::RecoveryAdmission {
+                succession: None,
                 certificate: Signed {
                     signature: code.sign(&stolen).unwrap(),
                     statement: stolen,

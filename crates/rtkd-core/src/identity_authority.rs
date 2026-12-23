@@ -188,6 +188,7 @@ async fn open_local(
                     certificate: entry.certificate.clone(),
                     rotation: change.rotation.clone(),
                     device_signature: change.device_signature,
+                    succession: None,
                 },
             })
             .collect::<Vec<_>>();

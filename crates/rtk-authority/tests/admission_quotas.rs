@@ -65,6 +65,7 @@ fn recovery(
         rotated_at: f.clock.now(),
     };
     let admission = rtk_identity::RecoveryAdmission {
+        succession: None,
         device_signature: key
             .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
             .unwrap(),

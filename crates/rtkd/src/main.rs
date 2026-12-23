@@ -194,7 +194,7 @@ impl NextSigners {
                     .ok()
                     .and_then(|bytes| bytes.try_into().ok())
                     .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
-                    .ok_or_else(|| Error::malformed("signer key"))
+                    .ok_or_else(|| Error::refused(Outcome::Malformed, "signer key"))
             })
             .collect()
     }
@@ -568,7 +568,7 @@ fn entry() -> Result<()> {
         #[cfg(any(unix, windows))]
         Command::Recovery { step } => runtime()?.block_on(async {
             use rtkd_core::recovery::{self, With};
-            let which = || Error::malformed("name one recovery key");
+            let which = || Error::refused(Outcome::Malformed, "name one recovery key");
             match step {
                 RecoveryStep::Save { state_dir } => recovery::save(&state_dir).await,
                 RecoveryStep::AddKey {

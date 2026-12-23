@@ -329,10 +329,10 @@ pub async fn add_key(state: &Path, held: &HeldKey, lifetime: DurationMs) -> Resu
         &*ask_code(
             &mut input,
             format!(
-                "Whoever holds {} can then recover principal {} without the code, until {}. Type the recovery code to allow it.",
+                "Whoever holds {} can then recover principal {} without the code, for {} days. Type the recovery code to allow it.",
                 material.named(),
                 authorization.principal,
-                at.saturating_add(lifetime),
+                lifetime.as_millis() / DurationMs::from_days(1).as_millis(),
             ),
         )
         .await?,

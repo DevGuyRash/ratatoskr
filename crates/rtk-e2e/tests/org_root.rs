@@ -3,6 +3,7 @@
 //! authority and broker, and a member that shares no space with whoever published the change.
 #![cfg(unix)]
 #[path = "support/authority.rs"]
+#[allow(dead_code)]
 mod support;
 
 use rtk_env::{Clock, SystemClock};
