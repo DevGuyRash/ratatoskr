@@ -2,10 +2,13 @@
 //! one org share a broker and know nothing of each other. The creator makes a link, the other
 //! side redeems the URL, both compare a code, and the newcomer is a guest: it sends in the named
 //! thread and nowhere else, until the link is revoked with its guests. An enrollment link makes
-//! a machine without an identity a principal of the org.
+//! a machine without an identity a principal of the org: an agent, or a person whose first device
+//! it is.
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtkd-core/tests/support/passkey.rs"]
+mod passkey;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
@@ -255,14 +258,34 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
 /// device: `waiting` is the redeemer as `rtk link get` shows it.
 async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, waiting: &Value) {
     let proposal: ProposalId = serde_json::from_value(waiting["proposal"].clone()).unwrap();
-    let view = completed(
-        host.call::<ops::ProposalGet>(&ProposalRequest { proposal })
-            .await,
-    );
-    let view = view.proposal.decode().unwrap();
-    let rendered = rtk_sdk::render_proposal(&view).unwrap();
+    let (_, text, confirmation) = confirmed(host, key, device, proposal).await;
     let code = waiting["code"].as_str().unwrap();
-    assert!(rendered.text.contains(code), "{}", rendered.text);
+    assert!(text.contains(code), "{text}");
+    let confirm = ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(confirmation),
+        proposal,
+    };
+    let confirm = serde_json::to_string(&confirm).unwrap();
+    let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
+    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+}
+
+/// What a human sees of `proposal` at `daemon`, and their confirmation of it, signed elsewhere
+/// with the key of `device`.
+async fn confirmed(
+    daemon: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: DeviceId,
+    proposal: ProposalId,
+) -> (
+    rtk_proto::Proposal,
+    String,
+    Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
+) {
+    let view = daemon.call::<ops::ProposalGet>(&ProposalRequest { proposal });
+    let view = completed(view.await).proposal.decode().unwrap();
+    let rendered = rtk_sdk::render_proposal(&view).unwrap();
     let confirmation = rtk_proto::Signed::sign(
         rtk_proto::CeremonyConfirmation {
             proposal,
@@ -276,14 +299,58 @@ async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, 
         key,
     )
     .unwrap();
-    let confirm = ConfirmRequest {
-        secret_grants: Vec::new(),
-        confirmation: Some(Rce::new(&confirmation).unwrap()),
-        proposal,
-    };
-    let confirm = serde_json::to_string(&confirm).unwrap();
-    let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
-    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+    (view, rendered.text, Rce::new(&confirmation).unwrap())
+}
+
+/// An enrollment link of `host`'s for one `principal`, which asks to compare a code.
+fn enrollment(space: SpaceId, principal: &str) -> Value {
+    json!({
+        "space": space, "level": "L1", "verb": "enroll", "mode": "once",
+        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
+        "expiry": host_time().saturating_add(DurationMs::from_mins(30)),
+        "enroll": {"principal": principal, "approve_on_redeem": true},
+    })
+}
+
+/// A machine that holds nothing but the org's public trust, with `url` in a private file: what
+/// `rtk enroll --link` takes.
+async fn new_machine(host: &Daemon, url: &str) -> (Daemon, String) {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        host.state.path().join("remote-broker.rce"),
+        state.path().join("remote-broker.rce"),
+    )
+    .unwrap();
+    let machine = Daemon::resume(state).await;
+    let file = machine.state.path().join("captures/url");
+    support::private(&file, url.as_bytes());
+    let at = format!("@{}", file.display());
+    (machine, at)
+}
+
+/// Whoever redeemed the enrollment link `link`, as its creator sees them.
+async fn enrolling(host: &Daemon, link: &str) -> Value {
+    let get = json!({ "link": link }).to_string();
+    until("the new machine reaches the creator", async || {
+        let view = rtk(host, &["link", "get", "--args", &get]).await;
+        view.get("enrolling")
+            .filter(|view| !view.is_null())
+            .cloned()
+    })
+    .await
+}
+
+/// The identity the machine takes on once the link's creator let it through. It ends the daemon,
+/// whose next start serves that identity.
+async fn enrolled(machine: &mut Daemon, at: &str) -> rtk_proto::PrincipalCredential {
+    let credential: Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>> =
+        until("the link answers", async || {
+            let reply = rtk(machine, &["enroll", "--link", at]).await;
+            serde_json::from_value(reply["credential"].clone()).ok()
+        })
+        .await;
+    machine.restart().await;
+    credential.decode().unwrap().statement
 }
 
 /// A machine that holds nothing but the org's public trust becomes somebody by a link: it shows a
@@ -299,59 +366,29 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
         display_name: None,
     };
     let me = completed(host.call::<ops::Up>(&up).await);
-    let args = json!({
-        "space": me.solo.space, "level": "L1", "verb": "enroll", "mode": "once",
-        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
-        "expiry": host_time().saturating_add(DurationMs::from_mins(30)),
-        "enroll": {"principal": "agent", "approve_on_redeem": true},
-    });
+    let args = enrollment(me.solo.space, "agent");
     // A note-to-self space is locked: no link lets anybody into anything from there (§6.11).
     let (_, locked) = host
         .cli(&["link", "create", "--args", &args.to_string()], None)
         .await;
     assert_eq!(locked["reply"]["outcome"], "policy-denied", "{locked}");
     let space = team(&host).await;
-    let mut args = args;
-    args["space"] = json!(space);
+    let args = enrollment(space, "agent");
     let created = rtk(&host, &["link", "create", "--args", &args.to_string()]).await;
     let link = created["link"].as_str().unwrap().to_owned();
     let url = created["share_url"].as_str().unwrap().to_owned();
 
-    let state = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        host.state.path().join("remote-broker.rce"),
-        state.path().join("remote-broker.rce"),
-    )
-    .unwrap();
-    let mut machine = Daemon::resume(state).await;
-    let file = machine.state.path().join("captures/url");
-    support::private(&file, url.as_bytes());
-    let at = format!("@{}", file.display());
+    let (mut machine, at) = new_machine(&host, &url).await;
     let seen = rtk(&machine, &["enroll", "--link", &at]).await;
     assert_eq!(seen["credential"], json!(null));
     machine.restart().await;
-    let waiting = until("the new machine reaches the creator", async || {
-        let view = rtk(
-            &host,
-            &["link", "get", "--args", &json!({"link": link}).to_string()],
-        )
-        .await;
-        view.get("enrolling").cloned()
-    })
-    .await;
+    let waiting = enrolling(&host, &link).await;
     assert_eq!(waiting["code"], seen["code"], "both sides show one code");
     confirm(&host, &key, me.device, &waiting).await;
-    let credential: Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>> =
-        until("the link answers", async || {
-            let reply = rtk(&machine, &["enroll", "--link", &at]).await;
-            serde_json::from_value(reply["credential"].clone()).ok()
-        })
-        .await;
-    let credential = credential.decode().unwrap().statement;
+    let credential = enrolled(&mut machine, &at).await;
     assert_eq!(json!(credential.principal_id), waiting["principal"]);
 
-    // The machine starts again as that principal, in no space of its creator's.
-    machine.restart().await;
+    // The machine started again as that principal, in no space of its creator's.
     let mine = completed(machine.call::<ops::Up>(&up).await);
     assert_eq!(mine.principal, credential.principal_id);
     let members = completed(host.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
@@ -360,6 +397,78 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
         !members.contains(&credential.principal_id.to_string()),
         "{members}"
     );
+}
+
+/// A link for a person: their first device names its keys in a ceremony on the new machine, they
+/// authenticate with their passkey, and only then does the link's creator see them and compare
+/// the code. Without the first ceremony nothing reaches the creator, and the link stays unused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_link_gives_a_person_their_first_device() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let webauthn = format!(
+        "[webauthn]\nrp_id = \"{}\"\norigin = \"{}\"\n",
+        passkey::RP_ID,
+        passkey::ORIGIN
+    );
+    let (mut daemons, _broker, remote) = strangers(&env, &[&webauthn]).await;
+    let mut host = daemons.remove(0);
+    let key = device_key(&mut host).await;
+    let up = UpRequest {
+        broker: Some(remote),
+        display_name: None,
+    };
+    let me = completed(host.call::<ops::Up>(&up).await);
+    let args = enrollment(team(&host).await, "human").to_string();
+    let created = rtk(&host, &["link", "create", "--args", &args]).await;
+    let link = created["link"].as_str().unwrap().to_owned();
+    let (mut machine, at) = new_machine(&host, created["share_url"].as_str().unwrap()).await;
+
+    // Their recovery code goes to the client they hold, which the ceremony names.
+    let client = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+    let recipient = data_encoding::HEXLOWER.encode(&client.public_key().to_bytes());
+    let args = json!({ "recipient": recipient }).to_string();
+    let (_, asked) = machine
+        .cli(&["enroll", "--link", &at, "--args", &args], None)
+        .await;
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    let proposal = serde_json::from_value(asked["reply"]["proposal_id"].clone()).unwrap();
+    let get = json!({ "link": link }).to_string();
+    let view = rtk(&host, &["link", "get", "--args", &get]).await;
+    assert!(view["enrolling"].is_null(), "{view}");
+
+    let own = device_key(&mut machine).await;
+    let device = completed(
+        machine
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
+        rtk_codec::from_slice(&device.proposal.decode().unwrap().decision).unwrap()
+    else {
+        panic!("a first-device enrollment");
+    };
+    let (view, text, confirmation) = confirmed(&machine, &own, decision.device, proposal).await;
+    assert!(text.contains(&recipient), "{text}");
+    let person = passkey::Passkey::new();
+    let present = passkey::PRESENT | passkey::VERIFIED;
+    let authentication = person.authenticate(&view, passkey::ORIGIN, present);
+    let args = json!({
+        "recipient": recipient,
+        "confirmation": confirmation,
+        "authentication": Rce::new(&authentication).unwrap(),
+    })
+    .to_string();
+    let seen = rtk(&machine, &["enroll", "--link", &at, "--args", &args]).await;
+    machine.restart().await;
+
+    let waiting = enrolling(&host, &link).await;
+    assert_eq!(waiting["code"], seen["code"], "both sides show one code");
+    confirm(&host, &key, me.device, &waiting).await;
+    let credential = enrolled(&mut machine, &at).await;
+    assert_eq!(credential.kind, rtk_proto::PrincipalKind::Human);
+    assert_eq!(json!(credential.principal_id), waiting["principal"]);
+    let mine = completed(machine.call::<ops::Up>(&up).await);
+    assert_eq!(mine.principal, credential.principal_id);
 }
 
 fn host_time() -> Timestamp {
