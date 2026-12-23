@@ -748,14 +748,27 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
     let b = pair.b.as_ref().unwrap();
     pair.say(&pair.bob, b, "hello").await;
 
-    // To decline withdraws the message, and leaves the space usable.
+    // To decline withdraws the message.
     let waiting = pair.overtaken("better not said").await;
     let (_, refused) = pair.decide(Decline).await;
     assert_eq!(refused, Some(Outcome::DeclinedByRecipientPolicy));
     let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
     assert_eq!(status, OutboxStatus::Failed(Outcome::BurnedBeforeDelivery));
+    // The answer stands, however often he tries, until he changes it.
+    for _ in 0..2 {
+        let refused = pair
+            .bob
+            .endpoint
+            .send_text(pair.space, pair.thread, "not for everyone".into())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+    }
+    let (_, refused) = pair.decide(Confirm).await;
+    assert_eq!(refused, None);
     let b = pair.b.as_ref().unwrap();
     pair.say(&pair.bob, b, "said to everyone").await;
+    assert!(!pair.public("not for everyone").await);
     assert!(!pair.public("better not said").await);
 }
 

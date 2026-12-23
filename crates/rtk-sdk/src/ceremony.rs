@@ -484,7 +484,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             if growth.public {
                 text.push_str(&format!(
-                    "Space {} became public since you last sent. {} {}\nWhat you wrote for it before and has not been sent waits for this decision.\nSend to everyone from now on? To decline withdraws what waits.\n",
+                    "Space {} became public since you last sent. {} {}\nWhat you wrote for it before and has not been sent waits for this decision.\nSend to everyone from now on? To decline withdraws what waits, and nothing you write there is sent until you confirm.\n",
                     growth.space,
                     rtk_labels::labels::TRANSPARENT_TEXT,
                     rtk_labels::labels::PUBLIC_TEXT

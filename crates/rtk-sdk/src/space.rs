@@ -2040,7 +2040,8 @@ impl Endpoint {
     /// growth covers no later one: the answer is `ceremony-required` with what is pending now.
     ///
     /// A transparent space that somebody else made public asks for the same ceremony, and what was
-    /// written before that waits for it. To decline it withdraws those messages.
+    /// written before that waits for it. To decline it withdraws those messages, and nothing is
+    /// sent there until it is confirmed after all.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
@@ -2073,9 +2074,9 @@ impl Endpoint {
                         Err(declined @ SdkError::Outcome(Outcome::DeclinedByRecipientPolicy))
                             if public =>
                         {
+                            // The answer stands: whatever they write next is asked about again,
+                            // until they confirm or the space is public no more.
                             crate::outbox::withdraw_unsent(ctx, unpublished)?;
-                            crate::transparent::publish_decided(ctx, space)?;
-                            ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                             return Ok(Err(declined));
                         }
                         completed => completed?,
