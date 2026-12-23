@@ -125,9 +125,7 @@ impl Endpoint {
             let mine = |credential: &Signed<PrincipalCredential>| {
                 credential.statement.principal_id == identity.credential.statement.principal_id
             };
-            if identity.authority == authority
-                && credentials.iter().any(|c| *c == identity.credential)
-            {
+            if identity.authority == authority && credentials.contains(&identity.credential) {
                 return Ok(());
             }
             // A device whose org left it out keeps what it has: it is no member any more.
