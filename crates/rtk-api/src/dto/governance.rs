@@ -832,6 +832,8 @@ pub struct ControllerCustodyView {
 /// Canonical signed consent manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsentView {
+    /// The version in force, which a narrowing or a withdrawal names as its `base_version`.
+    pub version: u64,
     #[schemars(
         description = "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
     )]

@@ -99,7 +99,14 @@ pub(super) async fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
-            compose.derivative_policy = input.derivative_policy.unwrap_or_default();
+            compose.derivative_policy = match input.derivative_policy {
+                Some(stated) => stated,
+                None => endpoint
+                    .endpoint()
+                    .default_derivative_policy(input.space)
+                    .await
+                    .map_err(domain)?,
+            };
             if input.burn.as_ref().is_some_and(|burn| {
                 burn.triggers.iter().any(|trigger| {
                     matches!(

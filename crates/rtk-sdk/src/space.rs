@@ -1818,18 +1818,7 @@ impl Endpoint {
     /// §17.6). `None` when no such acceptance waits for its Welcome.
     pub async fn accepted_join_offer(&self, space: SpaceId) -> Result<Option<JoinOffer>> {
         self.run(move |ctx| {
-            let waiting: Vec<(Vec<u8>, PendingJoin)> = ctx.tx.scan(kind::JOIN, &[])?;
-            let Some(pending) = waiting
-                .into_iter()
-                .map(|(_, pending)| pending)
-                .find(|pending| {
-                    pending.accepted_in_ceremony
-                        && pending
-                            .invitation
-                            .as_ref()
-                            .is_some_and(|invitation| invitation.statement.space == space)
-                })
-            else {
+            let Some(pending) = accepted_join(ctx.tx, space)? else {
                 return Ok(None);
             };
             offer_of(ctx, pending)
@@ -3403,6 +3392,24 @@ pub(crate) struct PendingJoin {
     pub key_package: Vec<u8>,
     /// Accepted from the airlock in a ceremony: an `ask` the controller answered.
     pub accepted_in_ceremony: bool,
+}
+
+/// The join of `space` this principal accepted in a ceremony, while it waits for its Welcome.
+fn accepted_join(tx: &Tx<'_>, space: SpaceId) -> Result<Option<PendingJoin>> {
+    let waiting: Vec<(Vec<u8>, PendingJoin)> = tx.scan(kind::JOIN, &[])?;
+    Ok(waiting
+        .into_iter()
+        .map(|(_, pending)| pending)
+        .find(|pending| {
+            pending.accepted_in_ceremony
+                && pending
+                    .invitation
+                    .as_ref()
+                    .is_some_and(|invitation| invitation.statement.space == space)
+        }))
+}
+pub(crate) fn accepted_in_ceremony(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(accepted_join(tx, space)?.is_some())
 }
 
 pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDecision> {

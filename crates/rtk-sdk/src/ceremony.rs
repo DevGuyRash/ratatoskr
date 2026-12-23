@@ -494,7 +494,21 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
-            if airlock.direct {
+            if let crate::SpaceKind::BridgedPair {
+                bridge,
+                platform,
+                platform_user,
+                ..
+            } = &airlock.policy.kind
+            {
+                let shown = crate::platform_display(platform)?;
+                // The person's answers cross only if they agree to that, and this is where they do.
+                text.push_str(&format!(
+                    "{platform_user:?} on {shown} asks to talk with you through bridge {bridge}, in space {}. The bridge operator and {shown} read everything here.\n\
+                     What you write there is sent to {platform_user:?} on {shown}, and can stay there after a burn. If you accept, you opt in to that for this conversation alone. `rtk consent withdraw` ends it.\n",
+                    airlock.space
+                ));
+            } else if airlock.direct {
                 text.push_str(&format!(
                     "{} asks to open a direct space {} with you, locked to you and them.\n",
                     airlock.inviter, airlock.space

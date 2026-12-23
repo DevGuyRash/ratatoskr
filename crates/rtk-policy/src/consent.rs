@@ -1809,12 +1809,14 @@ pub fn evaluate_derivative_export_kind(
         DerivativeKind::Bridge { .. } => message_policy.cross_post,
     };
     // A bridge is its own decision (§12.9): the author's general derivative decision neither
-    // grants nor denies it, and the attachment the author's manifest names is what grants it.
-    // Every other kind answers to the general decision alone.
-    let general = if matches!(kind, DerivativeKind::Bridge { .. }) {
-        message_value
-    } else {
-        stricter_derivative(message_value, projection.value)
+    // grants nor denies it. The platforms the message names and the attachment the author's
+    // manifest names grant it together, below; `within-space` says nothing of bridges, and only a
+    // message that forbids cross-posts outright forbids them too. Every other kind answers to the
+    // general decision alone.
+    let general = match (&kind, message_value) {
+        (DerivativeKind::Bridge { .. }, DerivativeValue::WithinSpace) => DerivativeValue::Allow,
+        (DerivativeKind::Bridge { .. }, value) => value,
+        (_, value) => stricter_derivative(value, projection.value),
     };
     if general != DerivativeValue::Allow {
         return Ok(DerivativeExportDecision::Denied);
