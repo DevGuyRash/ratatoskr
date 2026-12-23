@@ -81,6 +81,9 @@ pub(crate) struct Record {
     /// The `secret` message it goes out in; none until the space's journal ended `replaces`.
     #[serde(default)]
     pub outbox: Option<rtk_sdk::OutboxId>,
+    /// This device's custodian took this generation in once.
+    #[serde(default)]
+    pub held: bool,
 }
 
 impl Record {
@@ -544,6 +547,7 @@ impl Usable {
                 relay_signers: record.signers.clone(),
                 activation: None,
                 recipient_root: None,
+                held_before: record.held,
             },
             policy: record.policy,
             payload: record.payload,
@@ -588,6 +592,32 @@ impl Usable {
         self.grants
             .iter()
             .find(|grant| grant.grant.statement.use_name == name)
+    }
+}
+/// Note that this device's custodian took in generation `generation` of `handle`: whenever it is
+/// handed over again, the custodian is told so.
+pub(crate) async fn note_held(
+    state: &Path,
+    handle: SecretHandleId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    let _write = lock(handle).await;
+    if let Some(mut received) = load_received(state, handle)?
+        && received.gift.generation == generation
+    {
+        if !received.facts.held_before {
+            received.facts.held_before = true;
+            save_received(state, &received)?;
+        }
+        return Ok(());
+    }
+    match load(state, handle) {
+        Ok(mut record) if record.policy.generation == generation && !record.held => {
+            record.held = true;
+            save(state, &record)
+        }
+        Err(error) if error.outcome() != Outcome::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 /// A secret that is over, whatever a restored custodian still holds of it.

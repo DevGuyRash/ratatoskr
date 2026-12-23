@@ -425,6 +425,12 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         "the rotation that waited does not bring it back"
     );
 
+    let later = given(&person, &[(who(&c), 3)], None).await;
+    eventually("a secret given after the backup", || async {
+        c.remaining(later).await == Some(3)
+    })
+    .await;
+
     // ---- A custodian brought back from before all that is told again (§7.11 "Backups") ----
     let (c_custodian, c_peer) = separate_custodian(before.path()).await;
     assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
@@ -435,6 +441,21 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     })
     .await;
     assert!(!ended(&c_custodian, left).await, "another secret stands");
+
+    // What it was given since the backup may be spent already: it does not get it again.
+    eventually("the word on what it lost", || async {
+        let reply = c
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle: later })
+            .await
+            .reply;
+        matches!(
+            reply,
+            Reply::Reported { reason: Some(reason), .. } if reason.contains("was restored")
+        )
+    })
+    .await;
+    assert!(c_custodian.explain(later).await.is_err());
 
     // ---- The recipient's own rule decides, and nothing moves without it (§12.9) ----
     sdk::refuse_secrets(&world.pki, &c.member).await;
@@ -461,7 +482,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
                 outcome: Outcome::LeavePending,
                 reason: Some(reason),
                 ..
-            } if reason.contains("1 secrets you shared")
+            } if reason.contains("2 secrets you shared")
         ),
         "{leaving:?}"
     );

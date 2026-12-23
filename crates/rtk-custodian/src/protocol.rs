@@ -297,6 +297,10 @@ pub struct AcceptFacts {
     /// its own uses. `None` when the creator's own endpoint hands over its secret.
     #[serde(default)]
     pub recipient_root: Option<CapabilityRoot>,
+    /// This device's custodian had this generation before. One that does not hold it now lost what
+    /// it recorded of its uses, and gives none of them back (§7.11 "Restoration cannot re-spend").
+    #[serde(default)]
+    pub held_before: bool,
 }
 
 /// The activation ceremony that makes an import from another device usable.

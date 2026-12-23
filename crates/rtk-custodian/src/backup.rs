@@ -174,6 +174,7 @@ impl Custodian {
                     relay_signers: record.relay_signers.clone(),
                     activation: None,
                     recipient_root: record.recipient_root,
+                    held_before: false,
                 },
             });
         }

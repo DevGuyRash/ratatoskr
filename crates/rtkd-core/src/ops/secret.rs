@@ -942,6 +942,7 @@ async fn plan_record(
             .map(|current| current.policy.generation),
         replaced: false,
         outbox: None,
+        held: false,
     };
     Ok((record, request))
 }
@@ -2550,6 +2551,7 @@ async fn confirm_reveal(
                     relay_signers: record.signers.clone(),
                     activation: None,
                     recipient_root: None,
+                    held_before: false,
                 },
                 recipient: decision.recipient,
                 device: confirmed.device,

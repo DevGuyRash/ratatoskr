@@ -1082,6 +1082,7 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
+            crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
