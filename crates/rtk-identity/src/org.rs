@@ -230,6 +230,17 @@ impl OrgRoot {
         self
     }
 
+    /// The root `rotation` replaced on the way to this one, for reading what the org said while it
+    /// was in force. The caller holds the rotation because it followed it.
+    pub fn before(&self, rotation: &SignedOrgRootRotation) -> Self {
+        Self {
+            key: rotation.rotation.old_root,
+            generation: rotation.rotation.generation.saturating_sub(1),
+            identity_authorities: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
     /// The org's online keys certified again under this root since it was rotated to.
     pub fn authorities(&self) -> impl Iterator<Item = &IdentityAuthorityKeyCertificate> {
         self.identity_authorities.values()
