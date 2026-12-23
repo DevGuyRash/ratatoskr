@@ -753,7 +753,7 @@ fn space_card(
 /// The broker space policy this endpoint last saw, from the broker's authenticated notices.
 pub(crate) const BROKER_POLICY: &str = "native-broker-policy";
 
-/// Changing a listing requires both rights. An Unlisted handle only needs administration.
+/// Changing a listing takes `list`. An Unlisted handle takes administration.
 pub(crate) fn may_publish(
     policy: &rtk_broker::SpacePolicy,
     visibility: Discoverability,
@@ -761,9 +761,9 @@ pub(crate) fn may_publish(
 ) -> bool {
     use rtk_broker::policy::{holds, rights};
     let held = policy.rights_of(principal);
-    holds(&held, rights::ADMIN)
-        && ((policy.visibility != Discoverability::Listed && visibility != Discoverability::Listed)
-            || holds(&held, rights::LIST))
+    let listing =
+        policy.visibility == Discoverability::Listed || visibility == Discoverability::Listed;
+    holds(&held, if listing { rights::LIST } else { rights::ADMIN })
 }
 
 /// Whether the published `card` still says what this endpoint derives. The label's strength and

@@ -89,7 +89,7 @@ mod attachment;
 mod auto_admit;
 pub use auto_admit::AutoAdmitRule;
 mod availability;
-pub use availability::{MemberAvailability, QuietHoursShown};
+pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
 mod bridge_approval;

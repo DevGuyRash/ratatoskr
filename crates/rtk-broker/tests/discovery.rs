@@ -172,9 +172,16 @@ async fn directory(env: Env) {
             .into_iter()
             .collect(),
     );
+    policy.roles.insert(
+        "curator".into(),
+        ["list", "send", "read"].map(right).into_iter().collect(),
+    );
     policy
         .assignments
         .insert(steward_id.principal, BTreeSet::from(["steward".to_owned()]));
+    policy
+        .assignments
+        .insert(member_id.principal, BTreeSet::from(["curator".to_owned()]));
     let reply = owner
         .call(&SpaceCreate {
             space,
@@ -197,13 +204,18 @@ async fn directory(env: Env) {
     let mut next = policy.clone();
     next.generation = Generation(2);
     next.visibility = Discoverability::Unlisted;
+    next.join_mode = JoinMode::RequestToJoin;
     let reply = member
         .call(&PolicyChange {
             space,
             policy: next.clone(),
         })
         .await;
-    assert_eq!(refused(&reply), Outcome::PolicyDenied, "needs space:admin");
+    assert_eq!(
+        refused(&reply),
+        Outcome::PolicyDenied,
+        "an Unlisted handle takes `space:admin`"
+    );
     let reply = steward
         .call(&PolicyChange {
             space,
@@ -236,8 +248,21 @@ async fn directory(env: Env) {
         Outcome::PolicyDenied,
         "listing needs `list`"
     );
-    listed.card = Some(space_card(&owner_id, space, "Rust Guild", "systems talk"));
-    let reply = owner
+    // `list` alone is enough for it, and for nothing beside it.
+    listed.card = Some(space_card(&member_id, space, "Rust Guild", "systems talk"));
+    let mut beside = listed.clone();
+    beside.assignments.insert(
+        member_id.principal,
+        BTreeSet::from(["curator".to_owned(), "steward".to_owned()]),
+    );
+    let reply = member
+        .call(&PolicyChange {
+            space,
+            policy: beside,
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let reply = member
         .call(&PolicyChange {
             space,
             policy: listed.clone(),

@@ -515,11 +515,6 @@ pub(super) async fn apply_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<rtk_api::dto::Committed> {
-    endpoint
-        .endpoint()
-        .check_space_administration(space)
-        .await
-        .map_err(domain)?;
     let client = endpoint.sequencer().await?;
     let (outbox, generation) = endpoint
         .endpoint()

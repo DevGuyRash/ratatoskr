@@ -3576,6 +3576,9 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
+        // Retention comes with every published policy; only an administrator's sets it.
+        let retention =
+            retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {

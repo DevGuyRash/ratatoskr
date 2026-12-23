@@ -55,6 +55,17 @@ impl From<rtk_types::QuietHours> for QuietHoursShown {
     }
 }
 
+/// What this principal declares, wherever its consent lets members see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    pub version: u64,
+    /// It can be started for a wake: a static capability, not a live state.
+    pub dormant_capable: bool,
+    /// Its quiet hours, where it chose to show them.
+    pub quiet_hours: Option<QuietHoursShown>,
+    pub declared_at: Timestamp,
+}
+
 /// What this device declares, and the quiet hours it declared last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Choice {
@@ -65,14 +76,11 @@ struct Choice {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberAvailability {
+    /// The space whose members it is for. Its author may withhold it from another (§12.9).
+    pub space: SpaceId,
     pub principal: PrincipalId,
     pub device: DeviceId,
-    pub version: u64,
-    /// It can be started for a wake: a static capability, not a live state.
-    pub dormant_capable: bool,
-    /// Its quiet hours, where it chose to show them.
-    pub quiet_hours: Option<QuietHoursShown>,
-    pub declared_at: Timestamp,
+    pub declared: Availability,
 }
 impl Statement for MemberAvailability {
     fn statement_class(&self) -> StatementClass {
@@ -130,11 +138,25 @@ fn send(
 
 /// Declare this principal's availability in a space it just joined.
 pub(crate) fn announce(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    let own: Option<Signed<MemberAvailability>> = ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
-    match own {
-        Some(own) if shown_in(ctx, space)? => send(ctx, space, &[own]),
-        _ => Ok(()),
+    let Some(declared) = own(ctx)? else {
+        return Ok(());
+    };
+    if !shown_in(ctx, space)? {
+        return Ok(());
     }
+    let signed = Signed::sign(
+        MemberAvailability {
+            space,
+            principal: ctx.principal()?,
+            device: ctx.inner.device,
+            declared,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    send(ctx, space, &[signed])
+}
+fn own(ctx: &Ctx<'_>) -> Result<Option<Availability>> {
+    ctx.tx.get(crate::store::kind::SINGLETON, OWN)
 }
 
 /// Pass on to somebody just admitted to `space` what its members declared there before.
@@ -167,7 +189,11 @@ pub(crate) fn receive(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()>
 
 fn keep(ctx: &Ctx<'_>, space: SpaceId, signed: Signed<MemberAvailability>) -> Result<()> {
     let value = &signed.statement;
-    if let Some(hours) = value.quiet_hours {
+    let declared = value.declared;
+    if value.space != space {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    if let Some(hours) = declared.quiet_hours {
         hours.check()?;
     }
     let facts = crate::facts::load(ctx.tx, value.principal)?
@@ -179,21 +205,19 @@ fn keep(ctx: &Ctx<'_>, space: SpaceId, signed: Signed<MemberAvailability>) -> Re
     )?)?;
     let key = at(space, value.principal);
     let held: Option<Signed<MemberAvailability>> = ctx.tx.get(DECLARED, &key)?;
-    if let Some(held) = held.map(|held| held.statement) {
-        if value.version <= held.version {
+    if let Some(held) = held.map(|held| held.statement.declared) {
+        if declared.version <= held.version {
             return Ok(());
         }
-        if value.declared_at.saturating_since(held.declared_at) < CHANGE {
+        if declared.declared_at.saturating_since(held.declared_at) < CHANGE {
             return Err(Outcome::Overloaded.into());
         }
     }
     // Another device of this principal declared it: the next declaration here continues it.
-    if value.principal == ctx.principal()? {
-        let own: Option<Signed<MemberAvailability>> =
-            ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
-        if own.is_none_or(|own| own.statement.version < value.version) {
-            ctx.tx.put(crate::store::kind::SINGLETON, OWN, &signed)?;
-        }
+    if value.principal == ctx.principal()?
+        && own(ctx)?.is_none_or(|own| own.version < declared.version)
+    {
+        ctx.tx.put(crate::store::kind::SINGLETON, OWN, &declared)?;
     }
     ctx.tx.put(DECLARED, &key, &signed)
 }
@@ -206,16 +230,15 @@ fn shown(ctx: &Ctx<'_>, choice: &Choice) -> Result<Option<QuietHoursShown>> {
     Ok(crate::quiet_hours::hours(ctx)?.map(Into::into))
 }
 
-fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<MemberAvailability> {
+fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<Availability> {
     let quiet_hours = shown(ctx, &choice)?;
     let choice = Choice {
         shown: quiet_hours,
         ..choice
     };
     ctx.tx.put(crate::store::kind::SINGLETON, CHOICE, &choice)?;
-    let own: Option<Signed<MemberAvailability>> = ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
     let mut version = 0;
-    if let Some(own) = own.map(|own| own.statement) {
+    if let Some(own) = own(ctx)? {
         if own.dormant_capable == choice.dormant_capable && own.quiet_hours == quiet_hours {
             return Ok(own);
         }
@@ -224,40 +247,32 @@ fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<MemberAvailability> {
         }
         version = own.version;
     }
-    let signed = Signed::sign(
-        MemberAvailability {
-            principal: ctx.principal()?,
-            device: ctx.inner.device,
-            version: version
-                .checked_add(1)
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-            dormant_capable: choice.dormant_capable,
-            quiet_hours,
-            declared_at: ctx.now,
-        },
-        ctx.inner.keys().signing(),
-    )?;
-    ctx.tx.put(crate::store::kind::SINGLETON, OWN, &signed)?;
+    let declared = Availability {
+        version: version
+            .checked_add(1)
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+        dormant_capable: choice.dormant_capable,
+        quiet_hours,
+        declared_at: ctx.now,
+    };
+    ctx.tx.put(crate::store::kind::SINGLETON, OWN, &declared)?;
     for record in crate::space::all(ctx.tx)? {
         if record.is_operational() {
             announce(ctx, record.space)?;
         }
     }
-    Ok(signed.statement)
+    Ok(declared)
 }
 
 /// Follow a change of the quiet hours this device shows. Within an hour of the last declaration
 /// it waits for a later call: the hours themselves hold at once (§11.2).
 pub(crate) fn refresh(ctx: &mut Ctx<'_>) -> Result<()> {
     let choice: Option<Choice> = ctx.tx.get(crate::store::kind::SINGLETON, CHOICE)?;
-    let own: Option<Signed<MemberAvailability>> = ctx.tx.get(crate::store::kind::SINGLETON, OWN)?;
-    let (Some(choice), Some(own)) = (choice, own) else {
+    let (Some(choice), Some(own)) = (choice, own(ctx)?) else {
         return Ok(());
     };
     // Another device of this principal may show other hours: only a change here is news.
-    if shown(ctx, &choice)? == choice.shown
-        || ctx.now.saturating_since(own.statement.declared_at) < CHANGE
-    {
+    if shown(ctx, &choice)? == choice.shown || ctx.now.saturating_since(own.declared_at) < CHANGE {
         return Ok(());
     }
     declare(ctx, choice).map(drop)
@@ -272,7 +287,7 @@ impl Endpoint {
         &self,
         dormant_capable: bool,
         show_quiet_hours: bool,
-    ) -> Result<MemberAvailability> {
+    ) -> Result<Availability> {
         self.run_changed(move |ctx| {
             declare(
                 ctx,

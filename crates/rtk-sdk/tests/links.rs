@@ -1982,7 +1982,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
             Member::enroll(&pki, 313, PrincipalKind::Agent).await
         };
         let world = connect_world(pki, member).await;
-        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
+        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker beside")] {
             let listing = world
                 .client
                 .list_principal(rtk_sdk::CardEdit {
@@ -2138,6 +2138,55 @@ async fn strangers_complete_a_join_request() {
             .members
             .contains(&carol.principal)
     );
+
+    // `list` alone lets a member edit the listing, and change nothing else (§13.9).
+    let edit = || rtk_sdk::space_management::PolicyChange {
+        card: Some(rtk_sdk::CardEdit {
+            description: Some("Carol keeps this listing".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let change = async |change| {
+        let base = carol.endpoint.space_info(space).await.unwrap();
+        carol
+            .endpoint
+            .change_space_policy(space, base.policy_generation, change)
+            .await
+    };
+    assert_eq!(
+        change(edit()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let rights = ["list", "send", "read"].map(|right| rtk_policy::Right::new(right).unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights.into()),
+        ..Default::default()
+    };
+    let id = alice
+        .publish_authority(space, carol.principal, rules)
+        .await
+        .unwrap();
+    let given = world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= given
+    })
+    .await;
+    let mut beside = edit();
+    let mut policy = carol.endpoint.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::InviteOnly;
+    beside.policy = Some(policy);
+    assert_eq!(
+        change(beside).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let (id, _) = change(edit()).await.unwrap();
+    c.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        let policy = alice.managed_policy(space).await.unwrap();
+        policy.card.description == "Carol keeps this listing"
+    })
+    .await;
     c.close().await;
     shutdown(world).await;
 }

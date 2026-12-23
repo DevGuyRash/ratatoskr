@@ -80,8 +80,8 @@ pub(super) async fn availability(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    let view = |declared: rtk_sdk::MemberAvailability| rtk_api::dto::AvailabilityView {
-        principal: declared.principal,
+    let view = |principal, declared: rtk_sdk::Availability| rtk_api::dto::AvailabilityView {
+        principal,
         dormant_capable: declared.dormant_capable,
         quiet_hours: declared
             .quiet_hours
@@ -103,7 +103,7 @@ pub(super) async fn availability(
             if let Ok(client) = runtime.sequencer().await {
                 client.flush();
             }
-            crate::api::completed(operation, view(declared))
+            crate::api::completed(operation, view(runtime.principal(), declared))
         }
         Request::AvailabilityList(input) => {
             let members = context
@@ -112,7 +112,11 @@ pub(super) async fn availability(
                 .member_availability(input.space)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(operation, members.into_iter().map(view).collect::<Vec<_>>())
+            let views: Vec<_> = members
+                .into_iter()
+                .map(|member| view(member.principal, member.declared))
+                .collect();
+            crate::api::completed(operation, views)
         }
         _ => Err(Error::malformed("availability operation mismatch")),
     }
