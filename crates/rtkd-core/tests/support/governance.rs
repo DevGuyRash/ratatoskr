@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "static_kt.rs"]
+pub mod static_kt;
 use rtk_crypto::{
     FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, SeededRng, SigningKey, Unlock,
 };
@@ -142,13 +144,18 @@ impl Fixture {
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
-        Self::build(count, humans, Arc::new(SystemClock)).await
+        Self::build(count, humans, Arc::new(SystemClock), false).await
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
-        Self::build(count, &[], clock).await
+        Self::build(count, &[], clock, false).await
     }
-    async fn build(count: usize, humans: &[usize], clock: Arc<dyn Clock>) -> Self {
+    /// The fixture whose last member the others never met: no identity facts of it are held
+    /// anywhere but at itself, and it holds none of theirs.
+    pub async fn with_stranger(count: usize) -> Self {
+        Self::build(count, &[], Arc::new(SystemClock), true).await
+    }
+    async fn build(count: usize, humans: &[usize], clock: Arc<dyn Clock>, stranger: bool) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -182,6 +189,12 @@ impl Fixture {
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
         };
+        std::fs::write(
+            dirs[0].path().join("remote-broker.rce"),
+            rtk_codec::to_vec(&provision).unwrap(),
+        )
+        .unwrap();
+        static_kt::pin(dirs[0].path());
         let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
             let store = keys(dir.path()).await;
@@ -195,6 +208,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
+            static_kt::pin(dir.path());
             drop(open_runtime(dir.path()).await);
             let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
@@ -357,8 +371,11 @@ impl Fixture {
             )),
             ..Default::default()
         };
-        for member in &members {
-            for (facts, posture) in facts.iter().zip(&postures) {
+        for (index, member) in members.iter().enumerate() {
+            for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
+                if stranger && (index == count - 1) != (other == count - 1) {
+                    continue;
+                }
                 member
                     .endpoint()
                     .record_principal(facts.clone())

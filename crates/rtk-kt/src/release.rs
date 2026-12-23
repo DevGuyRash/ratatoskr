@@ -228,6 +228,7 @@ pub fn verify_release_update(
         &update.inclusion_proof,
     )
     .map_err(|_| KtError::ReleaseNotLogged)?;
+    witness_policy.validate()?;
     let freshness = evaluate_freshness(
         &update.checkpoint,
         previous_head,
@@ -301,6 +302,7 @@ impl TestedListing {
             &self.inclusion_proof,
         )
         .map_err(|_| KtError::ReleaseNotLogged)?;
+        witness_policy.validate()?;
         if !matches!(
             evaluate_freshness(
                 &self.checkpoint,

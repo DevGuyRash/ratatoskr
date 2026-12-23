@@ -168,7 +168,19 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                     view.sender_device = Some(proved.sender_device);
                     view.content = proved
                         .body
-                        .map(|body| super::message::message_view(&proved.entry, body))
+                        .map(|body| {
+                            let entry = &proved.entry;
+                            super::message::view(
+                                super::message::Shown {
+                                    message: entry.message,
+                                    author: entry.sender,
+                                    thread: entry.thread,
+                                    kind: entry.kind.clone(),
+                                    at: entry.at,
+                                },
+                                body,
+                            )
+                        })
                         .transpose()?;
                 }
                 Err(outcome) => view.refused = Some(outcome),

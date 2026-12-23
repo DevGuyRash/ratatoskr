@@ -134,6 +134,13 @@ impl LineageRegistry {
     pub fn ledgers_mut(&mut self) -> &mut BTreeMap<LineageId, LeakageLedger> {
         &mut self.ledgers
     }
+    /// Name who supplied an imported value when that was not its creator: the depositor of a
+    /// secret drop box (§13.5). Opacity is never claimed toward the importer.
+    pub fn record_importer(&mut self, id: VersionId, importer: PrincipalId) {
+        if let Some(version) = self.versions.get_mut(&id) {
+            version.importer = importer;
+        }
+    }
     pub fn version(&self, id: VersionId) -> Option<&VersionRecord> {
         self.versions.get(&id)
     }

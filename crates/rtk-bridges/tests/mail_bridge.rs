@@ -405,3 +405,248 @@ async fn relay_sealed() {
     assert_eq!(report.deferred, Some(Outcome::NotFound));
     assert_eq!(s.raw_mails().len(), 1, "nothing more is mailed");
 }
+
+/// Mail a member signs with a key their live mail-signing binding names is that member's own words
+/// (PRD §17.6 "Email", §4.11), whichever of the two standards signs it. The same mail from a key
+/// nobody bound, with changed words, or once the binding is revoked is a stranger's.
+#[cfg(all(feature = "openpgp", feature = "smime"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_mail_is_the_words_of_the_member_whose_live_binding_names_its_key() {
+    Box::pin(signed_mail()).await;
+}
+
+/// A mailbox the test adds mail to while the bridge reads it.
+#[cfg(all(feature = "openpgp", feature = "smime"))]
+struct Shared(Arc<Mailbox>);
+#[cfg(all(feature = "openpgp", feature = "smime"))]
+impl Gate for Shared {
+    async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
+        self.0.call(call).await
+    }
+}
+
+/// `entity` in a `multipart/signed` mail whose own headers claim to be from `from`.
+#[cfg(all(feature = "openpgp", feature = "smime"))]
+fn signed(id: &str, protocol: &str, headers: &str, entity: &str, signature: &str) -> String {
+    format!(
+        "From: anyone@example.test\r\nTo: bridge@example.test\r\nSubject: rtk burn unsigned-words\r\nMessage-ID: <{id}@mail.example.test>\r\n{headers}MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"{protocol}\"; micalg=sha-256; boundary=\"sig\"\r\n\r\n--sig\r\n{entity}\r\n--sig\r\n{signature}\r\n--sig--\r\n"
+    )
+}
+
+#[cfg(all(feature = "openpgp", feature = "smime"))]
+async fn signed_mail() {
+    use pgp::{
+        composed::{ArmorOptions, DetachedSignature},
+        crypto::hash::HashAlgorithm,
+        types::{KeyDetails, Password},
+    };
+    use rtk_testkit::smime::MailKey;
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
+    let registration = s.adopted().await;
+    let mut rng = SeededRng::from_u64(29);
+    let openpgp = mail::recipient(&mut rng);
+    let public = openpgp.to_public_key();
+    let primary = public.primary_key.fingerprint().as_bytes().to_vec();
+    let smime = MailKey::new("bob@example.test");
+    let ids: Vec<Vec<u8>> = [
+        rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: primary.clone(),
+            primary,
+        },
+        rtk_proto::KeyMaterial::X509 { spki: smime.spki() },
+    ]
+    .iter()
+    .map(|key| key.id().unwrap().0.to_vec())
+    .collect();
+    // Bob's authority publishes both bindings in his KT entry, and the bridge reads them there.
+    let certificate = s
+        .bob
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
+    let mut facts = s.bob.facts.clone();
+    let next = facts.kt.last().unwrap().lookup.head.size + 1;
+    let mut bindings: Vec<_> = ids
+        .into_iter()
+        .map(|id| rtk_kt::ExternalKeyRoleBinding {
+            key_fingerprint: id,
+            role: rtk_proto::BindingRole::MailSigning.kt_name().into(),
+            kt_position: next,
+            valid_from: s.world.pki.now(),
+            expires_at: Some(
+                s.world
+                    .pki
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_days(1)),
+            ),
+            revoked_at: None,
+            compromised_since: None,
+        })
+        .collect();
+    let publish = |facts: &mut rtk_sdk::PrincipalFacts,
+                   bindings: &[rtk_kt::ExternalKeyRoleBinding]| {
+        facts.kt.push(
+            s.world.pki.kt_with_attributes(
+                certificate.clone(),
+                bindings
+                    .iter()
+                    .cloned()
+                    .map(rtk_kt::KtAttribute::ExternalKeyRole)
+                    .collect(),
+            ),
+        );
+    };
+    publish(&mut facts, &bindings);
+    s.member
+        .endpoint
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
+
+    let entity = |text: &str, subject: &str| {
+        format!("Content-Type: text/plain; charset=utf-8\r\nSubject: {subject}\r\n\r\n{text}")
+    };
+    let pgp_part = |entity: &str| {
+        let signature = DetachedSignature::sign_binary_data(
+            SeededRng::from_u64(31),
+            &openpgp.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            entity.as_bytes(),
+        )
+        .unwrap()
+        .to_armored_string(ArmorOptions::default())
+        .unwrap();
+        format!("Content-Type: application/pgp-signature\r\n\r\n{signature}")
+    };
+    let smime_part = |key: &MailKey, entity: &str| {
+        format!(
+            "Content-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            data_encoding::BASE64.encode(&key.sign_streaming(entity.as_bytes()))
+        )
+    };
+    let autocrypt = format!(
+        "Autocrypt: addr=bob@example.test; keydata={}\r\n",
+        data_encoding::BASE64.encode(&{
+            use pgp::ser::Serialize;
+            public.to_bytes().unwrap()
+        })
+    );
+    const PGP: &str = "application/pgp-signature";
+    const PKCS7: &str = "application/pkcs7-signature";
+    let first = entity("written with OpenPGP", "hello");
+    // The certificate is known by now, so the second mail need not carry it.
+    let second = entity("OpenPGP again", "rtk archive the-thread");
+    let third = entity("written with S/MIME", "hello");
+    let forged = entity("words Bob never signed", "hello");
+    let stranger = MailKey::new("bob@example.test");
+    let mut mails = vec![
+        signed("one", PGP, &autocrypt, &first, &pgp_part(&first)),
+        signed("two", PGP, "", &second, &pgp_part(&second)),
+        signed("three", PKCS7, "", &third, &smime_part(&smime, &third)),
+        signed("four", PGP, "", &forged, &pgp_part(&first)),
+        signed("five", PKCS7, "", &third, &smime_part(&stranger, &third)),
+    ];
+    let mailbox = Arc::new(Mailbox {
+        mails: Mutex::new((1..).zip(mails.drain(..)).collect()),
+        reads: Mutex::default(),
+    });
+    let source = CustodianInbound {
+        transport: Arc::new(CustodianPlatform::with_gate(
+            Shared(mailbox.clone()),
+            rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
+            Profile {
+                platform: "email".into(),
+                account: "bridge@example.test".into(),
+                gateway: "".into(),
+                gateway_pin: [0; 32],
+            },
+            Authorizer(SigningKey::generate(
+                &mut SeededRng::from_u64(8),
+                KeyClass::Session,
+            )),
+        )),
+        credential: SecretHandleId::from_bytes([8; 16]),
+        store: s.store.clone(),
+        clock: Arc::new(rtk_env::SystemClock),
+    };
+    let mut accepted = 0;
+    while accepted < 5 {
+        let report = s
+            .bridge
+            .inbound_pass(&registration, &source, &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(report.deferred, None, "{report:?}");
+        assert_eq!(report.dropped, [], "{report:?}");
+        assert_ne!(report.accepted, 0);
+        accepted += report.accepted;
+    }
+    let bob = serde_json::json!({"MemberVerified": {"principal": s.bob.principal}});
+    let messages = s.bridged_messages_count(5).await;
+    let trust = |text: &str| -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .filter(|message| message["text"].as_str().unwrap().trim_end() == text)
+            .map(|message| message["trust"].clone())
+            .collect()
+    };
+    assert_eq!(trust("written with OpenPGP"), std::slice::from_ref(&bob));
+    assert_eq!(trust("OpenPGP again"), std::slice::from_ref(&bob));
+    assert_eq!(
+        trust("written with S/MIME"),
+        [bob.clone(), "BridgeAsserted".into()]
+    );
+    assert_eq!(trust("words Bob never signed"), ["BridgeAsserted"]);
+    // Bob's signed Subject is his command; the one outside his signature, which anyone could have
+    // written on the same mail, is never read as his.
+    let operations: Vec<_> = messages
+        .iter()
+        .filter(|message| message["trust"] == bob)
+        .filter_map(|message| message["operation"]["name"].as_str())
+        .collect();
+    assert_eq!(operations, ["archive"]);
+    // It becomes a proposal the bridge asks Bob to confirm, never an executed operation.
+    let asked = world::until(&s.bob.endpoint, || async {
+        let requests = rtk_bridges::principal::operation_proposals(
+            &s.bob.endpoint,
+            &s.attacher_store,
+            s.space,
+            s.member.principal,
+        )
+        .await
+        .unwrap();
+        (!requests.is_empty()).then_some(requests)
+    })
+    .await;
+    assert_eq!(asked.len(), 1);
+
+    // Bob revokes the bindings: the next mail under the same key is a stranger's.
+    let next = facts.kt.last().unwrap().lookup.head.size + 1;
+    for binding in &mut bindings {
+        binding.revoked_at = Some(next);
+    }
+    publish(&mut facts, &bindings);
+    s.member.endpoint.record_principal(facts).await.unwrap();
+    let last = entity("after the revocation", "hello");
+    mailbox.mails.lock().unwrap().push((
+        6,
+        signed("six", PKCS7, "", &last, &smime_part(&smime, &last)),
+    ));
+    let report = s
+        .bridge
+        .inbound_pass(&registration, &source, &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    assert_eq!(report.accepted, 1, "{report:?}");
+    let messages = s.bridged_messages_count(6).await;
+    assert_eq!(
+        messages[5]["text"].as_str().unwrap(),
+        "after the revocation"
+    );
+    assert_eq!(messages[5]["trust"], "BridgeAsserted");
+}

@@ -2218,6 +2218,8 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
     let before = team.bob.endpoint.history(team.space).await.unwrap().len();
     for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
         let request = WebhookRegisterRequest {
+            include: Vec::new(),
+            signing_handle: None,
             space: team.space,
             kind,
             sink_url: Some(sink.url()),
@@ -2276,6 +2278,8 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     let team = Team::native_with_network(Some(network)).await;
     let (a, b) = team.sockets().await;
     let mut request = WebhookRegisterRequest {
+        include: Vec::new(),
+        signing_handle: None,
         space: team.space,
         kind: WebhookKind::MemberDelivery,
         sink_url: Some(sink.url()),

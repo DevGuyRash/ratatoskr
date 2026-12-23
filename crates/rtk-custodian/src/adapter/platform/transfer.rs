@@ -19,8 +19,42 @@ fn repo(s: &str) -> Result<String> {
     }
     Ok(format!("{}/{}", fields[0], fields[1]))
 }
+/// Access tokens minted for a platform whose credential is a client secret (Teams), by the
+/// digest of the exchange that minted them. They live in custodian memory only, are never
+/// returned, and are dropped before they expire, when the connector refuses one, and when a
+/// platform credential is retired.
+pub(super) type Tokens = BTreeMap<[u8; 32], (Zeroizing<String>, Timestamp)>;
+
+/// The app ID and connector service path of a Teams account (`<app id>/teams`).
+fn teams_account(account: &str) -> Result<(&str, &str)> {
+    let (app, path) = account
+        .split_once('/')
+        .map_or((account, ""), |(app, _)| (app, &account[app.len()..]));
+    let path = path.trim_end_matches('/');
+    if app.is_empty()
+        || !app.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        return Err(outside());
+    }
+    Ok((app, path))
+}
+
+/// Whether a GitHub refusal is a rate limit: GitHub answers both its primary and its secondary
+/// limits with 403 or 429, told apart from a permission refusal by these headers.
+fn github_rate_limited(status: u16, headers: &http::HeaderMap) -> bool {
+    status == 403
+        && (headers.contains_key(http::header::RETRY_AFTER)
+            || headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|remaining| remaining == "0"))
+}
+
 /// E1 permits only provider file reads. The caller cannot choose an API method by URL.
-fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
+fn download_path(platform: &str, account: &str, url: &url::Url, media: bool) -> Result<()> {
     let path = url.path();
     // Reject ambiguous routing/decoding and API query methods, including encoded separators.
     if url.fragment().is_some()
@@ -53,7 +87,10 @@ fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
                     .query_pairs()
                     .all(|(k, _)| matches!(k.as_ref(), "ex" | "is" | "hm"))
         }
-        "teams" => under("/v3/attachments/") && path.contains("/views/"),
+        "teams" => {
+            under(&format!("{}/v3/attachments/", teams_account(account)?.1))
+                && path.contains("/views/")
+        }
         "matrix" => [
             "/_matrix/client/v1/media/download/",
             "/_matrix/media/v3/download/",
@@ -61,6 +98,9 @@ fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
         ]
         .iter()
         .any(|p| under(p)),
+        // Received MMS files are served from the creator-pinned media origin, which holds
+        // nothing else; the API origin serves the files this account uploaded.
+        "sms" if media => under("/"),
         "sms" => path
             .strip_prefix("/v2/media/")
             .is_some_and(|id| !id.is_empty() && !id.contains('/')),
@@ -183,6 +223,12 @@ impl Custodian {
             } else {
                 format!("{}/bot{token}{path}", origin.trim_end_matches('/'))
             }
+        } else if plan.platform == "teams" && !matches!(plan.request, Request::Download { .. }) {
+            format!(
+                "{}{}{path}",
+                origin.trim_end_matches('/'),
+                teams_account(&plan.account)?.1
+            )
         } else {
             format!("{}{path}", origin.trim_end_matches('/'))
         });
@@ -201,11 +247,19 @@ impl Custodian {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_str(content_type).map_err(|_| outside())?,
         );
+        // A received MMS file's link is public: the API key goes only to the API origin.
+        let public_media = plan.platform == "sms"
+            && matches!(plan.request, Request::Download { .. })
+            && rtk_net::Destination::parse(&plan.gateway)
+                .is_ok_and(|media| media.origin() == request.destination.origin());
         let auth = if plan.platform == "twilio" {
             let mut login = Zeroizing::new(plan.account.as_bytes().to_vec());
             login.push(b':');
             login.extend(value.expose());
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
+        } else if plan.platform == "teams" {
+            let token = self.teams_token(plan, value, received).await?;
+            Zeroizing::new(format!("Bearer {}", *token))
         } else {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
             Zeroizing::new(format!(
@@ -221,6 +275,7 @@ impl Custodian {
         header.set_sensitive(true);
         if plan.platform != "telegram"
             && !(plan.platform == "discord" && matches!(plan.request, Request::Download { .. }))
+            && !public_media
         {
             request.headers.insert(http::header::AUTHORIZATION, header);
         }
@@ -257,6 +312,15 @@ impl Custodian {
         // Kept as it arrived, before any reading of it decides anything (§7.11 Tier L).
         received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
+        if plan.platform == "github" && github_rate_limited(status, &response.headers) {
+            return Ok((429, response.body));
+        }
+        if plan.platform == "teams" && status == 401 {
+            // The connector no longer accepts this access token, and took nothing under it: the
+            // next attempt mints another.
+            self.inner.platform_sessions.1.lock().await.clear();
+            return Err(Error::new(Outcome::TargetUnavailable, crate::net::NOT_SENT));
+        }
         if plan.platform == "slack"
             && matches!(
                 &plan.request,
@@ -272,6 +336,91 @@ impl Custodian {
         }
         Ok((status, response.body))
     }
+    /// The bot's connector access token: the client secret exchanged at the creator-pinned
+    /// token endpoint (OAuth 2.0 client credentials), reused until shortly before it expires.
+    async fn teams_token(
+        &self,
+        plan: &PlatformPlan,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+    ) -> Result<Zeroizing<String>> {
+        let (app, _) = teams_account(&plan.account)?;
+        let mut identity = Zeroizing::new(rtk_codec::to_vec(&(
+            &plan.account,
+            &plan.gateway,
+            plan.gateway_pin,
+        ))?);
+        identity.extend_from_slice(value.expose());
+        let key = rtk_crypto::sha256(&identity);
+        // Held across the exchange, so concurrent uses share one token.
+        let mut tokens = self.inner.platform_sessions.1.lock().await;
+        let now = self.now();
+        tokens.retain(|_, (_, until)| now < *until);
+        if let Some((token, _)) = tokens.get(&key) {
+            return Ok(token.clone());
+        }
+        let secret = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+        // Percent-encoding can triple each byte; reserving it all keeps the secret in this one
+        // zeroizing buffer.
+        let mut form = Zeroizing::new(String::with_capacity(256 + app.len() + secret.len() * 3));
+        form.push_str("grant_type=client_credentials&scope=https%3A%2F%2Fapi.botframework.com%2F.default&client_id=");
+        form.push_str(app);
+        form.push_str("&client_secret=");
+        form.extend(url::form_urlencoded::byte_serialize(secret.as_bytes()));
+        let endpoint = rtk_net::Destination::parse(&plan.gateway)?;
+        if endpoint.protocol() != rtk_net::Protocol::Https {
+            return Err(outside());
+        }
+        let network = self
+            .network(Some(plan.gateway_pin))
+            .ok_or(Error::from(Outcome::CapabilityAbsent))?;
+        let mut request = HttpRequest::new(
+            http::Method::POST,
+            endpoint,
+            Zeroizing::new(form.as_bytes().to_vec()),
+        );
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        // Whatever goes wrong here, nothing has been sent to the connector.
+        let unsent = |outcome: Outcome| Error::new(outcome, crate::net::NOT_SENT);
+        let response = network
+            .send(request, Limits::default(), SendProgress::default())
+            .await
+            .map_err(|e| unsent(rtk_types::HasOutcome::outcome(&e)))?;
+        received.keep_reply(&response.headers, &response.body);
+        if !response.status.is_success() {
+            return Err(
+                if response.status.is_client_error()
+                    && response.status != http::StatusCode::TOO_MANY_REQUESTS
+                {
+                    Error::denied("the token endpoint refused the client secret")
+                } else {
+                    unsent(Outcome::TargetUnavailable)
+                },
+            );
+        }
+        #[derive(Deserialize)]
+        struct Granted {
+            access_token: String,
+            expires_in: u64,
+            token_type: String,
+        }
+        let granted: Granted = serde_json::from_slice(&response.body)
+            .map_err(|_| unsent(Outcome::TargetUnavailable))?;
+        let token = Zeroizing::new(granted.access_token);
+        if !granted.token_type.eq_ignore_ascii_case("bearer")
+            || token.is_empty()
+            || token.len() > 16 * 1024
+        {
+            return Err(unsent(Outcome::TargetUnavailable));
+        }
+        let lifetime =
+            rtk_types::DurationMs::from_secs(granted.expires_in.min(86_400).saturating_sub(300));
+        tokens.insert(key, (token.clone(), now.saturating_add(lifetime)));
+        Ok(token)
+    }
     pub(super) async fn platform_transfer(
         &self,
         plan: &PlatformPlan,
@@ -279,6 +428,54 @@ impl Custodian {
         value: &SecretValue,
         received: &crate::usepath::Received,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        // `@workspace/user` addresses one user: Discord and Teams post only to a conversation, so
+        // the conversation with that user is opened first. Opening it is idempotent on both.
+        if let Request::Post { target, .. }
+        | Request::Upload { target, .. }
+        | Request::Delete { target, .. } = &plan.request
+            && matches!(plan.platform.as_str(), "discord" | "teams")
+            && let Some(address) = target.strip_prefix('@')
+        {
+            let (workspace, user) = address.split_once('/').ok_or_else(outside)?;
+            let (path, body) = if plan.platform == "discord" {
+                ("/api/v10/users/@me/channels", json!({"recipient_id": user}))
+            } else {
+                (
+                    "/v3/conversations",
+                    json!({
+                        "bot": {"id": format!("28:{}", teams_account(&plan.account)?.0)},
+                        "members": [{"id": user}],
+                        "tenantId": workspace,
+                        "channelData": {"tenant": {"id": workspace}},
+                        "isGroup": false,
+                    }),
+                )
+            };
+            let (status, reply) = self
+                .platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    "POST",
+                    path,
+                    "application/json",
+                    json_bytes(&body)?,
+                )
+                .await?;
+            if !(200..300).contains(&status) {
+                return Ok((status, reply));
+            }
+            let conversation = field(&object(status, &reply)?, "/id")?;
+            let mut opened = plan.clone();
+            match &mut opened.request {
+                Request::Post { target, .. }
+                | Request::Upload { target, .. }
+                | Request::Delete { target, .. } => *target = conversation,
+                _ => return Err(outside()),
+            }
+            return Box::pin(self.platform_transfer(&opened, dest, value, received)).await;
+        }
         match &plan.request {
             Request::PostMedia { target, text, urls } => {
                 if plan.platform == "sms" {
@@ -477,13 +674,15 @@ impl Custodian {
                 };
                 let destination = rtk_net::Destination::parse(url)?;
                 let parsed = url::Url::parse(url).map_err(|_| outside())?;
-                download_path(&plan.platform, &plan.account, &parsed)?;
-                let download_dest = if destination.origin()
-                    == rtk_net::Destination::parse(origin)?.origin()
-                {
+                let own = destination.origin() == rtk_net::Destination::parse(origin)?.origin();
+                download_path(&plan.platform, &plan.account, &parsed, !own)?;
+                let download_dest = if own {
                     dest.clone()
-                } else if matches!(plan.platform.as_str(), "slack" | "github" | "discord")
-                    && destination.origin() == rtk_net::Destination::parse(&plan.gateway)?.origin()
+                } else if matches!(
+                    plan.platform.as_str(),
+                    "slack" | "github" | "discord" | "sms"
+                ) && destination.origin()
+                    == rtk_net::Destination::parse(&plan.gateway)?.origin()
                     && rtk_net::Destination::parse(&plan.gateway)?.protocol()
                         == rtk_net::Protocol::Https
                 {
@@ -578,6 +777,11 @@ impl Custodian {
                         for uploaded in &uploads {
                             text.push_str(&format!("\n{}", field(uploaded, "/url")?));
                         }
+                        // Invisible in the rendered comment. A comment posted as an ordinary
+                        // account carries no bot marker, and one whose answer was lost has no
+                        // known ID, so this is what keeps it from coming back inbound (§11.5).
+                        text.push_str("\n\n");
+                        text.push_str(GITHUB_MARK);
                         (
                             format!(
                                 "/repos/{}/issues/{}/comments",
@@ -879,7 +1083,7 @@ impl Custodian {
                     return Err(outside());
                 };
                 Ok(
-                    json!({"name":file.name,"contentType":file.media_type,"contentUrl":format!("{}/v3/attachments/{}/views/original",origin.trim_end_matches('/'),segment(&id))}),
+                    json!({"name":file.name,"contentType":file.media_type,"contentUrl":format!("{}{}/v3/attachments/{}/views/original",origin.trim_end_matches('/'),teams_account(&plan.account)?.1,segment(&id))}),
                 )
             }
             "sms" => {

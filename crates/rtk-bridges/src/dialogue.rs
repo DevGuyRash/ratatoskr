@@ -729,7 +729,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 credential: Some(self.provision.local.credential),
                 destination_name: account.platform.display_name().into(),
                 namespace: account.workspace.clone(),
-                target: account.user.clone(),
+                target: account.direct_target(),
                 placement: config.placement.clone(),
                 expires: self
                     .clock

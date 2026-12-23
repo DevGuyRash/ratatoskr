@@ -592,6 +592,7 @@ fn admission() -> rtk_identity::AdmissionRequest {
         key_package_ref: package,
         inviter_principal: principal(1),
         join_consent: Some(consent),
+        sequenced_at: now(),
     }
 }
 #[test]

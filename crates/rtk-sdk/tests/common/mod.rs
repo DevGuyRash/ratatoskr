@@ -849,6 +849,12 @@ pub async fn introduce(a: &Member, b: &Member) {
         .unwrap();
 }
 
+/// The working controller key of the set [`controllers`] gives `principal`.
+pub fn controller_key(principal: PrincipalId) -> SigningKey {
+    let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
+    SigningKey::generate(&mut rng, KeyClass::Controller)
+}
+
 pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
     let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
     let keys = (0..2)
