@@ -3,13 +3,15 @@
 //! for passing the facts on; they prove themselves against the pinned org root and KT log.
 
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
-use common::world::*;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind};
 use rtk_sdk::{BrokerClient, Compose, JoinStatus, SpaceKind};
 use rtk_types::{RequestId, SpaceId};
+use world::*;
 
 async fn says(from: &Member, client: &BrokerClient, space: SpaceId, to: &Member, text: &str) {
     // Its human took note of who joined.
