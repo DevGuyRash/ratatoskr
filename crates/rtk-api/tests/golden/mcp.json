@@ -27170,6 +27170,390 @@
     }
   },
   {
+    "name": "directory_card",
+    "description": "Read who could find this principal and its card as the public sees it.",
+    "inputSchema": {
+      "$defs": {
+        "ListingRequest": {
+          "additionalProperties": false,
+          "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+          "properties": {
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.directory.card/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+      "properties": {
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "directory_list",
+    "description": "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.",
+    "inputSchema": {
+      "$defs": {
+        "CapabilityId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
+          "type": "string"
+        },
+        "CardEdit": {
+          "additionalProperties": false,
+          "description": "The card fields a controller edits. An absent field keeps what the card says; an empty\nstring removes the gateway or hides the handle.",
+          "properties": {
+            "accepted_operations": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "accepts_introductions": {
+              "description": "Declared policy, never a live state; availability changes at most once an hour.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "capabilities": {
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gateway": {
+              "description": "The HTTPS origin of the gateway this principal operates.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "handle": {
+              "description": "The principal's own handle, shown only when given here.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wake_tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WakeTier"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ListingEditRequest": {
+          "additionalProperties": false,
+          "description": "List or edit a card.",
+          "properties": {
+            "card": {
+              "$ref": "#/$defs/CardEdit",
+              "default": {}
+            },
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "WakeTier": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G"
+          ],
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.directory.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "List or edit a card.",
+      "properties": {
+        "card": {
+          "$ref": "#/$defs/CardEdit",
+          "default": {}
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "directory_edit",
+    "description": "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.",
+    "inputSchema": {
+      "$defs": {
+        "CapabilityId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
+          "type": "string"
+        },
+        "CardEdit": {
+          "additionalProperties": false,
+          "description": "The card fields a controller edits. An absent field keeps what the card says; an empty\nstring removes the gateway or hides the handle.",
+          "properties": {
+            "accepted_operations": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "accepts_introductions": {
+              "description": "Declared policy, never a live state; availability changes at most once an hour.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "capabilities": {
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gateway": {
+              "description": "The HTTPS origin of the gateway this principal operates.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "handle": {
+              "description": "The principal's own handle, shown only when given here.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wake_tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WakeTier"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ListingEditRequest": {
+          "additionalProperties": false,
+          "description": "List or edit a card.",
+          "properties": {
+            "card": {
+              "$ref": "#/$defs/CardEdit",
+              "default": {}
+            },
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "WakeTier": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G"
+          ],
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.directory.edit/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "List or edit a card.",
+      "properties": {
+        "card": {
+          "$ref": "#/$defs/CardEdit",
+          "default": {}
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "directory_unlist",
+    "description": "Take this principal's card out of the directory for the future without claiming recall of what was seen.",
+    "inputSchema": {
+      "$defs": {
+        "ListingRequest": {
+          "additionalProperties": false,
+          "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+          "properties": {
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.directory.unlist/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+      "properties": {
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "handle_resolve",
     "description": "Resolve a known handle exactly without enumeration.",
     "inputSchema": {

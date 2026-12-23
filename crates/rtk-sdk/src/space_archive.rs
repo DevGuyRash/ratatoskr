@@ -81,9 +81,6 @@ struct State {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Positions(BTreeMap<DeviceId, Vec<(u64, u64)>>);
 impl Positions {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     fn count(&self) -> u64 {
         let ranges = self.0.values().flatten();
         ranges.map(|(from, to)| to - from + 1).sum()

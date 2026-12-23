@@ -216,11 +216,14 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
     #[cfg(not(feature = "gateway"))]
     let client = BrokerClient::start(alice.endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
-    let card = client
-        .publish_display_name("SDK fixture".into())
-        .await
-        .unwrap();
-    assert_eq!(card.version, 1);
+    let named = |name: &str| rtk_sdk::CardEdit {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let version = |listing: rtk_sdk::Listing| listing.card.unwrap().version;
+    let listing = client.list_principal(named("SDK fixture")).await.unwrap();
+    assert_eq!(listing.visibility, rtk_types::Discoverability::Listed);
+    assert_eq!(version(listing), 1);
     let damage = damage::DamagedBody::record_changed(
         &alice,
         "singleton",
@@ -228,22 +231,22 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         damage::alter_signature::<rtk_proto::Card>,
     );
     let error = client
-        .publish_display_name("SDK fixture".into())
+        .list_principal(named("Renamed SDK fixture"))
         .await
         .unwrap_err();
     assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
     damage.lift();
-    let repeated = client
-        .publish_display_name("SDK fixture".into())
-        .await
-        .unwrap();
-    assert_eq!(repeated.version, 1);
-    assert_eq!(repeated.position, None);
+    let repeated = client.list_principal(named("SDK fixture")).await.unwrap();
+    assert_eq!(
+        version(repeated),
+        1,
+        "nothing changed, so nothing is published"
+    );
     let renamed = client
-        .publish_display_name("Renamed SDK fixture".into())
+        .edit_listing(named("Renamed SDK fixture"))
         .await
         .unwrap();
-    assert_eq!(renamed.version, 2);
+    assert_eq!(version(renamed), 2);
     client.register_endpoint_state().await.unwrap();
     assert_eq!(
         client.synchronize_endpoint().await.unwrap(),

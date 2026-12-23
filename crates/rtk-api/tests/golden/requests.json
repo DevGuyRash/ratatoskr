@@ -47,7 +47,7 @@
   "archive.read": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "after": null,
-    "limit": 1
+    "limit": 16
   },
   "archive.rotate": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -70,19 +70,29 @@
   },
   "backup.create": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "recovery_key": "abababababababababababababababababababababababababababababababab",
+    "history": {
+      "kind": "messages",
+      "messages": [
+        {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 0,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "recovery_key": "0000000000000000000000000000000000000000000000000000000000000000",
     "passphrase": null,
     "expires": 5000
   },
   "backup.read": {
     "after": null,
-    "limit": 1
+    "limit": 16
   },
   "backup.restore": {
     "backup": "00000000000000000000000000000000",
     "key": {
       "kind": "recovery",
-      "upload": "00000000000000000000000000000000"
+      "upload": "01010101010101010101010101010101"
     }
   },
   "blob.read": {
@@ -319,6 +329,31 @@
   "device.rotate": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "directory.card": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.edit": {
+    "card": {
+      "description": "Reviews Rust",
+      "gateway": ""
+    },
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.list": {
+    "card": {
+      "accepted_operations": [
+        "review"
+      ],
+      "accepts_introductions": true,
+      "capabilities": [
+        "template.team"
+      ],
+      "gateway": "https://gw.example",
+      "handle": "ada@org.example",
+      "name": "Ada",
+      "wake_tier": "D"
+    }
+  },
   "directory.search": {
     "page": {
       "cursor": null,
@@ -327,6 +362,7 @@
     },
     "query": ""
   },
+  "directory.unlist": {},
   "disclosure.detail": {
     "ledger": "00000000000000000000000000000000",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"

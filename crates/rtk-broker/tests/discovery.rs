@@ -14,8 +14,8 @@ use common::*;
 use rtk_broker::SpacePolicy;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, CardAck, CardPublish, CardUnlist, JoinRequestSubmit, Notice,
-    NoticeDeliver, PolicyChange, SpaceCreate,
+    Accepted, AuthorityAck, CardAck, CardEdit, CardPublish, CardRead, CardState, CardUnlist,
+    JoinRequestSubmit, Notice, NoticeDeliver, PolicyChange, SpaceCreate,
 };
 use rtk_policy::Right;
 use rtk_proto::{
@@ -608,6 +608,19 @@ async fn relisting(env: Env) {
         refused(&agent.call(&first).await),
         Outcome::PolicyInputStale,
         "the unlisted version is spent, even resubmitted identically"
+    );
+    // An edit is never a listing (§23.3), and the principal still reads its own last card.
+    let edit = CardEdit {
+        card: publish(2, WakeTier::D).card,
+    };
+    assert_eq!(refused(&agent.call(&edit).await), Outcome::NotFound);
+    assert!(search(&https, "relister").await.is_empty());
+    let own: CardState = open_or_refusal(&agent.call(&CardRead {}).await).unwrap();
+    assert!(!own.listed);
+    assert_eq!(own.card, Some(first.card.clone()));
+    assert_eq!(
+        own.availability_editable_at,
+        Some(rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1)))
     );
     let changed = agent.call(&publish(2, WakeTier::A)).await;
     assert!(
