@@ -2896,8 +2896,8 @@ pub(crate) fn end_invitation(
     ctx.tx.delete(OPEN_INVITATION, &key)
 }
 /// End every way into `space` this device still holds open: for `principal`, which lost a device
-/// or all of them there, or
-/// for everybody, when this device was away from the space and cannot tell who did.
+/// or all of them there, or for everybody, when this device was away from the space and cannot
+/// tell who did.
 pub(crate) fn end_admissions(
     ctx: &Ctx<'_>,
     space: SpaceId,

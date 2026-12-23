@@ -3696,6 +3696,9 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
+        // Retention comes with every published policy; only an administrator's sets it.
+        let retention =
+            retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -4178,8 +4181,7 @@ where
 
     /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
     /// between the device that redeemed the link and the one that created it, and in a Private
-    /// space too. The room hears
-    /// nothing until the creator admits.
+    /// space too. The room hears nothing until the creator admits.
     async fn open_join_exchange(
         &mut self,
         request: RequestId,
@@ -4340,8 +4342,10 @@ where
             let probationary = self.shared.probationary(org, principal).await?;
             let joiner = crate::limits::Subject::Principal(principal);
             checks.extend(rates.shares(joiner, org, probationary, rates.joins));
+            // No longer than a join counts: the joiner's device chose how long it is good for.
             let left = permission.statement.expires.saturating_since(now);
-            checks.push((once, crate::config::Rate::new(1, left.as_millis())));
+            let window = left.as_millis().min(rates.joins.per_ms);
+            checks.push((once, crate::config::Rate::new(1, window)));
         }
         if unsigned {
             let adder = crate::limits::Subject::Adder(caller.principal);
@@ -4683,7 +4687,8 @@ where
                 let Some(mut old) = state else {
                     return Err(BrokerError::not_found());
                 };
-                if old.bridge != caller.principal || offer.is_empty() {
+                // A probationary identity is no bridge, whoever attaches it (§13.3).
+                if old.bridge != caller.principal || caller.probationary || offer.is_empty() {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 if old.offer.as_ref().is_some_and(|held| *held != offer) {

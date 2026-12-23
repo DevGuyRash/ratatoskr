@@ -895,6 +895,93 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     f.close().await;
 }
 
+/// One person with two computers: the second is linked, asks to come into a space the first is in,
+/// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
+/// polls for the answer before the second has given one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
+    let f = Fixture::community().await;
+    f.publish_card().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmed = confirmation(&a, first.endpoint(), &f.devices[0], proposal).await;
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmed),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let approval = api::completed(a.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap();
+    rtkd_core::identity::maintain(first).await.unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    assert_eq!(d_runtime.principal(), first.principal());
+
+    let join = JoinRequest {
+        space: f.space,
+        note: "my laptop".into(),
+        introduction: None,
+    };
+    let request = api::completed(d.call::<ops::Join>(&join).await).request;
+    let page = PageRequest {
+        space: Some(f.space),
+        cursor: None,
+        limit: 10,
+    };
+    until(async || {
+        let page = api::completed(a.call::<ops::JoinList>(&page).await);
+        page.items.iter().any(|item| item.request == request)
+    })
+    .await;
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
+            request,
+            approve: true,
+            proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || {
+        let space = d_runtime.endpoint().space_info(f.space).await;
+        space.is_ok_and(|space| space.state == rtk_sdk::SpaceState::Active)
+    })
+    .await;
+    let devices = first
+        .endpoint()
+        .managed_member_devices(f.space, first.principal(), false)
+        .await
+        .unwrap();
+    assert!(devices.contains(&d_runtime.device()), "{devices:?}");
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
     let f = Fixture::new().await;

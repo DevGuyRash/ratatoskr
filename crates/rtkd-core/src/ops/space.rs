@@ -636,11 +636,6 @@ pub(super) async fn apply_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<rtk_api::dto::Committed> {
-    endpoint
-        .endpoint()
-        .check_space_administration(space)
-        .await
-        .map_err(domain)?;
     let client = endpoint.sequencer().await?;
     let (outbox, generation) = endpoint
         .endpoint()
@@ -827,7 +822,22 @@ async fn remove(
             .await
             .map_err(|error| pending_error(operation, error))?;
     }
-    crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
+    let returns = endpoint
+        .endpoint()
+        .rule_readmits(space, principal)
+        .await
+        .map_err(domain)?;
+    let returns_by_rule = returns.then(|| {
+        "The space's admission rule covers this principal, so it can come straight back. End the rule or take its org out of it with space.auto_admit, and remove the principal again if it is back already.".to_owned()
+    });
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Removal {
+            generation,
+            seq,
+            returns_by_rule,
+        },
+    )
 }
 
 fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {

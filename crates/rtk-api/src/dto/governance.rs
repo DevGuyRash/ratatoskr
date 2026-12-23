@@ -272,6 +272,10 @@ pub struct GuestOfView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JoinDecisionRequest {
+    /// Needed only where the ID names requests into several spaces: whoever asks chooses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub approve: bool,

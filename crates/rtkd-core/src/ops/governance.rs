@@ -1080,6 +1080,9 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         untrusted_note: request.note,
         expires: request.expires,
         approved: request.approved,
+        approved_by: request
+            .approved_by
+            .map(|(principal, device)| rtk_api::dto::JoinApprover { principal, device }),
     }
 }
 
@@ -1197,29 +1200,27 @@ async fn join_approve(
         .decide_redemption(input.request, input.approve)
         .await
         .map_err(domain)?;
-    if !redemption {
-        endpoint
-            .endpoint()
-            .queue_join_decision(input.request, input.approve)
-            .await
-            .map_err(domain)?;
-        // Somebody else, or another device of this person, may have decided first: the broker knows,
-        // and a decline that changes nothing must not read as one that does.
-        if !input.approve {
-            let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let progress = endpoint.endpoint().join_progress(input.request).await?;
-                    match progress.map(|progress| progress.status) {
-                        Some(rtk_sdk::JoinStatus::Pending) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                        status => return Ok::<_, rtk_sdk::SdkError>(status),
-                    }
+    if redemption {
+        return crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None);
+    }
+    endpoint
+        .endpoint()
+        .decide_join(input.space, input.request, input.approve)
+        .await
+        .map_err(domain)?;
+    // Somebody else, or another device of this person, may have decided first. The broker knows,
+    // and a decision that changes nothing must not read as one that does.
+    if endpoint.sequencer().await.is_ok() {
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match endpoint.endpoint().sent_join_decision(input.request).await {
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    sent => return sent,
                 }
-            });
-            if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = settled.await {
-                return Err(Error::refused(outcome, "decided elsewhere"));
             }
+        });
+        if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = sent.await {
+            return Err(Error::refused(outcome, "decided elsewhere"));
         }
     }
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)

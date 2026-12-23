@@ -2263,7 +2263,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
             Member::enroll(&pki, 313, PrincipalKind::Agent).await
         };
         let world = connect_world(pki, member).await;
-        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
+        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker beside")] {
             let listing = world
                 .client
                 .list_principal(rtk_sdk::CardEdit {
@@ -2419,6 +2419,55 @@ async fn strangers_complete_a_join_request() {
             .members
             .contains(&carol.principal)
     );
+
+    // `list` alone lets a member edit the listing, and change nothing else (§13.9).
+    let edit = || rtk_sdk::space_management::PolicyChange {
+        card: Some(rtk_sdk::CardEdit {
+            description: Some("Carol keeps this listing".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let change = async |change| {
+        let base = carol.endpoint.space_info(space).await.unwrap();
+        carol
+            .endpoint
+            .change_space_policy(space, base.policy_generation, change)
+            .await
+    };
+    assert_eq!(
+        change(edit()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let rights = ["list", "send", "read"].map(|right| rtk_policy::Right::new(right).unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights.into()),
+        ..Default::default()
+    };
+    let id = alice
+        .publish_authority(space, carol.principal, rules)
+        .await
+        .unwrap();
+    let given = world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= given
+    })
+    .await;
+    let mut beside = edit();
+    let mut policy = carol.endpoint.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::InviteOnly;
+    beside.policy = Some(policy);
+    assert_eq!(
+        change(beside).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let (id, _) = change(edit()).await.unwrap();
+    c.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        let policy = alice.managed_policy(space).await.unwrap();
+        policy.card.description == "Carol keeps this listing"
+    })
+    .await;
     c.close().await;
     shutdown(world).await;
 }
@@ -2827,6 +2876,68 @@ async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
     .await;
     assert_eq!(members().await, [world.alice.principal].into());
     c.close().await;
+    shutdown(world).await;
+}
+
+/// Whoever asks chooses the ID of the request, and every member of the space sees it. The same ID
+/// on a request into another space is another request: it replaces nothing, and is not decided
+/// for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_under_somebody_elses_id_is_not_taken_for_theirs() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    let spaces = [
+        listed_community(&world).await,
+        listed_community(&world).await,
+    ];
+    let request = rtk_types::RequestId::from_bytes([35; 16]);
+    let mut asking = Vec::new();
+    for (space, seed) in spaces.into_iter().zip([7451, 7452]) {
+        let member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
+        let client = session(&world, &member).await;
+        client.register_endpoint_state().await.unwrap();
+        common::introduce(&world.alice, &member).await;
+        let key = alice.admission_public_key(space).await.unwrap();
+        let sealed = member
+            .endpoint
+            .prepare_join_request_with_key(space, request, key, "please".into())
+            .await
+            .unwrap();
+        member.endpoint.queue_join_submission(sealed).await.unwrap();
+        member.endpoint.drive_pending_joins(&client).await.unwrap();
+        common::eventually(alice, || async {
+            !alice.join_requests(space).await.unwrap().is_empty()
+        })
+        .await;
+        asking.push((space, member, client));
+    }
+    for (space, member, _) in &asking {
+        let waiting = alice.join_requests(*space).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].requester, member.principal);
+    }
+    let unclear = alice.queue_join_decision(request, true).await;
+    assert_eq!(unclear.unwrap_err().outcome(), Outcome::CasConflict);
+    let (space, member, client) = &asking[0];
+    alice
+        .decide_join(Some(*space), request, true)
+        .await
+        .unwrap();
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.drive_pending_joins(client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+        let progress = member.endpoint.join_progress(request).await.unwrap();
+        progress.unwrap().status == rtk_sdk::JoinStatus::Admitted
+    })
+    .await;
+    let (other, second, _) = &asking[1];
+    assert_eq!(alice.join_requests(*other).await.unwrap().len(), 1);
+    let members = alice.space_info(*other).await.unwrap().members;
+    assert!(!members.contains(&second.principal));
+    for (_, _, client) in asking {
+        client.close().await;
+    }
     shutdown(world).await;
 }
 

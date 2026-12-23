@@ -683,13 +683,22 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
                 }
             }
-            // A withdrawal's authority is its release signature and it only ever refuses more,
-            // so one read from history applies as a live one does (§23.4).
+            crate::join_flow::DECISION_CONTROL if !history_only => {
+                let device = header.statement.sender_device;
+                if device != ctx.inner.device
+                    && let Err(error) =
+                        crate::join_flow::apply_decision(ctx, record.space, (sender, device), bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::availability::CONTROL => {
                 if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
                     return Ok(Some(void(error)?));
                 }
             }
+            // A withdrawal's authority is its release signature and it only ever refuses more,
+            // so one read from history applies as a live one does (§23.4).
             crate::withdrawal::CONTROL => {
                 if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));

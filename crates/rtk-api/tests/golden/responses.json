@@ -1113,6 +1113,7 @@
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "principal_kind": "service",
         "approved": false,
+        "approved_by": null,
         "key_custody": "operated-by Example Org",
         "destinations": [
           {
@@ -1144,6 +1145,7 @@
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "principal_kind": "service",
             "approved": false,
+            "approved_by": null,
             "key_custody": "operated-by Example Org",
             "destinations": [
               {
@@ -8062,7 +8064,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join.approve/3"
+    "schema": "cli.json.join.approve/4"
   },
   "key.bind": {
     "operation": "key.bind",
@@ -10029,7 +10031,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.remove/2"
+    "schema": "cli.json.space.remove/3"
   },
   "space.update": {
     "operation": "space.update",

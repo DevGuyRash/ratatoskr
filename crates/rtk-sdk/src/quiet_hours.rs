@@ -48,8 +48,11 @@ fn choice(ctx: &Ctx<'_>) -> Result<Option<Choice>> {
 
 /// The highest wake this endpoint's own quiet hours let through now.
 pub(crate) fn ceiling(ctx: &Ctx<'_>) -> Result<WakeLevel> {
-    let hours = choice(ctx)?.and_then(|choice| choice.hours);
-    Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), ctx.now))
+    Ok(rtk_wake::quiet_hours_ceiling(hours(ctx)?.as_ref(), ctx.now))
+}
+/// The quiet hours in force here.
+pub(crate) fn hours(ctx: &Ctx<'_>) -> Result<Option<QuietHours>> {
+    Ok(choice(ctx)?.and_then(|choice| choice.hours))
 }
 
 impl Endpoint {
@@ -80,7 +83,9 @@ impl Endpoint {
                 hours,
                 settled: false,
             };
-            ctx.tx.put(kind::SINGLETON, KEY, &choice)
+            ctx.tx.put(kind::SINGLETON, KEY, &choice)?;
+            // Members who were shown the old ones see these.
+            crate::availability::refresh(ctx)
         })
         .await
     }
