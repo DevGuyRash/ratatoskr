@@ -1534,52 +1534,53 @@ impl Endpoint {
     /// Request removal by another committer. MLS cannot create a commit that removes its own
     /// signing leaf; a leave remains pending until a peer sequences that Remove.
     pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let mut record = space::load(ctx.tx, space)?;
-            let principal = ctx.principal()?;
-            let key = rtk_codec::to_vec(&(space, principal))?;
-            // Asked again before a peer committed it, this is the same leave. One from an earlier
-            // stay is over: this device was removed then and has joined again.
-            if record.state == crate::SpaceState::Leaving
-                && let Some(id) = ctx.tx.get("outgoing-space-leave", &key)?
-            {
-                return Ok(id);
-            }
-            space::require_sendable(&record)?;
-            let devices: BTreeSet<_> = space::roster(ctx, space)?
-                .iter()
-                .filter(|device| device.principal == principal)
-                .map(|device| device.device)
-                .collect();
-            if devices.is_empty() {
-                return Err(Outcome::NotFound.into());
-            }
-            crate::outbox::cancel_space_sends(ctx, space)?;
-            let request = LeaveRequest { principal, devices };
-            let id = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: LEAVE_CONTROL.into(),
-                        body: rtk_codec::to_vec(&request)?,
-                    }),
-                ),
-            )?;
-            ctx.tx.put("outgoing-space-leave", &key, &id)?;
-            // The leaver must authorize the peer's Remove too, including before its own
-            // leave control is echoed back (§12.9).
-            ctx.tx
-                .put(LEAVING, &leave_key(space, principal), &request)?;
-            crate::outbox::prepare_space(ctx, space)?;
-            record = space::load(ctx.tx, space)?;
-            record.state = crate::SpaceState::Leaving;
-            space::store(ctx.tx, &record)?;
-            Ok(id)
-        })
-        .await
+        self.run_changed(move |ctx| leave(ctx, space)).await
     }
+}
+/// [`Endpoint::request_space_leave`] inside a transaction.
+pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
+    let mut record = space::load(ctx.tx, space)?;
+    let principal = ctx.principal()?;
+    let key = rtk_codec::to_vec(&(space, principal))?;
+    // Asked again before a peer committed it, this is the same leave. One from an earlier
+    // stay is over: this device was removed then and has joined again.
+    if record.state == crate::SpaceState::Leaving
+        && let Some(id) = ctx.tx.get("outgoing-space-leave", &key)?
+    {
+        return Ok(id);
+    }
+    space::require_sendable(&record)?;
+    let devices: BTreeSet<_> = space::roster(ctx, space)?
+        .iter()
+        .filter(|device| device.principal == principal)
+        .map(|device| device.device)
+        .collect();
+    if devices.is_empty() {
+        return Err(Outcome::NotFound.into());
+    }
+    crate::outbox::cancel_space_sends(ctx, space)?;
+    let request = LeaveRequest { principal, devices };
+    let id = crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LEAVE_CONTROL.into(),
+                body: rtk_codec::to_vec(&request)?,
+            }),
+        ),
+    )?;
+    ctx.tx.put("outgoing-space-leave", &key, &id)?;
+    // The leaver must authorize the peer's Remove too, including before its own
+    // leave control is echoed back (§12.9).
+    ctx.tx
+        .put(LEAVING, &leave_key(space, principal), &request)?;
+    crate::outbox::prepare_space(ctx, space)?;
+    record = space::load(ctx.tx, space)?;
+    record.state = crate::SpaceState::Leaving;
+    space::store(ctx.tx, &record)?;
+    Ok(id)
 }
 pub(crate) fn apply_leave(
     ctx: &mut Ctx<'_>,

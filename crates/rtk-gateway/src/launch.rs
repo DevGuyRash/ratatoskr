@@ -256,6 +256,7 @@ async fn run_owned(
         &endpoint,
         installation.trust.connector(clock.clone())?,
         &observer,
+        &declaration.placement(),
     )
     .await?;
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
@@ -269,20 +270,6 @@ async fn run_owned(
             .await?
         {
             examine(&auth, &config, record).await?;
-        }
-    }
-    for delegate in config
-        .delegates
-        .iter()
-        .chain(config.links.iter().map(|link| &link.delegate))
-    {
-        // One that expired or was revoked since is out of service; the others are not.
-        let registered = match token(&delegate.token_file) {
-            Ok(token) => auth.register(delegate.registration.clone(), token).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = registered {
-            report("a configured delegate was not accepted", &error.outcome);
         }
     }
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -371,12 +358,25 @@ async fn serve(
         )
         .await?,
     );
-    // Before anything is served: what its members and approvers were told has to hold here (§3.5).
-    gateway
-        .endpoint
-        .end_outdated_joins(gateway.declaration.placement())
-        .await?;
-    gateway.leave_unfit_spaces().await?;
+    // The members are told of a configured delegate before it can read, like of any other.
+    for delegate in config
+        .delegates
+        .iter()
+        .chain(config.links.iter().map(|link| &link.delegate))
+    {
+        // One that expired or was revoked since is out of service; the others are not.
+        let admitted = match token(&delegate.token_file) {
+            Ok(token) => {
+                gateway
+                    .admit_delegate(delegate.registration.clone(), token)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = admitted {
+            report("a configured delegate was not accepted", &error.outcome);
+        }
+    }
     install_links(config, &gateway, service.installation.trust.broker_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -501,7 +501,12 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
-                note("spaces were not reviewed", gateway.leave_unfit_spaces().await);
+                let placement = gateway.declaration.placement();
+                note(
+                    "spaces were not reviewed",
+                    crate::inventory::leave_unfit_spaces(&gateway.endpoint, &placement).await,
+                );
+                gateway.broker.flush();
                 note("delegates were not reviewed", gateway.end_orphans().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();
@@ -518,6 +523,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 note(
                     "key transparency was not refreshed",
                     session::observe(&gateway.endpoint, &gateway.observer).await,
+                );
+                note(
+                    "the organization's root was not read",
+                    session::root(&gateway.endpoint, &gateway.broker).await,
                 );
                 note(
                     "member identities were not refreshed",
