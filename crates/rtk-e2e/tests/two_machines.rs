@@ -174,10 +174,12 @@ impl Machine {
     fn invitation(&self) -> PathBuf {
         self.disk.path().join("invitation")
     }
-    /// Take a file another machine's owner sent.
+    /// Take a file another machine's owner sent. Returns where it is: commands run in an agent's own
+    /// directory below.
     fn receive(&self, from: &Path, name: &str) -> String {
-        std::fs::copy(from, self.disk.path().join(name)).unwrap();
-        name.to_owned()
+        let file = self.disk.path().join(name);
+        std::fs::copy(from, &file).unwrap();
+        file.to_str().unwrap().to_owned()
     }
 }
 
