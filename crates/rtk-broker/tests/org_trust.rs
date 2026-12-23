@@ -41,16 +41,26 @@ fn rotation(
     env: &Env,
     old: &SigningKey,
     generation: u64,
-    (keys, set): &(Vec<SigningKey>, OrgSigners),
+    signers: &(Vec<SigningKey>, OrgSigners),
 ) -> (SignedOrgRootRotation, SigningKey) {
     let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    (rotation_to(env, old, &root, generation, signers), root)
+}
+
+fn rotation_to(
+    env: &Env,
+    old: &SigningKey,
+    root: &SigningKey,
+    generation: u64,
+    (keys, set): &(Vec<SigningKey>, OrgSigners),
+) -> SignedOrgRootRotation {
     let held = &env.org.anchor.authorities[0];
     let authority = IdentityAuthorityKeyCertificate::sign(
         env.org.id,
         held.key,
         held.issued_at,
         held.expiry,
-        &root,
+        root,
     )
     .unwrap();
     let mut rotation = SignedOrgRootRotation::sign(
@@ -65,13 +75,13 @@ fn rotation(
             authorities: vec![authority],
         },
         old,
-        &root,
+        root,
     )
     .unwrap();
     for key in &keys[..2] {
         rotation.add_signer(key).unwrap();
     }
-    (rotation, root)
+    rotation
 }
 
 fn said(rotation: &SignedOrgRootRotation) -> OrgRootStatement {
@@ -182,8 +192,21 @@ async fn pinned_ahead(mut env: Env) {
     // The first leads nowhere this broker knows, until it has the second.
     submit(&mut client, said(&first)).await.unwrap_err();
     submit(&mut client, said(&second)).await.unwrap();
+    // Whoever kept the second root's key invents how the org came to it. That neither keeps the
+    // genuine rotation out nor goes on for ever.
+    let invented = |env: &Env| {
+        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        rotation_to(env, &own, &second_root, 1, &signers)
+    };
+    submit(&mut client, said(&invented(&env))).await.unwrap();
     submit(&mut client, said(&first)).await.unwrap();
-    assert_eq!(kept(&mut client, &env).await, [said(&first), said(&second)]);
+    for _ in 0..8 {
+        let _ = submit(&mut client, said(&invented(&env))).await;
+    }
+    let held = kept(&mut client, &env).await;
+    assert!(held.contains(&said(&first)));
+    assert_eq!(held.last(), Some(&said(&second)));
+    assert_eq!(held.len(), 5);
     drop(client);
     broker.stop().await;
 }

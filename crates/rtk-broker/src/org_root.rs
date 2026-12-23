@@ -78,29 +78,6 @@ impl OrgTrust {
         }
     }
 
-    /// Whether `statement` is a rotation on the way to the root the operator pinned, continuing
-    /// `held` backwards: a broker pinned past a rotation before it saw it still hands it on, because
-    /// members pin the roots before.
-    fn led_here(&self, held: &[OrgRootStatement], statement: &OrgRootStatement) -> bool {
-        let mut root = self.root.clone();
-        loop {
-            if root.ends_here(statement) {
-                return true;
-            }
-            let before = held.iter().find_map(|held| match held {
-                OrgRootStatement::Rotation { rotation } if root.ends_here(held) => {
-                    Some(root.before(rotation))
-                }
-                _ => None,
-            });
-            // Each step goes to an earlier generation, so this ends.
-            match before {
-                Some(before) => root = before,
-                None => return false,
-            }
-        }
-    }
-
     /// The root and online keys anything new is checked under.
     pub(crate) fn current(&self) -> BrokerResult<(&OrgRoot, &[IdentityAuthorityKeyCertificate])> {
         if self.compromised {
@@ -120,6 +97,25 @@ impl OrgTrust {
             self.current()
         }
     }
+}
+
+/// How many rotations that end in the same root are kept for members who pin an earlier one. The
+/// org makes one. Whoever holds a retired root's key can invent others, and none of them may keep
+/// the genuine one out or fill the store.
+const ALTERNATIVES: usize = 4;
+
+/// Whether `statement` is a rotation on the way to `root`, continuing `held` backwards: a broker
+/// pinned past a rotation before it saw it still hands it on, because members pin the roots before.
+fn led_to(root: &OrgRoot, held: &[OrgRootStatement], statement: &OrgRootStatement) -> bool {
+    let mut ending = held.iter().filter(|held| root.ends_here(held));
+    if root.ends_here(statement) {
+        return ending.count() < ALTERNATIVES;
+    }
+    // Each step goes to an earlier generation, so this ends.
+    ending.any(|last| match last {
+        OrgRootStatement::Rotation { rotation } => led_to(&root.before(rotation), held, statement),
+        OrgRootStatement::Compromise(_) => false,
+    })
 }
 
 async fn statements<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<Vec<OrgRootStatement>>
@@ -188,7 +184,7 @@ where
     let now = shared.now();
     let kept = held.clone();
     let changes = move || {
-        let known = live.led_here(&kept, &statement);
+        let known = led_to(&live.root, &kept, &statement);
         Ok(known || live.clone().apply(&statement, now)?)
     };
     if !crate::space::run_compute(shared, changes).await? {

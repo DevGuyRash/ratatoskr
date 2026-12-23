@@ -405,7 +405,8 @@ impl OrgRootRotation {
     fn check(&self) -> Result<(), IdentityError> {
         self.signers.check_beside(&self.new_root)?;
         self.agreed_by.check_beside(&self.old_root)?;
-        if self.authorities.len() > 32 {
+        // An org's first root replaced none.
+        if self.generation == 0 || self.authorities.len() > 32 {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())
