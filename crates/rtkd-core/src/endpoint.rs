@@ -177,6 +177,10 @@ impl Drop for BrokerSession {
 pub enum EnrollAs {
     /// A local agent whose keys it holds itself.
     Agent,
+    /// The person who founds the installation (PRD §4.2, "One command, locally"). They are the
+    /// org's identity authority here, so there is nobody else to authenticate to; a person who
+    /// joins somebody else's org enrolls with a ticket and a passkey instead.
+    Person,
     /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
     /// never be a member of a direct or note-to-self space.
     Bridge(rtk_types::OperatingParty),
@@ -185,19 +189,20 @@ impl EnrollAs {
     fn kind(&self) -> PrincipalKind {
         match self {
             Self::Agent => PrincipalKind::Agent,
+            Self::Person => PrincipalKind::Human,
             Self::Bridge(_) => PrincipalKind::Service,
         }
     }
     fn key_custody(&self) -> KeyCustody {
         match self {
-            Self::Agent => KeyCustody::PrincipalHeld,
+            Self::Agent | Self::Person => KeyCustody::PrincipalHeld,
             Self::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
         }
     }
     /// Whether an identity another organization made for this device is the one it asked for: a
     /// bridge takes only one that tells every member who operates it (§17.6).
     pub(crate) fn accepts(&self, kind: PrincipalKind, custody: &KeyCustody) -> bool {
-        kind == self.kind() && (*self == Self::Agent || *custody == self.key_custody())
+        kind == self.kind() && (!matches!(self, Self::Bridge(_)) || *custody == self.key_custody())
     }
 }
 
@@ -384,6 +389,13 @@ impl EndpointRuntime {
             )?));
         }
         if let Ok(identity) = runtime.endpoint.identity().await {
+            if *who == EnrollAs::Person
+                && identity.credential.statement.kind != PrincipalKind::Human
+            {
+                return Err(Error::denied(
+                    "this installation already belongs to an agent: a person starts with a new state directory",
+                ));
+            }
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.

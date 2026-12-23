@@ -526,23 +526,27 @@ fn apply_feed_snapshot(
     }
     let mut scopes = std::collections::BTreeSet::new();
     for cursor in &snapshot.cursors {
-        let previous = query
-            .cursors
-            .iter()
-            .find(|old| old.scope == cursor.scope)
-            .map_or(0, |old| old.position);
-        if !queried(cursor, &query.spaces)
-            || cursor.position == 0
-            || cursor.position < previous
-            || !scopes.insert(cursor.scope)
-        {
+        if !queried(cursor, &query.spaces) || cursor.position == 0 || !scopes.insert(cursor.scope) {
             return Err(Outcome::SignatureInvalid.into());
+        }
+    }
+    // Each scope's journal only grows, and what was applied of it stays (§19). This is judged for
+    // each scope: the signed head covers whichever spaces were asked about, so it is lower after
+    // this device left one, and another one at the same position after it joined one instead.
+    for old in &query.cursors {
+        let new = snapshot.cursors.iter().find(|new| new.scope == old.scope);
+        if new.is_none_or(|new| new.position < old.position) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if new.is_some_and(|new| new.position == old.position && new.hash != old.hash) {
+            tracing::warn!(target: "rtk_sdk", scope = ?old.scope, "authority feed forked; refused");
+            return Err(Outcome::PolicyDenied.into());
         }
     }
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
-        crate::facts::apply_feeds(ctx, feeds)?;
+        crate::facts::apply_scoped_feeds(ctx, feeds)?;
     }
     for handle in &snapshot.revoked_secrets {
         ctx.tx

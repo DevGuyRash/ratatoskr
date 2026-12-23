@@ -205,3 +205,44 @@ async fn an_empty_database_cannot_replace_an_enrolled_device_key() {
     assert_eq!(reopened.principal(), principal);
     assert_eq!(reopened.endpoint().device_key(), key);
 }
+
+/// No key an installation trusts comes from the source code: two fresh installations have none in
+/// common. A key built into the program, whose private half anybody can read, would be in both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_installations_pin_no_key_in_common() {
+    let mut pinned = Vec::new();
+    for _ in 0..2 {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+        let (kt, ..) = runtime.endpoint().monitoring_inputs().await.unwrap();
+        let anchor = runtime.broker_anchor().await.unwrap();
+        let mut keys = vec![
+            ("log", kt.log_key.to_bytes().to_vec()),
+            ("log VRF", kt.vrf.to_bytes().to_vec()),
+            ("org root", anchor.root.to_bytes().to_vec()),
+            ("authority", anchor.authorities[0].key.to_bytes().to_vec()),
+            (
+                "broker",
+                rtk_sdk::local_broker::key(&state.path().join("broker"))
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            ),
+        ];
+        for witness in &kt.witnesses.witnesses {
+            keys.push(("co-signer", witness.public_key.to_bytes().to_vec()));
+            keys.push(("declaration", witness.declaration_key.to_bytes().to_vec()));
+        }
+        assert_eq!(
+            kt.witnesses.k, 0,
+            "an embedded broker's log claims no independent witness (PRD §7.6)"
+        );
+        pinned.push(keys);
+    }
+    for (what, key) in &pinned[0] {
+        assert!(
+            pinned[1].iter().all(|(_, other)| other != key),
+            "both installations trust the same {what} key"
+        );
+    }
+}
