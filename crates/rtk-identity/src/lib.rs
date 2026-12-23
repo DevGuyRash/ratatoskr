@@ -112,7 +112,6 @@ pub use recovery::{
 };
 pub use renewal::{
     CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
-    to_renew,
 };
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,

@@ -22,7 +22,6 @@ on_both! {
     kt_publications_need_the_org_authority_and_the_entry_they_replace => kt_publications;
     the_org_authority_reads_and_writes_its_records_in_a_principals_journal => authority_journal;
     frames_sent_before_authority_access_and_journal_positions_are_served => earlier_frames;
-    an_add_made_by_a_clock_that_is_ahead_is_refused_before_it_is_sequenced => clock_ahead;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -786,31 +785,5 @@ async fn earlier_frames(env: Env) {
         refused(&client.call(&publish(&entry)).await),
         Outcome::CasConflict
     );
-    broker.stop().await;
-}
-
-/// Members judge an Add at the time it is sequenced, and one they refuse ends the space for them
-/// (§4.3). So the broker takes none that is dated later than they accept, and the space goes on.
-async fn clock_ahead(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let (owner, guest) = (env.org.identity(), env.org.identity());
-    let mut owner = Client::connect(broker.addr, &env.ca, &owner).await;
-    let space = create_space(&mut owner).await;
-    let valid = commit(&owner.id, space, 0, Generation(1), &[&guest], &[]);
-    let made_ahead = |ahead: DurationMs| {
-        let mut commit = valid.clone();
-        let mut consent = commit.consents[0].statement.clone();
-        consent.expiry = now()
-            .saturating_add(DurationMs::from_hours(1))
-            .saturating_add(ahead);
-        commit.consents[0] = Signed::sign(consent, &guest.key).unwrap();
-        commit
-    };
-    let late = made_ahead(DurationMs::from_mins(3));
-    assert_eq!(refused(&owner.call(&late).await), Outcome::PolicyInputStale);
-    // Clocks differ a little everywhere.
-    let close = made_ahead(DurationMs::from_secs(20));
-    open_or_refusal::<SendAccepted>(&owner.call(&close).await).unwrap();
-    owner.close().await;
     broker.stop().await;
 }

@@ -349,10 +349,8 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
 }
 
 #[test]
-fn a_certificate_dated_by_a_clock_that_ran_ahead_is_accepted() {
-    // Its signer vouches for the device, whatever its clock said. A principal keeps the certificate
-    // of its first device for good, so a refusal would shut it out until that day.
-    for seconds in [30, 61, 40 * 24 * 3600] {
+fn certificate_issued_within_clock_skew_is_accepted() {
+    for seconds in [30, 60, 61] {
         let w = World::new();
         let mut device = w.device(1);
         let mut certificate = device.certificate.clone();
@@ -378,8 +376,13 @@ fn a_certificate_dated_by_a_clock_that_ran_ahead_is_accepted() {
             GroupPolicy::default(),
             &w.validation(),
         );
-        assert!(package.is_ok());
-        assert!(group.is_ok());
+        if seconds <= 60 {
+            assert!(package.is_ok());
+            assert!(group.is_ok());
+        } else {
+            assert!(matches!(package, Err(Error::Credential)));
+            assert!(matches!(group, Err(Error::Credential)));
+        }
     }
 }
 
