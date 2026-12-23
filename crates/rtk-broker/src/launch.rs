@@ -697,9 +697,14 @@ where
     };
     let broker = broker.start().await?;
     let bootstrap = async {
+        if !entries.is_empty() && !broker.restore_report().kt_complete {
+            // A fail-closed broker still serves cursor reads (§19 step 3).
+            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            return Ok(());
+        }
         for entry in entries {
             let principal = entry.principal;
-            match broker.kt_entry(principal) {
+            match broker.kt_entry(principal)? {
                 Some(existing) if existing != entry => {
                     return Err(BrokerError::Config(
                         "bootstrap KT entry conflicts with the hosted principal".into(),

@@ -833,7 +833,7 @@ where
             certificate.statement.principal,
             certificate.statement.device,
         );
-        let listed = kt.entry(principal).is_some_and(|entry| {
+        let listed = kt.entry(principal)?.is_some_and(|entry| {
             entry
                 .devices
                 .iter()
@@ -858,7 +858,7 @@ where
             return Err(refused());
         }
         let principal = statement.principal;
-        let entry = kt.entry(principal);
+        let entry = kt.entry(principal)?;
         if let Some(entry) = &entry
             && !entry.devices.iter().any(|listed| listed == statement)
         {
@@ -2620,7 +2620,7 @@ where
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
                 kt.require_complete()?;
-                Ok((kt.entry(read.principal), kt.head().size))
+                Ok((kt.entry(read.principal)?, kt.head().size))
             })
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])

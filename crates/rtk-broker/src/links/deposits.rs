@@ -439,7 +439,7 @@ where
     let kt = shared.kt.clone();
     let authorization = authorization.clone();
     let signed = crate::space::run_compute(shared, move || {
-        Ok(kt.entry(depositor).is_some_and(|entry| {
+        Ok(kt.entry(depositor)?.is_some_and(|entry| {
             entry
                 .devices
                 .iter()

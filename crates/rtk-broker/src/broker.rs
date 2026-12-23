@@ -894,7 +894,10 @@ where
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(&self, principal: rtk_types::PrincipalId) -> Option<rtk_kt::KtEntry> {
+    pub fn kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
         self.shared.kt.entry(principal)
     }
 
