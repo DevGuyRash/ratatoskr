@@ -1999,15 +1999,22 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
     for boxed in [&secrets, &plain] {
         assert_eq!(world.redemptions(boxed).await, 0);
     }
-    // A pass that can do nothing wakes nobody, so the driver does not run in circles.
-    let mut signal = world.alice.endpoint.changes();
-    let mut quiet = 0;
-    for _ in 0..5 {
-        signal.mark_unchanged();
-        world.client.drive_deposits().await.unwrap();
-        quiet += u32::from(!signal.has_changed().unwrap());
-    }
-    assert!(quiet > 0);
+    // The daemon's driver runs on every change and every two seconds. A pass that can do nothing
+    // changes nothing, so it does not keep itself awake.
+    let mut changes = world.alice.endpoint.changes();
+    let mut passes = 0;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            world.client.drive_deposits().await.unwrap();
+            passes += 1;
+            tokio::select! {
+                changed = changes.changed() => changed.unwrap(),
+                () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(passes <= 10, "{passes} passes in five seconds");
 
     common::confirm_growth(&world.alice, space).await;
     world.client.drive_deposits().await.unwrap();
@@ -2018,6 +2025,113 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
     assert_eq!(answer.status, 200);
     assert_eq!(world.redemptions(&plain).await, 1);
     assert_eq!(world.externals(space).await, 2);
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// §13.5: a box with one use left has one deposit imported, however many wait: each import counts
+/// against what the custodian may import at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_more_secrets_are_imported_than_the_box_has_uses() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (boxed, custodian) = secret_box(&world, space, 1).await;
+    let network = world.holder();
+    let endpoint = &world.alice.endpoint;
+    let post = |value: &[u8]| {
+        endpoint.post_deposit(
+            boxed.link,
+            age::encrypt(&custodian, value).unwrap(),
+            &network,
+        )
+    };
+    let both = async { tokio::join!(post(b"one"), post(b"two")) };
+    let passes = async {
+        // Both wait before anything is imported.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let mut begun = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            for deposit in world.client.secret_deposits().await.unwrap() {
+                begun.insert(deposit.task.id);
+            }
+        }
+        assert_eq!(begun.len(), 1);
+        custody_pass(&world).await;
+    };
+    let ((one, two), ()) = tokio::join!(both, passes);
+    assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
+    let refused = one.err().or(two.err()).unwrap();
+    assert_eq!(refused.outcome(), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+/// A creator that was removed from the space has nowhere to announce what its custodian holds, and
+/// the broker answers it nothing any more: the deposits are given up, and named for removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_creator_gives_its_deposits_up() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 318).await;
+    let custodian = age::x25519::Identity::generate().to_public();
+    let mut input = drop_input(space, LinkLevel::L1, 5, &world);
+    input.drop = Some(DropSpec {
+        uses: 5,
+        secret_receiver: Some(rtk_links::machine::DropReceiver {
+            principal: bob.principal,
+            age_recipient: custodian.to_string(),
+            secret: true,
+        }),
+    });
+    let boxed = made_drop_by(&world, (&bob, &bob_client), input, None).await;
+    let network = world.holder();
+    let alice = &world.alice.endpoint;
+    alice
+        .open_drop_box(&boxed.url, None, &network)
+        .await
+        .unwrap();
+    let post = |value: &[u8]| {
+        alice.post_deposit(
+            boxed.link,
+            age::encrypt(&custodian, value).unwrap(),
+            &network,
+        )
+    };
+    let steps = async {
+        let mut found = Vec::new();
+        while found.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            found = bob_client.secret_deposits().await.unwrap();
+        }
+        // One is with the custodian and one is still being imported when Bob is removed.
+        let removal = alice.remove_device(space, bob.device).await.unwrap();
+        world.client.wait_accepted(removal, WAIT).await.unwrap();
+        common::eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.is_err()
+                || bob_client
+                    .link_get(space, boxed.link, world.origin())
+                    .await
+                    .is_err()
+        })
+        .await;
+        let proposal = rtk_types::ProposalId::from_bytes([1; 16]);
+        bob_client
+            .take_secret_deposit(found.remove(0), "token".into(), proposal)
+            .await
+            .unwrap();
+        common::eventually(&bob.endpoint, || async {
+            bob_client.advance_deposits().await.unwrap();
+            bob_client.abandoned_deposits().await.unwrap().len() == 2
+        })
+        .await;
+        for deposit in bob_client.abandoned_deposits().await.unwrap() {
+            bob_client.forget_deposit(deposit).await.unwrap();
+        }
+        assert!(bob_client.unannounced_deposits().await.unwrap().is_empty());
+    };
+    let posts = async { tokio::join!(post(b"one"), post(b"two")) };
+    tokio::select! {
+        ((), _) = async { tokio::join!(steps, async { let _ = posts.await; }) } => {}
+    }
     bob_client.stop().await.ok();
     shutdown(world).await;
 }

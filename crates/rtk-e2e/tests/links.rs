@@ -375,7 +375,8 @@ struct SecretBox {
 
 #[cfg(target_os = "linux")]
 impl SecretBox {
-    async fn create(fixture: &secret::Fixture, uses: u32) -> Self {
+    /// What `rtk link create` answers.
+    async fn request(fixture: &secret::Fixture, uses: u32) -> serde_json::Value {
         let metadata: SecretMetadataInput =
             serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
         let request = LinkCreateRequest {
@@ -396,11 +397,16 @@ impl SecretBox {
             secret_intake: Some(Box::new(metadata)),
         };
         let args = serde_json::to_string(&request).unwrap();
-        let (status, created) = fixture
+        fixture
             .daemon
             .cli(&["link", "create", "--args", &args], None)
-            .await;
-        assert!(status.success(), "{created}");
+            .await
+            .1
+    }
+
+    async fn create(fixture: &secret::Fixture, uses: u32) -> Self {
+        let created = Self::request(fixture, uses).await;
+        assert_eq!(created["reply"]["status"], "completed", "{created}");
         let url = created["reply"]["result"]["share_url"].as_str().unwrap();
         let link = serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
         let devices = PrincipalPageRequest {
@@ -487,8 +493,53 @@ fn records(fixture: &secret::Fixture) -> usize {
         .unwrap_or(0)
 }
 
+/// Make every record look as if its deposit had waited for more than a week: the proposal to
+/// activate it was made, and expired, that much earlier.
+#[cfg(target_os = "linux")]
+fn age_proposals(fixture: &secret::Fixture) {
+    const FIELD: &[u8] = b"\x06expiry";
+    let earlier = rtk_types::DurationMs::from_days(8).as_millis();
+    let records = fixture.daemon.state.path().join("secret-policies");
+    for record in std::fs::read_dir(records).unwrap() {
+        let path = record.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let (mut aged, mut rest, mut changed) = (Vec::new(), bytes.as_slice(), 0);
+        while let Some(at) = rest.windows(FIELD.len()).position(|bytes| bytes == FIELD) {
+            let (before, after) = rest.split_at(at + FIELD.len());
+            aged.extend_from_slice(before);
+            rest = after;
+            let expiry = rtk_codec::read_uvarint(&mut rest).unwrap();
+            rtk_codec::write_uvarint(&mut aged, expiry - earlier);
+            changed += 1;
+        }
+        aged.extend_from_slice(rest);
+        assert_eq!(changed, 1, "one proposal in {}", path.display());
+        let replacement = path.with_extension("aged");
+        std::fs::write(&replacement, aged).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+    }
+}
+
+/// The proposal that a notice of a held deposit names.
+#[cfg(target_os = "linux")]
+async fn proposed(fixture: &secret::Fixture, notice: &MessageView) -> rtk_proto::Proposal {
+    let text = notice.text.as_deref().unwrap();
+    let proposal = text
+        .split(|c: char| c.is_whitespace())
+        .find(|word| word.starts_with("proposal:"))
+        .expect("the notice ends with the activation it needs")
+        .parse()
+        .unwrap();
+    let request = ProposalRequest { proposal };
+    completed(fixture.daemon.call::<ops::ProposalGet>(&request).await)
+        .proposal
+        .decode()
+        .unwrap()
+}
+
 /// A custodian that cannot write says nothing about what waits for it: every deposit is still
-/// there once it can, and one whose box ended meanwhile leaves nothing behind.
+/// there once it can, however long that took, and one whose box ended meanwhile leaves nothing
+/// behind.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
@@ -496,6 +547,10 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     build_binaries().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    // Strangers may use up a part of what this custodian imports at all, and no more.
+    let greedy = SecretBox::request(&fixture, 6).await;
+    let refused = greedy["reply"]["outcome"].as_str().unwrap();
+    assert!(refused.starts_with("bound-violated"), "{greedy}");
     let boxed = SecretBox::create(&fixture, 2).await;
     let ended = SecretBox::create(&fixture, 3).await;
     fixture
@@ -514,8 +569,13 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
         .cli(&["link", "revoke", "--args", &args], None)
         .await;
     assert!(status.success(), "{revoked}");
+    age_proposals(&fixture);
     fixture.restart(None).await;
-    notices(&fixture, 2).await;
+    for notice in notices(&fixture, 2).await {
+        let proposal = proposed(&fixture, &notice).await;
+        let confirmation = fixture.confirm(&proposal).await;
+        completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    }
     tokio::time::timeout(support::WAIT, async {
         while records(&fixture) != 2 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -548,28 +608,15 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     );
 
     // The room learns that a value is held and which proposal activates it, never the value.
-    let text = notices(&fixture, 1).await[0].text.clone().unwrap();
+    let notice = notices(&fixture, 1).await.remove(0);
+    let text = notice.text.as_deref().unwrap();
     assert!(
         !text
             .as_bytes()
             .windows(canary.value().len())
             .any(|w| w == canary.value())
     );
-    let proposal: rtk_types::ProposalId = text
-        .split(|c: char| c.is_whitespace())
-        .find(|word| word.starts_with("proposal:"))
-        .expect("the notice ends with the activation it needs")
-        .parse()
-        .unwrap();
-    let proposal = completed(
-        fixture
-            .daemon
-            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
-            .await,
-    )
-    .proposal
-    .decode()
-    .unwrap();
+    let proposal = proposed(&fixture, &notice).await;
     let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     let handle = policy.handle;
     let confirmation = fixture.confirm(&proposal).await;

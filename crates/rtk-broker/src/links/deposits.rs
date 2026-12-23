@@ -38,15 +38,15 @@ const MAX_DEPOSIT_POSTERS: usize = 8;
 /// The most ciphertext a deposit carries (one broker frame, with room for the envelope).
 pub(crate) const MAX_CIPHERTEXT: usize = 700 * 1024;
 
-/// How often what lapsed is deleted in the spaces that deposits wait in, for a space whose
-/// receiver no longer asks.
+/// How often what lapsed is deleted in the spaces that deposits wait in, whether or not their
+/// receiver still asks.
 const SWEEP: Duration = Duration::from_secs(10 * 60);
 
 /// The posters waiting to be told what became of their deposits.
 #[derive(Default)]
 pub(crate) struct Posters {
     waiting: Mutex<BTreeMap<[u8; 32], (LinkId, Weak<Notify>)>>,
-    /// The spaces a deposit was queued in, or found waiting, since this broker started.
+    /// The spaces that deposits may wait in.
     spaces: Mutex<BTreeSet<SpaceId>>,
 }
 
@@ -88,34 +88,8 @@ impl Posters {
         spaces.insert(space);
     }
 
-    /// Delete what lapses in the noted spaces, until the broker stops.
-    pub(super) async fn sweep<P, J>(self: Arc<Self>, shared: Weak<Shared<P, J>>)
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        loop {
-            tokio::time::sleep(SWEEP).await;
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let spaces = self
-                .spaces
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for space in spaces {
-                let Ok(store) = store(&shared, space, &RestoreDecision::Serve) else {
-                    continue;
-                };
-                if let Ok(false) = store.drop_lapsed().await {
-                    self.spaces
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&space);
-                }
-            }
-        }
+    fn take_spaces(&self) -> BTreeSet<SpaceId> {
+        std::mem::take(&mut *self.spaces.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// `link` ended: nothing waits on it any more.
@@ -249,8 +223,41 @@ impl Posted {
     }
 }
 
+/// What a poster is told of an error, wherever it arose. A poster takes "not found" for the word
+/// that nothing was or will be redeemed, and may then seal its content again, which is another
+/// deposit. So only a verdict on the deposit or its link says that.
+///
+/// The ways out of a `POST` whose credential was verified, and what each is told:
+///
+/// | Where it ends | The poster is told |
+/// |---|---|
+/// | the submission does not decode, names another link, is too large or no age file | not found |
+/// | its depositor is not in the log, did not sign it, or is revoked | not found |
+/// | the link ended, is used up or its facts refuse it | not found |
+/// | the box, the member or the space has no place left | busy |
+/// | the log, the facts, the lease or the store cannot be read, or the compute pool is full | busy |
+/// | the commit of the queue may or may not have happened | pending |
+/// | queued, and no place left to wait for the answer | pending |
+/// | queued, and the broker stops, or a fault keeps it from looking | pending |
+/// | queued, and refused or withdrawn, or its link ended | not found |
+/// | queued, and nobody took the secret in time | pending |
+/// | redeemed, and not yet in the space | pending |
+/// | redeemed and in the space | the receipt |
+///
+/// "Busy" is about this request: it did nothing, and the same ciphertext may be posted again.
+pub(super) fn told(outcome: Outcome) -> LinkAnswer {
+    match outcome {
+        Outcome::OutcomeUnknown { .. } => LinkAnswer::Served(pending()),
+        Outcome::NotFound
+        | Outcome::PolicyDenied
+        | Outcome::Malformed
+        | Outcome::SignatureInvalid => LinkAnswer::NotFound,
+        _ => LinkAnswer::Busy,
+    }
+}
+
 /// Neither a refusal nor a receipt: the poster must take it for neither.
-fn pending() -> LinkResponse {
+pub(super) fn pending() -> LinkResponse {
     LinkResponse {
         content_type: PENDING_CONTENT.into(),
         body: Default::default(),
@@ -262,6 +269,59 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// Delete what lapses in every space, until the broker stops. A receiver that is gone, or away
+    /// for long after its box expired, asks for nothing any more, and a restart of this broker
+    /// forgets who posted where: what the store holds is read once at the start.
+    pub(super) async fn sweep(self: Arc<Self>, shared: Weak<Shared<P, J>>) {
+        let mut recovered = false;
+        loop {
+            {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                if !recovered && let Ok(scopes) = shared.journals.authority.scopes().await {
+                    recovered = true;
+                    for scope in scopes {
+                        if let rtk_proto::Scope::Space(space) = scope {
+                            self.posters.note(space);
+                        }
+                    }
+                }
+                self.sweep_once(&shared).await;
+            }
+            tokio::time::sleep(SWEEP).await;
+        }
+    }
+
+    async fn sweep_once(&self, shared: &Arc<Shared<P, J>>) {
+        for space in self.posters.take_spaces() {
+            let first = rtk_links::queue::first_lapse(&shared.journals.primary, space).await;
+            match first {
+                // Whoever queues something here from now on notes the space again.
+                Ok(None) => continue,
+                Ok(Some(at)) if at <= shared.now() => {
+                    // After a restart nobody holds the space's lease yet.
+                    if let Err(error) = self.drop_lapsed(shared, space).await {
+                        tracing::warn!(%space, %error, "lapsed deposits not deleted");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%space, %error, "waiting deposits not read");
+                }
+            }
+            self.posters.note(space);
+        }
+    }
+
+    async fn drop_lapsed(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()> {
+        self.warm(shared, space).await?;
+        store(shared, space, &RestoreDecision::Serve)?
+            .drop_lapsed()
+            .await
+            .map_err(|e| BrokerError::from_outcome(&e))
+    }
+
     /// The ops of a receiving endpoint. Each is bound to the caller being the deposit's
     /// receiver, so another member of the space can neither read nor answer a task.
     pub(super) async fn deposit_op(
@@ -351,8 +411,7 @@ where
     }
 
     /// `POST` of age ciphertext (or, for a secret box, a [`SecretDepositSubmission`]) with the
-    /// descriptor's bearer credential (§13.5). Every refusal is the uniform not-found, except
-    /// that the credential's holder, who knows the box, is told when it is busy.
+    /// descriptor's bearer credential (§13.5). [`told`] says what each error is answered with.
     pub(super) async fn public_deposit(
         &self,
         shared: &Arc<Shared<P, J>>,
@@ -390,7 +449,7 @@ where
         }
         let secret = posting.deposit.secret;
         let facts = facts(shared, d).await?;
-        let posted = store(shared, d.space, &RestoreDecision::Serve)?
+        let (id, _) = store(shared, d.space, &RestoreDecision::Serve)?
             .post_deposit(
                 posting,
                 Admission::Bearer(&factor),
@@ -398,12 +457,8 @@ where
                 &facts,
                 signer,
             )
-            .await;
-        let id = match posted {
-            Ok((id, _)) => id,
-            Err(error) if error.outcome() == Outcome::Overloaded => return Ok(LinkAnswer::Busy),
-            Err(error) => return Err(BrokerError::from_outcome(&error)),
-        };
+            .await
+            .map_err(|e| BrokerError::from_outcome(&e))?;
         // From here on the deposit is the receiver's to take: nothing that goes wrong is told as
         // a refusal.
         let Ok(posted) = Posted::new(&self.posters, d.space, d.link, id, secret) else {
@@ -452,4 +507,36 @@ where
         return Err(BrokerError::not_found());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a verdict on the deposit or its link is told as one: a poster that believes it seals
+    /// its content again.
+    #[test]
+    fn a_fault_is_never_told_as_a_refusal() {
+        for verdict in [
+            Outcome::NotFound,
+            Outcome::PolicyDenied,
+            Outcome::Malformed,
+            Outcome::SignatureInvalid,
+        ] {
+            assert!(matches!(told(verdict), LinkAnswer::NotFound));
+        }
+        for fault in [
+            Outcome::JournalUnavailable,
+            Outcome::Fenced,
+            Outcome::Overloaded,
+            Outcome::TargetUnavailable,
+            Outcome::Failed,
+        ] {
+            assert!(matches!(told(fault), LinkAnswer::Busy));
+        }
+        let LinkAnswer::Served(answer) = told(Outcome::OutcomeUnknown { reason: None }) else {
+            panic!("a commit that may have happened is pending")
+        };
+        assert_eq!(answer.content_type, PENDING_CONTENT);
+    }
 }

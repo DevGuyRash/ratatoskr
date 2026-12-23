@@ -33,7 +33,8 @@ mod dropbox;
 mod open;
 mod shortener;
 
-pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::abandon as abandon_deposits;
+pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -1797,6 +1798,14 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
+        summary(self.link_info(space, link).await?, &origin)
+    }
+
+    async fn link_info(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+    ) -> Result<rtk_links::endpoint::LinkInfo> {
         let level = self.link_level(space, link).await?;
         let frame = self
             .domain_request(
@@ -1809,7 +1818,7 @@ impl BrokerClient {
         if info.declaration.space != space || info.declaration.link != link {
             return Err(Outcome::TargetMismatch.into());
         }
-        summary(info, &origin)
+        Ok(info)
     }
 
     /// The space's links of every level, in ID order after `after`, at most `limit`.

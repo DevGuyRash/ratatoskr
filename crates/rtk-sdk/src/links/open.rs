@@ -110,14 +110,8 @@ impl Endpoint {
         let proof = match &known {
             Some(_) => None,
             None => Some(
-                crate::transparency::principal_lookup(
-                    &crate::KtSource {
-                        network: network.clone(),
-                        broker: origin.clone(),
-                    },
-                    unverified.creator_hint().0,
-                )
-                .await?,
+                crate::transparency::fetch_proof(network, &origin, unverified.creator_hint().0)
+                    .await?,
             ),
         };
         let opened = self

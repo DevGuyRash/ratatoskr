@@ -3998,6 +3998,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         }
         if returns {
             outbox::abandon(ctx, statement.space)?;
+            crate::links::abandon_deposits(ctx, statement.space)?;
         }
         // Whoever left meanwhile did so without this device seeing it.
         end_admissions(ctx, statement.space, None)?;
