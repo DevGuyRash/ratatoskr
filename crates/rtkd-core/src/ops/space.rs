@@ -600,6 +600,16 @@ async fn introduced(
             ),
         );
     }
+    if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        return crate::api::reported(
+            operation,
+            outcome,
+            None,
+            Some(
+                "the introduction ended without a conversation. Who or what ended it is not told. Repeat this command with `--new` to ask again",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,

@@ -1205,7 +1205,14 @@ impl crate::ops::DispatchContext {
                         let outcome = Outcome::CeremonyRequired;
                         reported(operation, outcome, Some(version), Some(&text))
                     }
-                    None => reported(operation, Outcome::DurablyQueued, None, None),
+                    None => reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(
+                            "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
+                        ),
+                    ),
                 }
             }
             Step::Block { principal } => {
