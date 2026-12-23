@@ -1223,6 +1223,30 @@ fn a_person_blocks_somebody_at_once() {
     assert!(held().is_empty(), "nobody was asked again");
 }
 
+/// A broker that does not start together with its daemon leaves the daemon offline only until it
+/// can: nobody has to restart anything.
+#[cfg(unix)]
+#[test]
+fn a_daemon_gets_its_broker_back_by_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let store = machine.state.path().join("broker/primary.db");
+    let readable = |mode| {
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    readable(0o000);
+    machine.run_daemon();
+    let write = ["dm", text(&bob, "principal")];
+    assert_ne!(machine.rtk(None, &write)["status"], "completed");
+    readable(0o600);
+    machine.eventually("the broker is back", || {
+        (machine.rtk(None, &write)["status"] == "completed").then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
