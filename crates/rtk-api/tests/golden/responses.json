@@ -8816,7 +8816,8 @@
           "probationary_member_limit": null,
           "publishers_only": false,
           "respond_only_when_addressed": false,
-          "swarm_budget": null
+          "swarm_budget": null,
+          "webhooks_allowed": false
         },
         "unavailable": [
           {
