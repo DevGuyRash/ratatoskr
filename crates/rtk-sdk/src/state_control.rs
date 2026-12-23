@@ -226,8 +226,10 @@ pub(crate) fn apply(
     };
     let seq = annotation.statement.seq;
     if changes_rights {
-        // A right can have run out by itself since the last change, and come back with this one.
+        // A right can have run out by itself since the last change, and come back with this one. What
+        // rested on it does not.
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+        crate::permission::follow(ctx, space)?;
     }
     let before = crate::newcomer::state_size(ctx, space)?;
     if changes_rights {
