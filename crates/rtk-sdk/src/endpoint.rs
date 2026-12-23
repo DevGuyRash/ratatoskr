@@ -292,7 +292,8 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
-    #[cfg(feature = "calls")]
+    // The media processes a call needs exist only on Unix.
+    #[cfg(all(unix, feature = "calls"))]
     if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }

@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
