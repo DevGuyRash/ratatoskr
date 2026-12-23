@@ -361,6 +361,24 @@ impl PrincipalFacts {
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| &proof.lookup.entry.attributes)
+            .filter_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::Handle(binding)
+                    if binding.principal == self.principal()
+                        && binding.status == rtk_kt::HandleStatus::Active =>
+                {
+                    Some(binding.handle.as_str())
+                }
+                _ => None,
+            })
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
@@ -828,6 +846,26 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
 }
 
 pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, advance)
+}
+
+/// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
+/// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
+/// against a head over others; only its time may not go back.
+pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, |old, new| {
+        if old.is_some_and(|(_, at)| new.1 < at) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    })
+}
+
+fn apply_heads(
+    ctx: &Ctx<'_>,
+    signed: Signed<AuthorityFeeds>,
+    advance: impl Fn(Option<(FeedHead, Timestamp)>, (FeedHead, Timestamp)) -> Result<()>,
+) -> Result<()> {
     let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
     if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)

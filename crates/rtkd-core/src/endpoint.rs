@@ -171,6 +171,10 @@ impl Drop for BrokerSession {
 pub enum EnrollAs {
     /// A local agent whose keys it holds itself.
     Agent,
+    /// The person who founds the installation (PRD §4.2, "One command, locally"). They are the
+    /// org's identity authority here, so there is nobody else to authenticate to; a person who
+    /// joins somebody else's org enrolls with a ticket and a passkey instead.
+    Person,
     /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
     /// never be a member of a direct or note-to-self space.
     Bridge(rtk_types::OperatingParty),
@@ -289,7 +293,7 @@ impl EndpointRuntime {
                     principal,
                     ClientClass::Native,
                     match who {
-                        EnrollAs::Agent => KeyCustody::PrincipalHeld,
+                        EnrollAs::Agent | EnrollAs::Person => KeyCustody::PrincipalHeld,
                         EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
                     },
                     now,
@@ -302,6 +306,7 @@ impl EndpointRuntime {
                     principal_id: principal,
                     kind: match who {
                         EnrollAs::Agent => PrincipalKind::Agent,
+                        EnrollAs::Person => PrincipalKind::Human,
                         EnrollAs::Bridge(_) => PrincipalKind::Service,
                     },
                     org,
@@ -368,6 +373,13 @@ impl EndpointRuntime {
             )?));
         }
         if let Ok(identity) = runtime.endpoint.identity().await {
+            if *who == EnrollAs::Person
+                && identity.credential.statement.kind != PrincipalKind::Human
+            {
+                return Err(Error::denied(
+                    "this installation already belongs to an agent: a person starts with a new state directory",
+                ));
+            }
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.
@@ -928,6 +940,7 @@ impl EndpointRuntime {
             .map_err(domain)?;
         self.observe_local_log(session.local.as_ref()).await?;
         self.prepare_broker_spaces(&session.client).await?;
+        refresh_listing(&session.client).await;
         session.client.flush();
         *slot = Some(session);
         drop(slot);
@@ -1115,12 +1128,7 @@ impl EndpointRuntime {
             .await
             .map_err(domain)?;
         self.prepare_broker_spaces(&client).await?;
-        if let Some(display_name) = load_display_name(&self.state_dir)? {
-            client
-                .publish_display_name(display_name)
-                .await
-                .map_err(|error| assembly(error, "remote broker display publication"))?;
-        }
+        refresh_listing(&client).await;
         client.flush();
         *slot = Some(BrokerSession::new(
             &self.endpoint,
@@ -1223,7 +1231,8 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    /// Persist a display name until the next authenticated broker attachment publishes it.
+    /// Keep the name this principal gives itself. It stays on this device: the directory shows it
+    /// only once the controller lists the principal (§13.9).
     pub fn set_display_name(&self, display_name: String) -> Result<()> {
         if display_name.trim().is_empty()
             || display_name.len() > 256
@@ -1233,6 +1242,10 @@ impl EndpointRuntime {
         }
         std::fs::write(self.state_dir.join("display-name"), display_name)?;
         Ok(())
+    }
+
+    pub fn display_name(&self) -> Result<Option<String>> {
+        load_display_name(&self.state_dir)
     }
 
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
@@ -1362,6 +1375,16 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         return Err(Error::malformed("remote broker endpoint"));
     }
     Ok(Some(provision))
+}
+
+/// A listed card says what it must disclose now. An edit never lists (§13.9), so a principal
+/// nobody listed stays out of the directory.
+async fn refresh_listing(client: &rtk_sdk::BrokerClient) {
+    if let Err(error) = client.edit_listing(rtk_sdk::CardEdit::default()).await
+        && error.outcome() != Outcome::NotFound
+    {
+        tracing::warn!(outcome = %error.outcome(), "listed card not refreshed");
+    }
 }
 
 fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
