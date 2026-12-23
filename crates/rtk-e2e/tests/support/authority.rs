@@ -24,6 +24,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "../../../rtkd-core/tests/support/static_kt.rs"]
+pub mod static_kt;
+
 pub const NAMESPACE: &str = "roles.invalid";
 
 /// The `rtkd` under test: the one built here, or the one `RTK_E2E_RTKD` names where nothing builds.
@@ -928,7 +931,7 @@ impl Org {
             origin: format!("rtk.{}/kt/1", pins.namespace),
             log_key: pins.kt_log.clone(),
             vrf: pins.kt_vrf,
-            ..rtkd_core::endpoint::local_kt_trust()
+            ..static_kt::trust()
         };
         (provision, kt)
     }
