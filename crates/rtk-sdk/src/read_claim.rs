@@ -1,7 +1,7 @@
 //! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted
 //! ordinal before returning its signed grant; losing that response consumes the ordinal.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind, seq_key};
+use crate::store::{kind, seq_key};
 use crate::{InboxState, Result, SdkError};
 pub use rtk_broker::read_claim::{ReadClaimGrant, ReadClaimRequest};
 use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};

@@ -2060,8 +2060,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
                 request,
             };
             let progress = api::completed(c.call::<ops::RequestGet>(&input).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     };
