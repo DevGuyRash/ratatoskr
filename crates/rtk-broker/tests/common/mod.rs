@@ -196,6 +196,8 @@ impl Org {
                     .unwrap(),
                 ),
                 probationary,
+                generation: 0,
+                signers: None,
             },
         }
     }

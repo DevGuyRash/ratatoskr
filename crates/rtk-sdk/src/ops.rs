@@ -2000,7 +2000,7 @@ impl Endpoint {
                 }
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -2038,7 +2038,7 @@ impl Endpoint {
                 crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -2087,7 +2087,7 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let devices = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             crate::ceremony::complete(
                 &pending,
                 &confirmation,

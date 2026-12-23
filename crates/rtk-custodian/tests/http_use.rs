@@ -423,6 +423,78 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     );
 }
 
+/// §7.11, §3.9: the policy's own expiry, which the creator confirmed, may be far beyond the
+/// capability-token lifetime. Every token minted from it still ends within its hour, so a
+/// custodian that only holds an earlier token refuses once that hour has passed; a creator that
+/// is still there mints the next one and the same confirmed credential goes on working. A stale
+/// revocation feed and a revocation stop it whatever the policy's expiry.
+#[tokio::test]
+async fn a_credential_outlives_its_tokens_until_it_is_revoked() {
+    let world = World::start(true).await;
+    let mut policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        None,
+        world.env.now(),
+    );
+    policy.expires = world.env.now().saturating_add(DurationMs::from_days(90));
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    import(
+        &world.custodian,
+        &world.creator,
+        &policy,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    let first = call();
+    let token = first.token.clone();
+    done(&world.custodian.use_secret(first).await);
+
+    world.env.clock.advance(
+        rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME.saturating_add(DurationMs::from_secs(1)),
+    );
+    // Everything else about this use is fresh: only the token is an hour old.
+    let mut cut_off = call();
+    cut_off.token = token;
+    refusal(&world.custodian.use_secret(cut_off).await);
+    assert_eq!(world.orders_sent(), 1);
+    done(&world.custodian.use_secret(call()).await);
+    assert_eq!(world.orders_sent(), 2);
+
+    // Long after, but still within the policy: the feed bound still decides.
+    world.env.clock.advance(DurationMs::from_hours(20));
+    let mut stale = call();
+    stale.facts.revocation_as_of = rtk_types::Timestamp::from_millis(
+        world.env.now().as_millis() - policy.revocation_freshness.as_millis() - 1,
+    );
+    refusal(&world.custodian.use_secret(stale).await);
+    done(&world.custodian.use_secret(call()).await);
+    world.custodian.revoke(policy.handle).await.unwrap();
+    refusal(&world.custodian.use_secret(call()).await);
+    assert_eq!(world.orders_sent(), 3);
+}
+
 /// SEC-7.11-ADAPTER-HTTP (network policy): a destination outside the operator's network policy
 /// is refused before anything is sent.
 #[tokio::test]

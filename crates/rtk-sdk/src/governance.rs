@@ -194,6 +194,33 @@ pub(crate) struct Conferral<T> {
     pub postures: Vec<Signed<crate::MemberPosture>>,
 }
 
+/// Let `policy` say what it will once this device's own change of authority `name` is sequenced, as far
+/// as the change can take a right away.
+pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> Result<()> {
+    match name {
+        ROLE_CONTROL => {
+            let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            policy.roles.insert(role.statement.role.clone(), role);
+        }
+        GRANT_REVOKE_CONTROL => {
+            let revoked: rtk_proto::Signed<GrantRevocation> = rtk_codec::from_slice(bytes)?;
+            let ids = &revoked.statement.ids;
+            policy
+                .grants
+                .retain(|grant| !grant.statement.revocation.iter().any(|id| ids.contains(id)));
+        }
+        crate::authority::CONTROL => {
+            type Snapshot = Conferral<crate::authority::AuthoritySnapshot>;
+            let snapshot = rtk_codec::from_slice::<Snapshot>(bytes)?.statement;
+            policy
+                .authority
+                .insert(snapshot.statement.principal, snapshot);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
 pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
 pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
@@ -548,16 +575,7 @@ impl Endpoint {
             if manifest.principal != principal {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let old = ctx
-                .tx
-                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-                .unwrap_or(ConsentManifest {
-                    principal,
-                    version: 0,
-                    base_version: None,
-                    rules: Vec::new(),
-                    issued_at: ctx.now,
-                });
+            let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
@@ -1757,26 +1775,28 @@ fn apply_routine(
     Ok(ControllerWrite::Applied)
 }
 
+/// The manifest in force. Without one, an empty version 0 stands for the defaults of §12.9,
+/// which decide whatever no rule says: a first restriction starts from it.
+fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
+    Ok(crate::ops::consent_config(ctx.tx)?
+        .0
+        .unwrap_or(ConsentManifest {
+            principal: ctx.principal()?,
+            version: 0,
+            base_version: None,
+            rules: Vec::new(),
+            issued_at: ctx.now,
+        }))
+}
+
 /// Refuse a statement whose local effect could not apply now: a loosening or replacement that
-/// names a manifest version other than the one in force fails its compare-and-set before it is
+/// was made from another decision than the one in force fails its compare-and-set before it is
 /// journaled (§12.9).
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    let current = || -> Result<ConsentManifest> {
-        ctx.tx
-            .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-            .ok_or(SdkError::Outcome(Outcome::NotFound))
-    };
-    match &statement.statement.body {
-        ControllerStatementBody::ConsentLoosen(manifest) => {
-            rtk_policy::compare_and_set_loosen(&current()?, manifest.clone())?;
-        }
-        ControllerStatementBody::ConsentReplace(manifest) => {
-            let old = current()?;
-            if manifest.principal != old.principal || manifest.base_version != Some(old.version) {
-                return Err(SdkError::Outcome(Outcome::CasConflict));
-            }
-        }
-        _ => {}
+    if let ControllerStatementBody::ConsentLoosen(manifest)
+    | ControllerStatementBody::ConsentReplace(manifest) = &statement.statement.body
+    {
+        crate::consent_review::replacement(ctx, manifest)?;
     }
     Ok(())
 }
@@ -1786,54 +1806,27 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 /// effect through the replayed controller set, a role binding through the binding store, and a
 /// reveal through the secret path that verifies its window; none has another local effect.
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    let principal = statement.statement.principal;
     match &statement.statement.body {
         ControllerStatementBody::ConsentNarrow(manifest) => {
-            let old = ctx
-                .tx
-                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
-        ControllerStatementBody::ConsentLoosen(manifest) => {
-            let old = ctx
-                .tx
-                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let replacement = rtk_policy::compare_and_set_loosen(&old, manifest.clone())?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &replacement)?;
-            crate::consent_review::reviewed(ctx, &replacement, statement.statement.signed_at)?;
-        }
-        ControllerStatementBody::ConsentReplace(manifest) => {
-            let old = ctx
-                .tx
-                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if manifest.principal != old.principal || manifest.base_version != Some(old.version) {
-                return Err(SdkError::Outcome(Outcome::CasConflict));
+        ControllerStatementBody::ConsentLoosen(manifest)
+        | ControllerStatementBody::ConsentReplace(manifest) => {
+            let next = crate::consent_review::replacement(ctx, manifest)?;
+            if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
+                crate::identity_bindings::retain_manifest(ctx, &old)?;
             }
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
-            crate::consent_review::reviewed(ctx, manifest, statement.statement.signed_at)?;
+            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
+            crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)?;
         }
         ControllerStatementBody::BridgeOptIn {
             target,
             space,
             expiry,
         } => {
-            let manifest = ctx
-                .tx
-                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
-                .unwrap_or(ConsentManifest {
-                    principal,
-                    version: 0,
-                    base_version: None,
-                    rules: Vec::new(),
-                    issued_at: ctx.now,
-                });
+            let manifest = in_force(ctx)?;
             let rule = rtk_proto::ConsentRule::new(
                 rtk_proto::ConsentSubject::ViaBridge,
                 rtk_proto::ConsentAction::Derivatives,

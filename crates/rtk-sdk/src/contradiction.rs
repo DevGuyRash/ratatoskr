@@ -60,6 +60,10 @@ pub(crate) fn reject_commit(
     authenticated: bool,
     error: &SdkError,
 ) -> Result<()> {
+    // One that missed a control may be judging without what the commit rests on.
+    if crate::newcomer::misses_any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, "missing-control");
+    }
     let judged = authenticated
         || matches!(
             error,
@@ -70,7 +74,7 @@ pub(crate) fn reject_commit(
                     | rtk_mls::Error::KeyPackageLifetime
             )
         );
-    // A device that missed a control would reject what the members rightly accepted.
+    // A device whose state no second holder confirmed could be the one that is wrong.
     if judged
         && crate::newcomer::confirmation(ctx, space)? == crate::StateConfirmation::Confirmed
         && !ctx.tx.exists(REJECTED, space.as_bytes())?
