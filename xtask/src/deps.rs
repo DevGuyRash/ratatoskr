@@ -160,8 +160,17 @@ pub fn check_workspace(root: &Path, packages: &[Package]) -> Result<Vec<String>,
         .map_err(|e| format!("cannot read docs/DEPENDENCIES.md: {e}"))?;
     let mut violations = check(&external_workspace_deps(&manifest)?, &documented(&doc));
     violations.extend(incomplete(&doc));
+    let assessments = std::fs::read_to_string(root.join("docs/COMPONENTS.md"))
+        .map_err(|e| format!("cannot read docs/COMPONENTS.md: {e}"))?;
     let mut used = BTreeSet::new();
     for package in packages {
+        // §22.2 assesses every first-party component as well.
+        if !assessments
+            .lines()
+            .any(|line| line.starts_with('|') && line.contains(&format!("`{}`", package.name)))
+        {
+            violations.push(format!("{} has no row in docs/COMPONENTS.md", package.name));
+        }
         let path = &package.manifest_path;
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;

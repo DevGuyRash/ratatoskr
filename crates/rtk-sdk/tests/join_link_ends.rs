@@ -32,6 +32,7 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
         let world = connect_world(pki, alice).await;
         let alice = &world.alice.endpoint;
         let (space, thread, bob, bob_client) = room(&world).await;
+        empower(&world, space, &bob, &["link:create:L1"]).await;
         let (carol, carol_client) = stranger(&world, 401).await;
         let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
         let seen = redeem(&world, &carol, &url).await.unwrap();

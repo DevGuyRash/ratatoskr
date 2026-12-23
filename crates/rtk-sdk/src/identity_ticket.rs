@@ -144,7 +144,7 @@ fn not_usable() -> SdkError {
     SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable)
 }
 
-fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
+pub(crate) fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
     Ok(match ctx.inner.keystore.agreement_key(CLAIM_KEY)? {
         Some(key) => key,
         None => {
@@ -278,6 +278,90 @@ pub(crate) fn issue_bearer(
     let claim_key = claim_key(ctx)?.public_key();
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
     Ok((ticket, token, claim_key))
+}
+
+/// Everything a claim has to hold before the ticket it names makes a principal: the ticket, used up
+/// by it, whom it enrolls and with which device, as judged at `at`. Nothing is stored.
+pub(crate) fn enrollable(
+    ctx: &mut Ctx<'_>,
+    claim: &TicketClaim,
+    at: Timestamp,
+) -> Result<(EnrollmentTicket, PrincipalId, rtk_identity::EnrollmentClaim)> {
+    let presentation = &claim.presentation;
+    let id = presentation.proof.ticket;
+    let mut ticket: EnrollmentTicket = ctx
+        .tx
+        .get(kind::ENROLLMENT_TICKET, &id.0)?
+        .ok_or_else(not_usable)?;
+    // A re-issuance takes effect only after its objection window closed without a veto
+    // from a surviving device or the recovery signer of the principal it replaces (§4.6).
+    if let Some((previous, announcement)) =
+        ctx.tx
+            .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
+                kind::REISSUE_TICKET,
+                &id.0,
+            )?
+        && !matches!(
+            crate::identity_journal::recovery_state(
+                ctx.tx,
+                &ctx.inner.trust,
+                at,
+                previous,
+                false,
+                &announcement,
+            )?,
+            Some(rtk_identity::RecoveryState::Applied { .. })
+        )
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = claim_key(ctx)?;
+    let token = rtk_crypto::hpke_open(
+        &key,
+        rtk_identity::TICKET_CLAIM_CONTEXT,
+        &presentation.digest()?,
+        &claim.sealed_token,
+    )
+    .map_err(|_| not_usable())?;
+    let token = EnrollmentToken::from_bytes(&token)?;
+    // A human's first-device ceremony must name exactly the keys presented; the identity
+    // crate then checks its confirmation against this library's rendering.
+    let rendering = match &presentation.ceremony {
+        Some(ceremony) => {
+            let TypedDecision::FirstDeviceEnrollment(decision) =
+                crate::ceremony::decision(&ceremony.proposal)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if decision.ticket != id
+                || decision.device != presentation.proof.device
+                || decision.device_key != presentation.proof.device_key
+                || decision.controllers != presentation.controllers
+                || presentation
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.key != decision.recovery_key)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Some(crate::ceremony::render(&ceremony.proposal)?.text)
+        }
+        None => None,
+    };
+    let enrolled = ticket.redeem_presentation(
+        &token,
+        presentation,
+        rendering.as_deref(),
+        ctx.inner.webauthn(),
+        at,
+    )?;
+    let principal = ticket.principal.ok_or_else(not_usable)?;
+    if crate::facts::load(ctx.tx, principal)?.is_some()
+        || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
+    {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
+    Ok((ticket, principal, enrolled))
 }
 
 impl Endpoint {
@@ -441,6 +525,17 @@ impl Endpoint {
         claim: TicketClaim,
         authority: rtk_crypto::SigningKey,
     ) -> Result<LinkApproval> {
+        self.redeem_claim(claim, authority, None).await
+    }
+
+    /// As [`Self::redeem_enrollment_ticket`], with the ticket judged at `at` where its use was
+    /// decided then.
+    pub(crate) async fn redeem_claim(
+        &self,
+        claim: TicketClaim,
+        authority: rtk_crypto::SigningKey,
+        at: Option<Timestamp>,
+    ) -> Result<LinkApproval> {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
             if identity.authority.key != authority.verifying_key() {
@@ -460,78 +555,7 @@ impl Endpoint {
                     Err(not_usable())
                 };
             }
-            let mut ticket: EnrollmentTicket = ctx
-                .tx
-                .get(kind::ENROLLMENT_TICKET, &id.0)?
-                .ok_or_else(not_usable)?;
-            // A re-issuance takes effect only after its objection window closed without a veto
-            // from a surviving device or the recovery signer of the principal it replaces (§4.6).
-            if let Some((previous, announcement)) =
-                ctx.tx
-                    .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
-                        kind::REISSUE_TICKET,
-                        &id.0,
-                    )?
-                && !matches!(
-                    crate::identity_journal::recovery_state(
-                        ctx.tx,
-                        &ctx.inner.trust,
-                        ctx.now,
-                        previous,
-                        false,
-                        &announcement,
-                    )?,
-                    Some(rtk_identity::RecoveryState::Applied { .. })
-                )
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let key = claim_key(ctx)?;
-            let token = rtk_crypto::hpke_open(
-                &key,
-                rtk_identity::TICKET_CLAIM_CONTEXT,
-                &presentation.digest()?,
-                &claim.sealed_token,
-            )
-            .map_err(|_| not_usable())?;
-            let token = EnrollmentToken::from_bytes(&token)?;
-            // A human's first-device ceremony must name exactly the keys presented; the identity
-            // crate then checks its confirmation against this library's rendering.
-            let rendering = match &presentation.ceremony {
-                Some(ceremony) => {
-                    let TypedDecision::FirstDeviceEnrollment(decision) =
-                        crate::ceremony::decision(&ceremony.proposal)?
-                    else {
-                        return Err(Outcome::PolicyDenied.into());
-                    };
-                    if decision.ticket != id
-                        || decision.device != presentation.proof.device
-                        || decision.device_key != presentation.proof.device_key
-                        || decision.controllers != presentation.controllers
-                        || presentation
-                            .recovery
-                            .as_ref()
-                            .is_none_or(|recovery| recovery.key != decision.recovery_key)
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    Some(crate::ceremony::render(&ceremony.proposal)?.text)
-                }
-                None => None,
-            };
-            let enrolled = ticket.redeem_presentation(
-                &token,
-                presentation,
-                rendering.as_deref(),
-                ctx.inner.webauthn(),
-                ctx.now,
-            )?;
-            let principal = ticket.principal.ok_or_else(not_usable)?;
-            if crate::facts::load(ctx.tx, principal)?.is_some()
-                || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
-            {
-                return Err(Outcome::DeviceDuplicate.into());
-            }
+            let (ticket, principal, enrolled) = enrollable(ctx, &claim, at.unwrap_or(ctx.now))?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,

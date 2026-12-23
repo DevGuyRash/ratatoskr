@@ -9,6 +9,7 @@
 //! - [`policy`]: envelopes, five policy levels, trigger evaluation and acceptance windows.
 //! - [`copy`]: delivery/burn ordering, read claims and erasure of controlled copies.
 //! - [`integrity`]: authenticated tombstones, sender chains and covering checkpoints.
+//! - [`request`]: which sequenced statements close a request, and when.
 //! - [`feed`]: ordered authority replay and the five burn freshness gates.
 //! - [`derivatives`]: inherited classes, managed quotes, redaction and export decisions.
 //! - [`receipts`], [`audit`], [`report`]: issuer roles, metadata audit and franked reports.
@@ -29,6 +30,7 @@ pub mod limits;
 pub mod policy;
 pub mod receipts;
 pub mod report;
+pub mod request;
 
 pub use error::Error;
 

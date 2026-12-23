@@ -80,6 +80,8 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Size-padding buckets (§5); an empty list takes the default ones.
+    pub size_buckets: Option<Vec<u32>>,
     /// Who may write which register (§6.13): the complete table.
     pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
     /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
@@ -87,6 +89,9 @@ pub struct PolicyChange {
     pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
     /// Directory card fields to change (§13.1).
     pub card: Option<crate::CardEdit>,
+    /// Whoever makes a transparent space Listed was told that what is said in it from then on is
+    /// public. Without it the change is refused.
+    pub goes_public: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -131,6 +136,9 @@ pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
+    if !rtk_proto::SizeBucket::valid(policy.padding()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     policy.card.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
@@ -471,6 +479,21 @@ impl Endpoint {
             .await
     }
 
+    /// Whether `change` would make public what is said in `space` from then on.
+    pub async fn goes_public(&self, space: SpaceId, change: &PolicyChange) -> Result<bool> {
+        let listed = change
+            .discoverability
+            .or(change.policy.as_ref().map(|policy| policy.discoverability))
+            == Some(rtk_types::Discoverability::Listed);
+        self.run(move |ctx| {
+            let policy = space::load(ctx.tx, space)?.policy;
+            Ok(listed
+                && policy.policy.confidentiality == rtk_types::Confidentiality::Transparent
+                && !crate::transparent::is_public(&policy))
+        })
+        .await
+    }
+
     /// Queue a complete signed policy revision. CAS and administration are checked at both
     /// queue and sequence time. A changed GroupContext is applied only with its MLS commit.
     pub async fn change_space_policy(
@@ -497,6 +520,9 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(buckets) = options.size_buckets {
+                next.buckets = buckets;
+            }
             let explicit = options.policy.is_some();
             if let Some(labels) = options.labels {
                 next.labels = labels;
@@ -512,6 +538,12 @@ impl Endpoint {
                     .discoverability
                     .unwrap_or(next.policy.discoverability),
             );
+            if crate::transparent::is_public(&next)
+                && !crate::transparent::is_public(&record.policy)
+                && !options.goes_public
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             if let Some(value) = options.retention {
                 next.retention_floor = value.floor();
                 next.retention_ceiling = value.ceiling();
@@ -985,6 +1017,7 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
+        crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
         record.policy = next;
         record.policy_statement = change.statement;
         space::store(ctx.tx, &record)
@@ -1147,7 +1180,9 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        record.policy = keep_governance(&record.policy, change.policy);
+        let next = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;

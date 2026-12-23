@@ -81,10 +81,10 @@ async fn clustered_devices(env: Env) {
 /// The lease row's time to live in these tests.
 const TTL_MS: u64 = 1_500;
 
-fn lease_config(env: &Env) -> String {
+fn lease_config(env: &Env, ttl_ms: u64) -> String {
     let pg = env.pg.as_ref().unwrap();
     format!(
-        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {TTL_MS}\n",
+        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {ttl_ms}\n",
         pg.conninfo(&pg.leases)
     )
 }
@@ -98,7 +98,7 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
-    let lease = lease_config(&env);
+    let lease = lease_config(&env, TTL_MS);
     let mut holder = Process::spawn(&write_config(&env, &env.path("a"), &lease), None, false).await;
     let next = Process::spawn(&write_config(&env, &env.path("b"), &lease), None, false).await;
     let third = Process::spawn(&write_config(&env, &env.path("c"), &lease), None, false).await;
@@ -155,7 +155,8 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
 async fn deposed_sequencer(env: Env) {
     let lease = match env.backend {
         Backend::Sqlite => String::new(),
-        Backend::Postgres => lease_config(&env),
+        // Long enough that a slow machine reaches the second broker while the lease is live.
+        Backend::Postgres => lease_config(&env, 15_000),
     };
     // The first broker cannot renew its lease (as if partitioned from the lease store) and so
     // never learns that it lost it.
@@ -191,18 +192,20 @@ async fn deposed_sequencer(env: Env) {
             Outcome::Fenced,
             "a live lease row refuses a second holder"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     }
-    let reply = carol
-        .call(&message(
-            &carol_id,
-            space,
-            1,
-            &Spec::text(),
-            b"second broker",
-        ))
-        .await;
-    let taken: SendAccepted = open_or_refusal(&reply).unwrap();
+    let request = message(&carol_id, space, 1, &Spec::text(), b"second broker");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let taken = loop {
+        match open_or_refusal::<SendAccepted>(&carol.call(&request).await) {
+            Ok(taken) => break taken,
+            Err(outcome) => assert_eq!(outcome, Outcome::Fenced),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lease ends when nobody renews it"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
     assert!(
         taken.annotation.statement.generation > first_generation,
         "the second broker sequences at a later generation"

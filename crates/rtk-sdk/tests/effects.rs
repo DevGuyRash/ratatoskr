@@ -694,6 +694,97 @@ async fn an_e3_at_most_once_effect_is_never_retried_silently_after_a_crash() {
     b.close().await;
 }
 
+/// §12.9, F3: the operator's list says what an agent executes for others. What the agent asks of
+/// its own endpoint runs without being listed. What it carries for a delegate does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let feeds = pki.feeds(1);
+    let held = rtk_types::KeyCustody::PrincipalHeld;
+    let agent = Member::enroll_undecided(&pki, 61, PrincipalKind::Agent, feeds, held, false).await;
+    agent
+        .endpoint
+        .set_agent_policy(rtk_policy::AgentConsentPolicy {
+            own_org: Some(pki.org),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent.endpoint.install_reference_consent().await.unwrap();
+    let client = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = agent
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let runner = EffectRunner::new(agent.endpoint.clone());
+
+    let own = effect_request(&agent, &[], &client, space, NOTIFY_E3, 1).await;
+    runner
+        .claim(&client, space, own, Generation(1))
+        .await
+        .unwrap();
+    let outcome = runner.run(&client, space, own, &system).await.unwrap();
+    assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
+
+    let capability = agent
+        .endpoint
+        .grant_capability(
+            space,
+            agent.endpoint.device_key(),
+            BTreeSet::from([Right::new(NOTIFY_E3).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let delegate = agent.endpoint.delegate(rtk_sdk::DelegateContext::new(
+        rtk_types::PrincipalId::from_bytes([73; 16]),
+        rtk_policy::CapabilityToken::from_bytes(capability.0.clone()).unwrap(),
+        agent.endpoint.device_key(),
+        true,
+        RequestId::from_bytes([74; 16]),
+    ));
+    let (id, carried) = delegate
+        .request(
+            RequestId::from_bytes([75; 16]),
+            RequestSpec {
+                space,
+                thread: agent.endpoint.space_info(space).await.unwrap().main_thread,
+                op: NOTIFY_E3.into(),
+                args: rtk_codec::to_vec(&2u32).unwrap(),
+                capability,
+                deadline: agent
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_hours(1)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: BTreeSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let declined = match runner.claim(&client, space, carried, Generation(1)).await {
+        Ok(_) => runner
+            .run(&client, space, carried, &system)
+            .await
+            .unwrap_err(),
+        Err(error) => error,
+    };
+    assert_eq!(declined.outcome(), Outcome::DeclinedByExecutor);
+    assert_eq!(fake.counts().requests, 1);
+    client.close().await;
+}
+
 /// A team space where Bob and Carol both hold Alice's requests; Carol is the replacement.
 async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode: ExternalMode) {
     // The clock starts behind real time so leases can expire without running ahead of the

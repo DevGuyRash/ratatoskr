@@ -48,6 +48,11 @@ pub struct Gateway {
     pub(crate) pool: Arc<rtk_sdk::services::crypto::ComputePool>,
     /// Where the transparency log and the host's operator statement are read.
     pub(crate) observer: rtk_sdk::KtSource,
+    /// What this gateway is telling the members of each space about itself. Held while a delegate
+    /// is announced and registered, so that no list without it goes out in between.
+    pub(crate) declarations: crate::inventory::Declarations,
+    /// Wakes the upkeep when the members have something new to be told.
+    pub(crate) changed: tokio::sync::Notify,
 }
 impl Gateway {
     #[allow(clippy::too_many_arguments)] // concrete runtime owners and verified deployment inputs
@@ -86,6 +91,8 @@ impl Gateway {
             custodian,
             pool,
             observer,
+            declarations: Default::default(),
+            changed: Default::default(),
             links: Default::default(),
         };
         Ok(gateway)
@@ -93,10 +100,11 @@ impl Gateway {
     /// Who receives what a delegate with these services reads, as its ledger entry names them.
     pub(crate) async fn disclosure(
         &self,
-        services: &[String],
+        services: &[crate::DelegateService],
     ) -> Result<rtk_sdk::GatewayRecipients> {
         let host = self.endpoint.broker_operating_parties().await?;
-        Ok(self.declaration.disclosure(&host, services.to_vec()))
+        let names = services.iter().map(|service| service.name.clone());
+        Ok(self.declaration.disclosure(&host, names.collect()))
     }
     pub fn auth(&self) -> &AuthStore {
         &self.auth
@@ -263,20 +271,19 @@ impl Gateway {
             ));
         }
         if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
-            return self.serve_l3(path, &parts.method, &parts.headers).await;
+            let content = match parts.method {
+                Method::POST => read_body(body).await?,
+                _ => Bytes::new(),
+            };
+            return self
+                .serve_l3(path, &parts.method, &parts.headers, content)
+                .await;
         }
         if parts.method != Method::POST {
             return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
         }
         let permit = self.auth.admit(&parts.headers).await?;
-        let bytes = tokio::time::timeout(
-            Duration::from_secs(20),
-            Limited::new(body, MAX_BODY).collect(),
-        )
-        .await
-        .map_err(|_| Error::from(Outcome::TimedOut))?
-        .map_err(|_| Error::from(Outcome::Malformed))?
-        .to_bytes();
+        let bytes = read_body(body).await?;
         let mut authenticated = self
             .auth
             .authenticate(
@@ -413,7 +420,11 @@ impl Gateway {
                     .generation
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
-                let info = endpoint.request_info(args.space, args.request).await?;
+                // What it may not see answers like what does not exist (§13.9).
+                let info = endpoint
+                    .request_info(args.space, args.request)
+                    .await
+                    .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
@@ -498,7 +509,8 @@ impl Gateway {
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
                 let info = endpoint
                     .request_info(args.space, args.result.request)
-                    .await?;
+                    .await
+                    .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
@@ -544,16 +556,20 @@ impl Gateway {
         named: Option<ThreadId>,
         reply_to: Option<rtk_sdk::services::types::MessageRef>,
     ) -> Result<ThreadId> {
-        let thread = match (named, reply_to) {
-            (Some(thread), _) => thread,
-            (None, Some(target)) => {
+        let answered = match reply_to {
+            Some(target) => Some(
                 self.endpoint
                     .history_entry(target)
                     .await?
-                    .ok_or(Outcome::NotFound)?
-                    .thread
-            }
-            (None, None) => match registration.threads.first() {
+                    .map(|entry| entry.thread)
+                    .filter(|thread| registration.threads.contains(thread))
+                    .ok_or(Outcome::NotFound)?,
+            ),
+            None => None,
+        };
+        let thread = match named.or(answered) {
+            Some(thread) => thread,
+            None => match registration.threads.first() {
                 Some(thread) if registration.threads.len() == 1 => *thread,
                 _ => {
                     return Err(Error::new(
@@ -718,6 +734,7 @@ impl Gateway {
             Some("initialize") => {
                 serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"rtk-gateway","version":env!("CARGO_PKG_VERSION")}})
             }
+            Some("ping") => serde_json::json!({}),
             Some("notifications/initialized") => {
                 return Ok(response(202, "application/json", Vec::new()));
             }
@@ -800,13 +817,22 @@ fn private_error(error: rtk_sdk::SdkError) -> Error {
         _ => error.into(),
     }
 }
-fn random_request() -> RequestId {
+pub(crate) fn random_request() -> RequestId {
     let mut bytes = [0; 16];
     rtk_sdk::services::crypto::rand_core::RngCore::fill_bytes(
         &mut rtk_sdk::services::crypto::OsRng,
         &mut bytes,
     );
     RequestId::from_bytes(bytes)
+}
+/// A request's body, bounded in size and time.
+async fn read_body(body: Incoming) -> Result<Bytes> {
+    let body = Limited::new(body, MAX_BODY).collect();
+    Ok(tokio::time::timeout(Duration::from_secs(20), body)
+        .await
+        .map_err(|_| Error::from(Outcome::TimedOut))?
+        .map_err(|_| Error::from(Outcome::Malformed))?
+        .to_bytes())
 }
 pub(crate) fn operation_response(
     id: OperationId,

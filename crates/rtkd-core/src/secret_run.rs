@@ -131,7 +131,11 @@ mod implementation {
                 .map_err(domain)?;
             let state = self
                 .endpoint
-                .secret_use_state(self.record.space, self.record.policy.handle)
+                .secret_use_state(
+                    self.record.space,
+                    self.record.policy.handle,
+                    self.record.policy.creator,
+                )
                 .await
                 .map_err(domain)?;
             let mut nonce = [0; 32];

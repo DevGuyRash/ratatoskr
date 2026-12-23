@@ -39,7 +39,7 @@ async fn gate_facts_are_reported_as_found() {
     );
 
     assert!(matches!(
-        alice.endpoint.secret_use_state(space, rtk_types::SecretHandleId::from_bytes([71; 16])).await,
+        alice.endpoint.secret_use_state(space, rtk_types::SecretHandleId::from_bytes([71; 16]), alice.principal).await,
         Err(error) if error.outcome() == Outcome::PolicyDenied
     ));
 

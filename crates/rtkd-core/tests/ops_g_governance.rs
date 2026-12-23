@@ -849,6 +849,27 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
         },
         true,
     );
+    // §25 F3: an agent's opt-in names one attachment and ends within 30 days, however many of its
+    // controllers sign.
+    let attachment =
+        rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([91; 16]));
+    let whole = rtk_proto::BridgeTarget::Platform {
+        platform: "telegram".into(),
+        operator: "somebody".into(),
+    };
+    for (target, days) in [(attachment, 31), (whole, 1)] {
+        let now = f.members[0].endpoint().now();
+        let wide = Body::BridgeOptIn {
+            target,
+            space: Some(f.space),
+            expiry: now.saturating_add(DurationMs::from_days(days)),
+        };
+        reported(
+            a.call::<ops::ConsentBridgeOptIn>(&statement(&controller(&f, wide, true)))
+                .await,
+            Outcome::PolicyDenied,
+        );
+    }
     let mut unsigned = opt.clone();
     unsigned.signatures.clear();
     reported(
@@ -2609,7 +2630,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     })
     .await;
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
+        link: None,
         note: "once more".into(),
         introduction: None,
     };

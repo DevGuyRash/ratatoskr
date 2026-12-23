@@ -9,7 +9,10 @@ use rtk_links::{
     LinkVerb,
     machine::{IpClass, LinkRecord},
     serving::{BrokerSigner, LinkStore},
-    tickets::{CONSUME, POLL, REFUSE, TicketConsume, TicketPoll, TicketRefuse, TicketSubmission},
+    tickets::{
+        ANSWER, CONSUME, POLL, REFUSE, TicketConsume, TicketPoll, TicketRefuse, TicketReply,
+        TicketSubmission,
+    },
 };
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{LinkId, Outcome, SpaceId};
@@ -103,6 +106,18 @@ where
         answer
     }
 
+    /// The store for what a link's creator finishes, which it can after it left the space. The store
+    /// knows it by the link, and takes no new use from a creator that is no member.
+    async fn creators_store<'a>(
+        &self,
+        shared: &'a Arc<Shared<P, J>>,
+        space: SpaceId,
+        restore: &'a rtk_store::RestoreDecision,
+    ) -> BrokerResult<LinkStore<'a, P, J>> {
+        self.warm(shared, space).await?;
+        super::store(shared, space, restore)
+    }
+
     /// The ops of the device that created a ticket. The store answers for that device's links only.
     pub(super) async fn ticket_op(
         &self,
@@ -127,7 +142,7 @@ where
             CONSUME => {
                 let consume = verified::<TicketConsume>(request)?;
                 let grant = &consume.consume.statement;
-                let store = open(grant.space).await?;
+                let store = self.creators_store(shared, grant.space, restore).await?;
                 let link: LinkId = grant.redemption.link;
                 let row = store.inspect(link).await.map_err(refused)?;
                 let facts = facts(shared, row.declaration()).await?;
@@ -138,6 +153,15 @@ where
                         async { Ok(facts) },
                         signer,
                     )
+                    .await
+                    .map_err(refused)?;
+                Ok(rtk_codec::to_vec(&())?)
+            }
+            ANSWER => {
+                let answer = verified::<TicketReply>(request)?;
+                let store = self.creators_store(shared, answer.space, restore).await?;
+                store
+                    .answer_ticket(answer, caller.device)
                     .await
                     .map_err(refused)?;
                 Ok(rtk_codec::to_vec(&())?)

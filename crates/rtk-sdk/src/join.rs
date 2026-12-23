@@ -853,11 +853,13 @@ pub(crate) fn apply_listing(
 ) -> Result<()> {
     policy.join_mode = record.policy.policy.join_mode;
     policy.card = None;
+    policy.awaiting_card = false;
     let visibility = record.policy.policy.discoverability;
     if visibility == Discoverability::Private {
         return Ok(());
     }
     policy.visibility = Discoverability::Unlisted;
+    policy.awaiting_card = visibility == Discoverability::Listed;
     let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
         return Ok(());
     };
@@ -882,6 +884,7 @@ pub(crate) fn apply_listing(
     }
     if policy.card.is_some() {
         policy.visibility = visibility;
+        policy.awaiting_card = false;
     }
     Ok(())
 }

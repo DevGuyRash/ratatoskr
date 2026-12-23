@@ -159,6 +159,10 @@ pub struct SpacePolicy {
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
     pub webhooks: bool,
+    /// The space's own policy says Listed, and the space is Unlisted here only until its card can
+    /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
+    /// for everyone, and becomes readable with the card.
+    pub awaiting_card: bool,
 }
 
 impl SpacePolicy {
@@ -208,6 +212,7 @@ impl SpacePolicy {
             max_hops: 8,
             budgets: BTreeMap::new(),
             webhooks: true,
+            awaiting_card: false,
         }
     }
 
@@ -349,9 +354,25 @@ impl SpacePolicy {
         self.confidentiality == Confidentiality::Transparent && rtk_proto::travels_clear(kind)
     }
 
+    /// Whether the space is Listed, or is as soon as its card can carry an admission key.
+    pub fn lists(&self) -> bool {
+        self.visibility == Discoverability::Listed || self.awaiting_card
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
+    }
+
+    /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
+    /// either party of a direct or bridged one, which has no administrator (§6.11).
+    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        match self.lock {
+            MembershipLock::None => holds(&held, rights::ADMIN),
+            MembershipLock::Solo(_) => false,
+            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
+        }
     }
 
     /// Check the policy's own invariants against the space it governs.
@@ -369,6 +390,8 @@ impl SpacePolicy {
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok
+            || (self.awaiting_card
+                && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
             || self.budgets.iter().any(|(name, slice)| {
                 name.is_empty()
@@ -435,8 +458,9 @@ impl SpacePolicy {
         {
             return Err(BrokerError::refused(Outcome::BudgetDenied));
         }
-        let listing_step = (self.visibility == Discoverability::Listed)
-            != (current.visibility == Discoverability::Listed);
+        let listing_step = self.lists() != current.lists()
+            || (self.visibility == Discoverability::Listed)
+                != (current.visibility == Discoverability::Listed);
         let relisting = self.visibility == Discoverability::Listed && self.card != current.card;
         if (listing_step || relisting) && !holds(&held, rights::LIST) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

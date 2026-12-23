@@ -25,7 +25,7 @@ credentials = ["journal-writer-role"]
 ```
 
 - **Credentials:** the file holds the access-key ID, the secret access key and an optional session token, one per line, with mode 0600. It is read for every request, so replacing it rotates the credential without a restart.
-- **What the bucket needs:** versioning, object lock, and conditional writes (`If-Match` and `If-None-Match`). The credential needs to read and write objects and to read and set their retention. The broker tests the conditional writes and the lock at every start and refuses to start without them.
+- **What the bucket needs:** versioning, object lock, and conditional writes (`If-Match` and `If-None-Match`). On AWS the credential needs `s3:GetObject`, `s3:PutObject`, `s3:GetObjectRetention` and `s3:PutObjectRetention` on the prefix, and `s3:ListBucket` on the bucket: without that one, S3 refuses a read of a missing object instead of reporting it missing. The broker tests the conditional writes and the lock at every start and refuses to start without them.
 - **What you declare:** the broker cannot see what the primary shares with the store, or where the store keeps a write before acknowledging it. State it truthfully. `retention_days` must be at least `operator.backup_retention_days` + 7.
 - **Private stores:** `ca` names the CA certificate (PEM), and `addresses` lists the store's private addresses, which are refused otherwise.
 - **Choose before the first start.** Journals are not moved from one store to another.
@@ -37,7 +37,9 @@ For the embedded broker, put the same `[journal…]` tables in `broker/journal.t
 
 The journals prove themselves complete only against heads that independent witnesses co-signed and that are kept apart from the broker. `journal.witnessing` names the witness policy: a `.json` file with the fields of [`JournalWitnessing`](src/witnessing.rs), whose `retained_heads` is an absolute path outside `state.dir` and its backups. The broker publishes heads there once a minute. The witness log and the audit log are kept beside them, because a restore must not rewind either: keep that directory on another disk than `state.dir`.
 
-To restore, stop the broker, put back `state.dir` and every database, set `journal.witnessed_heads` to the retained heads file, and start once with `--restore`. The start line says `mode Serving` when everything committed since the backup was applied. Without those heads it says `mode FailClosed`, and only cursor reads are served. A scope whose first journal entry is newer than the last published heads also fails closed. The audit log does not record messages sent after a restore until their sequence numbers pass those it had recorded before.
+To restore, stop the broker, put back `state.dir` and every database, set `journal.witnessed_heads` to the retained heads file, and start once with `--restore`. The start line says `mode Serving` when everything committed since the backup was applied. Without those heads it says `mode FailClosed`, and only cursor reads are served. A space or principal that is newer than the last published heads is restored too, and named in a line that starts with `unwitnessed`: its chain is unbroken, but only the journal says that it is whole.
+
+The key transparency log is completed from the authority journal, to the same heads that members and witnesses saw. It needs the broker's own seed for that. `state.dir/broker.seed` never changes, so keep a copy of it apart from the disk: with the seed, the journals and the witnessed heads, a broker comes back even when `state.dir` is lost completely. The journals hold no messages and no attachments, so of those a restore has what the last backup had. Each record of the log in the journal carries a code made with a key derived from that seed, so somebody who can write to the bucket cannot put a device into the log. While the log cannot be completed, or the journal holds a record that this broker did not write, the broker serves no part of it, opens no sessions except for cursor reads in `FailClosed`, and says `key-transparency incomplete`. The audit log does not record messages sent after a restore until their sequence numbers pass those it had recorded before.
 
 ## Hot spaces
 
@@ -54,11 +56,11 @@ database = "hot.db"
 weight = 4
 ```
 
-The space moves when the broker next acquires its lease, which is at its first use after a restart. It stays there when the entry is removed, and is never moved back into a database it left. An interrupted move is finished at the next start. Back up and restore all databases together and at the same paths.
+The space moves when the broker next acquires its lease, which is at its first use after a restart. It stays there when the entry is removed, and is never moved back into a database it left. An interrupted move is finished at the next start. Back up all databases together, and restore them to the same paths: a copy of a moved database elsewhere is refused.
 
 ## On a local network
 
-`server.client_ca` admits only clients with a certificate from that CA, which makes TLS mutual (PRD §5.1). `rtkd broker --announce-lan` announces over mDNS that a sequencer is present, its port and its addresses. A daemon follows the announcement when its `lan.json` approves the network; see [the daemon's README](../rtkd-core/README.md#a-sequencer-on-the-lan).
+`server.client_ca` admits only clients with a certificate from that CA, which makes TLS mutual (PRD §5.1). `rtkd broker --announce-lan`, which requires it, announces over mDNS that a sequencer is present, its port and its addresses. A daemon follows the announcement when its `lan.json` approves the network; see [the daemon's README](../rtkd-core/README.md#a-sequencer-on-the-lan).
 
 ## Push
 

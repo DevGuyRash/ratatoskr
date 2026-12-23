@@ -104,6 +104,12 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
         if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
             continue;
         }
+        // Only a read takes a counted view (§8.4).
+        if receive::message(ctx.tx, space, notice.message.seq)?
+            .is_some_and(|held| crate::dispatch::views_limited(&held))
+        {
+            continue;
+        }
         let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
             continue;
         };
@@ -421,6 +427,9 @@ pub(crate) fn apply_sequenced(
     let at = annotation.statement.delivered_at;
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    if own && !history_only {
+        crate::derivation::tell_members(ctx, message, body)?;
+    }
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -435,8 +444,9 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
-        Payload::Secret(secret) if !own && !history_only => {
-            crate::secret_consent::hold(ctx, message, secret)?;
+        // Also one read as history: it can be the newer generation that ends an older one here.
+        Payload::Secret(_) if !own => {
+            crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
             crate::secret_consent::OFFER if !own && !history_only => {
@@ -552,6 +562,13 @@ pub(crate) fn apply_sequenced(
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
                     crate::links::receive_revocation(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::derivation::PROVENANCE_CONTROL => {
+                if let Err(error) =
+                    crate::derivation::receive_provenance(ctx, message, sender, bytes)
                 {
                     return Ok(Some(void(error)?));
                 }
@@ -985,6 +1002,8 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        ctx.tx
+                            .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
                         if !notice.text.is_empty()
                             && record.policy.holds_at(sender, "notice:post", at)
@@ -1182,6 +1201,40 @@ fn derived_depth(
     })
 }
 
+/// When something made now from the message `held` ends at the latest, and how long it is kept at
+/// least: as the message itself, by the clock that began when that was sequenced (§8.8).
+pub(crate) fn limits_of(
+    ctx: &Ctx<'_>,
+    space: &SpaceRecord,
+    held: &receive::MessageRecord,
+) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
+    let header = &held.header.statement;
+    let sequenced_at = held.annotation.statement.delivered_at;
+    // This device's clock may run behind the sequencer's.
+    let now = ctx.now.max(sequenced_at);
+    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let (triggers, retention) = rtk_retention::derivatives::inherit(
+        &[rtk_retention::derivatives::SourceClass {
+            source: held.reference(),
+            sequenced_at,
+            burn: header.burn_class.clone(),
+            retention,
+        }],
+        now,
+    )?;
+    let mut triggers = triggers.triggers().to_vec();
+    if let Some(ceiling) = retention.ceiling() {
+        triggers.push(rtk_types::BurnTrigger::AtTime {
+            at: now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
+        });
+    }
+    let burn = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(triggers),
+        hide_until_floor: false,
+    };
+    Ok((burn, retention))
+}
+
 /// Prepare a managed quote through the same checks for every composition surface
 /// (PRD §6.7, §8.8). Absolute deadlines prevent an outbox wait from renewing its source.
 pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
@@ -1211,28 +1264,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     }
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
-    let source_retention =
-        crate::space_management::message_envelope(ctx.tx, &policy, &held.header.statement)?
-            .retention;
-    let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: target,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention: source_retention,
-        }],
-        ctx.now,
-    )?;
-    let mut triggers = triggers.triggers().to_vec();
-    if let Some(ceiling) = retention.ceiling() {
-        triggers.push(rtk_types::BurnTrigger::AtTime {
-            at: ctx.now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
-        });
-    }
-    let inherited = rtk_proto::HeaderBurnClass {
-        triggers: rtk_types::BurnClass::new(triggers),
-        hide_until_floor: false,
-    };
+    let (inherited, retention) = limits_of(ctx, &policy, &held)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.retention = Some(rtk_retention::policy::tighten_retention(
@@ -1568,7 +1600,18 @@ impl Endpoint {
                     supersedes: Some(target),
                 }),
             );
-            compose.reply_to = receive::held_body(ctx.tx, &held)?.reply_to;
+            // An edit changes what the message says. When it burns, who gets it and what may be
+            // made of it stay what its author chose.
+            let record = space::load(ctx.tx, target.space)?;
+            let (mut burn, retention) = limits_of(ctx, &record, &held)?;
+            let header = &held.header.statement;
+            burn.hide_until_floor = header.burn_class.hide_until_floor;
+            compose.burn = Some(burn);
+            compose.retention = Some(retention);
+            compose.audience = header.audience.clone();
+            let body = receive::held_body(ctx.tx, &held)?;
+            compose.derivative_policy = body.derivative_policy;
+            compose.reply_to = body.reply_to;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
@@ -2461,6 +2504,49 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
+    /// keeps theirs. Inside the retention floor the copy has to stay
+    /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
+    /// `hide-until-floor` (§8.3).
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !held.has_content() {
+                return Ok(());
+            }
+            let me = ctx.principal()?;
+            let record = space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            let key = seq_key(message.space, message.seq);
+            let sequenced_at = held.annotation.statement.delivered_at;
+            let mut copy = ctx.tx.get(kind::COPY, &key)?.unwrap_or_else(|| {
+                rtk_retention::copy::RecipientCopy::new(message, me, sequenced_at)
+            });
+            let decision = copy.evaluate(
+                &envelope,
+                &header.burn_class,
+                ctx.now,
+                rtk_retention::policy::TriggerFacts::own_copy(
+                    message,
+                    copy.principal(),
+                    ctx.now,
+                    envelope.generation,
+                ),
+            )?;
+            ctx.tx.put(kind::COPY, &key, &copy)?;
+            match decision.burn {
+                rtk_retention::policy::BurnDecision::Delete(_) => {
+                    receive::burn_copy(ctx, message.space, message.seq)
+                }
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
@@ -2823,6 +2909,10 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    // The notice of a burn takes a position, too.
+    if crate::contradiction::lost(ctx.tx, message.space)? {
+        return Err(Outcome::BrokerRecordRegressed.into());
+    }
     let mut envelope = record.policy.envelope()?;
     let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
     envelope.retention = held.header.statement.retention_class;
@@ -2841,6 +2931,11 @@ pub(crate) struct NoticeRecord {
     scope: String,
     expiry: Timestamp,
     cancelled: bool,
+}
+
+/// Whether the alarm or the cancellation in this message was applied when it was sequenced.
+pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(kind::TOOK_EFFECT, &seq_key(message.space, message.seq))
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).

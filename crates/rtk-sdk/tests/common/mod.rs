@@ -51,7 +51,9 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
-    kt_log: std::sync::Mutex<kt::Log>,
+    kt_log: Arc<std::sync::Mutex<kt::Log>>,
+    /// Roots of other orgs this deployment's endpoints pin (§18.1).
+    pub peers: Vec<OrgRoot>,
     pub org: OrgId,
     pub root: SigningKey,
     pub authority: SigningKey,
@@ -113,8 +115,26 @@ impl Pki {
         endpoint.record_posture(posture).await.unwrap();
     }
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        let mut rng = SeededRng::from_u64(4242);
-        let org = OrgId::from_bytes([7; 16]);
+        Self::for_org(clock, OrgId::from_bytes([7; 16]), 4242)
+    }
+
+    /// Another org with a broker of its own, whose devices are in the same KT log. Each of the
+    /// two pins the other's root.
+    pub fn peer_org(&mut self, seed: u64) -> Self {
+        let mut peer = Self::for_org(
+            self.clock.clone(),
+            OrgId::from_bytes([seed as u8; 16]),
+            seed,
+        );
+        peer.kt_log = self.kt_log.clone();
+        peer.peers = vec![OrgRoot::new(self.org, self.root.verifying_key())];
+        self.peers
+            .push(OrgRoot::new(peer.org, peer.root.verifying_key()));
+        peer
+    }
+
+    fn for_org(clock: Arc<dyn Clock>, org: OrgId, seed: u64) -> Self {
+        let mut rng = SeededRng::from_u64(seed);
         let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
         let now = clock.now();
@@ -149,7 +169,8 @@ impl Pki {
             .unwrap(),
         );
         Pki {
-            kt_log: std::sync::Mutex::new(kt::Log::new()),
+            kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
+            peers: Vec::new(),
             org,
             root,
             authority,
@@ -191,7 +212,7 @@ impl Pki {
         .unwrap();
         TrustAnchors {
             kt: kt::trust(),
-            org_roots: vec![org],
+            org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
         }
@@ -231,7 +252,7 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
-    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
     pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record_entry(entry, self.now())
     }

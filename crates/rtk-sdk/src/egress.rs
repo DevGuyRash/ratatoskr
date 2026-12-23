@@ -1,10 +1,11 @@
 //! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
-    DestinationId, EgressDeclaration, OrgEgressAttestation, SequencedDeclaration,
+    DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation, Placement,
+    SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
-use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, HasOutcome, OperatingParty, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
@@ -494,7 +495,58 @@ impl Endpoint {
         })
         .await
     }
+
+    /// Whether this service has to leave `space`, now that it runs at `placement` (§3.4 path 4,
+    /// §3.5, §13.6). It has to when the placement is on the host's side, the space does not let it
+    /// tell the members so, and either the host must not read the space at all or the members were
+    /// told that it runs somewhere else: the space's label would rest on that.
+    pub async fn must_leave_for_placement(
+        &self,
+        space: SpaceId,
+        placement: Placement,
+        host_parties: BTreeSet<OperatingParty>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let mut host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+            host.extend(host_parties);
+            if !placement.host_operated(&host)
+                || crate::space::host_export_for(&record, ctx.principal()?).is_ok()
+            {
+                return Ok(false);
+            }
+            let device = ctx.inner.device;
+            let published = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .map(|inventory| inventory.statement.declaration.statement)
+                .find(|declaration| declaration.device == device);
+            let told = match published {
+                Some(declaration) => runs_at(&declaration, &placement),
+                None => prepared_at(ctx, space, &placement)?,
+            };
+            let kept_from_host =
+                record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
+            Ok(kept_from_host || !told)
+        })
+        .await
+    }
 }
+
+/// Whether `declaration` says that its gateway runs at `placement`.
+fn runs_at(declaration: &EgressDeclaration, placement: &Placement) -> bool {
+    declaration.destinations.iter().any(|destination| {
+        destination.kind == DestinationKind::Gateway && destination.placement == *placement
+    })
+}
+
+/// Whether this gateway's request to join `space` said that it runs at `placement`.
+pub(crate) fn prepared_at(ctx: &Ctx<'_>, space: SpaceId, placement: &Placement) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<Signed<EgressDeclaration>>(PREPARED, space.as_bytes())?
+        .is_some_and(|prepared| runs_at(&prepared.statement, placement)))
+}
+
 pub(crate) fn check_join_declaration(
     declaration: Option<&Signed<EgressDeclaration>>,
     certificate: &rtk_proto::DeviceCertificate,
@@ -530,7 +582,8 @@ pub(crate) fn check_join_declaration(
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &certificate.device_key, Seq(0), None)
             .map_err(error)?;
-    if verified.freshness(policy.generation, now)
+    // The newcomer dated it by its own clock, which may be a little ahead.
+    if verified.freshness(policy.generation, now.max(d.issued_at))
         != rtk_labels::inventory::DeclarationFreshness::Current
     {
         return Err(Outcome::PolicyInputStale.into());

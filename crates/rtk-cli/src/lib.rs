@@ -81,6 +81,13 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+/// A deposit this process seals to a drop box before the daemon posts it.
+pub(crate) struct Deposit {
+    pub url: Zeroizing<String>,
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+    pub content: Zeroizing<Vec<u8>>,
+}
+
 mod adapter;
 pub mod command;
 mod connect;
@@ -127,6 +134,9 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
     #[error(
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
@@ -145,9 +155,11 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup | Self::DaemonEnded | Self::Unanswered => {
-                Outcome::TargetUnavailable
-            }
+            Self::TargetUnavailable
+            | Self::Startup
+            | Self::DaemonEnded
+            | Self::Unanswered
+            | Self::AgentsOff(_) => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
@@ -875,6 +887,7 @@ pub struct Invocation {
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
+    pub(crate) deposit: Option<Deposit>,
     pub(crate) ticket: Option<ticket::Pending>,
     pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
@@ -895,6 +908,7 @@ impl Invocation {
             trust_bundle: None,
             native_open: None,
             native_public_open: None,
+            deposit: None,
             ticket: None,
             decision: None,
             uploads: Vec::new(),

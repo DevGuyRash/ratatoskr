@@ -280,6 +280,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
             },
             pki.now(),
         )
+        .await
         .unwrap();
     let port = broker.local_addr().port();
     let client = BrokerClient::start(
@@ -379,6 +380,7 @@ async fn publish_device(
             },
             now,
         )
+        .await
         .unwrap();
     identity
 }
@@ -463,13 +465,20 @@ async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
     }
 }
 
-/// PRD §8.4: a recipient's two devices take one `view-once` view between them through the real
-/// broker's claim. The device the broker refuses shows nothing and keeps no copy; the one it
-/// grants shows the message once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_devices_take_one_view_through_the_real_broker() {
+/// Alice, and Bob's two devices, in one space at the real broker, and a message of Alice's whose
+/// views `trigger` counts, which both of Bob's devices hold.
+struct SharedView {
+    _dir: tempfile::TempDir,
+    broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    _alice: Member,
+    bob: Member,
+    phone: Member,
+    clients: [rtk_sdk::BrokerClient; 3],
+    message: rtk_types::MessageRef,
+}
+async fn shared_view(trigger: rtk_types::BurnTrigger) -> SharedView {
     use rtk_sdk::BrokerClient;
-    use rtk_types::{BurnClass, BurnTrigger, HasOutcome};
+    use rtk_types::BurnClass;
     let seed = [23; 32];
     let mut pki = common::system_pki();
     // The endpoints pin the key this broker derives from its seed.
@@ -512,6 +521,7 @@ async fn two_devices_take_one_view_through_the_real_broker() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
     alice
         .endpoint
@@ -563,7 +573,7 @@ async fn two_devices_take_one_view_through_the_real_broker() {
         }),
     );
     compose.burn = Some(rtk_proto::HeaderBurnClass {
-        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        triggers: BurnClass::new([trigger]),
         hide_until_floor: false,
     });
     let id = alice.endpoint.send(compose).await.unwrap();
@@ -576,6 +586,26 @@ async fn two_devices_take_one_view_through_the_real_broker() {
         .await;
         assert!(endpoint.view_shared(message).await.unwrap());
     }
+    SharedView {
+        _dir: dir,
+        broker,
+        _alice: alice,
+        bob,
+        phone,
+        clients: [a, b, c],
+        message,
+    }
+}
+
+/// PRD §8.4: a recipient's two devices take one `view-once` view between them through the real
+/// broker's claim. The device the broker refuses shows nothing and keeps no copy; the one it
+/// grants shows the message once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_take_one_view_through_the_real_broker() {
+    use rtk_types::{BurnTrigger, HasOutcome};
+    let shared = shared_view(BurnTrigger::ViewOnce).await;
+    let (bob, phone, message) = (&shared.bob, &shared.phone, shared.message);
+    let [_, b, c] = &shared.clients;
     let (left, right) = tokio::join!(b.claim_view(message), c.claim_view(message));
     let (winner, loser, refusal) = match (left, right) {
         (Ok(()), Err(refusal)) => (&bob.endpoint, &phone.endpoint, refusal),
@@ -595,8 +625,32 @@ async fn two_devices_take_one_view_through_the_real_broker() {
         loser.body(message).await.unwrap_err().outcome(),
         Outcome::TargetBurned
     );
-    for client in [a, b, c] {
+    for client in shared.clients {
         client.close().await;
     }
-    broker.shutdown().await;
+    shared.broker.shutdown().await;
+}
+
+/// PRD §8.4 counts per attempt: a device whose request never reached the broker before another
+/// device's view still takes the view that is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_on_another_device_leaves_this_one_the_rest() {
+    let shared = shared_view(rtk_types::BurnTrigger::AfterNReads { n: 2 }).await;
+    let message = shared.message;
+    shared
+        .bob
+        .endpoint
+        .request_read_claim(message)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    shared.clients[2].claim_view(message).await.unwrap();
+    shared.phone.endpoint.dispatch(message).await.unwrap();
+    shared.clients[1].claim_view(message).await.unwrap();
+    shared.bob.endpoint.dispatch(message).await.unwrap();
+    assert!(shared.bob.endpoint.dispatch(message).await.is_err());
+    for client in shared.clients {
+        client.close().await;
+    }
+    shared.broker.shutdown().await;
 }

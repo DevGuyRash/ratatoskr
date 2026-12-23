@@ -3750,3 +3750,190 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
     assert_eq!(reconnect["status"], "reported", "{reconnect}");
     daemon.stop().await;
 }
+
+/// `rtk --json …` against the running daemon `at`.
+fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let output = std::process::Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .current_dir(directory)
+        .env_clear()
+        .env("RTK_API_SOCKET", &at.socket)
+        .env("RTK_API_TOKEN", at.token.as_str())
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("CLI envelope");
+    value["reply"].clone()
+}
+
+/// An org's operator hands the ticket for an agent the org manages over by link (§4.2, §13.5). The
+/// box behind the URL opens nothing by itself. Once the link's creator compared the code, the new
+/// machine gets what opens the ticket, takes it to the org's enrollment service, and is the
+/// agent, admitted by the org.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
+    use serde_json::json;
+    let mut org = Org::new();
+    let (provision, kt) = org.enrollment_broker();
+    let bundle = org.directory().join("public-kt.rce");
+    std::fs::write(&bundle, rtk_codec::to_vec(&kt).unwrap()).unwrap();
+    let service = start_enrollment_host(&org).await;
+    let machine = || {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("remote-broker.rce");
+        std::fs::write(file, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+        state
+    };
+    let (creator, agents) = (machine(), machine());
+    for state in [&creator, &agents] {
+        let daemon = Daemon::start(state.path()).await;
+        let install = ["install", "--kt-trust", bundle.to_str().unwrap()];
+        assert_eq!(ask(&daemon, state.path(), &install)["status"], "completed");
+        daemon.stop().await;
+    }
+    let human = enroll_approver(&mut org, &service, creator.path()).await;
+
+    // The org sets the agent's controllers up and issues its ticket to the operator.
+    let agent = rtk_types::PrincipalId::from_bytes([7; 16]);
+    let provisioned = org.command(rtk_authority::ProvisionApprovalKey {
+        principal: agent,
+        accountable_operator: human.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    let provisioned = AuthorityRequest::ProvisionApprovalKey(provisioned);
+    service.call(provisioned).await.unwrap();
+    let (AuthorityResponse::Controllers(controllers), None) = service
+        .call(AuthorityRequest::OrgManagedControllers(agent))
+        .await
+        .unwrap()
+    else {
+        panic!("the provisioned controller set")
+    };
+    let plan = org.agent_plan(7, *controllers);
+    let issue = org.command(IssueTicket {
+        admitting_device: None,
+        plan,
+        mode: EnrollmentMode::OrgManaged,
+        lifetime: DurationMs::from_hours(1),
+    });
+    let (ticket, bearer) = issued(
+        service
+            .call(AuthorityRequest::IssueTicket(issue))
+            .await
+            .unwrap(),
+    );
+
+    let host = Daemon::start(creator.path()).await;
+    let at = |args: &[&str]| ask(&host, creator.path(), args);
+    let connected = at(&["up", "--broker", &provision.endpoint]);
+    assert_eq!(connected["status"], "completed", "{connected}");
+    let space = json!({
+        "name": "operators", "template": "template.team", "confidentiality": "sealed",
+        "discoverability": "private", "required_capabilities": [], "retention": null,
+        "policy": null, "witnesses": null, "kt_max_staleness": null,
+    });
+    let space = at(&["space", "create", "--args", &space.to_string()]);
+    assert_eq!(space["status"], "completed", "{space}");
+    let secret = creator.path().join("bearer");
+    std::fs::write(&secret, bearer.as_bytes()).unwrap();
+    std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let args = json!({
+        "space": space["result"]["space"], "level": "L1", "verb": "enroll", "mode": "once",
+        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
+        "expiry": SystemClock.now().saturating_add(DurationMs::from_mins(30)),
+        "enroll": {
+            "principal": "agent", "approve_on_redeem": true,
+            "org_ticket": {"ticket": rtk_api::dto::Rce::new(&ticket).unwrap()},
+        },
+    });
+    let created = at(&[
+        "link",
+        "create",
+        "--org-ticket-bearer-file",
+        secret.to_str().unwrap(),
+        "--args",
+        &args.to_string(),
+    ]);
+    assert_eq!(created["status"], "completed", "{created}");
+
+    let url = agents.path().join("url");
+    std::fs::write(&url, created["result"]["share_url"].as_str().unwrap()).unwrap();
+    let url = format!("@{}", url.display());
+    let enroll = ["enroll", "--link", &url];
+    let new = Daemon::start(agents.path()).await;
+    let seen = ask(&new, agents.path(), &enroll);
+    assert_eq!(seen["status"], "completed", "{seen}");
+    assert!(seen["result"]["credential"].is_null());
+    let get = json!({"link": created["result"]["link"]}).to_string();
+    let waiting = wait_for(|| async {
+        let view = at(&["link", "get", "--args", &get]);
+        let waiting = &view["result"]["enrolling"];
+        (!waiting.is_null()).then(|| waiting.clone())
+    })
+    .await;
+    assert_eq!(waiting["code"], seen["result"]["code"]);
+    assert_eq!(waiting["principal"], json!(agent));
+    // Nothing the machine holds yet opens the ticket.
+    assert!(ask(&new, agents.path(), &enroll)["result"]["credential"].is_null());
+
+    let proposal = serde_json::from_value(waiting["proposal"].clone()).unwrap();
+    let request = rtk_api::dto::ProposalRequest { proposal };
+    let limit = std::time::Duration::from_secs(15);
+    let shown = host
+        .client()
+        .call::<rtk_api::ops::ProposalGet>(&request, limit);
+    let rtk_api::dto::Reply::Completed { result } = shown.await.unwrap().reply else {
+        panic!("the creator's proposal")
+    };
+    let shown = result.proposal.decode().unwrap();
+    let rendered = rtk_sdk::render_proposal(&shown).unwrap();
+    assert!(rendered.text.contains(waiting["code"].as_str().unwrap()));
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: shown.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: human.device,
+            confirmed_at: SystemClock.now(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let confirm = rtk_api::dto::ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(rtk_api::dto::Rce::new(&confirmation).unwrap()),
+        proposal,
+    };
+    let confirm = serde_json::to_string(&confirm).unwrap();
+    let confirmed = at(&["confirm", "--args", &confirm]);
+    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+
+    let credential: rtk_api::dto::Rce<Signed<rtk_proto::PrincipalCredential>> =
+        wait_for(|| async {
+            let reply = ask(&new, agents.path(), &enroll);
+            serde_json::from_value(reply["result"]["credential"].clone()).ok()
+        })
+        .await;
+    assert_eq!(credential.decode().unwrap().statement.principal_id, agent);
+    new.stop().await;
+    let new = Daemon::start(agents.path()).await;
+    let connected = ask(
+        &new,
+        agents.path(),
+        &["up", "--broker", &provision.endpoint],
+    );
+    assert_eq!(
+        connected["result"]["principal"],
+        json!(agent),
+        "{connected}"
+    );
+    let published = org.kt_devices(&service, agent).await;
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].admitted_by, Admitter::OrgEnrollment(org.org));
+    for daemon in [new, host, service] {
+        daemon.stop().await;
+    }
+}

@@ -697,10 +697,15 @@ where
         None => broker,
     };
     let broker = broker.start().await?;
-    let bootstrap = (|| -> BrokerResult<()> {
+    let bootstrap = async {
+        if !entries.is_empty() && !broker.restore_report().kt_complete {
+            // A fail-closed broker still serves cursor reads (§19 step 3).
+            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            return Ok(());
+        }
         for entry in entries {
             let principal = entry.principal;
-            match broker.kt_entry(principal) {
+            match broker.kt_entry(principal)? {
                 Some(existing) if existing != entry => {
                     return Err(BrokerError::Config(
                         "bootstrap KT entry conflicts with the hosted principal".into(),
@@ -713,16 +718,19 @@ where
                     }) {
                         tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
                     }
-                    broker.kt_append(
-                        rtk_kt::LookupIdentifier::Principal(principal),
-                        entry,
-                        clock.now(),
-                    )?;
+                    broker
+                        .kt_append(
+                            rtk_kt::LookupIdentifier::Principal(principal),
+                            entry,
+                            clock.now(),
+                        )
+                        .await?;
                 }
             }
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = bootstrap {
         broker.shutdown().await;
         return Err(error);

@@ -571,18 +571,17 @@ async fn a_quorum_wake_outlasts_a_busy_sequencer() {
 async fn a_wake_for_somebody_outside_the_space_is_refused() {
     let t = Team::new(Arc::new(SystemClock), 473).await;
     let outsider = PrincipalId::from_bytes([9; 16]);
-    let mut compose = wake(t.space, t.thread, outsider);
-    let send = |compose| t.alice.endpoint.send(compose);
-    assert_eq!(
-        send(compose.clone()).await.unwrap_err().outcome(),
-        Outcome::NotAdmitted
-    );
-    compose.wake_targets.insert(t.bob.principal);
-    assert_eq!(
-        send(compose.clone()).await.unwrap_err().outcome(),
-        Outcome::NotAdmitted
-    );
-    compose.wake_targets.remove(&outsider);
-    let id = send(compose).await.unwrap();
+    let send = |targets: &[PrincipalId]| {
+        let mut compose = wake(t.space, t.thread, outsider);
+        compose.wake_targets = targets.iter().copied().collect();
+        t.alice.endpoint.send(compose)
+    };
+    for targets in [&[outsider][..], &[outsider, t.bob.principal]] {
+        assert_eq!(
+            send(targets).await.unwrap_err().outcome(),
+            Outcome::NotAdmitted
+        );
+    }
+    let id = send(&[t.bob.principal]).await.unwrap();
     t.a.wait_accepted(id, WAIT).await.unwrap();
 }

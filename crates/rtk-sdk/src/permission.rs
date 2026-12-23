@@ -106,7 +106,7 @@ pub(crate) fn stands(
         .policy
         .invitation_right(me, asked.is_some(), ctx.now)?;
     // Whoever the evidence named stays out of the space its members went on in (§7.7).
-    let excluded = record.policy.recovery.as_ref().map(|r| r.excluded);
+    let excluded = record.policy.recovery.as_ref().and_then(|r| r.excluded);
     if excluded == Some(person) || !space::admission_lock(&record.group).permits(person) {
         return Err(Outcome::PolicyDenied.into());
     }

@@ -636,6 +636,39 @@ impl Endpoint {
         })
         .await
     }
+    /// As the requester, give up the requests whose approver was told that this gateway runs
+    /// somewhere else than at `placement` (§13.6): what was approved is not what would come in. An
+    /// invitation that was already granted is not taken up.
+    pub async fn end_outdated_joins(
+        &self,
+        placement: rtk_labels::inventory::Placement,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            for (_, mut flow) in ctx.tx.scan::<Flow>(FLOW, &[])? {
+                let progress = &flow.progress;
+                let subject: Option<(SpaceId, PrincipalId)> =
+                    ctx.tx.get(SUBJECT, progress.request.as_bytes())?;
+                // From its `Complete` on, this gateway is a member and leaves as one.
+                let joined = matches!(
+                    flow.phase,
+                    Phase::Send {
+                        next: AfterSend::Complete,
+                        ..
+                    }
+                );
+                if progress.status == JoinStatus::Pending
+                    && subject.is_some_and(|(_, requester)| requester == me)
+                    && !joined
+                    && !crate::egress::prepared_at(ctx, progress.space, &placement)?
+                {
+                    terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
     /// Durable progress for the existing request read view. Lapse and decline have the same
     /// public result (§13.9), while an actual failed validation retains its typed outcome.
     pub async fn join_progress(&self, request: RequestId) -> Result<Option<JoinProgress>> {
@@ -653,14 +686,6 @@ impl Endpoint {
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
     ) -> Result<()> {
-        if let Some(kt) = kt
-            && let Err(error) = self.refresh_own_lookup(kt).await
-        {
-            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
-        }
-        if let Err(error) = self.discard_introductions(client).await {
-            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
-        }
         // A redemption of this device's own join links starts an exchange like any other.
         if let Err(error) = client.collect_redemptions().await {
             tracing::debug!(outcome = %error.outcome(), "join link redemptions deferred");
@@ -748,6 +773,15 @@ impl Endpoint {
                     }
                 }
             }
+        }
+        // Nothing above waits for these.
+        if let Some(kt) = kt
+            && let Err(error) = self.refresh_own_lookup(kt).await
+        {
+            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+        }
+        if let Err(error) = self.discard_introductions(client).await {
+            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
         }
         Ok(())
     }

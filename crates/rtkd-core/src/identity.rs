@@ -1052,22 +1052,25 @@ pub(crate) fn ticket_principal(
 /// claim as if it had been carried back by hand, publish the principal, and answer its device.
 pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let client = runtime.sequencer().await?;
-    let approved = client.approved_enrollments().await.map_err(domain)?;
-    if approved.is_empty() {
+    // Without the org's identity authority this endpoint makes no such link (`ops::link`).
+    let Ok(authority) = org_authority(runtime).await else {
         return Ok(());
-    }
-    let authority = org_authority(runtime).await?;
+    };
+    let client = runtime.sequencer().await?;
+    let approved = client
+        .approved_enrollments(&authority)
+        .await
+        .map_err(domain)?;
     for enrollment in approved {
         let settled = async {
             let approval = endpoint
-                .redeem_enrollment_ticket(enrollment.claim, authority.clone())
+                .enroll_redeemer(&enrollment, authority.clone())
                 .await
                 .map_err(domain)?;
             let principal = approval.credential.statement.principal_id;
             publish_principal(endpoint, &client, &authority, principal).await?;
             client
-                .answer_enrollment(enrollment.link, approval, &authority)
+                .answer_enrollment(enrollment.link, approval)
                 .await
                 .map_err(domain)
         };
@@ -1146,6 +1149,24 @@ async fn redeem_link(
         .map_err(domain)?;
     let redemption = match redeemed {
         Some(redemption) => redemption,
+        None if ticket.mode == rtk_identity::EnrollmentMode::OrgManaged => {
+            // What would fail at the org's service fails before the link is used up.
+            runtime.enrollment()?;
+            let (agent, custody) = (
+                rtk_proto::PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+            );
+            if !runtime.enrolls_as().accepts(agent, &custody) {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "this device enrolls as somebody else than an agent",
+                ));
+            }
+            endpoint
+                .redeem_org_enrollment_link(link)
+                .await
+                .map_err(domain)?
+        }
         None => match present(runtime, ticket, first).await? {
             TicketPresented::Ceremony(proposal) => return first_device_ceremony(proposal),
             TicketPresented::Presentation(presentation) => endpoint
@@ -1162,9 +1183,22 @@ async fn redeem_link(
         .enrollment_link_answer(link, &network)
         .await
         .map_err(domain)?;
-    if let Some(approval) = answer {
-        let credential = take_on(runtime, &context.lifecycle.shutdown, approval).await?;
-        reply.credential = Some(credential);
+    let shutdown = &context.lifecycle.shutdown;
+    match answer {
+        None => {}
+        Some(rtk_sdk::LinkAnswer::Approval(approval)) => {
+            reply.credential = Some(take_on(runtime, shutdown, *approval).await?);
+        }
+        Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) => {
+            let redeemed = crate::roles::enrollment::redeem_org_ticket(runtime, &ticket, &bearer);
+            if let Err(failure) = redeemed.await {
+                return crate::roles::enrollment::reported(failure);
+            }
+            let identity = endpoint.identity().await.map_err(domain)?;
+            reply.credential = Some(artifact(&identity.credential, "credential")?);
+            // As for every identity a device takes on: the next start serves it.
+            shutdown.cancel();
+        }
     }
     completed(OperationId::Enroll, reply)
 }
@@ -1622,6 +1656,44 @@ pub(crate) async fn enroll_link(
                 EnrollmentResult {
                     proposal: recovery_proposal(endpoint, principal, &notice).await?,
                     ticket: Some(artifact(&grant, "enrollment ticket")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Expel { principal } => {
+            let authority = org_authority(runtime).await?;
+            if principal == runtime.principal() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the operator's own identity runs this organization",
+                ));
+            }
+            let client = runtime.sequencer().await?;
+            let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
+            let mut id = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(
+                    &rtk_broker::wire::MemberRevoke {
+                        access: authority_access(endpoint, &authority, principal).await?,
+                        credential: facts.credential,
+                        revocation: rtk_broker::wire::RevokeSubmit {
+                            id: rtk_proto::RevocationId::from_bytes(id),
+                            target: rtk_proto::RevocationTarget::Principal(principal),
+                            compromised_since: None,
+                            requested_at: endpoint.now(),
+                        },
+                    },
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some(format!(
+                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. Its spaces still list it until somebody who may runs `rtk space remove` there."
+                    )),
                     ..result(runtime)
                 },
             )

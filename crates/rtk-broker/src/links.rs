@@ -39,7 +39,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 9] = [
+const OPS: [&str; 10] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -48,6 +48,7 @@ const OPS: [&str; 9] = [
     rtk_links::tickets::REDEEM,
     rtk_links::tickets::POLL,
     rtk_links::tickets::CONSUME,
+    rtk_links::tickets::ANSWER,
     rtk_links::tickets::REFUSE,
 ];
 /// The most links one list reply carries.
@@ -149,11 +150,11 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    pub(crate) fn attach(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
+    pub(crate) fn attach(self: &Arc<Self>, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
         self.shared
             .set(Arc::downgrade(shared))
             .map_err(|_| BrokerError::Failed("link handler already attached"))?;
-        let sweep = self.posters.clone().sweep(Arc::downgrade(shared));
+        let sweep = self.clone().sweep(Arc::downgrade(shared));
         let cancel = shared.cancel.clone();
         shared.tracker.spawn(async move {
             tokio::select! {
@@ -452,7 +453,10 @@ where
                 self.redeem_in_session(&shared, request, &restore, &signer)
                     .await?
             }
-            rtk_links::tickets::POLL | rtk_links::tickets::CONSUME | rtk_links::tickets::REFUSE => {
+            rtk_links::tickets::POLL
+            | rtk_links::tickets::CONSUME
+            | rtk_links::tickets::ANSWER
+            | rtk_links::tickets::REFUSE => {
                 self.ticket_op(&shared, request, &restore, &signer).await?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
@@ -691,6 +695,10 @@ where
         .get(&d.device)
         .is_some_and(|member| member.principal == d.creator);
     let revoked = shared.is_revoked(d.creator, d.device).await?;
+    // A closed space reaches nobody outside it any more (§8.4).
+    let closed = crate::closure::load(&shared.journals.primary, d.space)
+        .await?
+        .is_some();
     // A ticket lets somebody in, which its creator must still be able to do (§4.7, §13.8). The
     // rights only the endpoints know, they check at the Add.
     let inviting = !matches!(
@@ -721,7 +729,7 @@ where
         None
     };
     Ok(ActionFacts {
-        creator_authorized: creator && inviting && !revoked && !ended,
+        creator_authorized: creator && inviting && !revoked && !ended && !closed,
         revoked_capabilities: BTreeSet::new(),
         visible: d.level != LinkLevel::L0 || admission_key.is_some(),
         admission_key,
@@ -765,12 +773,19 @@ where
             // Every outcome waits for the same floor, so an unknown identifier, a hidden one
             // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
             let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let answer = self
-                .public_fetch(request)
-                .await
-                .unwrap_or(LinkAnswer::NotFound);
+            let deposit =
+                request.post && !request.body.is_empty() && request.authorization.is_some();
+            let answer = match self.public_fetch(request).await {
+                Ok(answer) => answer,
+                Err(error) if deposit => deposits::told(error.outcome()),
+                Err(_) => LinkAnswer::NotFound,
+            };
             tokio::time::sleep_until(release).await;
             answer
         })
+    }
+
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::Served(deposits::pending())
     }
 }

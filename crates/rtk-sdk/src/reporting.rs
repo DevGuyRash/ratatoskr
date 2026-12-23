@@ -397,11 +397,17 @@ pub(crate) fn burns_as_reader(
     principal: PrincipalId,
     at: Timestamp,
 ) -> bool {
-    if header.kind == rtk_types::Kind::Report {
-        header.audience.names(principal)
-    } else {
-        policy.holds_at(principal, "burn", at)
+    match header.reports_to() {
+        Some(moderators) => moderators.contains(&principal),
+        None => policy.holds_at(principal, "burn", at),
     }
+}
+pub(crate) fn addressed_to_moderator(
+    policy: &crate::SpacePolicy,
+    header: &rtk_proto::PublicHeader,
+) -> bool {
+    matches!((policy.reporting(), header.reports_to()), (Reporting::To(moderator), Some(to))
+        if to.iter().eq([&moderator.statement.principal]))
 }
 fn moderator_key(ctx: &Ctx<'_>) -> Result<X25519Secret> {
     ctx.inner

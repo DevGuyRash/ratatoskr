@@ -601,11 +601,10 @@ async fn an_expired_activation_proposal_activates_nothing_postgres() {
 }
 
 /// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
-/// first; this build's brokers supply no secret-revocation authority service, so publishing to
-/// the authority journal is refused and reported as that refusal.
+/// first; the broker, as every deployment runs it, commits the revocation to the authority journal
+/// of the space.
 #[cfg(target_os = "linux")]
 async fn revoke_then_run(backend: common::Backend, used_first: bool) {
-    use rtk_types::*;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let (handle, proposal) = fixture.import(&canary).await;
@@ -633,21 +632,11 @@ async fn revoke_then_run(backend: common::Backend, used_first: bool) {
     }
     // Before the first use the creator's custodian does not hold the secret yet: it records
     // the revocation as terminal, so the envelope the endpoint carries is never accepted.
-    let revoked = fixture
-        .daemon
-        .call::<ops::SecretRevoke>(&SecretRequest { handle })
-        .await;
-    assert!(
-        matches!(
-            &revoked.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke: {:?}",
-        revoked.reply
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
     );
     let (status, response) = fixture.daemon.cli(&once, None).await;
     assert!(!status.success());

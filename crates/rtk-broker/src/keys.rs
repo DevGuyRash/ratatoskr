@@ -34,6 +34,7 @@ pub struct BrokerKeys {
     franking: BrokerFrankingKey,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
+    kt_journal: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
     kt_host: TransparencySigningKey,
@@ -71,6 +72,7 @@ impl BrokerKeys {
             franking,
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
+            kt_journal: derive(seed, b"kt-journal")?,
             kt_log,
             webhook: derive(seed, b"webhook")?,
             kt_host,
@@ -215,6 +217,12 @@ impl BrokerKeys {
             keys: self,
             registration,
         }
+    }
+
+    /// The key that marks this broker's own KT records in the journal. Whoever can write to the
+    /// journal's store does not hold it.
+    pub(crate) fn kt_journal(&self) -> &[u8] {
+        self.kt_journal.as_slice()
     }
 
     pub(crate) fn kt_log(&self) -> &TransparencySigningKey {

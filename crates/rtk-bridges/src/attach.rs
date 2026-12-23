@@ -389,6 +389,7 @@ pub async fn invite(
 pub async fn admit_offers(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     store: &BridgeStore,
     space: SpaceId,
 ) -> Result<Vec<RegistrationId>> {
@@ -407,7 +408,7 @@ pub async fn admit_offers(
         }
         // One refused or undecodable offer never blocks the offers after it; only a fault
         // that may clear (the journal or broker unavailable) stops the pass.
-        let welcome = match admit_offer(endpoint, client, &held, &bytes).await {
+        let welcome = match admit_offer(endpoint, client, kt, &held, &bytes).await {
             Ok(Some(welcome)) => welcome,
             Ok(None) => continue,
             Err(error) if !crate::bridge::transient(&error.0) => {
@@ -441,6 +442,7 @@ pub async fn admit_offers(
 async fn admit_offer(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     held: &Registration,
     bytes: &[u8],
 ) -> Result<Option<rtk_sdk::Welcome>> {
@@ -450,7 +452,7 @@ async fn admit_offer(
     if offer.invitation.statement.invitee != bridge {
         return Ok(None);
     }
-    admit(endpoint, client, offer).await.map(Some)
+    admit(endpoint, client, kt, offer).await.map(Some)
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
@@ -524,6 +526,7 @@ pub async fn detach(
 pub async fn admit(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
     let (space, bridge) = (
@@ -531,7 +534,7 @@ pub async fn admit(
         offer.certificate.statement.principal,
     );
     endpoint
-        .prepare_introductions(client, None, space, bridge)
+        .prepare_introductions(client, kt, space, bridge)
         .await
         .map_err(mapped)?;
     let pending = endpoint.admit(offer).await.map_err(mapped)?;

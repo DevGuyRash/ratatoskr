@@ -180,16 +180,10 @@ impl BoundUses {
             .iter()
             .find(|clause| clause.name == name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
-        if endpoint
-            .secret_is_revoked(handle)
+        endpoint
+            .require_secret_standing(record.space, handle, record.policy.creator)
             .await
-            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?
-        {
-            return Err(Error::refused(
-                Outcome::SecretUseDenied { reason: None },
-                "credential revoked",
-            ));
-        }
+            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?;
         let state = endpoint
             .secret_gate_state(record.space, "secret:use".into())
             .await

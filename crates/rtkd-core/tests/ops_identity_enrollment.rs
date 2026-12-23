@@ -940,7 +940,8 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     assert_eq!(d_runtime.principal(), first.principal());
 
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
+        link: None,
         note: "my laptop".into(),
         introduction: None,
     };
@@ -1788,8 +1789,8 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     drop(second);
     let persons = key(second_dir.path().to_owned()).await;
     let second = support::open_runtime(second_dir.path()).await;
-    let (third_dir, third) = new_device(&f).await;
-    let e = api::Api::start(third_dir.path(), third).await;
+    let (third_dir, third, thirds) = new_device_with_key(&f).await;
+    let e = api::Api::start(third_dir.path(), third.clone()).await;
     let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
         .invitation
         .unwrap();
@@ -1801,9 +1802,9 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     )
     .offer
     .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
     let proposal = proposed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
-            .await,
+        d.call::<ops::Enroll>(&approve).await,
         Outcome::CeremonyRequired,
     );
     for (endpoint, key, outcome) in [
@@ -1821,6 +1822,75 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
             outcome,
         );
     }
+
+    // The person let that further daemon in. Agents run there too, and one of them can use its key
+    // before the daemon has said anything of itself: it states a machine of its own, which serves no
+    // agent, and is declared CC-1 like every device whose controllers are elsewhere. It still
+    // confirms nothing in the person's name.
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap();
+    // The authority publishes the grown device set, so that the new device can attach.
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let (third, _e) = install(&f, &third_dir, e, third, linked).await;
+    let lie = third
+        .endpoint()
+        .standing_for(
+            principal,
+            rtk_identity::HostMark::new(principal, Some(b"a third machine"), Some(b"its kernel")),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    third
+        .endpoint()
+        .submit_identity_record(
+            &third.sequencer().await.unwrap(),
+            rtk_identity::IdentityRecord::DeviceStanding(lie),
+        )
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let declared = runtime
+        .endpoint()
+        .posture(third.device())
+        .await
+        .unwrap()
+        .expect("the authority declares it");
+    assert_eq!(
+        declared.statement.declaration.controller_separation,
+        rtk_types::ControllerSeparation::Cc1
+    );
+    let (fourth_dir, fourth) = new_device(&f).await;
+    let g = api::Api::start(fourth_dir.path(), fourth).await;
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        g.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let proposal = proposed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmation = Some(confirmation(&d, third.endpoint(), &thirds, proposal).await);
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation,
+            proposal,
+        })
+        .await,
+        Outcome::SeparationRequired,
+    );
 }
 
 /// Everything a person carries between the daemon and their device passes where an agent can change
@@ -1928,7 +1998,9 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         swapped.statement.link.approving_key = other;
         let forged = Signed::sign(swapped.statement, &agent).unwrap();
         let forged = second_device::invitation(&text(&forged).unwrap()).unwrap();
-        let (answer, code) = second_device::answer(&person, forged, elsewhere(principal))
+        // A device answers one invitation in its life.
+        let (_fooled_dir, fooled) = new_device(&f).await;
+        let (answer, code) = second_device::answer(&fooled, forged, elsewhere(principal))
             .await
             .unwrap();
         reported(admit(answer, code).await, Outcome::PolicyDenied);
@@ -2050,6 +2122,25 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         }
         assert!(person.endpoint().identity().await.is_err(), "{part}");
     }
+    // The daemon's controllers are destroyed by now. A spoiled or withheld result leaves nobody
+    // without control: the device keeps to its answer, whatever else it is asked, and the same
+    // admission gives the result again.
+    assert_eq!(
+        second_device::answer(&person, later, elsewhere(principal))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let genuine = second_device::invitation(&shown).unwrap();
+    let again = second_device::answer(&person, genuine, elsewhere(principal))
+        .await
+        .unwrap();
+    assert_eq!(again, (answered.clone(), code.clone()));
+    let handover = api::completed(admit(answered.clone(), code.clone()).await)
+        .handover
+        .unwrap();
+    assert_eq!(state().await.0, after.0);
     // What the daemon signed for this answer is no other device's.
     assert_eq!(
         second_device::take_on(&agents_device, &handover)

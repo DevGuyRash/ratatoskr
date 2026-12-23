@@ -112,7 +112,8 @@ struct Inner<P, J> {
     receipts: AtomicU64,
     overload_sends: AtomicU64,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
-    quorum_answers: StdMutex<std::collections::VecDeque<Result<rtk_wake::QuorumDecision, Outcome>>>,
+    quorum_answers:
+        StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
@@ -126,6 +127,8 @@ struct Inner<P, J> {
     journal_pages: StdMutex<JournalPage>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
+    /// What every search of a transparent space finds.
+    found: StdMutex<Vec<rtk_broker::wire::FoundPost>>,
 }
 
 /// The identity-journal pages the in-test broker answers with: each read gets one genuine entry
@@ -203,6 +206,7 @@ where
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 peers: StdMutex::new(Vec::new()),
+                found: StdMutex::new(Vec::new()),
             }),
         }
     }
@@ -285,6 +289,11 @@ where
         *self.inner.identity_signer.lock().unwrap() = Some(key);
     }
 
+    /// What every search of a transparent space finds from now on, genuine or not.
+    pub fn set_found(&self, posts: Vec<rtk_broker::wire::FoundPost>) {
+        *self.inner.found.lock().unwrap() = posts;
+    }
+
     /// The peers named in the directory this broker signs.
     pub fn set_peers(&self, peers: Vec<rtk_broker::wire::PeerKey>) {
         *self.inner.peers.lock().unwrap() = peers;
@@ -336,7 +345,7 @@ where
 
     pub fn answer_quorums(
         &self,
-        answers: impl IntoIterator<Item = Result<rtk_wake::QuorumDecision, Outcome>>,
+        answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
@@ -733,6 +742,13 @@ where
                 }
             }]);
         }
+        if frame.is::<rtk_broker::wire::SpaceSearch>() {
+            let results = rtk_broker::wire::SpaceSearchResults {
+                posts: self.inner.found.lock().unwrap().clone(),
+                continue_before: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &results).ok()?]);
+        }
         if frame.op == "endpoint.evidence"
             || frame.op == rtk_broker::endpoint_evidence::EVIDENCE_GAP
         {
@@ -802,10 +818,8 @@ where
                     let state = self.inner.state.lock().await;
                     state.sessions.get(&session).map(|handle| handle.principal)
                 };
-                let mut through = cursor.after;
                 for item in items {
                     let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
-                    through = item.seq;
                     let deliver = match principal {
                         Some(principal) => routed(&deliver, principal),
                         None => deliver,
@@ -825,7 +839,8 @@ where
                         0,
                         &CursorEnd {
                             space: cursor.space,
-                            through: head.max(through.min(head)),
+                            // As the product's broker: where the space stands.
+                            through: head,
                         },
                     )
                     .ok()?,
@@ -1169,7 +1184,7 @@ where
         if frame.is::<rtk_broker::quorum::QuorumWatch>() {
             let watch: rtk_broker::quorum::QuorumWatch = frame.open().ok()?;
             let answer = self.inner.quorum_answers.lock().unwrap().pop_front();
-            let answer = match answer.unwrap_or(Ok(rtk_wake::QuorumDecision::Fired)) {
+            let answer = match answer.unwrap_or(Ok(rtk_broker::quorum::QuorumDecision::Fired)) {
                 Ok(decision) => Frame::wrap(
                     frame.corr,
                     &rtk_broker::quorum::QuorumState {

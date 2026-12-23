@@ -2299,8 +2299,11 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 let kt = shared.kt.clone();
-                let result =
-                    crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+                let result = crate::space::run_compute(&shared, move || {
+                    kt.require_complete()?;
+                    kt.lookup(identifier.clone())
+                })
+                .await;
                 let response = match result {
                     Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
                     _ => None,

@@ -1249,8 +1249,9 @@ pub(crate) struct TakenMail {
     pub event_id: String,
     /// The SDK already held its receipt.
     pub replay: bool,
-    /// The command a verified member's own signature carried.
-    pub command: Option<(PrincipalId, Operation)>,
+    /// The command in its subject, the address it says it is from, and the member whose own
+    /// signature carried both, if one did.
+    pub command: Option<(Option<PrincipalId>, Account, Operation)>,
 }
 #[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
@@ -1322,15 +1323,26 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
-        // A command is a proposal only of the principal whose signature carries it, and only where
-        // that signature addresses it to this bridge: anyone who received the mail could have sent
-        // it here.
-        let command = match (&mail.trust, &mail.operation) {
-            (Trust::MemberVerified { principal }, Some(operation)) if !mail.recipients_unsigned => {
-                Some((*principal, operation.clone()))
-            }
-            _ => None,
-        };
+        // A command is its signer's own proposal; one nobody signed is anybody's words. One whose
+        // signature does not say for whom is neither: anyone who received the mail could have sent
+        // it here in its author's name, so nothing acts on it.
+        let signed = matches!(mail.trust, Trust::MemberVerified { .. });
+        let command = mail
+            .operation
+            .clone()
+            .filter(|_| !(signed && mail.recipients_unsigned));
+        let command = command.map(|operation| {
+            let signer = match &mail.trust {
+                Trust::MemberVerified { principal } => Some(*principal),
+                _ => None,
+            };
+            let account = Account {
+                platform: Platform::Email,
+                workspace: event.namespace.clone(),
+                user: mail.from.clone(),
+            };
+            (signer, account, operation)
+        });
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event_id.clone())
             .await

@@ -805,10 +805,13 @@ async fn joins(env: Env) {
     let (rival_id, owner_id) = (env.org.identity(), env.org.identity());
     let (busy, idle) = (env.org.identity(), env.org.identity());
     for id in [&busy, &idle] {
-        broker.running.kt_append(
-            rtk_kt::LookupIdentifier::Principal(id.principal),
-            kt_entry_of(id.principal, &id.credential, &[&id.certificate]),
-        );
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(id.principal),
+                kt_entry_of(id.principal, &id.credential, &[&id.certificate]),
+            )
+            .await;
     }
     let mut rival = Client::connect(broker.addr, &env.ca, &rival_id).await;
     for round in 0..3 {
@@ -1204,10 +1207,13 @@ async fn key_transparency(env: Env) {
         controller_set: None,
         attributes: Vec::new(),
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(alice.principal),
-        entry(&alice),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice.principal),
+            entry(&alice),
+        )
+        .await;
     let https = Https::new(broker.addr, &env.ca);
     let first_head = rtk_kt::CheckpointNote::from_note(
         https
@@ -1219,10 +1225,13 @@ async fn key_transparency(env: Env) {
     first_head.verify_log_signature(&broker.kt_log).unwrap();
 
     let bob = env.org.identity();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(bob.principal),
-        entry(&bob),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            entry(&bob),
+        )
+        .await;
 
     let lookup = |identifier: rtk_kt::LookupIdentifier| {
         let https = &https;

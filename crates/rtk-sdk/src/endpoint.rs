@@ -109,6 +109,9 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    /// How far this machine's clock was ahead of the broker's when the last session began, in
+    /// milliseconds.
+    pub clock_ahead: std::sync::atomic::AtomicI64,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -528,6 +531,7 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
@@ -537,6 +541,18 @@ impl Endpoint {
                 opened_at,
             }),
         }
+    }
+
+    /// How far this machine's clock is from the broker's and whether it is ahead, when that is more
+    /// than the minute members allow each other: what this device dates is refused then, and what
+    /// others say looks stale or not yet valid to it.
+    pub fn clock_difference(&self) -> Option<(DurationMs, bool)> {
+        let ahead = self
+            .inner
+            .clock_ahead
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let by = DurationMs::from_millis(ahead.unsigned_abs());
+        (by > DurationMs::from_mins(1)).then_some((by, ahead > 0))
     }
 
     /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without
@@ -699,7 +715,8 @@ impl Endpoint {
         self.install_enrollment(identity, None).await
     }
 
-    /// Install a device-code or parent-ticket certificate (§4.2). The authority
+    /// Install a device-code or parent-ticket certificate, or one the org's enrollment service
+    /// admitted for an agent the org manages (§4.2). The authority
     /// confirmation travels with the exact principal lookup and pinned log checkpoint.
     pub async fn install_sponsored_identity(
         &self,
@@ -709,16 +726,17 @@ impl Endpoint {
         proof: facts::KtProof,
     ) -> Result<()> {
         let entry = &proof.lookup.entry;
-        if !matches!(certificate.statement.admitted_by, Admitter::Device(id) if id != certificate.statement.device)
-            || !entry.credentials.contains(&credential.statement)
-        {
+        if !entry.credentials.contains(&credential.statement) {
             return Err(Outcome::NotAdmitted.into());
         }
-        let signer = entry
-            .sponsored_admission()
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-            .statement
-            .signer;
+        let signer = match certificate.statement.admitted_by {
+            Admitter::Device(id) if id != certificate.statement.device => entry
+                .sponsored_admission()
+                .map(|admission| admission.statement.signer),
+            Admitter::OrgEnrollment(org) if org == credential.statement.org => Some(authority.key),
+            _ => None,
+        }
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         self.install_enrollment(
             Identity {
                 certificate,
@@ -1063,7 +1081,6 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
-    #[cfg(feature = "gateway")]
     registry.register(rtk_policy::OperationDescriptor::new(
         crate::GATEWAY_READ,
         "rtk-sdk.gateway-read/1",

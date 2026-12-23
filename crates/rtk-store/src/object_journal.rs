@@ -47,11 +47,16 @@ struct Known {
     /// later head. These heads let the pages of one inspection share a single walk instead of
     /// each starting again from the end of the journal.
     waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
+    /// Scopes whose last head write may still land.
+    unresolved: BTreeSet<Scope>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
     head: JournalHead,
     holder: BrokerId,
+    /// Counts this object's writes. S3 derives an ETag from the content, so without it a head
+    /// written back unchanged would still satisfy a condition on its earlier version.
+    revision: u64,
 }
 struct Object {
     status: StatusCode,
@@ -108,8 +113,16 @@ where
                 .request(Method::GET, "_rtk_cas_probe", None, None)
                 .await?;
         }
+        if matches!(old.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+            return Err(StoreError::Invalid(
+                "the object store refused the first read: the credential is wrong or lacks a \
+                 right. On AWS it needs s3:ListBucket on the bucket, without which a missing \
+                 object is refused instead of reported missing"
+                    .into(),
+            ));
+        }
         if !old.status.is_success() {
-            // Refused credentials or a missing bucket say nothing about the store's writes.
+            // An outage or a missing bucket says nothing about the store's writes.
             return Err(StoreError::Unavailable);
         }
         let tag = old
@@ -365,25 +378,28 @@ where
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
             .await?;
-        if object.status == StatusCode::NOT_FOUND {
-            return Ok((
-                HeadDocument {
-                    head: JournalHead::genesis(scope),
-                    holder: BrokerId::from_bytes([0; 32]),
-                },
-                None,
-            ));
-        }
-        if !object.status.is_success() {
+        let mut sound = !self.known().unresolved.contains(&scope);
+        let document = if object.status == StatusCode::NOT_FOUND {
+            HeadDocument {
+                head: JournalHead::genesis(scope),
+                holder: BrokerId::from_bytes([0; 32]),
+                revision: 0,
+            }
+        } else if object.status.is_success() {
+            let document: HeadDocument = decode(&object.body)?;
+            if document.head.scope != scope || object.tag.is_none() {
+                return Err(StoreError::Invalid(
+                    "object head scope or ETag mismatch".into(),
+                ));
+            }
+            sound &= self.verify_retention(&object).is_ok();
+            document
+        } else {
             return Err(StoreError::Unavailable);
-        }
-        let document: HeadDocument = decode(&object.body)?;
-        if document.head.scope != scope || object.tag.is_none() {
-            return Err(StoreError::Invalid(
-                "object head scope or ETag mismatch".into(),
-            ));
-        }
-        if self.verify_retention(&object).is_err() {
+        };
+        if !sound {
+            // An earlier write of the head may still be on its way: writing the head again
+            // makes that write's condition fail for good, so what is read here stays true.
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
@@ -458,11 +474,66 @@ where
         }
         Ok(None)
     }
+    /// Resolve a commit whose answer was lost, so that the caller is not told of an outcome
+    /// that a write still on its way changes later.
+    async fn resolve_commit(&self, committed: JournalHead) -> StoreResult<AppendOutcome> {
+        for _ in 0..4 {
+            let head = match self.load_head(committed.scope).await {
+                Ok((document, _)) => document.head,
+                // Something wrote the head meanwhile, perhaps that very commit.
+                Err(StoreError::Fenced) => continue,
+                Err(_) => return Err(StoreError::CommitUnknown),
+            };
+            if head.position < committed.position {
+                // It did not land, and no longer can.
+                return Err(StoreError::Unavailable);
+            }
+            // Another holder may have taken over or appended since, so the head alone does not
+            // tell whether this entry is in the chain.
+            let there = self
+                .read_from(committed.scope, committed.position, 1)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
+            return if there
+                .first()
+                .is_some_and(|entry| entry.hash() == committed.hash)
+            {
+                Ok(AppendOutcome::Committed(committed))
+            } else {
+                Err(StoreError::Fenced)
+            };
+        }
+        Err(StoreError::CommitUnknown)
+    }
+    /// Write the head under its ETag. While the outcome of a write is unknown, the next read of
+    /// the head writes it again first (`load_head`).
     async fn save_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
     ) -> StoreResult<Option<String>> {
+        let written = self.write_head(document, tag).await;
+        match &written {
+            Ok(_) => {
+                self.known().unresolved.remove(&document.head.scope);
+            }
+            Err(StoreError::CommitUnknown) => {
+                self.known().unresolved.insert(document.head.scope);
+            }
+            Err(_) => {}
+        }
+        written
+    }
+    async fn write_head(
+        &self,
+        document: &HeadDocument,
+        tag: Option<String>,
+    ) -> StoreResult<Option<String>> {
+        let document = HeadDocument {
+            head: document.head,
+            holder: document.holder,
+            revision: document.revision.saturating_add(1),
+        };
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -470,7 +541,7 @@ where
             .request(
                 Method::PUT,
                 &self.key(document.head.scope, "head")?,
-                Some(encode(document)?),
+                Some(encode(&document)?),
                 Some(condition),
             )
             .await?;
@@ -680,8 +751,11 @@ where
         }
         rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
         document.head = entry.head();
-        self.save_head(&document, tag).await?;
-        Ok(AppendOutcome::Committed(entry.head()))
+        match self.save_head(&document, tag).await {
+            Ok(_) => Ok(AppendOutcome::Committed(entry.head())),
+            Err(StoreError::CommitUnknown) => self.resolve_commit(entry.head()).await,
+            Err(error) => Err(error),
+        }
     }
     fn qualification(&self) -> Qualification {
         if self.retention_days.is_some() {

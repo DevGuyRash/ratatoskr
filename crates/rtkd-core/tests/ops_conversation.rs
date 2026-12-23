@@ -402,6 +402,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
                 register_writers: Some([("plan".to_owned(), writers)].into()),
             })
             .await

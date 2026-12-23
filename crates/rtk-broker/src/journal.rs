@@ -172,10 +172,12 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
-/// The authority event in an entry of a scope that also holds certified enrollment statuses, which
-/// are no events of their own: `None` for one of those.
+/// The authority event in an entry, or `None` for the two records that are no events of their own:
+/// a principal's certified enrollment status, and a KT publication.
 pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
-    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok() {
+    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok()
+        || decode::<crate::kt::KtRecord>(body).is_ok()
+    {
         return Ok(None);
     }
     authority_record(body).map(Some)
@@ -323,6 +325,13 @@ pub struct RestoreReport {
     pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
     /// Every request marked `outcome-unknown: evidence-gap`, by space.
     pub evidence_gaps: Vec<(SpaceId, EvidenceGap)>,
+    /// Scopes a restore found in a journal that the witnessed heads do not name: they were
+    /// first used after the heads were published. Their chains are unbroken, but only the
+    /// journal says that they are whole.
+    pub unwitnessed: Vec<(JournalKind, Scope)>,
+    /// Whether the hosted KT log holds every publication the journal does. While it does not,
+    /// the broker serves no part of it.
+    pub kt_complete: bool,
 }
 
 /// An outstanding read can straddle both marking and clearing a scope.
@@ -954,6 +963,14 @@ where
         let registry = self.registry().await.unwrap_or_default();
         let mut failures = Vec::new();
         let mut healths = Vec::new();
+        let mut unwitnessed = Vec::new();
+        // One verified head shows that the bundle is genuine. It was published as a whole, so
+        // a scope it does not name did not exist then.
+        let anchored = witnessed.is_some_and(|witnessed| {
+            [JournalKind::Authority, JournalKind::Evidence]
+                .into_iter()
+                .any(|kind| witnessed.verified(kind, now).values().any(Option::is_some))
+        });
         let mut evidence_heads = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
@@ -963,7 +980,7 @@ where
             // downgrade to the local-only exception of §5.1.
             let anchors_required = restored
                 && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
-            if anchors_required && heads.is_empty() {
+            if anchors_required && !anchored {
                 failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
                 healths.push((kind, JournalHealth::unavailable()));
             }
@@ -992,12 +1009,12 @@ where
                         continue;
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
-                    None if anchors_required => {
-                        failures.push((kind, scope, RestoreFailure::BehindWitness));
-                        healths.push((kind, JournalHealth::unavailable()));
-                        continue;
+                    None => {
+                        if anchors_required {
+                            unwitnessed.push((kind, scope));
+                        }
+                        self.repair_scope(kind, scope, None).await
                     }
-                    None => self.repair_scope(kind, scope, None).await,
                 };
                 for failure in health.failures() {
                     failures.push((kind, scope, failure.clone()));
@@ -1086,6 +1103,9 @@ where
             mode,
             failures,
             evidence_gaps,
+            unwitnessed,
+            // `crate::kt::recover` decides, once the journals are repaired.
+            kt_complete: false,
         }
     }
 
@@ -1179,6 +1199,12 @@ fn journal_error(error: StoreError) -> BrokerError {
 /// The state key a device revocation is recorded under (in the principal's scope).
 pub(crate) fn revoked_device_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("revoked-device", device.as_bytes())
+}
+
+/// The state key the removal of a device from its principal is recorded under (in the principal's
+/// scope).
+pub(crate) fn removed_device_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("device-removed", device.as_bytes())
 }
 
 /// The state key a principal revocation is recorded under (in the principal's scope).
@@ -1394,6 +1420,10 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             let key = crate::authority::principal_status_key(record.status.statement.org);
             return tx.put(key, store_encode(&record.status)?).await;
         }
+        // The log itself is the projection of its publications (`crate::kt`).
+        if decode::<crate::kt::KtRecord>(entry.body()).is_ok() {
+            return Ok(());
+        }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
@@ -1494,6 +1524,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 generation, policy, ..
             } => {
                 let (policy, floor) = crate::floor::decode_policy(policy).map_err(store_invalid)?;
+                let before = tx
+                    .get(policy_key())
+                    .await?
+                    .map(|bytes| {
+                        rtk_codec::from_slice::<crate::SpacePolicy>(&bytes).map_err(store_invalid)
+                    })
+                    .transpose()?;
                 tx.put(policy_key(), store_encode(&policy)?).await?;
                 if let Some(floor) = floor {
                     tx.put(crate::floor::state_key(), store_encode(&floor)?)
@@ -1507,6 +1544,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,
                     space_state_key(),
@@ -1556,8 +1594,20 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
-                tx.put(state_key("device-removed", device.as_bytes()), Vec::new())
-                    .await
+                tx.put(removed_device_key(*device), Vec::new()).await
+            }
+            // What a principal's own device journals of a removal (§4.6). Who may sign one is for
+            // the readers of the journal to judge; a principal can only shut out its own device.
+            AuthorityEvent::IdentityRecord { record, .. } => {
+                match rtk_identity::IdentityRecord::decode(record) {
+                    Ok(rtk_identity::IdentityRecord::DeviceSet(
+                        rtk_identity::DeviceSetChange::Removed { removal, signer },
+                    )) if removal.verify(&signer).is_ok() => {
+                        tx.put(removed_device_key(removal.statement.device), Vec::new())
+                            .await
+                    }
+                    _ => Ok(()),
+                }
             }
             // Hosted services replay every event through Authority::committed. The journal
             // retains independent objects and their ordering; a latest-per-category row

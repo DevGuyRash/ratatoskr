@@ -800,9 +800,15 @@ impl Scenario {
             [id]
         );
         assert_eq!(
-            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
-                .await
-                .unwrap(),
+            attach::admit_offers(
+                &self.alice.endpoint,
+                &self.a,
+                None,
+                &self.attacher_store,
+                space
+            )
+            .await
+            .unwrap(),
             [id]
         );
         assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);

@@ -151,6 +151,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    /// [`BlobExpire`](crate::blob::BlobExpire).
+    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
@@ -201,6 +203,8 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`MemberRevoke`](super::MemberRevoke).
+    pub const REVOKE_MEMBER: &str = "authority.revoke-member";
     /// [`EnrollmentExchange`](super::EnrollmentExchange).
     pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
     /// [`EnrollmentPage`](super::EnrollmentPage).
@@ -492,6 +496,13 @@ pub enum Notice {
     /// A message burned (§8.5); in catch-up, notices are delivered before the messages after
     /// the cursor (§15.2).
     Burn(BurnNotice),
+    /// Every recipient endpoint of an `after-ack` message acknowledged it (§8.4): the signed
+    /// acknowledgments its burn refers to (§8.6). A message whose floor has not passed is hidden
+    /// from here on (§8.3).
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<Receipt>>,
+    },
     /// A join request for the space's admission airlock (§13.9): the requester and its sealed
     /// request, never injected as an instruction.
     JoinRequest {
@@ -666,12 +677,34 @@ pub enum PostOrder {
     Reactions,
 }
 
-/// A post a search found, as a member would receive it, so that its author, order and content are
-/// checked and never believed.
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPost {
     /// The post.
-    pub post: rtk_proto::Deliver,
+    pub post: ShownPost,
     /// The broker's count of the reactions to it, in a Listed space.
     pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
 }
@@ -730,6 +763,18 @@ pub struct RevokeSubmit {
     pub compromised_since: Option<Timestamp>,
     /// When the requester asked; within the broker's replay window of its own clock.
     pub requested_at: Timestamp,
+}
+
+/// An org's identity authority expels a principal it certified (§4.1, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRevoke {
+    /// Signed by the authority, for the principal it expels.
+    pub access: AuthorityAccess,
+    /// That principal's credential, which tells other brokers whose member it was.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The revocation of exactly that principal.
+    pub revocation: RevokeSubmit,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
@@ -1442,6 +1487,7 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
 frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
 frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
