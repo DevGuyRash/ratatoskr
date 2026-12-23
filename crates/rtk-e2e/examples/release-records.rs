@@ -97,21 +97,26 @@ fn sign(keys: &Path, rtkd: &Path, proof: &str, output: &Path) -> Result<(), Fail
     Ok(())
 }
 
-fn main() -> Result<(), Failure> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["key", keys] => {
-            println!(
-                "{}",
-                hex(&signer(keys.as_ref())?.verifying_key().to_bytes())
-            );
-            Ok(())
-        }
+/// Run one command and return what it prints.
+pub fn run(args: &[&str]) -> Result<String, Failure> {
+    match args {
+        ["key", keys] => Ok(hex(&signer(keys.as_ref())?.verifying_key().to_bytes())),
         ["sign", keys, rtkd, proof, output] => {
-            sign(keys.as_ref(), rtkd.as_ref(), proof, output.as_ref())
+            sign(keys.as_ref(), rtkd.as_ref(), proof, output.as_ref())?;
+            Ok(format!("signed records are in {output}"))
         }
         _ => {
             Err("usage: release-records key KEYS | sign KEYS RTKD PROOF|- OUTPUT-DIRECTORY".into())
         }
     }
+}
+
+#[allow(dead_code)]
+fn main() -> Result<(), Failure> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!(
+        "{}",
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>())?
+    );
+    Ok(())
 }

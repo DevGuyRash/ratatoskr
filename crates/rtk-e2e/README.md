@@ -39,8 +39,8 @@ A passing run writes `target/system-install-proof.json`, which names the build i
 
 ```sh
 cargo test --locked -p rtk-e2e --test system_install
-cargo run --locked -p rtk-e2e --bin release-records -- key KEYS
-cargo run --locked -p rtk-e2e --bin release-records -- sign KEYS target/debug/rtkd target/system-install-proof.json OUTPUT
+cargo run --locked -p rtk-e2e --example release-records -- key KEYS
+cargo run --locked -p rtk-e2e --example release-records -- sign KEYS target/debug/rtkd target/system-install-proof.json OUTPUT
 ```
 
 The proof covers only those exact bytes. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.

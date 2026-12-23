@@ -18,6 +18,8 @@ mod common;
 mod guest;
 #[path = "support/installed_workers.rs"]
 mod installed_workers;
+#[path = "../examples/release-records.rs"]
+mod release_records;
 #[path = "support/mod.rs"]
 mod support;
 #[path = "support/system_install.rs"]
@@ -87,23 +89,19 @@ fn signs_records(share: &std::path::Path, proof: &std::path::Path) {
     use rtk_sdk::installation::{BuildConformance, DistributionArtifact};
     let keys = share.join("release-keys");
     let output = share.join("records");
-    let tool = |arguments: &[&std::path::Path]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_release-records"))
-            .args(arguments)
-            .output()
-            .unwrap()
+    let rtkd = share.join("bin/rtkd");
+    let tool = |command: &str, paths: &[&std::path::Path]| {
+        let mut arguments = vec![command];
+        arguments.extend(paths.iter().map(|path| path.to_str().unwrap()));
+        release_records::run(&arguments)
     };
-    let key = tool(&["key".as_ref(), &keys]);
-    assert!(key.status.success(), "{key:?}");
     let key: [u8; 32] = data_encoding::HEXLOWER
-        .decode(String::from_utf8(key.stdout).unwrap().trim().as_bytes())
+        .decode(tool("key", &[&keys]).unwrap().as_bytes())
         .unwrap()
         .try_into()
         .unwrap();
     let key = rtk_crypto::VerifyingKey::from_bytes(&key).unwrap();
-    let rtkd = share.join("bin/rtkd");
-    let signed = tool(&["sign".as_ref(), &keys, &rtkd, proof, &output]);
-    assert!(signed.status.success(), "{signed:?}");
+    tool("sign", &[&keys, &rtkd, proof, &output]).unwrap();
     let build = rtk_crypto::sha256(&std::fs::read(&rtkd).unwrap());
     let conformance: rtk_proto::Signed<BuildConformance> =
         rtk_codec::from_slice(&std::fs::read(output.join("conformance.rce")).unwrap()).unwrap();
@@ -117,12 +115,6 @@ fn signs_records(share: &std::path::Path, proof: &std::path::Path) {
     let distribution: rtk_proto::Signed<DistributionArtifact> =
         rtk_codec::from_slice(&std::fs::read(output.join("distribution.rce")).unwrap()).unwrap();
     assert_eq!(distribution.statement.sha256, build);
-    let other = tool(&[
-        "sign".as_ref(),
-        &keys,
-        &share.join("bin/rtk"),
-        proof,
-        &output,
-    ]);
-    assert!(!other.status.success(), "a record of another build");
+    // A record of another build is refused.
+    assert!(tool("sign", &[&keys, &share.join("bin/rtk"), proof, &output]).is_err());
 }

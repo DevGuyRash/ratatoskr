@@ -10,15 +10,8 @@ publish.workspace = true
 
 [dependencies]
 reqwest = { workspace = true, features = ["blocking"] }
-# The release-records tool.
-rtk-codec.workspace = true
-rtk-crypto.workspace = true
-rtk-env.workspace = true
-rtk-ipc.workspace = true
-rtk-proto.workspace = true
-rtk-sdk.workspace = true
-rtk-types.workspace = true
-serde_json.workspace = true
+# A dependency here also reaches `credential-load`, which runs inside a confined cell that forbids
+# what Tokio's signal handling opens. Everything else belongs in the dev-dependencies.
 
 [dev-dependencies]
 rtk-wasm.workspace = true
