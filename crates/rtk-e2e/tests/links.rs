@@ -275,9 +275,8 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         .unwrap()
         .signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!daemon.process.as_mut().unwrap().wait().await.success());
+    // The restarted daemon reopens its broker by itself: nobody runs `rtk up` again.
     daemon.restart().await;
-    let (status, _) = daemon.cli(&["up"], None).await;
-    assert!(status.success(), "rtk up reopens the local broker");
     assert_eq!(
         deposit(&daemon, principal, url, link, b"after the restart").await,
         Ok(200)
