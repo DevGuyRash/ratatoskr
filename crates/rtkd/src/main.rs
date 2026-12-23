@@ -1107,8 +1107,10 @@ async fn run(
         )
         .await?;
         // Agents are woken only by a daemon that stays: one that a single command owns would end
-        // the agent with itself (PRD §11.7). Wakes it receives stay due for the next.
-        let agents = if resume_embedded || !matches!(enroll, rtkd_core::endpoint::EnrollAs::Agent) {
+        // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
+        // one stays: `rtk daemon run` and `rtk-mcp` keep it.
+        let of_one_command = resume_embedded && !share_token;
+        let agents = if of_one_command || !matches!(enroll, rtkd_core::endpoint::EnrollAs::Agent) {
             None
         } else {
             Some(rtkd_core::agent::AgentWorker::start(context.clone()).await?)

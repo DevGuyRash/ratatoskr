@@ -2739,11 +2739,15 @@ where
         // names an agent is one: by its credential, its name or its installation.
         let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
         let client = if let Some(authorization) = authorization_from_environment() {
-            Ok(SurfaceClient::new(
-                &socket,
-                expected_uid_from_environment(),
-                authorization.as_str().to_owned(),
-            ))
+            if cli.agent.is_some() {
+                Err(SurfaceError::TwoAgents)
+            } else {
+                Ok(SurfaceClient::new(
+                    &socket,
+                    expected_uid_from_environment(),
+                    authorization.as_str().to_owned(),
+                ))
+            }
         } else if cli.agent.is_none() && cli.state_dir.is_none() {
             return 0;
         } else {
@@ -2954,11 +2958,8 @@ where
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
         if cli.agent.is_some() {
-            let value = reported(
-                operation,
-                Outcome::Malformed,
-                Some("RTK_API_TOKEN already names the agent this command acts as"),
-            );
+            let error = SurfaceError::TwoAgents;
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }

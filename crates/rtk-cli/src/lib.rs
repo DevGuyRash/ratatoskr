@@ -109,6 +109,10 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error("the daemon ended while it started")]
+    DaemonEnded,
+    #[error("RTK_API_TOKEN already names the agent this command acts as")]
+    TwoAgents,
     #[error(
         "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
     )]
@@ -120,12 +124,14 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable | Self::Startup | Self::DaemonEnded => {
+                Outcome::TargetUnavailable
+            }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
@@ -170,6 +176,12 @@ impl SurfaceClient {
         let mut scoped = self.clone();
         scoped.mcp_expiry = Some(expires);
         scoped
+    }
+
+    /// This client under the same call scope as `other`.
+    pub fn scoped_like(mut self, other: &Self) -> Self {
+        self.mcp_expiry = other.mcp_expiry;
+        self
     }
 
     async fn exchange(
@@ -639,7 +651,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::Startup);
+                    return Err(SurfaceError::DaemonEnded);
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);
