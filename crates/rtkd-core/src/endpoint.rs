@@ -1470,7 +1470,9 @@ impl EndpointRuntime {
         let feeds_ready = if needs_feeds {
             match client.refresh_authority().await {
                 Ok(()) => true,
-                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                // A space that removed this device while it was away answers `not-found` until the
+                // device has read its removal, which it can only once it is attached.
+                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale | Outcome::NotFound)) => {
                     eprintln!(
                         "rtkd: startup authority feeds are stale; execution remains suspended"
                     );
@@ -1501,10 +1503,14 @@ impl EndpointRuntime {
 
     async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
-            self.endpoint
-                .publish_space(client, space)
-                .await
-                .map_err(domain)?;
+            match self.endpoint.publish_space(client, space).await {
+                // The space exists there, and this device is no member of it any more: it was
+                // removed while it was away. That holds up no other space.
+                Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                    tracing::warn!(%space, "the broker knows a space this device is no member of");
+                }
+                published => published.map_err(domain)?,
+            }
         }
         Ok(())
     }

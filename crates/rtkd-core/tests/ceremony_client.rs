@@ -7,7 +7,7 @@ use rtk_proto::{
     rendered_digest,
 };
 use rtk_types::{
-    DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
+    DeviceId, DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
 };
 use rtkd_core::secret_confirmation::render;
 
@@ -87,7 +87,10 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
     // Someone who redeems a link that a person must approve.
     let context = rtk_links::admission::AdmissionContext::Ticket {
         link: LinkId::from_bytes([10; 16]),
+        verb: rtk_links::LinkVerb::JoinGuest,
         space: SpaceId::from_bytes([2; 16]),
+        principal: PrincipalId::from_bytes([12; 16]),
+        device: DeviceId::from_bytes([13; 16]),
         key: [11; 32],
         key_package: None,
     };
