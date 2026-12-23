@@ -177,7 +177,7 @@ async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
     let message = rtk_types::MessageRef {
         space,
         seq: rtk_types::Seq(1),
-        header_digest: [0; 32],
+        header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
     };
     agent
         .endpoint
