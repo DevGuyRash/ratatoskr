@@ -2722,6 +2722,47 @@ async fn a_newcomer_is_told_how_the_org_root_changed() {
     t.close(vec![c, d]).await;
 }
 
+/// The host hands Carol a role under a broker's annotation that does not fit it: one of an earlier
+/// sequencer generation, or one that names another header. She refuses it and goes on, and knows that
+/// something was there which she did not get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_the_broker_misdescribes_is_missed() {
+    for (seed, fenced) in [(10_251, true), (10_261, false)] {
+        let t = team(seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.with_an_editor(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let role = new_role(&t, "unheard", &t.bob, &t.bob);
+        let withheld = t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap();
+        let from = t.info_cursor(&carol).await;
+        for mut item in t.broker.log(t.space).await {
+            let mut annotation = item.annotation.statement.clone();
+            if annotation.seq <= from {
+                continue;
+            }
+            if annotation.seq == withheld {
+                if fenced {
+                    annotation.generation = Generation(0);
+                } else {
+                    annotation.header_digest = rtk_types::HeaderDigest::from_bytes([9; 32]);
+                }
+                item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+        assert!(t.info_cursor(&carol).await >= withheld);
+        assert_eq!(
+            carol.endpoint.state_confirmation(t.space).await.unwrap(),
+            StateConfirmation::Unchecked {
+                source: carol.principal,
+                since: withheld
+            }
+        );
+        t.close(vec![]).await;
+    }
+}
+
 impl Team {
     /// Alice's connection is cut. The client of a person in no space stands in for hers.
     async fn alice_away(&mut self, seed: u64) -> Member {
