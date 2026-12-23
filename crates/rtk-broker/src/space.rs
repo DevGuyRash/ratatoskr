@@ -82,6 +82,11 @@ pub(crate) enum Command {
         change: crate::floor::FloorChange,
         reply: oneshot::Sender<BrokerResult<crate::floor::FloorStatus>>,
     },
+    Quorum {
+        caller: Caller,
+        watch: crate::quorum::QuorumWatch,
+        reply: oneshot::Sender<BrokerResult<crate::quorum::QuorumState>>,
+    },
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
@@ -488,6 +493,7 @@ fn refuse(command: Command, error: BrokerError) {
     match command {
         Command::ForceClose { reply, .. } => drop(reply.send(Err(error))),
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
+        Command::Quorum { reply, .. } => drop(reply.send(Err(error))),
         Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
@@ -1003,6 +1009,7 @@ where
         let caller = match &mut command {
             Command::ForceClose { caller, .. }
             | Command::Floor { caller, .. }
+            | Command::Quorum { caller, .. }
             | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
@@ -1101,6 +1108,15 @@ where
                 reply,
             } => {
                 let result = self.change_floor(caller, change).await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::Quorum {
+                caller,
+                watch,
+                reply,
+            } => {
+                let result = self.watch_quorum(caller, watch).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2309,6 +2325,8 @@ where
                 if claim.claim_generation != header.claim_generation {
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
+                let target = crate::quorum::QuorumTarget::Request(request);
+                self.arrive(txn, &target, caller.principal, now).await?;
             }
             StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(caller.device, header.claim_generation, now, lease)?;
@@ -2492,7 +2510,7 @@ where
                 request: &request,
                 rights: &rights,
                 consent_ceiling,
-                quiet_hours_ceiling: WakeLevel::Interrupt,
+                quiet_hours_ceiling: self.shared.quiet_hours_ceiling(*target, now).await?,
                 budgets: &mut self.budgets,
                 coalescer: &mut self.coalescer,
                 group: Some(self.space),
@@ -3183,6 +3201,15 @@ where
                 delivered_through =
                     Some(delivered_through.map_or(reference.seq, |s| s.max(reference.seq)));
             }
+            if matches!(
+                signed.statement.kind(),
+                ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
+            ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
+            {
+                let target = crate::quorum::QuorumTarget::Message(*reference);
+                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                    .await?;
+            }
         }
         if let Some(seq) = delivered_through {
             txn.set_cursor(caller.device, seq).await?;
@@ -3220,6 +3247,103 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Count a member that acknowledged a message or claimed a request (§6.6).
+    async fn arrive(
+        &self,
+        txn: &mut P::Txn,
+        target: &crate::quorum::QuorumTarget,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let key = crate::quorum::key(target)?;
+        let mut presence: crate::quorum::Presence =
+            match txn.get(StateTable::Registers, key).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => Default::default(),
+            };
+        if presence.arrive(principal, now) {
+            txn.put(StateTable::Registers, key, encode(&presence)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Set a quorum condition, or say how it stands (§6.6). A decision, once made, is kept.
+    async fn watch_quorum(
+        &mut self,
+        caller: Caller,
+        asked: crate::quorum::QuorumWatch,
+    ) -> BrokerResult<crate::quorum::QuorumState> {
+        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let now = self.shared.now();
+        let key = crate::quorum::key(&asked.target)?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        let mut presence: crate::quorum::Presence =
+            match txn.get(StateTable::Registers, key).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => Default::default(),
+            };
+        if let Some(watch) = presence.watches.get(&asked.id) {
+            if watch.owner != caller.principal || watch.asked != asked {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+        } else {
+            if asked.participants.len() > MAX_PARTICIPANTS
+                || !asked.participants.is_subset(&self.roster.principals())
+            {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            if presence.watches.len() >= MAX_WATCHES {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let known = match &asked.target {
+                QuorumTarget::Request(request) => txn
+                    .get(StateTable::Registers, request_key(*request))
+                    .await?
+                    .is_some(),
+                QuorumTarget::Message(message) => {
+                    let sender = self
+                        .shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, message.seq, 1)
+                        .await?
+                        .first()
+                        .filter(|item| item.seq == message.seq)
+                        .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
+                        .and_then(|record| record.sender());
+                    message.space == self.space
+                        && sender
+                            .and_then(|device| self.roster.members.get(&device))
+                            .is_some_and(|entry| entry.principal == caller.principal)
+                }
+            };
+            if !known {
+                return Err(BrokerError::not_found());
+            }
+            presence.watch(caller.principal, asked.clone(), now)?;
+        }
+        let watch = presence
+            .watches
+            .get_mut(&asked.id)
+            .ok_or_else(BrokerError::not_found)?;
+        let decision = watch.condition.evaluate(now);
+        let state = crate::quorum::QuorumState {
+            space: self.space,
+            id: asked.id,
+            decision,
+            arrived: watch.condition.arrived().clone(),
+        };
+        txn.put(StateTable::Registers, key, encode(&presence)?)
+            .await?;
+        txn.commit().await?;
+        Ok(state)
     }
 
     async fn force_close(

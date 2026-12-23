@@ -19,6 +19,127 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::SubscriptionList, Request::SubscriptionList(input)) => {
+            let spaces = match input.space {
+                Some(space) => vec![space],
+                None => endpoint.spaces().await.map_err(domain)?,
+            };
+            let mut items = Vec::new();
+            for space in spaces {
+                items.extend(
+                    endpoint
+                        .subscription_offers(space)
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|(thread, offered_by)| rtk_api::dto::SubscriptionOffer {
+                            space,
+                            thread,
+                            offered_by,
+                        }),
+                );
+            }
+            crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::MentionResults, Request::MentionResults(input)) => {
+            let thread = super::message::entry(&runtime, input.message).await?.thread;
+            let reports: Vec<_> = endpoint
+                .mention_results(input.message)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(|(principal, result)| rtk_api::dto::MentionReport {
+                    principal,
+                    outcome: result.outcome(),
+                    offer: (result == rtk_sdk::MentionResult::ValidNotDelivered).then_some(
+                        rtk_api::dto::SubscriptionRequest {
+                            space: input.message.space,
+                            thread,
+                            principal,
+                        },
+                    ),
+                })
+                .collect();
+            crate::api::completed(operation, reports)
+        }
+        (OperationId::MentionPull, Request::MentionPull(input)) => {
+            match endpoint
+                .allow_mention_pull(input.space, input.principal, input.allow)
+                .await
+            {
+                Ok(()) => crate::api::completed(operation, rtk_api::dto::Empty {}),
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                    crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
+                }
+                Err(error) => Err(domain(error)),
+            }
+        }
+        (OperationId::QuorumArrange, Request::QuorumArrange(input)) => {
+            let client = runtime.sequencer().await?;
+            let record = endpoint
+                .arrange_quorum(
+                    &client,
+                    rtk_sdk::QuorumWakeSpec {
+                        space: input.space,
+                        id: input.quorum,
+                        target: match input.target {
+                            rtk_api::dto::QuorumTarget::Message(message) => {
+                                rtk_sdk::QuorumTarget::Message(message)
+                            }
+                            rtk_api::dto::QuorumTarget::Request(request) => {
+                                rtk_sdk::QuorumTarget::Request(request)
+                            }
+                        },
+                        required: input.required,
+                        participants: input.participants.into_iter().collect(),
+                        deadline: input.deadline,
+                        wake_targets: input.wake_targets.into_iter().collect(),
+                        wake: input.wake,
+                        text: input.text,
+                    },
+                )
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::completed(operation, quorum_view(record))
+        }
+        (OperationId::QuorumList, Request::QuorumList(input)) => {
+            let items = endpoint
+                .quorums(input.space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(quorum_view)
+                .collect();
+            crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::QuietHoursSet, Request::QuietHoursSet(input)) => {
+            endpoint
+                .set_quiet_hours(input.hours.map(quiet_hours).transpose()?)
+                .await
+                .map_err(domain)?;
+            // The daemon's upkeep gives them to the broker when it cannot be reached now.
+            if let Ok(client) = runtime.sequencer().await
+                && let Err(error) = endpoint.publish_quiet_hours(&client).await
+            {
+                tracing::warn!(outcome = %error.outcome(), "quiet hours not at the broker yet");
+            }
+            quiet_hours_view(operation, endpoint).await
+        }
+        (OperationId::QuietHoursGet, Request::QuietHoursGet(_)) => {
+            quiet_hours_view(operation, endpoint).await
+        }
+        (OperationId::NoticeCancel, Request::NoticeCancel(input)) => {
+            let thread = super::message::entry(&runtime, input.message).await?.thread;
+            queued(
+                operation,
+                endpoint.cancel_notice(input.message, thread).await,
+                &context,
+            )
+            .await
+        }
         (OperationId::ReputationInspect, Request::ReputationInspect(input)) => {
             let signals = endpoint
                 .reputation_observations(input.space)
@@ -111,4 +232,68 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("notification operation mismatch")),
     }
+}
+
+fn quorum_view(record: rtk_sdk::QuorumRecord) -> rtk_api::dto::QuorumView {
+    use rtk_sdk::QuorumProgress;
+    rtk_api::dto::QuorumView {
+        space: record.watch.space,
+        quorum: record.watch.id,
+        target: match record.watch.target {
+            rtk_sdk::QuorumTarget::Message(message) => rtk_api::dto::QuorumTarget::Message(message),
+            rtk_sdk::QuorumTarget::Request(request) => rtk_api::dto::QuorumTarget::Request(request),
+        },
+        required: record.watch.required,
+        participants: record.watch.participants.into_iter().collect(),
+        arrived: record.arrived.into_iter().collect(),
+        deadline: record.watch.deadline,
+        wake: record.wake,
+        wake_targets: record.wake_targets.into_iter().collect(),
+        outcome: match record.progress {
+            QuorumProgress::Pending => None,
+            QuorumProgress::Fired(_) => Some(Outcome::Fired),
+            QuorumProgress::Refused(outcome) => Some(outcome),
+            QuorumProgress::ExpiredUnmet => Some(Outcome::ExpiredUnmet),
+        },
+    }
+}
+
+/// `HH:MM` as a minute of the day.
+fn minute(text: &str) -> Result<u16> {
+    let parsed = text.split_once(':').and_then(|(hour, minute)| {
+        let part = |text: &str, below: u16| {
+            (text.len() == 2)
+                .then(|| text.parse::<u16>().ok())
+                .flatten()
+                .filter(|value| *value < below)
+        };
+        Some(part(hour, 24)? * 60 + part(minute, 60)?)
+    });
+    parsed.ok_or_else(|| Error::malformed("quiet hours time"))
+}
+
+fn quiet_hours(hours: rtk_api::dto::QuietHours) -> Result<rtk_types::QuietHours> {
+    Ok(rtk_types::QuietHours {
+        from_minute: minute(&hours.from)?,
+        until_minute: minute(&hours.until)?,
+        utc_offset_minutes: hours.utc_offset_minutes,
+        ceiling: hours.ceiling,
+    })
+}
+
+async fn quiet_hours_view(operation: OperationId, endpoint: &rtk_sdk::Endpoint) -> Result<Value> {
+    let clock = |minute: u16| format!("{:02}:{:02}", minute / 60, minute % 60);
+    let view = endpoint.quiet_hours().await.map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::QuietHoursView {
+            hours: view.hours.map(|hours| rtk_api::dto::QuietHours {
+                from: clock(hours.from_minute),
+                until: clock(hours.until_minute),
+                utc_offset_minutes: hours.utc_offset_minutes,
+                ceiling: hours.ceiling,
+            }),
+            at_broker: view.at_broker,
+        },
+    )
 }

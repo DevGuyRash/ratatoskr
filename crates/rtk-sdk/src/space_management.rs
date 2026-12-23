@@ -80,6 +80,8 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Who may write which register (§6.13): the complete table.
+    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -88,6 +90,9 @@ pub(crate) struct Change {
     group: GroupPolicy,
     statement: Signed<space::PolicyStatement>,
 }
+
+/// The most registers one space restricts.
+const MAX_RESTRICTED_REGISTERS: usize = 256;
 
 fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy
@@ -123,6 +128,15 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy.verified_within.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
+    if policy.register_writers.len() > MAX_RESTRICTED_REGISTERS
+        || policy.register_writers.iter().any(|(register, writers)| {
+            !crate::ops::is_register_name(register)
+                || writers.roles.len() > crate::governance::MAX_ROLES
+                || writers.principals.len() > crate::governance::MAX_HOLDERS
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let envelope = policy.envelope()?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
@@ -460,6 +474,17 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 next.approval_threshold = value;
+            }
+            if let Some(value) = options.register_writers {
+                // Judged here alone: members apply the table as it was sequenced.
+                if value
+                    .values()
+                    .flat_map(|writers| &writers.roles)
+                    .any(|role| !next.roles.contains_key(role))
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                next.register_writers = value;
             }
             let group = options.group.unwrap_or_else(|| record.group.clone());
             let mut before_hold = record.policy.clone();

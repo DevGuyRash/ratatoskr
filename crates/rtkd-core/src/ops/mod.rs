@@ -260,6 +260,8 @@ pub async fn dispatch_with_caller(
                     | OperationId::BridgeList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::SubscriptionList
+                    | OperationId::QuorumList
                     | OperationId::CallList
             ) && spaces.is_empty()
             {
@@ -411,7 +413,9 @@ pub async fn dispatch_with_caller(
             Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
-        NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+        NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
+        | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
+        | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
         }
         BudgetApply
@@ -482,7 +486,9 @@ pub async fn dispatch_with_caller(
         | Andon
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
-        | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        | Locate | LocatorResolve | LocatorRotate => {
+            link::dispatch(operation, request, context).await
+        }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
@@ -503,8 +509,8 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
-        StateRead | StateWrite | StateHistory | StateWatch | Evidence | Explain | Preflight
-        | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
+        StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
+        | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };
     joins.resume_joins().await;
     result

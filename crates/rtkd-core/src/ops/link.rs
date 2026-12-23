@@ -47,6 +47,14 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::LocatorRotate, Request::LocatorRotate(input)) => {
+            super::message::queued(
+                operation,
+                endpoint.endpoint().rotate_locator_key(input.space).await,
+                &context,
+            )
+            .await
+        }
         (OperationId::LocatorResolve, Request::LocatorResolve(input)) => {
             let locator = input
                 .locator

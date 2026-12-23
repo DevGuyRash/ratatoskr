@@ -185,6 +185,20 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .confirm_mention_pull(confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return stands(operation, &endpoint, space).await;
+            }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
             | rtk_sdk::TypedDecision::AirlockAsk(_) =
@@ -207,18 +221,7 @@ pub(super) async fn dispatch(
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
-                let info = endpoint
-                    .endpoint()
-                    .space_info(growth.space)
-                    .await
-                    .map_err(domain)?;
-                return crate::api::completed(
-                    operation,
-                    rtk_api::dto::Committed {
-                        generation: info.policy_generation,
-                        seq: info.cursor,
-                    },
-                );
+                return stands(operation, &endpoint, growth.space).await;
             }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
@@ -908,6 +911,26 @@ pub async fn join_read(
         OperationId::RequestGet,
         join_view(progress),
     )?))
+}
+
+/// Where a space stands at this endpoint, once a decision that sequences nothing took effect.
+async fn stands(
+    operation: OperationId,
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<Value> {
+    let info = endpoint
+        .endpoint()
+        .space_info(space)
+        .await
+        .map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq: info.cursor,
+        },
+    )
 }
 
 /// The answer reaches the inviter through the exchange the invitation came by.

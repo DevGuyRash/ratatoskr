@@ -136,6 +136,22 @@ pub enum Command {
         #[command(subcommand)]
         command: SubscriptionCommand,
     },
+    Mention {
+        #[command(subcommand)]
+        command: MentionCommand,
+    },
+    Quorum {
+        #[command(subcommand)]
+        command: QuorumCommand,
+    },
+    Locator {
+        #[command(subcommand)]
+        command: LocatorCommand,
+    },
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
+    },
     Handling {
         #[command(subcommand)]
         command: HandlingCommand,
@@ -442,10 +458,23 @@ pub struct SendArgs {
     pub idempotency_key: Option<String>,
     #[arg(long)]
     pub reply_to: Option<String>,
+    /// The reply is the agent's own, with no person behind it. Such replies stop at the depth
+    /// cap; an agent's reply to anyone but a human counts as one unless `--directed` is given.
+    #[arg(long, requires = "reply_to", conflicts_with = "directed")]
+    pub automatic: bool,
+    /// A person asked for this reply.
+    #[arg(long, requires = "reply_to")]
+    pub directed: bool,
     #[arg(long)]
     pub quote: Option<String>,
     #[arg(long = "mention")]
     pub mentions: Vec<String>,
+    /// Mention the members that hold a role; the text has to name it as `@ROLE`.
+    #[arg(long = "mention-role", value_name = "ROLE")]
+    pub mention_roles: Vec<String>,
+    /// Mention everybody in the space; the text has to say `@all`. Needs `mention:all`.
+    #[arg(long)]
+    pub mention_all: bool,
     #[arg(long = "ref")]
     pub refs: Vec<String>,
     #[arg(long = "args")]
@@ -619,14 +648,18 @@ impl ConsentCommand {
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
-simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
+simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
+simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
+simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
+simple_group!(LocatorCommand { Rotate => LocatorRotate });
+simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
@@ -640,7 +673,7 @@ simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPo
 simple_group!(AttachmentCommand { Read => AttachmentRead });
 simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
-simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
+simple_group!(SubscriptionCommand { Request => SubscriptionRequest, List => SubscriptionList });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
 simple_group!(SafetyCommand { Apply => SafetyApply, Get => SafetyGet });
 simple_group!(CoordinationCommand { Apply => CoordinationApply, Get => CoordinationGet });
@@ -996,8 +1029,12 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || args.text.is_some()
             || args.idempotency_key.is_some()
             || args.reply_to.is_some()
+            || args.automatic
+            || args.directed
             || args.quote.is_some()
             || !args.mentions.is_empty()
+            || !args.mention_roles.is_empty()
+            || args.mention_all
             || !args.refs.is_empty()
         {
             return Err(SurfaceError::Malformed);
@@ -1021,6 +1058,14 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         .iter()
         .map(|value| parse_value(value))
         .collect::<Result<Vec<rtk_proto::Mention>, _>>()?;
+    let mut role_mentions = args
+        .mention_roles
+        .iter()
+        .map(|role| role_mention(&text, role, &format!("@{role}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.mention_all {
+        role_mentions.push(role_mention(&text, "@all", "@all")?);
+    }
     let refs = args
         .refs
         .iter()
@@ -1040,8 +1085,10 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         text,
         idempotency_key,
         reply_to,
+        automatic: (args.automatic || args.directed).then_some(args.automatic),
         quote,
         mentions,
+        role_mentions,
         refs,
         attachments: Vec::new(),
         wake: WakeLevel::default(),
@@ -1056,6 +1103,17 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
     );
     invocation.generated_idempotency_key = generated_idempotency_key;
     Ok(invocation)
+}
+
+/// The mention of `role` where `text` names it, so that what is mentioned is what is read.
+fn role_mention(text: &str, role: &str, named: &str) -> Result<RoleMention, SurfaceError> {
+    let start = text.find(named).ok_or(SurfaceError::Malformed)?;
+    let position = |at: usize| u32::try_from(at).map_err(|_| SurfaceError::Malformed);
+    Ok(RoleMention {
+        role: role.to_owned(),
+        start: position(start)?,
+        end: position(start + named.len())?,
+    })
 }
 
 fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
@@ -1820,6 +1878,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Approval { command } => generic(operation, command.request().1).map(Some),
         Command::Proposal { command } => generic(operation, command.request().1).map(Some),
         Command::Subscription { command } => generic(operation, command.request().1).map(Some),
+        Command::Mention { command } => generic(operation, command.request().1).map(Some),
+        Command::Quorum { command } => generic(operation, command.request().1).map(Some),
+        Command::Locator { command } => generic(operation, command.request().1).map(Some),
+        Command::Wake { command } => generic(operation, command.request().1).map(Some),
         Command::Handling { command } => generic(operation, command.request().1).map(Some),
         Command::Safety { command } => generic(operation, command.request().1).map(Some),
         Command::Coordination { command } => generic(operation, command.request().1).map(Some),
@@ -1988,6 +2050,10 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Approval { command } => command.request().0,
         Command::Proposal { command } => command.request().0,
         Command::Subscription { command } => command.request().0,
+        Command::Mention { command } => command.request().0,
+        Command::Quorum { command } => command.request().0,
+        Command::Locator { command } => command.request().0,
+        Command::Wake { command } => command.request().0,
         Command::Handling { command } => command.request().0,
         Command::Safety { command } => command.request().0,
         Command::Coordination { command } => command.request().0,
@@ -3354,8 +3420,12 @@ mod tests {
             text: Some("hello".to_owned()),
             idempotency_key: None,
             reply_to: None,
+            automatic: false,
+            directed: false,
             quote: None,
             mentions: Vec::new(),
+            mention_roles: Vec::new(),
+            mention_all: false,
             refs: Vec::new(),
             args: None,
         })
