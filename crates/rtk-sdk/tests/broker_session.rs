@@ -113,6 +113,8 @@ async fn a_use_applies_a_burn_this_device_was_never_told_of() {
 async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
     let world = Deployment::start().await;
     let alice = member(&world, 7311).await;
+    // The members' starting marks name a key-transparency log of one entry.
+    let _another = member(&world, 7312).await;
     let a = world.client(&alice).await;
     let space = solo(&world, &alice, &a).await;
     let handle = rtk_types::SecretHandleId::from_bytes([73; 16]);
@@ -143,6 +145,8 @@ async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
 async fn a_use_that_ends_a_resynchronization_replays_the_burn_feeds_first() {
     let world = Deployment::start().await;
     let alice = member(&world, 7321).await;
+    // The members' starting marks name a key-transparency log of one entry.
+    let _another = member(&world, 7322).await;
     let a = world.client(&alice).await;
     let space = solo(&world, &alice, &a).await;
     a.refresh_authority().await.unwrap();
