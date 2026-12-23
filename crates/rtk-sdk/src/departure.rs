@@ -33,7 +33,9 @@ const REISSUED: &str = "expulsion-reissued";
 const TURN: DurationMs = DurationMs::from_mins(1);
 /// The longest wait in turns, for a space where many may remove and few are online.
 const LAST_TURN: u64 = 10;
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one round looks for revoked members and waits for the broker to take their removals, in
+/// all spaces together. What was committed stays queued, and the next round goes on.
+const ROUND: Duration = Duration::from_secs(20);
 
 /// Why a device has to leave a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,13 +282,19 @@ impl Endpoint {
 
     /// Remove from every space of this device whoever has to leave it, where this device may and it
     /// is its turn. A removal that another member's commit overtook is looked at again in the next
-    /// round; so is one the broker did not take in time.
+    /// round. So is what is left after [`ROUND`], so that a slow broker holds up nothing else.
     pub async fn remove_departed(&self, client: &BrokerClient) -> Result<()> {
+        tokio::time::timeout(ROUND, self.remove_all_departed(client))
+            .await
+            .unwrap_or(Ok(()))
+    }
+
+    async fn remove_all_departed(&self, client: &BrokerClient) -> Result<()> {
         for space in self.spaces().await? {
             while let Some(device) = self.run(move |ctx| next(ctx, space)).await? {
                 let removed = async {
                     let commit = self.remove_device(space, device).await?;
-                    client.wait_accepted(commit, COMMIT_TIMEOUT).await
+                    client.wait_accepted(commit, ROUND).await
                 };
                 match removed.await {
                     Ok(_) => {
