@@ -31,23 +31,30 @@ async fn running(state: &Path) -> Option<SurfaceClient> {
     ))
 }
 
+/// How to start a daemon when none is running. The caller's lease ends it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Start {
+    /// Let this account's other commands use it meanwhile.
+    pub share: bool,
+    /// Found a new installation as a person instead of an agent.
+    pub person: bool,
+}
+
 /// Reach the daemon of the installation at `state` as `agent`, or as the installation's first
-/// agent. `start` starts one when none is running; the lease then ends it with the caller, who
-/// may `share` it with this account's other commands meanwhile.
+/// principal, starting one as `start` says when none is running.
 pub async fn connect(
     state: &Path,
     agent: Option<Agent<'_>>,
-    start: bool,
-    share: bool,
+    start: Option<Start>,
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
-    let (client, lease) = match running(state).await {
-        Some(client) => (client, None),
-        None if share => start_shared(state).await?,
-        None if start => {
-            let lease = DaemonLease::start_owned(state, false).await?;
+    let (client, lease) = match (running(state).await, start) {
+        (Some(client), _) => (client, None),
+        (None, Some(start)) if start.share => start_shared(state, start).await?,
+        (None, Some(start)) => {
+            let lease = DaemonLease::start_owned(state, start).await?;
             (lease.client().clone(), Some(lease))
         }
-        None => return Err(SurfaceError::NoDaemon),
+        (None, None) => return Err(SurfaceError::NoDaemon),
     };
     let Some(agent) = agent else {
         return Ok((client, lease));
@@ -65,10 +72,13 @@ pub async fn connect(
 
 /// Start a daemon for the whole installation, or join the one another program starts meanwhile.
 /// A daemon also fails to start while the one before it is still stopping.
-async fn start_shared(state: &Path) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+async fn start_shared(
+    state: &Path,
+    start: Start,
+) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let mut starts = 0;
     loop {
-        match DaemonLease::start_owned(state, true).await {
+        match DaemonLease::start_owned(state, start).await {
             Ok(lease) => return Ok((lease.client().clone(), Some(lease))),
             Err(SurfaceError::DaemonEnded) => starts += 1,
             Err(error) => return Err(error),
@@ -88,6 +98,40 @@ async fn start_shared(state: &Path) -> Result<(SurfaceClient, Option<DaemonLease
             Err(_) => return Err(SurfaceError::DaemonEnded),
         }
     }
+}
+
+/// What a person decided in this shell, or asks to be shown.
+pub(crate) enum Decision {
+    /// About a pending proposal (`rtk confirm`).
+    Proposal {
+        proposal: rtk_types::ProposalId,
+        answer: rtkd_core::ceremony::ShellDecision,
+    },
+    /// About the consent in force at the agent (`rtk consent review`).
+    Consent { code: Option<String> },
+}
+
+/// Show the pending decision, or carry out the answer (§20.1).
+pub(crate) async fn decide(
+    client: &SurfaceClient,
+    decision: Decision,
+) -> Result<serde_json::Value, SurfaceError> {
+    let token = rtk_ipc::BearerToken::from_authorization(client.authorization.clone())
+        .map_err(|_| SurfaceError::Authentication)?;
+    let (socket, uid) = (&client.socket, client.expected_uid);
+    match decision {
+        Decision::Proposal { proposal, answer } => {
+            rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
+        }
+        Decision::Consent { code } => {
+            rtkd_core::api::review_consent_locally(socket, uid, &token, code).await
+        }
+    }
+    .map_err(|error| match error.outcome() {
+        Outcome::PolicyDenied => SurfaceError::Authentication,
+        Outcome::TargetUnavailable => SurfaceError::TargetUnavailable,
+        _ => SurfaceError::OutcomeUnknown,
+    })
 }
 
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {

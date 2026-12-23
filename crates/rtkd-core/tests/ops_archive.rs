@@ -106,6 +106,7 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
             archive_custodians: vec![bob.principal()],
             witnesses: None,
             kt_max_staleness: None,
+            verified_within: None,
         })
         .await;
     let space = api::completed(created).space;

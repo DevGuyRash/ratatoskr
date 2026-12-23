@@ -1,0 +1,518 @@
+//! From nothing to agents working together (PRD §17.5, §23.3), as a new user gets there: the
+//! shipped `rtk` and `rtkd`, an empty state directory and the one configuration file an operator
+//! edits. Nothing here calls the library, writes a key or prepares any other state. A step this
+//! test cannot take is a step no user can take.
+#![cfg(any(unix, windows))]
+
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// How long a loaded machine may take for anything that is certain to happen.
+const WAIT: Duration = Duration::from_secs(120);
+
+/// One user's installation, with nothing in it.
+struct Installation {
+    state: tempfile::TempDir,
+    daemon: Option<Child>,
+}
+
+impl Installation {
+    fn new() -> Self {
+        Self {
+            state: rtk_testkit::private_tempdir().unwrap(),
+            daemon: None,
+        }
+    }
+
+    fn command(&self, agent: Option<&str>, args: &[&str]) -> Command {
+        let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        command
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            // The workspace check looks upwards from here: no identity of the checkout applies.
+            .current_dir(self.state.path())
+            .args(["--json", "--timeout-seconds", "300", "--state-dir"])
+            .arg(self.state.path());
+        if let Some(agent) = agent {
+            command.args(["--agent", agent]);
+        }
+        command.args(args);
+        command
+    }
+
+    /// Run one `rtk` command and return its reply.
+    fn rtk(&self, agent: Option<&str>, args: &[&str]) -> Value {
+        let output = self.command(agent, args).output().unwrap();
+        let mut value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?} printed no response: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        value["reply"].take()
+    }
+
+    fn done(&self, agent: Option<&str>, args: &[&str]) -> Value {
+        let mut reply = self.rtk(agent, args);
+        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        reply["result"].take()
+    }
+
+    /// The outcome a command that did not complete reported.
+    fn refused(&self, agent: Option<&str>, args: &[&str]) -> String {
+        let reply = self.rtk(agent, args);
+        assert_eq!(reply["status"], "reported", "{args:?}: {reply}");
+        reply["outcome"].as_str().unwrap().to_owned()
+    }
+
+    /// `rtk daemon run`, as a user keeps it in a second terminal.
+    fn run_daemon(&mut self) {
+        let child = self
+            .command(None, &["daemon", "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(child);
+        self.eventually("the daemon answers", || {
+            (self.rtk(None, &["daemon", "status"])["status"] == "completed").then_some(())
+        });
+    }
+
+    fn stop_daemon(&mut self) {
+        let Some(mut child) = self.daemon.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Run `rtk` on a pseudo-terminal, as any program of this account can (§12.9), and return
+    /// what it printed there.
+    #[cfg(unix)]
+    fn on_a_terminal(&self, agent: Option<&str>, args: &[&str]) -> String {
+        use std::io::Read;
+        let terminal = nix::pty::openpty(None, None).unwrap();
+        let slave = std::fs::File::from(terminal.slave);
+        let mut child = self
+            .command(agent, args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        let mut master = std::fs::File::from(terminal.master);
+        let reader = std::thread::spawn(move || {
+            let mut printed = Vec::new();
+            // Reading a terminal nobody holds any more ends with an error on Linux.
+            let _ = master.read_to_end(&mut printed);
+            String::from_utf8_lossy(&printed).into_owned()
+        });
+        child.wait().unwrap();
+        reader.join().unwrap()
+    }
+
+    fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Wait until `agent`'s inbox holds the text `text`.
+    fn receives(&self, agent: Option<&str>, text: &str) -> Value {
+        self.eventually(text, || {
+            self.inbox(agent)
+                .into_iter()
+                .find(|message| message["text"] == text)
+        })
+    }
+
+    fn inbox(&self, agent: Option<&str>) -> Vec<Value> {
+        self.done(agent, &["inbox"])["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn request(&self, space: &str, thread: &str, target: &str, id: u8) -> Value {
+        let args = json!({
+            "space": space,
+            "thread": thread,
+            "request": rtk_types::RequestId::from_bytes([id; 16]),
+            "operation": "send",
+            "args": {"text": "please summarize the log"},
+            "capability_ref": null,
+            "parent_request": null,
+            "deadline": rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 3_600_000,
+            "wake": "none",
+            "targets": [target],
+            "idempotency_key": rtk_types::RequestId::from_bytes([id | 0x80; 16]),
+        });
+        let view = self.done(None, &["request", "submit", "--args", &args.to_string()]);
+        json!({"space": space, "request": view["request"]})
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // Asked to stop, `rtk daemon run` also ends the daemon it started.
+        self.stop_daemon();
+    }
+}
+
+fn text<'a>(value: &'a Value, field: &str) -> &'a str {
+    value[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} in {value}"))
+}
+
+fn operator_edits(state: &Path, contents: &str) {
+    std::fs::write(state.join("daemon.toml"), contents).unwrap();
+}
+
+#[test]
+fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
+    let mut machine = Installation::new();
+    // Nothing answers before `up`, and the refusal says what to do.
+    assert_eq!(machine.refused(None, &["inbox"]), "policy-denied");
+
+    let first = machine.done(None, &["up"]);
+    let second = machine.done(Some("bob"), &["up"]);
+    let (alice, bob) = (text(&first, "principal"), text(&second, "principal"));
+    assert_ne!(alice, bob);
+    assert_eq!(machine.done(Some("bob"), &["up"])["principal"], bob);
+    for up in [&first, &second] {
+        // An embedded broker without witnesses earns `sealed`, never more (§7.6), and a user
+        // install claims no separation it does not have (§17.5).
+        assert_eq!(up["solo"]["label"], "sealed", "{up}");
+        assert_eq!(up["embedded_broker"], true);
+        assert_eq!(up["classes"]["custodian"], "SC-3");
+        assert_eq!(up["classes"]["controller"], "CC-3");
+    }
+
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", bob]);
+    let id = text(&space, "space");
+    assert_eq!(space["label"], "sealed");
+    assert_eq!(machine.done(Some("bob"), &["dm", alice])["space"], id);
+
+    machine.done(None, &["send", "--space", id, "--text", "hello bob"]);
+    assert_eq!(machine.receives(Some("bob"), "hello bob")["author"], alice);
+    machine.done(
+        Some("bob"),
+        &["send", "--space", id, "--text", "hello alice"],
+    );
+    let received = machine.receives(None, "hello alice");
+    assert_eq!(received["author"], bob);
+    let thread = text(&received, "thread");
+
+    // Nothing is executed until the operator lists it, and the requester learns it was declined.
+    let declined = machine.request(id, thread, bob, 1);
+    let outcome = machine.eventually("the refusal reaches the requester", || {
+        let args = ["request", "get", "--args", &declined.to_string()];
+        machine.done(None, &args)["outcome"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    assert_eq!(outcome, "declined-by-executor");
+    assert!(
+        machine
+            .inbox(Some("bob"))
+            .iter()
+            .all(|message| message["kind"] != "request")
+    );
+
+    // An agent cannot widen what it accepts: the operator's lists are not the API's to change.
+    let widened = json!({"toml": "[consent]\noperations = [\"send\"]\n"}).to_string();
+    for agent in [None, Some("bob")] {
+        assert_eq!(
+            machine.refused(agent, &["config", "set", "--args", &widened]),
+            "policy-denied"
+        );
+    }
+
+    machine.stop_daemon();
+    operator_edits(machine.state.path(), "[consent]\noperations = [\"send\"]\n");
+    machine.run_daemon();
+
+    let request = machine.request(id, thread, bob, 2);
+    machine.eventually("the request reaches bob", || {
+        machine
+            .inbox(Some("bob"))
+            .into_iter()
+            .find(|message| message["kind"] == "request")
+    });
+    let begun = machine.refused(
+        Some("bob"),
+        &["handling", "begin", "--args", &request.to_string()],
+    );
+    assert_eq!(begun, "durably-queued");
+    let mut claim = request.clone();
+    claim["generation"] = Value::Null;
+    claim["lease"] = json!(300_000);
+    let claimed = machine.done(Some("bob"), &["claim", "--args", &claim.to_string()]);
+    assert_eq!(claimed["executor"], bob);
+    let answer = json!({
+        "space": id,
+        "generation": claimed["generation"],
+        "result": {"request": request["request"], "status": "completed", "output": {"text": "done"}},
+    });
+    machine.done(Some("bob"), &["result", "--args", &answer.to_string()]);
+    let closed = machine.eventually("the result reaches alice", || {
+        let args = ["request", "get", "--args", &request.to_string()];
+        let view = machine.done(None, &args);
+        (view["state"] == "operationally-closed").then_some(view)
+    });
+    assert!(closed["result"].is_object(), "{closed}");
+    machine.stop_daemon();
+}
+
+#[test]
+fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    let agent = machine.done(Some("bob"), &["up"]);
+    let agent = text(&agent, "principal");
+    machine.run_daemon();
+
+    // An agent that shares no space with a person waits for them (§12.9: a person is asked).
+    let note = ["dm", person, "--note", "I am your build agent"];
+    assert_eq!(machine.refused(Some("bob"), &note), "ceremony-required");
+    let held = machine.eventually("the introduction reaches the person", || {
+        machine.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .first()
+            .cloned()
+    });
+    assert_eq!(held["sender"], agent);
+    assert_eq!(held["note"], "I am your build agent");
+    let proposal = text(&held, "proposal");
+
+    // The person reads the decision first. The peer's own words are no part of it.
+    let shown = machine.rtk(None, &["confirm", proposal]);
+    assert_eq!(shown["outcome"], "ceremony-required");
+    let decision = text(&shown, "reason");
+    assert!(decision.contains(agent), "{decision}");
+    assert!(!decision.contains("build agent"), "{decision}");
+    let code = decision.rsplit_once("Code: ").unwrap().1;
+    let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];
+    assert_eq!(machine.refused(None, &wrong), "policy-denied");
+    let accept = ["confirm", proposal, "--code", code];
+    // The agent cannot decide it. Neither a terminal it opens for itself nor the code it reads
+    // over the person's shoulder makes it one.
+    assert_eq!(machine.refused(Some("bob"), &accept), "separation-required");
+    #[cfg(unix)]
+    {
+        let printed = machine.on_a_terminal(Some("bob"), &accept);
+        assert!(printed.contains("separation-required"), "{printed}");
+    }
+    assert_eq!(
+        machine.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "nothing was decided"
+    );
+    assert_eq!(machine.refused(None, &accept), "durably-queued");
+
+    let space = machine.eventually("the direct space opens for the agent", || {
+        let reply = machine.rtk(Some("bob"), &["dm", person]);
+        (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
+    });
+    // The person finds the same conversation, and each hears the other.
+    assert_eq!(machine.done(None, &["dm", agent])["space"], space);
+    machine.done(None, &["send", "--space", &space, "--text", "good morning"]);
+    assert_eq!(
+        machine.receives(Some("bob"), "good morning")["author"],
+        person
+    );
+    machine.done(
+        Some("bob"),
+        &["send", "--space", &space, "--text", "the build is green"],
+    );
+    assert_eq!(
+        machine.receives(None, "the build is green")["author"],
+        agent
+    );
+    machine.stop_daemon();
+}
+
+/// §12.9 and §20.1: a program of the same account can type anything a person can, so a shell on a
+/// machine with agents never counts as a separated channel. What needs one is refused there,
+/// whoever asks and however the shell looks.
+#[test]
+fn a_shell_never_passes_for_a_separated_channel() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let agent = machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    // Releasing a recovery code is such a decision: whoever holds the code is the person.
+    for (name, up) in [(None, &person), (Some("bob"), &agent)] {
+        let proposal = text(up, "recovery_proposal");
+        let shown = machine.rtk(name, &["confirm", proposal]);
+        let decision = text(&shown, "reason");
+        let code = decision.rsplit_once("Code: ").unwrap().1;
+        let confirm = ["confirm", proposal, "--code", code];
+        assert_eq!(machine.refused(name, &confirm), "separation-required");
+        #[cfg(unix)]
+        {
+            let printed = machine.on_a_terminal(name, &confirm);
+            assert!(printed.contains("separation-required"), "{printed}");
+        }
+    }
+    machine.stop_daemon();
+}
+
+/// An operator sees what their agents accept and approves it again; the code names exactly the
+/// version that was shown.
+#[test]
+fn an_operator_reviews_what_their_agents_accept() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    machine.done(Some("bob"), &["up"]);
+    operator_edits(machine.state.path(), "[consent]\noperations = [\"send\"]\n");
+    machine.run_daemon();
+    for agent in [None, Some("bob")] {
+        let shown = machine.rtk(agent, &["consent", "review"]);
+        assert_eq!(shown["outcome"], "ceremony-required");
+        let version = text(&shown, "reason");
+        assert!(
+            version.contains("operations executed on request: send"),
+            "{version}"
+        );
+        assert!(version.contains("another 89 days") || version.contains("another 90 days"));
+        let code = version.rsplit_once("Code: ").unwrap().1;
+        let wrong = ["consent", "review", "--code", "aaaaaaaa"];
+        assert_eq!(machine.refused(agent, &wrong), "policy-denied");
+        let approve = ["consent", "review", "--code", code];
+        assert_eq!(machine.refused(agent, &approve), "durably-queued");
+        assert_eq!(
+            machine.refused(agent, &approve),
+            "policy-denied",
+            "the code belonged to the version before"
+        );
+    }
+    machine.stop_daemon();
+}
+
+#[test]
+fn a_person_reaches_their_agent_without_waiting_for_it() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up", "--person"]);
+    let agent = machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    // Its operator's default lists the people of its own org, so nobody has to answer for it.
+    let space = machine.done(None, &["dm", text(&agent, "principal")]);
+    let id = text(&space, "space");
+    machine.done(None, &["send", "--space", id, "--text", "hello"]);
+    machine.receives(Some("bob"), "hello");
+    // The installation stays the person's.
+    machine.stop_daemon();
+    let again = machine.done(None, &["up", "--person"]);
+    assert_eq!(again["embedded_broker"], true);
+}
+
+/// PRD §11.7, §17.1 tier D: a wake starts the command an operator set for a dormant agent, once,
+/// and the run answers as that agent. The command stands in for `claude -p` or `codex exec`.
+#[cfg(unix)]
+#[test]
+fn a_wake_starts_a_dormant_agent_that_answers_and_the_sender_sees_what_was_proved() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal");
+
+    let workspace = rtk_testkit::private_tempdir().unwrap();
+    let script = workspace.path().join("agent.sh");
+    let rtk = rtk_testkit::bin_path("rtk-cli", "rtk");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo run >> runs
+cat > briefing
+ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
+space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
+{rtk} --json ack --args "{{\"message\": $ref}}" > ack
+{rtk} --json send --space "$space" --text 'done, says bob' > sent
+"#,
+            rtk = rtk.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    operator_edits(
+        machine.state.path(),
+        &format!(
+            "[agents.bob]\nwake_tier = \"D\"\nwake = \"normal\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\n",
+            workspace.path()
+        ),
+    );
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", bob]);
+    let id = text(&space, "space");
+    let wake = json!({
+        "space": id,
+        "thread": null,
+        "text": "please deploy",
+        "idempotency_key": rtk_types::RequestId::from_bytes([1; 16]),
+        "reply_to": null,
+        "quote": null,
+        "wake": "normal",
+        "wake_targets": [bob],
+        "retention": null,
+        "burn": null,
+        "derivative_policy": null,
+    });
+    machine.done(None, &["send", "--args", &wake.to_string()]);
+    machine.receives(None, "done, says bob");
+    let read = |name: &str| std::fs::read_to_string(workspace.path().join(name)).unwrap();
+    assert!(read("briefing").contains("  | please deploy\n"));
+
+    machine.eventually("the run is over", || {
+        machine.done(Some("bob"), &["adapter", "status"])["agents"][0]["activation"]["last"]["run"]
+            .is_string()
+            .then_some(())
+    });
+    assert_eq!(read("runs"), "run\n");
+    // The sender's explanation names the tier and what each receipt says.
+    let woken = read("briefing")
+        .lines()
+        .find_map(|line| line.strip_prefix("- wake, ")?.rsplit_once(" ref "))
+        .map(|(_, reference)| serde_json::from_str::<Value>(reference).unwrap())
+        .unwrap();
+    let explain = json!({"target": {"kind": "wake", "id": woken}, "diagram": false}).to_string();
+    machine.eventually("the receipts reach the sender", || {
+        let explained = machine.done(None, &["explain", "--args", &explain]);
+        let kinds: Vec<_> = explained["receipts"]
+            .as_array()?
+            .iter()
+            .filter(|receipt| receipt["tier"] == "D")
+            .map(|receipt| text(receipt, "kind").to_owned())
+            .collect();
+        (kinds == ["dispatch-attempted", "injected-into-context"]).then_some(())
+    });
+    machine.stop_daemon();
+}

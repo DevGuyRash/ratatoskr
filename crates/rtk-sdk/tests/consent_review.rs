@@ -1,0 +1,214 @@
+//! The reviewed consent of an agent (PRD §12.9, §25 F3): allowances last 30 days, renew without a
+//! person for 90 days after a controller's review, never give back what the device narrowed, and
+//! can be reviewed again after all of them lapsed.
+mod common;
+
+use common::{Member, Pki};
+use rtk_crypto::{KeyClass, SigningKey};
+use rtk_env::ManualClock;
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
+};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
+use std::sync::Arc;
+
+struct Agent {
+    clock: ManualClock,
+    member: Member,
+    controller: SigningKey,
+}
+
+impl Agent {
+    async fn new() -> Self {
+        let clock = ManualClock::new(Timestamp::from_millis(1_900_000_000_000));
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let member = Member::enroll(&pki, 7, PrincipalKind::Agent).await;
+        let controller = common::controller_key(member.principal);
+        Self {
+            clock,
+            member,
+            controller,
+        }
+    }
+
+    fn days(&self, days: u64) {
+        self.clock.advance(DurationMs::from_days(days));
+    }
+
+    fn signed(&self, manifest: ConsentManifest, key: &SigningKey) -> SignedControllerStatement {
+        SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: self.member.principal,
+                signed_at: self.member.endpoint.now(),
+                body: ControllerStatementBody::ConsentReplace(manifest),
+            },
+            &[key],
+        )
+        .unwrap()
+    }
+
+    async fn review(&self) {
+        let endpoint = &self.member.endpoint;
+        let shown = endpoint.consent_under_review().await.unwrap();
+        let next = endpoint
+            .consent_approved_again(shown.manifest)
+            .await
+            .unwrap();
+        endpoint
+            .approve_consent_again(self.signed(next, &self.controller))
+            .await
+            .unwrap();
+    }
+
+    /// What the daemon does in every maintenance round. Whether anything was due.
+    async fn renew(&self) -> bool {
+        let endpoint = &self.member.endpoint;
+        let Some(next) = endpoint.consent_to_issue().await.unwrap() else {
+            return false;
+        };
+        endpoint
+            .issue_consent(self.signed(next, &self.controller))
+            .await
+            .unwrap();
+        true
+    }
+
+    async fn manifest(&self) -> ConsentManifest {
+        self.member
+            .endpoint
+            .consent_under_review()
+            .await
+            .unwrap()
+            .manifest
+    }
+
+    /// The days until the contact allowance ends; none once it has.
+    async fn contact_days_left(&self) -> Option<u64> {
+        let now = self.member.endpoint.now();
+        let manifest = self.manifest().await;
+        let end = rule(&manifest, ConsentAction::Contact).expiry().unwrap();
+        (end >= now)
+            .then(|| end.saturating_since(now).as_millis() / DurationMs::from_days(1).as_millis())
+    }
+}
+
+fn rule(manifest: &ConsentManifest, action: ConsentAction) -> &ConsentRule {
+    let mut rules = manifest.rules.iter();
+    rules.find(|rule| rule.action() == action).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowances_renew_for_ninety_days_after_a_review_and_a_lapsed_version_is_reviewed_again() {
+    let agent = Agent::new().await;
+    // No controller signed the version in force, so nothing issues it again.
+    agent.days(25);
+    assert!(!agent.renew().await);
+
+    agent.review().await;
+    assert_eq!(agent.contact_days_left().await, Some(30));
+    assert!(!agent.renew().await, "nothing ends soon");
+    for _ in 0..4 {
+        agent.days(21);
+        assert!(agent.renew().await);
+        assert_eq!(agent.contact_days_left().await, Some(30));
+    }
+
+    // Day 105: the review is over. What was issued last still runs out, and nothing follows it.
+    agent.days(21);
+    assert!(!agent.renew().await);
+    assert_eq!(agent.contact_days_left().await, Some(9));
+    agent.days(10);
+    assert_eq!(agent.contact_days_left().await, None);
+    assert!(!agent.renew().await);
+
+    agent.review().await;
+    assert_eq!(agent.contact_days_left().await, Some(30));
+    agent.days(21);
+    assert!(agent.renew().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_never_gives_back_what_the_device_narrowed() {
+    let agent = Agent::new().await;
+    agent.review().await;
+    let endpoint = &agent.member.endpoint;
+    let held = agent.manifest().await;
+    let soon = endpoint.now().saturating_add(DurationMs::from_days(22));
+    let mut narrowed = held.clone();
+    narrowed.base_version = Some(held.version);
+    narrowed.version += 1;
+    for old in &mut narrowed.rules {
+        if old.action() == ConsentAction::Contact {
+            *old = allow(old.subject().clone(), ConsentAction::Contact, soon);
+        }
+    }
+    endpoint.narrow_consent(narrowed).await.unwrap();
+
+    agent.days(21);
+    assert!(agent.renew().await, "the untouched allowances are due");
+    let manifest = agent.manifest().await;
+    assert_eq!(
+        rule(&manifest, ConsentAction::Contact).expiry(),
+        Some(soon),
+        "the narrowed one keeps the end the device gave it"
+    );
+    assert!(rule(&manifest, ConsentAction::Admission).expiry() > Some(soon));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_controller_issues_a_version_and_only_the_reviewed_rules() {
+    let agent = Agent::new().await;
+    agent.review().await;
+    agent.days(21);
+    let endpoint = &agent.member.endpoint;
+    let due = endpoint.consent_to_issue().await.unwrap().unwrap();
+
+    let mut rng = rtk_crypto::SeededRng::from_u64(99);
+    let stranger = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let refused = endpoint.issue_consent(agent.signed(due.clone(), &stranger));
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+
+    // A renewal and a review change nothing but the ends: a new rule, or an end past the bound
+    // every allowance has, is a loosening with its own path.
+    let end = endpoint.now().saturating_add(DurationMs::from_days(1));
+    let mut wider = due.clone();
+    wider.rules.push(allow(
+        ConsentSubject::Anyone,
+        ConsentAction::Observation,
+        end,
+    ));
+    let mut longer = due.clone();
+    for old in &mut longer.rules {
+        let end = endpoint.now().saturating_add(DurationMs::from_days(31));
+        if old.action() == ConsentAction::Contact {
+            *old = allow(old.subject().clone(), ConsentAction::Contact, end);
+        }
+    }
+    for version in [wider, longer] {
+        let signed = agent.signed(version, &agent.controller);
+        let issued = endpoint.issue_consent(signed.clone()).await;
+        assert_eq!(issued.unwrap_err().outcome(), Outcome::PolicyDenied);
+        let approved = endpoint.approve_consent_again(signed).await;
+        assert_eq!(approved.unwrap_err().outcome(), Outcome::PolicyDenied);
+    }
+    endpoint
+        .issue_consent(agent.signed(due, &agent.controller))
+        .await
+        .unwrap();
+}
+
+fn allow(subject: ConsentSubject, action: ConsentAction, end: Timestamp) -> ConsentRule {
+    ConsentRule::new(
+        subject,
+        action,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        Some(end),
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}

@@ -71,7 +71,15 @@ impl Installation {
             name,
             create: false,
         });
-        rtk_cli::session::connect(state, agent, true, true).await
+        rtk_cli::session::connect(
+            state,
+            agent,
+            Some(rtk_cli::session::Start {
+                share: true,
+                person: false,
+            }),
+        )
+        .await
     }
 
     async fn client(&self) -> (SurfaceClient, u64) {
