@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DeliveryError, Result, TaintLineage};
 
+/// The source a copy in a transparent space names: that it is a copy, and no more. Which space and
+/// messages it came from, and who was in the space it is in, the members are told in a control,
+/// which stays sealed ([`ProjectionManifest::without_source`]).
+pub const UNNAMED_SOURCE: &str = "ratatoskr:space/";
+
 /// The control a summary travels under.
 pub const SUMMARY_CONTROL: &str = "rtk-sdk.summary";
 
@@ -68,6 +73,27 @@ pub struct ProjectionManifest {
     /// A projector is a declassification authority; recipients cannot detect omitted leaks.
     pub limitation: String,
 }
+impl ProjectionManifest {
+    /// What a copy says of itself where everyone can read it: nothing of the space it came from,
+    /// and nobody's name.
+    pub fn without_source(&self) -> Self {
+        Self {
+            selection: ExportSelection {
+                sources: Vec::new(),
+                selection_rule: String::new(),
+                audience: BTreeSet::new(),
+                ..self.selection.clone()
+            },
+            source_policy: Generation(0),
+            ..self.clone()
+        }
+    }
+
+    /// Whether this is the statement without its source.
+    pub fn is_without_source(&self) -> bool {
+        self.selection.sources.is_empty()
+    }
+}
 impl Statement for ProjectionManifest {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.projection-manifest", KeyClass::Device)
@@ -88,57 +114,54 @@ impl DerivedContent {
     /// Render copied prose for message reads and indexing without treating copied requests
     /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
     pub fn text(&self) -> Result<Option<String>> {
-        let mut pending: Vec<_> = self
-            .payloads
-            .iter()
-            .rev()
-            .cloned()
-            .map(|p| (0, p))
-            .collect();
-        let mut text = Vec::new();
-        let mut bytes = 0usize;
-        let mut visited = 0usize;
-        while let Some((depth, payload)) = pending.pop() {
-            visited += 1;
-            if depth > 64 || visited > 4096 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let value = match payload {
-                Payload::Text(value) => Some(value.text),
-                Payload::Notice(value) => Some(value.text),
-                Payload::Progress(value) => Some(value.note),
-                Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-                    let derived = Self::decode(&value.content)?;
-                    if derived.payloads.len().saturating_add(pending.len()) > 4096 {
-                        return Err(Outcome::Overloaded.into());
-                    }
-                    pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
-                    None
-                }
-                Payload::External(value) => String::from_utf8(value.content).ok(),
-                Payload::Control(ControlPayload::Domain { name, body })
-                    if name == SUMMARY_CONTROL =>
-                {
-                    Some(
-                        rtk_codec::from_slice::<SummaryContent>(&body)
-                            .map_err(|_| DeliveryError::Invalid("summary"))?
-                            .text,
-                    )
-                }
-                _ => None,
-            };
-            if let Some(value) = value {
-                bytes = bytes
-                    .checked_add(value.len())
-                    .ok_or(DeliveryError::from(Outcome::Overloaded))?;
-                if bytes > 4 * 1024 * 1024 {
+        copied_text(&self.payloads)
+    }
+}
+
+/// The prose of `payloads`, which are copied, in their order.
+pub fn copied_text(payloads: &[Payload]) -> Result<Option<String>> {
+    let mut pending: Vec<_> = payloads.iter().rev().cloned().map(|p| (0, p)).collect();
+    let mut text = Vec::new();
+    let mut bytes = 0usize;
+    let mut visited = 0usize;
+    while let Some((depth, payload)) = pending.pop() {
+        visited += 1;
+        if depth > 64 || visited > 4096 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let value = match payload {
+            Payload::Text(value) => Some(value.text),
+            Payload::Notice(value) => Some(value.text),
+            Payload::Progress(value) => Some(value.note),
+            Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
+                let derived = DerivedContent::decode(&value.content)?;
+                if derived.payloads.len().saturating_add(pending.len()) > 4096 {
                     return Err(Outcome::Overloaded.into());
                 }
-                text.push(value);
+                pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
+                None
             }
+            Payload::External(value) => String::from_utf8(value.content).ok(),
+            Payload::Control(ControlPayload::Domain { name, body }) if name == SUMMARY_CONTROL => {
+                Some(
+                    rtk_codec::from_slice::<SummaryContent>(&body)
+                        .map_err(|_| DeliveryError::Invalid("summary"))?
+                        .text,
+                )
+            }
+            _ => None,
+        };
+        if let Some(value) = value {
+            bytes = bytes
+                .checked_add(value.len())
+                .ok_or(DeliveryError::from(Outcome::Overloaded))?;
+            if bytes > 4 * 1024 * 1024 {
+                return Err(Outcome::Overloaded.into());
+            }
+            text.push(value);
         }
-        Ok((!text.is_empty()).then(|| text.join("\n")))
     }
+    Ok((!text.is_empty()).then(|| text.join("\n")))
 }
 
 /// The prose of a message: what a search of its space finds and a feed shows. Quoted excerpts,

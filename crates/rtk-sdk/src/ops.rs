@@ -486,6 +486,13 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::derivation::PROVENANCE_CONTROL => {
+                if let Err(error) =
+                    crate::derivation::receive_provenance(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::egress::REATTEST => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
             }

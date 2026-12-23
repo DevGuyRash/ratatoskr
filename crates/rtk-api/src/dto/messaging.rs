@@ -828,8 +828,8 @@ pub struct PostView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// The author, once its device's signatures verified under a key this endpoint authenticated.
-    /// Absent for a device this endpoint knows nothing about: who wrote the post is then only the
-    /// broker's word.
+    /// Absent for a device this endpoint knows nothing about, or not that it changed its key: who
+    /// wrote the post, and that it says this, is then only the broker's word.
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub author: Option<PrincipalId>,
     pub text: String,

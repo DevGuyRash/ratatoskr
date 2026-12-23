@@ -11,7 +11,7 @@ mod provisioned;
 mod support;
 
 use common::{Backend, Env, Https};
-use provisioned::{provisioned, team};
+use provisioned::{moderated_team, provisioned};
 use rtk_api::{dto::*, ops};
 use rtk_types::{
     Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
@@ -426,11 +426,12 @@ fn https(env: &Env, remote: &str) -> Https {
 }
 
 /// Two people, each with the shipped programs: one finds the other's forum in the directory, reads
-/// it, asks to join, is told who reads it before they decide, and posts.
+/// it, asks to join, is told who reads it before they decide, and posts. The broker's operator has
+/// a say in what it shows to the public.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, broker, remote) = team(&env, &["", ""]).await;
+    let (mut daemons, broker, remote) = moderated_team(&env, &["", ""], Some(1)).await;
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     attach(&alice, &remote).await;
     let me = attach(&bob, &remote).await.principal;
@@ -516,6 +517,17 @@ async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     let post = owner.search("squirrels", "newest").await[0].clone();
     assert_eq!(post["author"], json!(me));
     assert_eq!(owner.fed().await[0], "I am Bob, and I like squirrels");
+
+    // The broker's operator named Bob as its moderator: he hides a post from the public, and
+    // shows it again. Alice, who administers the forum, still reads it.
+    let welcome = posts[0]["message"].clone();
+    for (hidden, shown) in [(true, 1), (false, 2)] {
+        let moderation = json!({"message": welcome, "hidden": hidden});
+        rtk(&bob, &["message", "moderate"], &moderation).await;
+        assert_eq!(owner.fed().await.len(), shown);
+        let read = rtk(&alice, &["message", "read"], &json!({"message": welcome})).await;
+        assert_eq!(read["text"], "Introduce yourself here");
+    }
     drop((alice, bob, broker));
 }
 

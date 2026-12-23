@@ -1848,6 +1848,7 @@ where
                 seq: acceptance.seq,
                 digest,
                 author: caller.principal,
+                header,
             };
             crate::posts::sequenced(&mut txn, message, body).await?;
         }

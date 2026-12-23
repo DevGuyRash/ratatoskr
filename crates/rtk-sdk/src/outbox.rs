@@ -616,6 +616,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     let default_class = default_op_class(&compose.payload);
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
+    if crate::transparent::travels(&record, &kind)? {
+        // What everyone can read names no other space.
+        body.lineage
+            .derived_from
+            .retain(|source| source.space == compose.space);
+    }
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());

@@ -40,6 +40,11 @@ const FEED_POSTS: usize = 50;
 const SEARCH_POSTS: usize = 50;
 /// The most log positions one search reads; the reader continues from where it stopped.
 const SEARCH_WINDOW: u64 = 4096;
+/// The most log positions it reads at a time, and about how many bytes in all, whatever it finds.
+const SEARCH_PAGE: usize = 16;
+const SEARCH_BYTES: usize = 16 * 1024 * 1024;
+/// The posts kept at hand for the feed: more than it carries, for those that burn or are hidden.
+const RECENT: usize = 2 * FEED_POSTS;
 /// The most posts a space ranks. A post that drops out returns with its next reaction, because
 /// its own standing keeps the count.
 const RANKED: usize = 1024;
@@ -93,6 +98,12 @@ fn standing_key(root: Seq) -> rtk_proto::DedupKey {
 
 fn ranking_key() -> rtk_proto::DedupKey {
     state_key("post-ranking", &[])
+}
+
+/// The newest posts anyone may read where the space is Listed, in their current versions. A feed
+/// reads these and nothing else, so what it costs does not depend on what else is in the space.
+fn recent_key() -> rtk_proto::DedupKey {
+    state_key("post-recent", &[])
 }
 
 fn public_key() -> rtk_proto::DedupKey {
@@ -160,22 +171,55 @@ fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
 
 /// A clear message being sequenced.
 #[derive(Clone, Copy)]
-pub(crate) struct Sequenced {
+pub(crate) struct Sequenced<'a> {
     pub(crate) seq: Seq,
     pub(crate) digest: HeaderDigest,
     pub(crate) author: PrincipalId,
+    pub(crate) header: &'a rtk_proto::PublicHeader,
+}
+
+/// A version of a post at `seq` takes the place of `replaced` among the recent ones, if anyone may
+/// read it and it has something to read.
+async fn recent<T: SequencedTxn>(
+    txn: &mut T,
+    message: Sequenced<'_>,
+    body: &SealedBody,
+    replaced: Option<Seq>,
+) -> BrokerResult<()> {
+    const TABLE: StateTable = StateTable::Registers;
+    let readable = shows(message.header, None)
+        && matches!(rtk_delivery::readable_text(&body.payload), Ok(Some(_)));
+    if !readable && replaced.is_none() {
+        return Ok(());
+    }
+    let mut recent: BTreeSet<Seq> = match txn.get(TABLE, recent_key()).await? {
+        Some(bytes) => decode(&bytes)?,
+        None => BTreeSet::new(),
+    };
+    if let Some(replaced) = replaced {
+        recent.remove(&replaced);
+    }
+    if readable {
+        recent.insert(message.seq);
+        if recent.len() > RECENT {
+            recent.pop_first();
+        }
+    }
+    txn.put(TABLE, recent_key(), encode(&recent)?).await?;
+    Ok(())
 }
 
 /// Take a clear message into account, in the transaction that sequences it.
 pub(crate) async fn sequenced<T: SequencedTxn>(
     txn: &mut T,
-    message: Sequenced,
+    message: Sequenced<'_>,
     body: &SealedBody,
 ) -> BrokerResult<()> {
     let Sequenced {
         seq,
         digest,
         author,
+        ..
     } = message;
     const TABLE: StateTable = StateTable::Registers;
     let about = match &body.payload {
@@ -209,11 +253,12 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
             rank(&mut ranking, target.root, standing.rank());
             txn.put(TABLE, ranking_key(), encode(&ranking)?).await?;
         } else if standing.author == author {
+            recent(txn, message, body, Some(standing.current)).await?;
             standing.current = seq;
         } else {
             // Only the author's principal supersedes a post (§6.10). The members refuse this one;
             // here it is nothing but a message of its own.
-            return first(txn, message).await;
+            return first(txn, message, body).await;
         }
         txn.put(TABLE, standing_key(target.root), encode(&standing)?)
             .await?;
@@ -227,16 +272,22 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
     if reaction.is_some() {
         return Ok(());
     }
-    first(txn, message).await
+    first(txn, message, body).await
 }
 
 /// File a post under itself.
-async fn first<T: SequencedTxn>(txn: &mut T, message: Sequenced) -> BrokerResult<()> {
+async fn first<T: SequencedTxn>(
+    txn: &mut T,
+    message: Sequenced<'_>,
+    body: &SealedBody,
+) -> BrokerResult<()> {
     let Sequenced {
         seq,
         digest,
         author,
+        ..
     } = message;
+    recent(txn, message, body, None).await?;
     let standing = Standing {
         author,
         current: seq,
@@ -299,6 +350,13 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
     let gone = standing.current == seq;
     if gone {
         tx.delete_sequenced(TABLE, standing_key(place.root)).await?;
+        if let Some(bytes) = tx.get_sequenced(TABLE, recent_key()).await? {
+            let mut recent: BTreeSet<Seq> = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+            if recent.remove(&seq) {
+                let bytes = rtk_codec::to_vec(&recent).map_err(invalid)?;
+                tx.put_sequenced(TABLE, recent_key(), bytes).await?;
+            }
+        }
     } else {
         standing.reactions.retain(|_, (_, at)| *at != seq);
         let bytes = rtk_codec::to_vec(&standing).map_err(invalid)?;
@@ -358,19 +416,20 @@ pub(crate) struct FeedPost {
     pub(crate) reactions: BTreeMap<ReactionToken, u32>,
 }
 
-impl Reading {
-    /// Whether the reader may see a message with this header in a list. One that burns when it is
-    /// read, or that its sender hides, is shown only by the endpoints that count its reads (§8.4).
-    fn shows(&self, header: &rtk_proto::PublicHeader) -> bool {
-        let addressed = match &header.audience {
-            rtk_proto::Audience::ThreadSubscribers => true,
-            rtk_proto::Audience::Principals(named) => {
-                self.member.is_some_and(|member| named.contains(&member))
-            }
-        };
-        addressed && !header.burn_class.is_per_principal() && !header.burn_class.hide_until_floor
-    }
+/// Whether `member`, or a reader who is none, may see a message with this header in a list. One
+/// that burns when it is read, or that its sender hides, is shown only by the endpoints that count
+/// its reads (§8.4).
+fn shows(header: &rtk_proto::PublicHeader, member: Option<PrincipalId>) -> bool {
+    let addressed = match &header.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => {
+            member.is_some_and(|member| named.contains(&member))
+        }
+    };
+    addressed && !header.burn_class.is_per_principal() && !header.burn_class.hide_until_floor
+}
 
+impl Reading {
     /// The post `item` is, if the reader may see it and it is its current version.
     async fn post<P: PrimaryStore>(
         &self,
@@ -387,7 +446,7 @@ impl Reading {
         };
         // The space is transparent, or there would be no `Reading` of it.
         let header = &record.header.statement;
-        if !rtk_proto::travels_clear(&header.kind) || !self.shows(header) {
+        if !rtk_proto::travels_clear(&header.kind) || !shows(header, self.member) {
             return Ok(None);
         }
         let clear = rtk_proto::ClearMessage::decode(&record.mls)?;
@@ -435,17 +494,24 @@ async fn newest<P: PrimaryStore>(
     reading: &Reading,
     before: Option<Seq>,
     limit: usize,
-    (page, budget): (usize, usize),
+    budget: usize,
     wanted: impl Fn(&str) -> bool,
 ) -> BrokerResult<(Vec<Post>, Option<Seq>)> {
     let first = reading.since.max(Seq(1));
     let mut end = before.map_or(reading.next, |before| before.min(reading.next));
     let stop = Seq(end.0.saturating_sub(SEARCH_WINDOW)).max(first);
     let mut posts = Vec::new();
-    let mut size = 0usize;
+    let (mut size, mut read) = (0usize, 0usize);
     while end > stop {
-        let from = Seq(end.0.saturating_sub(page as u64)).max(stop);
-        let items = primary.read_space_from(space, from, page).await?;
+        if read >= SEARCH_BYTES {
+            return Ok((posts, Some(end)));
+        }
+        let from = Seq(end.0.saturating_sub(SEARCH_PAGE as u64)).max(stop);
+        let items = primary.read_space_from(space, from, SEARCH_PAGE).await?;
+        read += items
+            .iter()
+            .map(|item| item.ciphertext.len())
+            .sum::<usize>();
         for item in items.into_iter().rev().filter(|item| item.seq < end) {
             let (seq, bytes) = (item.seq, item.ciphertext.len());
             if let Some(post) = reading.post(primary, space, item, &wanted).await? {
@@ -581,7 +647,7 @@ where
                 &reading,
                 search.before,
                 limit,
-                (shared.limits.catch_up_page, budget),
+                budget,
                 wanted,
             )
             .await?
@@ -634,16 +700,28 @@ where
     J: JournalStore + Clone + 'static,
 {
     let reading = reading(shared, space, None).await?;
-    let (posts, _) = newest(
-        &shared.journals.primary,
-        space,
-        &reading,
-        None,
-        FEED_POSTS,
-        (shared.limits.catch_up_page, shared.limits.max_body_bytes),
-        |_| true,
-    )
-    .await?;
+    let primary = &shared.journals.primary;
+    let recent: BTreeSet<Seq> = match primary.read_register(space, recent_key()).await? {
+        Some(bytes) => decode(&bytes)?,
+        None => BTreeSet::new(),
+    };
+    let mut posts = Vec::new();
+    let mut read = 0usize;
+    for seq in recent.range(reading.since..).rev() {
+        let items = primary.read_space_from(space, *seq, 1).await?;
+        let Some(item) = items.into_iter().find(|item| item.seq == *seq) else {
+            continue;
+        };
+        // Every byte read counts, whether or not it is shown.
+        read += item.ciphertext.len();
+        if !posts.is_empty() && read > shared.limits.max_body_bytes {
+            break;
+        }
+        posts.extend(reading.post(primary, space, item, |_| true).await?);
+        if posts.len() == FEED_POSTS {
+            break;
+        }
+    }
     Ok(Feed {
         card: reading.card,
         posts: posts

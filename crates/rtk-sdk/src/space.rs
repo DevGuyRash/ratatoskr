@@ -1224,6 +1224,16 @@ struct AirlockEntry {
     proposal: rtk_types::ProposalId,
 }
 
+/// Whether this endpoint knows `space` to be sealed: as a member of it, or from an invitation that
+/// waits in its airlock.
+pub(crate) fn known_sealed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if let Some(record) = find(ctx.tx, space)? {
+        return Ok(!record.group.is_transparent());
+    }
+    let held: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, space.as_bytes())?;
+    Ok(held.is_some_and(|held| !held.invitation.statement.group.is_transparent()))
+}
+
 /// A direct space proposed by this endpoint, created only once the peer's join is admitted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProposedSpace {

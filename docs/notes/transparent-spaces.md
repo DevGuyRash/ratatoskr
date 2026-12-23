@@ -35,13 +35,25 @@ A commit that overtakes a message makes its frame stale. The endpoint frames it 
 
 ## What the broker does with posts
 
-- **Search** (`rtk space search`). Anyone may search a Listed transparent space. A member may search any transparent space from the position it joined at. Everyone else is told what they would be told about a space that does not exist. The broker reads the query. An endpoint never sends it a query about a space it knows to be sealed.
-- **Ranking.** Each principal's latest reaction to a post counts once. Counts and ranking are shown for Listed spaces only.
-- **Feeds.** `GET /v1/feeds/<space>.atom` and `.json` for a Listed transparent space, newest first.
-- **Edits** take the place of the version before them.
+- **Search** (`rtk space search`). Anyone may search a Listed transparent space from the position where it became Listed. A member may search any transparent space from the position it joined at, or from there if that is earlier. Everyone else is told what they would be told about a space that does not exist. The broker reads the query. An endpoint never sends it a query about a space it knows to be sealed, whether as a member or from an invitation in its airlock.
+- **Ranking.** The PRD leaves the formula open. A post ranks by the number of principals whose latest reaction to it is anything but `disagree`, and among equals the newer comes first. So what people reject is not lifted by it, and the count still shows the disagreement. Counts and ranking are shown for Listed spaces only.
+- **Feeds.** `GET /v1/feeds/<space>.atom` and `.json` for a Listed transparent space, newest first. The broker keeps the positions of the newest public posts at hand and reads those alone.
+- **Edits** take the place of the version before them for good. A replaced version is history (§6.10): it is not shown again when the newest one burns.
 - Messages addressed to some members are shown to those members only, and messages that burn when they are read are not listed at all.
 
-An endpoint checks every post a search returns against its author's signatures before it shows it, and names the author only when it holds an authenticated key for the device. What the broker leaves out and how it counts reactions are the broker's word.
+An endpoint checks that every post a search returns is what its signed header says, and names the author only when the device's signatures verify under a key it authenticated. Without an author, who wrote the post and that it says this are the broker's word. What the broker leaves out and how it counts reactions always are.
+
+## Becoming public
+
+Listing a transparent space makes public what is said in it from then on, and nothing from before: that was said to the members and the host, and stays with them. The broker records the position at which the space's policy becomes Listed. A space that is unlisted and listed again is public from the later position. A space created as Listed is public from its first post. Its card, and with it anyone's access, comes a little later, once it can carry an admission key. Until then the broker's policy says `awaiting_card`, which also keeps the position while an admission key is being replaced.
+
+Whoever lists a transparent space reads what becomes public first: `rtk space update` and `rtk directory list` refuse the step, say so, and take it with `goes_public`. From then on the label of the space tells every member that anyone can read it.
+
+## Copies from other spaces
+
+A cross-post or fork into a transparent space is a declassification (§6.6). In the open the copy is its words and attachments, and says that it is a copy, but not of what: neither the space and messages it came from nor who is in the space it is in. The signed statement with all of that goes to the members in a control, which stays sealed. They check it as they check the statement of a copy in a sealed space, and its digest without the source is the one in the copy.
+
+A `secret`, a `control` or a `checkpoint` is never copied into any space, except a summary, which is prose.
 
 ## Moderation
 
@@ -58,6 +70,6 @@ The label is *"The host and its moderators can read this space."* from the first
 
 - The broker can withhold posts and hold them back until the epoch ends, as in a sealed space. The sender chains and the comparisons of §7.7 show it.
 - A summary travels as a control and stays sealed, so the broker neither finds nor feeds it.
-- A cross-post carries the identifiers of its source space and messages. The host knew them; the members of the destination learn them.
+- A message that was written before the space was listed and had not reached the broker yet is public when it does. An endpoint that was offline sends it under the new policy.
 - A request to do something travels in the clear like prose, with the random key its journal commitments and external idempotency key come from. The host can therefore open those commitments, whose arguments it has read anyway.
 - The feed names devices, not people.

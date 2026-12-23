@@ -197,6 +197,15 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    moderated_team(env, configs, None).await
+}
+
+/// The same, where the broker's operator names one of them, by index, as its moderator (§13.1).
+pub async fn moderated_team(
+    env: &Env,
+    configs: &[&str],
+    moderator: Option<usize>,
+) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
     let mut anchor = None;
@@ -245,6 +254,12 @@ pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String)
         .unwrap()
         .verifying_key();
     let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    if let Some(index) = moderator {
+        let who = identities[index].credential.statement.principal_id;
+        let named = format!("[operator]\nmoderators = [\"{who}\"]\n");
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        std::fs::write(&broker_config, text.replace("[operator]\n", &named)).unwrap();
+    }
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");

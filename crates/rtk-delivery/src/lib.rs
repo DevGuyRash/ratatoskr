@@ -55,7 +55,7 @@ pub use delegation::{
 };
 pub use derived::{
     AttachmentInfo, DerivedContent, ExportSelection, ProjectionManifest, SUMMARY_CONTROL,
-    SummaryContent, readable_text, words,
+    SummaryContent, UNNAMED_SOURCE, copied_text, readable_text, words,
 };
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,

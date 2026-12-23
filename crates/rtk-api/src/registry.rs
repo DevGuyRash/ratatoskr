@@ -239,9 +239,10 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain | SpaceSearch => {
+            SpaceInventory | DisclosureDetail | Evidence | Explain => {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
+            SpaceSearch => result.extend([F::SignatureInvalid, F::HeaderMismatch]),
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),

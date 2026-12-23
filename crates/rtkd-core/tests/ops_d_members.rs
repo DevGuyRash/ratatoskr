@@ -1602,6 +1602,28 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     );
     assert_eq!(view.text.as_deref(), Some("said among ourselves"));
     assert_eq!(view.host_readable, Some(true));
+    // In the open the copy names neither where it came from nor who is there. The members know.
+    let body = team.bob.endpoint.body(copy).await.unwrap();
+    let Payload::External(public) = &body.payload else {
+        panic!("a copy: {body:?}");
+    };
+    let shown = rtk_codec::to_vec(public).unwrap();
+    let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
+    assert!(!names(&source.to_string()));
+    assert!(!names(&team.alice.principal.to_string()));
+    assert!(!names(&team.bob.principal.to_string()));
+    assert!(names(&forum.to_string()), "identifiers are written out");
+    assert!(body.lineage.derived_from.is_empty());
+    eventually(&team.bob.endpoint, || async {
+        let told = team.bob.endpoint.projection_manifest(copy).await.unwrap();
+        told.statement.selection.sources == input.sources
+            && told
+                .statement
+                .selection
+                .audience
+                .contains(&team.bob.principal)
+    })
+    .await;
     // The source keeps the mark, whatever is changed afterwards.
     for allowed in [true, false] {
         if !allowed {
