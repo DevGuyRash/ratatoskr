@@ -17,10 +17,17 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+/// Ends every comment this adapter posts to GitHub; an HTML comment is not rendered.
+pub const GITHUB_MARK: &str = "<!-- posted by a ratatoskr bridge -->";
 pub const MAX_FILE: usize = 512 * 1024;
 pub const MAX_DOCUMENT: usize = 768 * 1024;
 /// Non-secret, creator-fixed routing facts for a platform use. `gateway` is the exact
-/// allowed session/upload origin (or the exact callback URL for Twilio verification).
+/// allowed session/upload origin (or the exact callback URL for Twilio verification, and the
+/// media origin of an SMS provider that serves received MMS files without authentication).
+///
+/// Teams: the credential is the bot's client secret, `gateway` its Microsoft Entra token
+/// endpoint, and `account` the app ID followed by the path of the connector's service URL, for
+/// example `<app id>/teams` for `https://smba.trafficmanager.net/teams/`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub platform: String,
@@ -152,12 +159,20 @@ pub enum Request {
         form: String,
         signature: String,
     },
+    /// Verify a GitHub webhook delivery (PRD §17.3): the credential is the webhook's secret, a
+    /// handle of its own, and only the verdict leaves custody.
+    VerifyGithub {
+        /// The `X-Hub-Signature-256` header, as received.
+        signature: String,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
     /// Read one Twilio message for authenticated inbound creation-time checks.
     TwilioMessage {
         sid: String,
     },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
     pub session: String,
@@ -257,6 +272,11 @@ impl Request {
             Self::TelegramFile { file_id } => {
                 atom(file_id, 256)?;
             }
+            Self::VerifyGithub { signature, body } => {
+                if signature.len() > 128 || body.len() > MAX_FILE {
+                    return Err(outside());
+                }
+            }
             Self::VerifyTwilio {
                 url,
                 form,
@@ -281,7 +301,7 @@ impl Request {
             Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
                 "download"
             }
-            Self::VerifyTwilio { .. } => "verify",
+            Self::VerifyTwilio { .. } | Self::VerifyGithub { .. } => "verify",
         }
     }
 }
@@ -315,7 +335,10 @@ impl PlatformPlan {
         kind.default_stance() == rtk_types::E3Stance::AtLeastOnce
     }
     pub(crate) fn uses_network(&self) -> bool {
-        !matches!(self.request, Request::VerifyTwilio { .. })
+        !matches!(
+            self.request,
+            Request::VerifyTwilio { .. } | Request::VerifyGithub { .. }
+        )
     }
 }
 pub(crate) struct Adapter;
@@ -361,6 +384,7 @@ impl BoundAdapter for Adapter {
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
+            Request::VerifyGithub { .. } => platform == "github",
             _ => platform != "email",
         };
         if !allowed {
@@ -412,7 +436,7 @@ struct Slot {
     session: SharedSession,
 }
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<SessionRegistry>);
+pub(crate) struct Sessions(Mutex<SessionRegistry>, tokio::sync::Mutex<transfer::Tokens>);
 #[derive(Default)]
 struct SessionRegistry {
     slots: BTreeMap<[u8; 32], Slot>,
@@ -477,6 +501,9 @@ impl Sessions {
         for slot in &sessions {
             slot.stop.send_replace(true);
         }
+        // An access token minted from a retired credential is not kept past it. Another
+        // credential's next use mints its own again.
+        self.1.lock().await.clear();
         for slot in sessions {
             if let Some(session) = slot.session.lock().await.take() {
                 match session {
@@ -604,6 +631,23 @@ impl Custodian {
                     .decode(signature.as_bytes())
                     .map_err(|_| outside())?;
                 let valid = mac.verify_slice(&tag).is_ok();
+                (
+                    200,
+                    Zeroizing::new(
+                        serde_json::to_vec(&serde_json::json!({"valid":valid}))
+                            .map_err(|_| fixed_error())?,
+                    ),
+                )
+            }
+            Request::VerifyGithub { signature, body } => {
+                // GitHub signs the raw body: `sha256=` and the lowercase hex HMAC-SHA-256.
+                let tag: Option<[u8; 32]> = signature
+                    .strip_prefix("sha256=")
+                    .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
+                    .and_then(|tag| tag.try_into().ok());
+                let valid = tag.is_some_and(|tag| {
+                    rtk_crypto::verify_hmac_sha256(value.expose(), body, &tag).is_ok()
+                });
                 (
                     200,
                     Zeroizing::new(

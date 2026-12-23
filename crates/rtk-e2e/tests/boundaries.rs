@@ -2713,6 +2713,7 @@ async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )
@@ -2935,11 +2936,18 @@ async fn rtk_run_secret_routes_only_to_the_pinned_api_postgres() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_media_executables_preserve_the_production_review_gate() {
+async fn both_media_executables_require_a_control_bootstrap() {
     let captures = tempfile::tempdir().unwrap();
     for name in ["rtk-calls-media", "rtk-forwarder"] {
         let binary = support::binary("rtk-calls", name).await;
-        for args in [Vec::new(), vec!["--media-test"], vec!["--synthetic-test"]] {
+        // Only `--control SOCKET UID` starts a component; the retired test entry point with a
+        // complete argument list reaches no socket.
+        for args in [
+            Vec::new(),
+            vec!["--media-test"],
+            vec!["--synthetic-test"],
+            vec!["--media-test", "/nonexistent/control.sock", "0"],
+        ] {
             let mut command = Command::new(&binary);
             command.args(args).env_clear();
             let mut process = Process::spawn(command, captures.path(), name);
@@ -2948,7 +2956,7 @@ async fn both_media_executables_preserve_the_production_review_gate() {
             assert!(process.stdout().is_empty());
             assert_eq!(
                 String::from_utf8(process.stderr()).unwrap().trim(),
-                "capability-absent: unproven in this build"
+                "malformed: malformed call input"
             );
         }
     }
@@ -3103,6 +3111,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

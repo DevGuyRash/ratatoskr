@@ -8,6 +8,8 @@
 
 pub mod attach;
 pub mod bridge;
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
+pub mod callback;
 pub mod dialogue;
 pub mod digest;
 #[cfg(feature = "email")]

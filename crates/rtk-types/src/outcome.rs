@@ -327,6 +327,9 @@ outcome_enum! {
             SignatureInvalid => "signature-invalid",
             /// The body does not match its header (§6.3 header honesty).
             HeaderMismatch => "header-mismatch",
+            /// The space requires a recent comparison with another member before content leaves,
+            /// and the last one is missing or too old (§7.7). Never the same as being offline.
+            VerificationStale => "verification-stale",
         }
         params {
             /// A wake was denied, optionally with the reason (§11.2): `wake-denied: no-right`.

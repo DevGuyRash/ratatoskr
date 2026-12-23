@@ -731,6 +731,8 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    /// A secret this process made, shown with the answer that says it is in custody.
+    pub(crate) shown_once: Option<Zeroizing<String>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
@@ -747,6 +749,7 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            shown_once: None,
             generated_idempotency_key: None,
             trust_bundle: None,
             native_open: None,
@@ -829,8 +832,30 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     }
     reply.get("result").map_or_else(
         || "completed".to_owned(),
-        |result| serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned()),
+        |result| {
+            let text =
+                serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
+            match call_media_note(result) {
+                Some(note) => format!("{note}\n{text}"),
+                None => text,
+            }
+        },
     )
+}
+
+/// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
+/// call says it is unproven. The call views carry the machine-readable status as `assurance`,
+/// directly or under `call`.
+fn call_media_note(result: &serde_json::Value) -> Option<&'static str> {
+    let status = result
+        .get("assurance")
+        .or_else(|| result.pointer("/call/assurance"))?
+        .as_str()?;
+    matches!(
+        status,
+        "unimplemented" | "implemented-unproven" | "unreviewed"
+    )
+    .then_some("call media is unproven in this build")
 }
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
@@ -1002,6 +1027,37 @@ mod tests {
         let text = render(&value, false);
         assert!(text.contains("proposal_id=\"proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa\""));
         assert!(text.contains("retry_after=30"));
+    }
+
+    fn completed(result: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"reply": {"status": "completed", "result": result}})
+    }
+
+    #[test]
+    fn human_call_output_says_the_media_is_unproven() {
+        // A call view, and the media status that holds one.
+        let view = serde_json::json!({"active": true, "assurance": "unreviewed"});
+        let status = serde_json::json!({"connected": true, "call": view});
+        for result in [view, status] {
+            let text = render(&completed(result.clone()), false);
+            assert!(text.starts_with("call media is unproven in this build\n"));
+            // The state itself follows, unchanged.
+            assert!(text.ends_with(&serde_json::to_string_pretty(&result).unwrap()));
+        }
+        // The machine-readable envelope keeps the status and gains nothing.
+        let envelope = completed(serde_json::json!({"active": true, "assurance": "unreviewed"}));
+        assert_eq!(
+            render(&envelope, true),
+            serde_json::to_string(&envelope).unwrap()
+        );
+        // Other results, and a status that has a review record behind it, are left alone.
+        for result in [
+            serde_json::json!({"active": true}),
+            serde_json::json!({"assurance": "reviewed"}),
+        ] {
+            let text = render(&completed(result.clone()), false);
+            assert_eq!(text, serde_json::to_string_pretty(&result).unwrap());
+        }
     }
 
     #[test]

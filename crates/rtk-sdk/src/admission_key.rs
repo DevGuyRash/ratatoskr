@@ -72,14 +72,16 @@ fn receiver_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 fn key_name(space: SpaceId) -> String {
     format!("rtk-sdk.admission-receiver.{space}")
 }
-fn holds(record: &crate::space::SpaceRecord, principal: PrincipalId) -> bool {
-    record.policy.holds(principal, "admit") || record.policy.holds(principal, "invite")
+fn holds(ctx: &Ctx<'_>, record: &crate::space::SpaceRecord, principal: PrincipalId) -> bool {
+    ["admit", "invite"]
+        .iter()
+        .any(|right| record.policy.holds_at(principal, right, ctx.now))
 }
 fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, PrincipalId>> {
     let record = crate::space::load(ctx.tx, space)?;
     Ok(crate::space::roster(ctx, space)?
         .into_iter()
-        .filter(|m| holds(&record, m.principal))
+        .filter(|m| holds(ctx, &record, m.principal))
         .map(|m| (m.device, m.principal))
         .collect())
 }
@@ -97,7 +99,7 @@ pub(crate) fn apply(
     bytes: &[u8],
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, sender) {
+    if !holds(ctx, &record, sender) {
         return Err(Outcome::PolicyDenied.into());
     }
     if name == RECEIVER_CONTROL {
@@ -206,7 +208,7 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
 fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
     }
     let name = key_name(space);
@@ -244,7 +246,7 @@ fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
 fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
     }
     let owners = holders(ctx, space)?;
@@ -375,7 +377,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
             Step::Idle
         });
     }
-    let holder = holds(&record, me);
+    let holder = holds(ctx, &record, me);
     if !holder && !publisher {
         return Ok(Step::Idle);
     }
@@ -522,7 +524,7 @@ pub(crate) fn open_join_request_ctx(
 ) -> Result<JoinRequestData> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, request.key.space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::NotAdmitted.into());
     }
     if current(ctx, request.key.space)? != request.key {

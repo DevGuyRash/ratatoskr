@@ -942,15 +942,14 @@ impl Endpoint {
                 answer,
             } => {
                 let (pending, device, key, answer) = (*pending, *device, *key, *answer);
-                let queued = crate::OutboxStatus::Queued;
-                if self.outbox_status(pending.commit).await? == queued {
+                if self.commit_waits(pending).await? {
                     if self.is_direct(space).await? {
                         // The space went live here with the offer: its sequencer learns of it now.
                         self.publish_space(client, space).await?;
                     }
                     client.flush();
                     if let Err(error) = self.commit_native_change(client, pending.commit).await
-                        && self.outbox_status(pending.commit).await? == queued
+                        && self.commit_waits(pending).await?
                     {
                         return Err(error);
                     }
@@ -1173,6 +1172,13 @@ impl Endpoint {
             self.commit_native_change(client, commit).await?;
         }
         Ok(())
+    }
+
+    async fn commit_waits(&self, pending: PendingAdmission) -> Result<bool> {
+        Ok(matches!(
+            self.outbox_status(pending.commit).await?,
+            crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)
+        ))
     }
 
     async fn is_direct(&self, space: SpaceId) -> Result<bool> {

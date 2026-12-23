@@ -13,7 +13,7 @@ use biscuit_auth::{
     Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey, PublicKey,
 };
 use rtk_crypto::Rng;
-use rtk_types::{EffectClass, Param, Timestamp, WakeLevel, defaults};
+use rtk_types::{EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -44,6 +44,13 @@ impl CapabilityRoot {
     /// The raw public key bytes.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// The hint a token carries about which root signed it, so a verifier that knows several
+    /// picks its key without trying them all. It is no evidence of anything.
+    pub fn hint(&self) -> u32 {
+        let [a, b, c, d, ..] = self.0;
+        u32::from_be_bytes([a, b, c, d])
     }
 }
 
@@ -141,7 +148,14 @@ impl CapabilityIssuer {
             params.insert("consent".into(), Term::Bytes(digest.to_vec()));
             source.push_str("broker_consent({consent});\n");
         }
+        if claims.authority_generation > first_generation() {
+            let generation = i64::try_from(claims.authority_generation.0)
+                .map_err(|_| PolicyError::InvalidToken)?;
+            params.insert("generation".into(), Term::Integer(generation));
+            source.push_str("authority_generation({generation});\n");
+        }
         let builder = biscuit_auth::Biscuit::builder()
+            .root_key_id(self.root()?.hint())
             .code_with_params(source, params, HashMap::new())
             .map_err(|_| PolicyError::InvalidToken)?;
         let biscuit = builder
@@ -174,6 +188,15 @@ pub struct CapabilityClaims {
     /// Optional bearer class, which activates the link/gateway rights ceiling.
     #[serde(default)]
     pub bearer_class: Option<BearerClass>,
+    /// The authority generation the issuer minted under (§12.2). Replacement authority refuses
+    /// a token of an older generation for new work; generation 1 is the generation of a token
+    /// that names none.
+    #[serde(default = "first_generation")]
+    pub authority_generation: Generation,
+}
+
+fn first_generation() -> Generation {
+    Generation(1)
 }
 
 /// Bearer classes with a hard rights ceiling at the capability boundary.
@@ -203,6 +226,7 @@ impl CapabilityClaims {
             expires,
             constraints: BTreeSet::new(),
             bearer_class: None,
+            authority_generation: first_generation(),
         }
     }
 
@@ -264,6 +288,13 @@ impl CapabilityToken {
         Biscuit::from(self.bytes.as_slice(), public).map_err(|_| PolicyError::InvalidToken)
     }
 
+    /// The unverified hint about which root signed this token ([`CapabilityRoot::hint`]).
+    pub fn root_hint(&self) -> Option<u32> {
+        biscuit_auth::UnverifiedBiscuit::from(self.bytes.as_slice())
+            .ok()?
+            .root_key_id()
+    }
+
     pub(crate) fn consent_claims(
         &self,
         root: CapabilityRoot,
@@ -277,6 +308,18 @@ impl CapabilityToken {
         if one_authority_bytes(&mut authorizer, "broker_consent($x)")? != digest {
             return Err(PolicyError::InvalidToken);
         }
+        let holders = token_holders(&mut authorizer, biscuit.block_count())?;
+        Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
+    }
+
+    /// The claims a token carries, after verifying its signature against `root` (§12.3): what a
+    /// record that names the token must agree with.
+    pub fn claims(&self, root: CapabilityRoot) -> Result<CapabilityClaims, PolicyError> {
+        let biscuit = self.parse(root)?;
+        let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
         let holders = token_holders(&mut authorizer, biscuit.block_count())?;
         Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
     }
@@ -364,6 +407,8 @@ pub struct TokenVerification {
     pub issued_at: Timestamp,
     /// Expiry time.
     pub expires: Timestamp,
+    /// The authority generation the token was minted under (§12.2).
+    pub authority_generation: Generation,
     scope_groups: Vec<BTreeSet<String>>,
 }
 
@@ -534,6 +579,7 @@ pub fn verify_capability(
         audience: claims.audience,
         issued_at: claims.issued_at,
         expires: claims.expires,
+        authority_generation: claims.authority_generation,
         scope_groups: parsed.scope_groups,
     };
     if !verification.scopes_operation(operation)
@@ -808,6 +854,14 @@ fn token_claims_with_holders(
         })
         .next()
         .transpose()?;
+    let authority_generation =
+        match query_authority_integers(authorizer, "authority_generation($x)")?.as_slice() {
+            [] => first_generation(),
+            [generation] if *generation > 1 => {
+                Generation(u64::try_from(*generation).map_err(|_| PolicyError::InvalidToken)?)
+            }
+            _ => return Err(PolicyError::InvalidToken),
+        };
     Ok(ParsedToken {
         claims: CapabilityClaims {
             issuer,
@@ -819,6 +873,7 @@ fn token_claims_with_holders(
             expires,
             constraints,
             bearer_class,
+            authority_generation,
         },
         scope_groups,
     })
@@ -964,6 +1019,19 @@ fn query_authority_bytes(
     authorizer
         .query_with_limits(rule, limits())
         .map(|facts: Vec<(Vec<u8>,)>| facts.into_iter().map(|(value,)| value).collect())
+        .map_err(|_| PolicyError::InvalidToken)
+}
+
+fn query_authority_integers(
+    authorizer: &mut Authorizer,
+    predicate: &str,
+) -> Result<Vec<i64>, PolicyError> {
+    let rule: Rule = format!("x($x) <- {predicate} trusting authority")
+        .parse()
+        .map_err(|_| PolicyError::InvalidToken)?;
+    authorizer
+        .query_with_limits(rule, limits())
+        .map(|facts: Vec<(i64,)>| facts.into_iter().map(|(value,)| value).collect())
         .map_err(|_| PolicyError::InvalidToken)
 }
 

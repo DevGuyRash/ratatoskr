@@ -52,6 +52,26 @@ pub struct InboundReport {
     pub deferred: Option<Outcome>,
 }
 
+/// The platform account a registration's events come from: what a source's position is kept
+/// under, and what an event's own identity is scoped to.
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
+pub(crate) fn source_of(registration: &Registration) -> String {
+    let config = registration.config();
+    format!("{}/{}", config.platform.name(), config.namespace)
+}
+
+/// Who a typed operation is proposed for.
+enum Proposer {
+    /// Whoever this platform account is linked to, if anyone.
+    Account(crate::identity::Account),
+    /// The member whose own signature carried it.
+    #[cfg_attr(not(feature = "email"), allow(dead_code))]
+    Member(rtk_types::PrincipalId),
+}
+/// Certificates of bound signing keys one attachment keeps.
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+const KNOWN_CERTIFICATES: usize = 64;
+
 /// Events taken per pass from one source, bounding the time one attachment holds the loop.
 const BATCHES: usize = 8;
 
@@ -70,6 +90,30 @@ impl<T> Bridge<T> {
             return Err(Outcome::CapabilityAbsent.into());
         }
         self.ingest_ready(registration, inbound, files, blobs).await
+    }
+
+    /// The attachment an event belongs to. One connection carries everything said to the bridge's
+    /// account, so what a user says in private belongs to the pair the bridge keeps with that
+    /// user, and not to the attachment whose turn it is to read.
+    async fn addressee(
+        &self,
+        registration: &Registration,
+        event: &VerifiedEvent,
+    ) -> Result<Option<Registration>> {
+        let message = event.message()?;
+        if message.addressed_to(registration.config()) {
+            return Ok(None);
+        }
+        for id in self.attachments().await? {
+            let other = self.registration(id).await?;
+            if message.addressed_to(other.config())
+                && other.is_live(self.clock.now()).await
+                && self.ready(id).await?
+            {
+                return Ok(Some(other));
+            }
+        }
+        Ok(None)
     }
 
     async fn ingest_ready<F: AttachmentSource, B: BlobTransport>(
@@ -99,11 +143,23 @@ impl<T> Bridge<T> {
                 {
                     return self.accept_start(registration, &event, message).await;
                 }
+                if let Some(other) = self.addressee(registration, &event).await? {
+                    return Box::pin(self.ingest_event(
+                        &other,
+                        Inbound::Event(event),
+                        files,
+                        blobs,
+                    ))
+                    .await;
+                }
                 let id = event.event_id().to_owned();
-                let typed = event
-                    .message()
-                    .ok()
-                    .and_then(|message| Some((id.clone(), message.operation?, message.account)));
+                let typed = event.message().ok().and_then(|message| {
+                    Some((
+                        id.clone(),
+                        message.operation?,
+                        Proposer::Account(message.account),
+                    ))
+                });
                 let replay = known(id).await?.is_some();
                 let outbox = ingest
                     .accept_with_attachments(
@@ -120,10 +176,14 @@ impl<T> Bridge<T> {
             }
             #[cfg(feature = "email")]
             Inbound::Mail(mail) => {
-                let outbox = ingest
-                    .accept_mail(&self.endpoint, mail, config.space, now, blobs)
+                let parsed = self.attributed(registration, &mail, now).await?;
+                let taken = ingest
+                    .accept_mail_inner(&self.endpoint, mail, config.space, now, blobs, parsed)
                     .await?;
-                (outbox, false, None)
+                let command = taken.command.map(|(principal, operation)| {
+                    (taken.event_id, operation, Proposer::Member(principal))
+                });
+                (taken.outbox, taken.replay, command)
             }
         };
         self.client
@@ -132,8 +192,8 @@ impl<T> Bridge<T> {
             .map_err(mapped)?;
         // A typed operation is prose in the space; it becomes a proposal only for a linked
         // principal, who confirms it on an enrolled device (PRD §17.6).
-        if let Some((event_id, operation, account)) = typed {
-            self.propose_operation(registration, &event_id, operation, &account)
+        if let Some((event_id, operation, proposer)) = typed {
+            self.propose_operation(registration, &event_id, operation, proposer)
                 .await?;
         }
         Ok(!replay)
@@ -168,7 +228,7 @@ impl<T> Bridge<T> {
         registration: &Registration,
         event_id: &str,
         operation: crate::identity::Operation,
-        account: &crate::identity::Account,
+        proposer: Proposer,
     ) -> Result<()> {
         let config = registration.config();
         let marker = crate::store::key("operation-proposed", &(config.id, event_id))?;
@@ -181,11 +241,19 @@ impl<T> Bridge<T> {
             return Ok(());
         }
         // An account with no link has no principal to confirm for it: the operation lapses.
-        if let Some(link) = self.identities().linked(account).await? {
+        let principal = match proposer {
+            Proposer::Account(account) => self
+                .identities()
+                .linked(&account)
+                .await?
+                .map(|link| link.principal),
+            Proposer::Member(principal) => Some(principal),
+        };
+        if let Some(principal) = principal {
             let proposal = self
                 .identities()
                 .propose_operation(
-                    Some(link.principal),
+                    Some(principal),
                     operation,
                     self.clock.now(),
                     &mut rtk_crypto::OsRng,
@@ -203,6 +271,90 @@ impl<T> Bridge<T> {
             .await?;
         }
         self.store.put(marker, true).await
+    }
+
+    /// A mail as its own signature attributes it (PRD §17.6 "Email", §4.11). A valid OpenPGP or
+    /// S/MIME signature by a key that a live mail-signing binding of a member names makes it that
+    /// member's. Mail with no signature, one this build cannot check, one that does not verify or
+    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. Only a
+    /// fault in reading a binding that may exist defers it, so an outage never costs a member
+    /// their name.
+    #[cfg(feature = "email")]
+    async fn attributed(
+        &self,
+        registration: &Registration,
+        mail: &crate::transport::MailboxEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<crate::email::ReceivedMail> {
+        let parsed = crate::email::ReceivedMail::parse(&mail.mime)?;
+        #[cfg(not(any(feature = "openpgp", feature = "smime")))]
+        {
+            let _ = (registration, now);
+            Ok(parsed)
+        }
+        #[cfg(any(feature = "openpgp", feature = "smime"))]
+        {
+            use crate::email::SignedMail;
+            let config = registration.config();
+            let Ok(Some(signed)) = SignedMail::find(&mail.mime) else {
+                return Ok(parsed);
+            };
+            // Certificates of keys members have already signed with, and the one the attacher
+            // gave for relay-sealed mail: a mail need not carry its certificate every time.
+            let certificates_key = crate::store::key("mail-certificates", &config.id)?;
+            let mut known: Vec<String> = self
+                .store
+                .get(certificates_key.clone())
+                .await?
+                .unwrap_or_default();
+            if let Some(certificate) = self
+                .store
+                .get::<String>(crate::store::key("relay-certificate", &config.id)?)
+                .await?
+            {
+                known.push(certificate);
+            }
+            let key = {
+                let (mime, known) = (mail.mime.clone(), known.clone());
+                self.store
+                    .compute(move || {
+                        let key = signed.key(&mime, &known, now);
+                        (signed, key)
+                    })
+                    .await?
+            };
+            let (signed, Ok(key)) = key else {
+                return Ok(parsed);
+            };
+            let holder = self
+                .endpoint
+                .mail_signing_holder(
+                    config.space,
+                    key.id,
+                    vec![config.registrant],
+                    self.kt.as_ref(),
+                )
+                .await
+                .map_err(mapped)?;
+            let Some(holder) = holder else {
+                return Ok(parsed);
+            };
+            if key.expires.is_some_and(|expires| now >= expires)
+                || holder.expires_at.is_none_or(|expires| now >= expires)
+            {
+                return Ok(parsed);
+            }
+            if let Some(certificate) = key.certificate
+                && !known.contains(&certificate)
+            {
+                // Only certificates of bound keys are kept, so strangers cannot fill this.
+                known.push(certificate);
+                let excess = known.len().saturating_sub(KNOWN_CERTIFICATES);
+                known.drain(..excess);
+                self.store.put(certificates_key, known).await?;
+            }
+            parsed.signed_by(&mail.mime, &signed, holder.principal)
+        }
     }
 
     /// Pull from `source` and seal what it yields. A fault in one event never stops the pass:
