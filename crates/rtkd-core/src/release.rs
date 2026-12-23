@@ -58,14 +58,16 @@ impl Verified {
             .collect();
         format!(
             "Release {}: signed by {} release signers ({}), {} required. Logged as entry {}, \
-             which {} confirmed at least {} minutes ago.",
+             which {} confirmed at most {} minutes ago.",
             self.artifact.version,
             keys.len(),
             keys.join(", "),
             evidence.threshold,
             evidence.log_size,
             evidence.witnesses.join(" and "),
-            now.saturating_since(evidence.witnessed_at).as_millis() / 60_000,
+            now.saturating_since(evidence.witnessed_at)
+                .as_millis()
+                .div_ceil(60_000),
         )
     }
 }

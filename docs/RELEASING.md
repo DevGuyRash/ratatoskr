@@ -92,7 +92,8 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
 1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
 2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN --copy FILE` for the first line, and the same without `--copy` for every other. There is one secret, and **one public key per line**: keep each output in a file named after its line, and use it for that line alone.
-3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They give `--log-origin` and the `--log-key` of that same line once for **every** line of the release, before the witness can be reached. A witness keeps the first key it sees for a name, and anybody can register one, so a stranger could otherwise block a line whose name follows from the scheme above. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
+3. **Test the copy of the log key now**, before anybody pins the key. On another machine, or in a new directory `TEST` that does not exist yet, run `rtkd release restore-log-key --state-dir TEST --copy FILE` with the passphrase, then `rtkd release log-key --state-dir TEST --origin ORIGIN` for each line. Every output must be the one from step 2. If one differs, or the passphrase does not open the copy, start again with step 2 in another state directory. `TEST` now holds the working key: afterwards delete `TEST`, and check first that it is not `LOG`.
+4. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They give `--log-origin` and the `--log-key` of that same line once for **every** line of the release, before the witness can be reached. A witness keeps the first key it sees for a name, and anybody can register one, so a stranger could otherwise block a line whose name follows from the scheme above. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
 
    ```json
    {
@@ -110,7 +111,7 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
    }
    ```
 
-4. The log operator writes their own `independence` object to `operator.json`, and joins the signers' keys: `rtkd release signers --threshold 2 --signer S1 --signer S2 --signer S3 > signers.json`.
+5. The log operator writes their own `independence` object to `operator.json`, and joins the signers' keys: `rtkd release signers --threshold 2 --signer S1 --signer S2 --signer S3 > signers.json`. With more than three witnesses, give `rtkd release channel` a `--required-witnesses` above half of them.
 
 ## Release a version
 
@@ -151,7 +152,7 @@ sudo apt install ./ratatoskr-update.deb
 
 Use that `--state-dir` for package updates alone. A user install is updated with the daemon's own state directory instead ([user service](../crates/rtkd-core/README.md#user-service)).
 
-The command says which signers signed, which witnesses confirmed the log and how long ago. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. Do not give it the name of the package you installed first: it refuses to replace a file it did not write.
+The command says which signers signed, which witnesses confirmed the log and how long ago that was at most. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. Do not give it the name of the package you installed first: it refuses to replace a file it did not write.
 
 Keep the files in that state directory. They remember the newest version seen, and refuse to go back.
 

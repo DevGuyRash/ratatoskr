@@ -343,6 +343,11 @@ pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
     if configuration.trust.log_key.name() != configuration.trust.origin {
         return Err(Error::denied("the log key belongs to another line"));
     }
+    // With half of the witnesses or fewer, the log's operator could show each half another log.
+    let witnesses = &configuration.trust.witnesses;
+    if usize::from(witnesses.k) * 2 <= witnesses.witnesses.len() {
+        return Err(Error::denied("a release needs a majority of the witnesses"));
+    }
     let scratch = tempfile::tempdir()?;
     ReleaseChannel::open(scratch.path().join("check.db"), configuration.trust.clone())
         .map_err(domain)?;

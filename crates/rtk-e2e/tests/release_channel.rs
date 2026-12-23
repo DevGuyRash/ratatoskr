@@ -399,6 +399,68 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     channel(origin, &log_key, "3", &path("later.rce")).unwrap();
     channel(other_origin, &other_key, "1", &path("gateway.rce")).unwrap();
     assert!(channel(other_origin, &log_key, "1", &path("mistaken.rce")).is_err());
+    // Two of four witnesses are no majority: two pairs could confirm two different logs.
+    let four: Vec<String> = ["w3", "w4"]
+        .iter()
+        .map(|name| {
+            let declaration = path(&format!("{name}.declaration"));
+            let facts = serde_json::json!({
+                "name": name, "operator": name, "infrastructure": name,
+                "endpoint": format!("https://{name}.example/witness"), "independence": facts(name)
+            });
+            std::fs::write(&declaration, facts.to_string()).unwrap();
+            save(
+                &format!("{name}.record"),
+                &[
+                    "witness-configure",
+                    "--state-dir",
+                    &path(name),
+                    "--declaration",
+                    &declaration,
+                    "--log-origin",
+                    origin,
+                    "--log-key",
+                    &log_key,
+                    "--listen",
+                    "127.0.0.1:443",
+                    "--certificate",
+                    &chain[0],
+                ],
+            )
+        })
+        .collect();
+    let with_four = |required: &str| {
+        run(&[
+            "release",
+            "channel",
+            "--signers",
+            &signers,
+            "--origin",
+            origin,
+            "--log-key",
+            &log_key,
+            "--witness",
+            &path("w1.record"),
+            "--witness",
+            &path("w2.record"),
+            "--witness",
+            &four[0],
+            "--witness",
+            &four[1],
+            "--required-witnesses",
+            required,
+            "--operator",
+            &path("operator.json"),
+            "--endpoint",
+            &endpoint,
+            "--ca",
+            &path("ca.der"),
+            "--output",
+            &path("four.rce"),
+        ])
+    };
+    assert!(with_four("2").is_err());
+    with_four("3").unwrap();
 
     // A signer can see in a channel file whom it makes an installation trust.
     let shown = |channel: &str| {
