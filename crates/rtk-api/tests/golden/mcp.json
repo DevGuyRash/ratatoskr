@@ -2009,7 +2009,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up/5:request",
+      "$id": "urn:ratatoskr:cli.json.up/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -5157,7 +5157,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/6:request",
+      "$id": "urn:ratatoskr:cli.json.dm/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {

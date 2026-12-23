@@ -1547,6 +1547,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
             )
             .await
             .unwrap();
+        // An endpoint that was opened before waits for these feeds before it acts on them.
+        endpoint.complete_resync().await.unwrap();
     }
     (alice, bob, receipts)
 }
