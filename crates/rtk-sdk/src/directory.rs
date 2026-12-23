@@ -12,6 +12,7 @@ use rtk_proto::{Card, CardAvailability, CardSubject, EgressSummary, Signed};
 use rtk_types::{
     CapabilityId, ConfidentialityLabel, Discoverability, Outcome, Timestamp, WakeTier,
 };
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -31,6 +32,56 @@ pub struct CardEdit {
     pub gateway: Option<String>,
     /// The principal's own handle, which the caller has resolved to it; empty hides it.
     pub handle: Option<String>,
+}
+
+/// What a space's directory card says beside what follows from the space's state (§13.1): its
+/// name, admission key, join mode, label, history line and egress summary are never written here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceCard {
+    pub description: String,
+    pub capabilities: Vec<CapabilityId>,
+    pub accepted_operations: Vec<String>,
+    pub gateway: Option<String>,
+}
+impl SpaceCard {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    /// The bounds every member checks, whoever wrote the card.
+    pub(crate) fn check(&self) -> Result<()> {
+        check_edit(&CardEdit {
+            description: Some(self.description.clone()),
+            capabilities: Some(self.capabilities.clone()),
+            accepted_operations: Some(self.accepted_operations.clone()),
+            gateway: self.gateway.clone(),
+            ..Default::default()
+        })
+    }
+    /// Apply `edit`. A space's name is its policy's, and availability and handles are a
+    /// principal's to declare.
+    pub(crate) fn edit(&mut self, edit: CardEdit) -> Result<()> {
+        if edit.name.is_some()
+            || edit.accepts_introductions.is_some()
+            || edit.wake_tier.is_some()
+            || edit.handle.is_some()
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        if let Some(description) = edit.description {
+            self.description = description;
+        }
+        if let Some(capabilities) = edit.capabilities {
+            self.capabilities = capabilities;
+        }
+        if let Some(operations) = edit.accepted_operations {
+            self.accepted_operations = operations;
+        }
+        if let Some(gateway) = edit.gateway {
+            self.gateway = filled(gateway);
+        }
+        self.check()
+    }
 }
 
 /// Where a principal can be found, and the card exactly as the public sees it (§20).
@@ -179,6 +230,36 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
     })
 }
 
+/// Where a space's content goes beyond its members, as they declare it (§13.1, §7.5).
+pub(crate) fn egress_summary(inventories: &crate::SpaceInventories) -> EgressSummary {
+    use rtk_labels::inventory::DestinationKind as Kind;
+    let mut bridges: Vec<(String, rtk_proto::BridgeMode)> = Vec::new();
+    let mut summary = EgressSummary::default();
+    let destinations: std::collections::BTreeMap<_, _> = inventories
+        .declarations
+        .iter()
+        .flat_map(|(_, declaration)| &declaration.statement.destinations)
+        .map(|destination| (destination.id, &destination.kind))
+        .collect();
+    for kind in destinations.into_values() {
+        match kind {
+            Kind::Bridge { mode, platform } => bridges.push((platform.clone(), *mode)),
+            Kind::EgressWebhook => summary.webhooks = summary.webhooks.saturating_add(1),
+            Kind::Notify { .. } => {
+                summary.notify_registrations = summary.notify_registrations.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    bridges.sort_by_key(|(platform, mode)| (platform.clone(), format!("{mode:?}")));
+    bridges.dedup();
+    summary.bridges = bridges
+        .into_iter()
+        .map(|(platform, mode)| rtk_proto::CardBridge { platform, mode })
+        .collect();
+    summary
+}
+
 impl BrokerClient {
     /// List this principal under a card made from its last one and `edit`, or edit the card of
     /// a principal already listed. Repeating it changes nothing.
@@ -303,6 +384,23 @@ impl BrokerClient {
 }
 
 impl Endpoint {
+    /// Who can find `space`, and its card as the broker shows it.
+    pub async fn space_listing(&self, space: rtk_types::SpaceId) -> Result<Listing> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let published: Option<rtk_broker::SpacePolicy> =
+                ctx.tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+            Ok(Listing {
+                visibility: record.policy.policy.discoverability,
+                card: published
+                    .and_then(|policy| policy.card)
+                    .map(|card| card.statement),
+                availability_editable_at: None,
+            })
+        })
+        .await
+    }
+
     /// Whether the KT entry held here of this principal records an active handle (§13.9).
     async fn has_active_handle(&self) -> Result<bool> {
         self.run(|ctx| {

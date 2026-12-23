@@ -181,7 +181,7 @@ async fn an_agent_reads_its_listing_and_only_the_daemons_owner_changes_it() {
     assert_eq!(completed(up).principal, agent.principal);
     let named = ListingEditRequest {
         principal: Some(agent.principal),
-        card: CardEdit::default(),
+        ..Default::default()
     };
     for request in [ListingEditRequest::default(), named.clone()] {
         let reply = client
