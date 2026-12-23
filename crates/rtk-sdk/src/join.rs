@@ -121,7 +121,8 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
-    /// This endpoint approved it, and nobody came in by it yet: a decline still takes that back.
+    /// This endpoint approved it, and nobody came in by it yet. A decline takes that back until
+    /// the requester's answer is being carried out.
     pub approved: bool,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
@@ -157,7 +158,10 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
-        approved: crate::join_flow::decision(ctx, pending.request)? == Decision::Approved,
+        approved: matches!(
+            crate::join_flow::decision(ctx, pending.request)?,
+            Decision::Approved | Decision::Admitting
+        ),
     })
 }
 
@@ -401,6 +405,10 @@ pub(crate) fn store_join_request(
         && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    // What was decided stays as it was when it was decided.
+    if crate::join_flow::decision(ctx, request)? != Decision::None {
+        return Ok(());
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,
