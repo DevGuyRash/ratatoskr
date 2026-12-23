@@ -676,6 +676,18 @@ impl Running {
         out
     }
 
+    /// The files the bridge keeps on its disk for a provider to fetch.
+    fn kept_files(&self) -> u32 {
+        rusqlite::Connection::open(self._state.path().join("bridge-role/bridge.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM endpoint_kv WHERE instr(key, CAST('media-file' AS BLOB))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     /// Alice detaches the bridge: an authority event, after which nothing crosses either way.
     async fn detach(&self) {
         let before = self.fake.posts().len();
@@ -1308,6 +1320,10 @@ async fn sms(terms: &'static Terms) {
             r.fake.fetch(&got.url).await.status == 404
         })
         .await;
+        awaited("its bytes to leave the bridge's disk", || async {
+            r.kept_files() == 0
+        })
+        .await;
     } else {
         assert_eq!(r.fake.posts().last().unwrap().files, 2);
     }
@@ -1324,6 +1340,15 @@ async fn sms(terms: &'static Terms) {
         serde_json::to_value(r.base.bob.principal).unwrap()
     );
 
+    let mut burned_later = None;
+    if terms.provider == Provider::Twilio {
+        for text in ["the gate", "the yard"] {
+            let sent = r.bob_sends(text, &[("p.png", "image/png", photo)]).await;
+            r.shows(text).await;
+            burned_later = burned_later.or(Some(sent));
+        }
+        assert_eq!(r.kept_files(), 2);
+    }
     // An answer lost after the provider took a text: it is never sent twice (PRD §17.6 at-most-once
     // for phones), so the conversation waits for someone to say what happened.
     r.fake.fail_next(Fault::LostAnswer);
@@ -1337,6 +1362,20 @@ async fn sms(terms: &'static Terms) {
             .count(),
         1
     );
+    // While it waits, a burn still takes the picture off the bridge's disk, and so does the end of
+    // the attachment, after which no pass of it runs.
+    if let Some(burned) = burned_later {
+        r.burn(burned).await;
+        awaited("the burned picture to leave the disk", || async {
+            r.kept_files() == 1
+        })
+        .await;
+        r.detach().await;
+        awaited("the other to leave it with the attachment", || async {
+            r.kept_files() == 0
+        })
+        .await;
+    }
     r.close().await;
 }
 

@@ -637,6 +637,9 @@ async fn round<G: Gate + 'static>(
     if let Err(error) = &report.adopted {
         tracing::warn!(outcome = %error.0, "bridge adoption failed");
     }
+    if let Err(error) = &report.media {
+        tracing::warn!(outcome = %error.0, "files kept for the provider may have burned");
+    }
     for attachment in &report.attachments {
         match &attachment.mirror {
             Err(error) => {
