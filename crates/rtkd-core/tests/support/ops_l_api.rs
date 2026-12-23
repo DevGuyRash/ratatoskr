@@ -138,6 +138,7 @@ impl Drop for Api {
         }
     }
 }
+#[track_caller]
 pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
     match response.reply {
         rtk_api::dto::Reply::Completed { result } => result,

@@ -108,9 +108,8 @@ struct State {
     /// The audited record of each named role's current version.
     audits: BTreeMap<String, rtk_policy::RoleEditRecord>,
     andons: BTreeMap<AndonScope, Andon>,
-    /// Requests to leave, and consents to a readmission: they decide who may commit a Remove.
+    /// Requests to leave: they decide who may commit a Remove.
     leaving: BTreeMap<PrincipalId, crate::space_management::LeaveRequest>,
-    readmissions: Vec<crate::rejoin::Readmission>,
     /// The call and speaking-policy state, in a space with calls.
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
@@ -250,7 +249,6 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         audits,
         andons: crate::andon::held(ctx.tx, space)?,
         leaving: crate::space_management::leaving(ctx.tx, space)?,
-        readmissions: crate::rejoin::readmissions(ctx.tx, space)?,
         #[cfg(feature = "calls")]
         calls: crate::calls::snapshot::capture(ctx, space)?,
         #[cfg(not(feature = "calls"))]
@@ -333,7 +331,8 @@ fn put_admissions(
 }
 
 /// A commit was applied in full: follow the admissions it opened and closed, and keep the digest
-/// of the state that starts the new epoch.
+/// of the state that starts the new epoch. A device readmitted with a fresh leaf (§4.6) is in both
+/// `adds` and `removes`.
 pub(crate) fn epoch_started(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -361,16 +360,10 @@ pub(crate) fn epoch_started(
     settle(&group.members, &mut open);
     put_admissions(ctx, space, &open)?;
     let mut record = space::load(ctx.tx, space)?;
-    let gone = removes
-        .iter()
-        .map(|removed| removed.principal)
-        .filter(|gone| group.members.iter().all(|member| member.principal != *gone))
-        .collect();
-    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, &gone, at)?;
+    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
-    crate::rejoin::drop_lapsed(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -449,7 +442,6 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
         .chain([policy.creator])
         .collect();
     // Whoever waits to be readmitted is not in the group either.
-    signers.extend(state.readmissions.iter().map(|held| held.principal));
     signers.extend(crate::facts::principal_of(
         ctx.tx,
         state.statement.statement.creator_device,
@@ -500,7 +492,6 @@ pub(crate) fn accept(
         }
     }
     crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
-    crate::rejoin::replace_readmissions(ctx.tx, space, &state.readmissions)?;
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;
@@ -585,9 +576,6 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
     space::verify_policy(ctx, space, policy, &state.statement)?;
     for (device, change) in &state.pending {
         crate::space_management::verify_pending(ctx, space, *device, change)?;
-    }
-    for held in &state.readmissions {
-        crate::rejoin::verify_held(ctx, space, held)?;
     }
     crate::governance::verify_held(ctx, space, policy)
 }

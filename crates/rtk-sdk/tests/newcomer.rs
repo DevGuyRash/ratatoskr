@@ -1822,8 +1822,8 @@ async fn a_readmitted_device_keeps_its_standing_and_not_a_stolen_issuing_key() {
         .rejoin_request(t.space, t.alice.principal)
         .await
         .unwrap();
-    let removal = t.alice.endpoint.readmit_remove(&request).await.unwrap();
-    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    let pending = t.alice.endpoint.readmit(request).await.unwrap();
+    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     t.caught_up(&[&t.bob]).await;
     let mut taken = old.clone();
     taken.principal = t.bob.principal;
@@ -1834,8 +1834,6 @@ async fn a_readmitted_device_keeps_its_standing_and_not_a_stolen_issuing_key() {
         .await
         .unwrap();
     t.caught_up(&[&t.alice]).await;
-    let pending = t.alice.endpoint.readmit_add(request).await.unwrap();
-    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = t.alice.endpoint.welcome(pending).await.unwrap();
     carol.endpoint.accept_welcome(welcome).await.unwrap();
     t.confirmed(&carol).await;

@@ -282,9 +282,10 @@ fn authority(
 
 /// A sequenced membership change, once the space's record holds it: the call roster follows each
 /// MLS commit as it is applied, so every member advances it at the same point of the order.
-/// Departed devices lose their participation here and their media keys at this epoch, a call whose
-/// starter departed ends, and so does the participation of whoever's right to it has lapsed by
-/// the commit's sequenced time `at`.
+/// Departed devices lose their participation here and their media keys at this epoch, as does a
+/// device readmitted with a fresh leaf, which may join again. A call whose starter departed or was
+/// readmitted ends, and so does the participation of whoever's right to it has lapsed by the
+/// commit's sequenced time `at`.
 pub(crate) fn commit_applied(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -300,9 +301,18 @@ pub(crate) fn commit_applied(
         return Ok(());
     }
     let mut roster = state.call.roster().clone();
-    roster.extend(adds.iter().copied());
     roster.retain(|d| !removes.contains(d));
+    roster.extend(adds.iter().copied());
     state.call.update_roster(epoch, roster).map_err(error)?;
+    for returned in removes.iter().filter(|d| adds.contains(d)) {
+        if *returned == state.call.owner() {
+            state.call.close().map_err(error)?;
+            break;
+        }
+        if state.call.participants().contains_key(returned) {
+            state.call.leave(*returned).map_err(error)?;
+        }
+    }
     if state.call.is_active() {
         state.retain_participants();
     } else {
