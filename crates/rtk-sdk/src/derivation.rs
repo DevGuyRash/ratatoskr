@@ -857,7 +857,6 @@ pub(crate) fn record(
         }
         return Ok(());
     }
-    crate::reshare::record(ctx, reference, body)?;
     let Payload::External(value) = &body.payload else {
         return Ok(());
     };
