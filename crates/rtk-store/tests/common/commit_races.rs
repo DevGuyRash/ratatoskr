@@ -1,6 +1,6 @@
 use rtk_proto::BrokerId;
 use rtk_store::*;
-use rtk_types::{Generation, HasOutcome, Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::Arc;
 
 // A lost append reply can be retried by a journal adapter before returning to its caller.
@@ -59,6 +59,9 @@ impl<P: JournalApplier> PrimaryStore for Watch<'_, P> {
         n: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
         self.primary.read_space_from(s, p, n).await
+    }
+    async fn read_cursor(&self, s: SpaceId, d: DeviceId) -> StoreResult<Option<Seq>> {
+        self.primary.read_cursor(s, d).await
     }
     async fn sequenced(&self, s: SpaceId, l: SequencerLease) -> StoreResult<Self::Txn> {
         self.primary.sequenced(s, l).await

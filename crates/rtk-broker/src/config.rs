@@ -195,12 +195,18 @@ pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
+    /// It is the operator's own word: a device in it that came with a recovery code is listed although
+    /// this broker announced that recovery to nobody (§4.6).
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
     /// The members of its spaces operate this broker, and its KT log has no independent
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
+    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
+    /// without independent journals still accepts, so a server for others leaves it out.
+    #[serde(default)]
+    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -548,13 +554,22 @@ pub struct RateLimits {
     pub joins: Rate,
     /// Introductions to a principal, per identity and per org.
     pub introductions: Rate,
+    /// As [`introductions`](Self::introductions), to principals of the sender's own org: one
+    /// member fills a space with the org's agents (§25 F3), which is no contact with strangers.
+    pub introductions_in_org: Rate,
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
     /// they do not count as a stranger's join requests.
     pub readmissions: Rate,
+    /// Revocations of secrets a member asks for in its spaces (§7.11), per identity.
+    pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
+    /// Searches of transparent spaces, per member and per org.
+    pub space_searches: Rate,
+    /// Feed reads, per address.
+    pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
     /// Push pings, per device.
@@ -579,9 +594,13 @@ impl Default for RateLimits {
             join_requests: Rate::new(10, 3_600_000),
             joins: Rate::new(120, 3_600_000),
             introductions: Rate::new(20, 3_600_000),
+            introductions_in_org: Rate::new(600, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
+            secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
+            space_searches: Rate::new(600, 60_000),
+            feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
@@ -642,6 +661,10 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    #[serde(default)]
+    pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
     /// [`crate::OperatorInclusion`]), once the log's operator logged it.
     #[serde(default)]
@@ -748,6 +771,21 @@ transparency_report_cadence = "yearly"
         ))
         .unwrap();
         assert_eq!(config.state.bootstrap_kt, vec![PathBuf::from("first.rce")]);
+    }
+
+    #[test]
+    fn parses_the_operators_moderators() {
+        let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let named = format!("[operator]\nmoderators = [\"{principal}\"]");
+        let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
+        assert_eq!(config.operator.moderators, vec![principal]);
+        assert!(
+            BrokerConfig::parse(BASE)
+                .unwrap()
+                .operator
+                .moderators
+                .is_empty()
+        );
     }
 
     #[test]

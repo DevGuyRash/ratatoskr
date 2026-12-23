@@ -31,13 +31,12 @@ use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
 use rtk_secrets::policy::{
-    ControllerEvidence, Destination, PolicyCredential, PolicyVerification, UseClause, UseForm,
+    ControllerEvidence, Destination, PolicyVerification, UseClause, UseForm,
     VerifiedControllerGrant,
 };
 use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -575,8 +574,41 @@ impl Custodian {
         // A worker must not own Inner (and therefore its own ComputePool); that would make
         // final cancellation drop/join the pool from one of the pool's worker threads.
         let keys = self.inner.keys.clone();
+        let envelope = self.current_envelope(envelope, &policy).await?;
         self.compute(move || envelope::open(&keys, &envelope, &policy))
             .await?
+    }
+
+    /// `envelope`, or the one held here in its place for the same policy: a rotation of this
+    /// custodian's key sealed the value again, while a caller may still have the envelope as it
+    /// was delivered (§4.5).
+    pub(crate) async fn current_envelope(
+        &self,
+        envelope: rtk_proto::SecretEnvelope,
+        policy: &rtk_secrets::policy::UsePolicy,
+    ) -> Result<rtk_proto::SecretEnvelope> {
+        if !self
+            .inner
+            .keys
+            .earlier_keys()
+            .contains(&envelope.custodian_key)
+        {
+            return Ok(envelope);
+        }
+        self.read(|state, _| {
+            Ok(state
+                .handles
+                .get(&policy.handle)
+                .filter(|held| held.bundle.policy == *policy)
+                .and_then(|held| held.envelope.clone()))
+        })
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                Outcome::DecryptFailed,
+                "sealed to a key this custodian rotated away from",
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -590,8 +622,8 @@ impl Custodian {
         now: Timestamp,
         reserve_only: bool,
     ) -> Result<Admitted> {
-        let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
+        let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
@@ -632,6 +664,7 @@ impl Custodian {
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
             let attestation = attestation(&cell, now);
             let custody = if cell.isolated
+                && !withheld
                 && cell.kind == crate::state::CellKind::Execution
                 && !cell.destroyed
                 && now < cell.valid_until
@@ -670,11 +703,7 @@ impl Custodian {
                 )?,
             };
             *txn.passports_mut() = real;
-            let signers: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
-                .relay_signers
-                .iter()
-                .map(|(k, v)| (CustodianId::from(*k), *v))
-                .collect();
+            let signers = record.signers();
             let verification = PolicyVerification {
                 caller_is_agent: call.facts.caller_is_agent,
                 relay_signers: &signers,
@@ -686,14 +715,9 @@ impl Custodian {
                 revoked: &call.facts.revoked,
                 revocation_as_of: call.facts.revocation_as_of,
             };
-            let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
-            let credential = match &record.bundle.root {
-                Some(root) => {
-                    PolicyCredential::from_relay(root.clone(), record.bundle.relays.clone(), token)?
-                }
-                None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
-            };
-            let verified = credential.verify(record.creator_root, &verification)?;
+            let (credential, root) =
+                record.credential(call.token.clone(), cell.principal, &call.facts.revoked)?;
+            let verified = credential.verify(root, &verification)?;
             if verified.policy() != &record.bundle.policy {
                 return Err(Error::denied("token names another policy"));
             }
@@ -742,6 +766,7 @@ impl Custodian {
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
+            let me = keys.named_in(policy);
             let count_slice = policy
                 .budget
                 .slices
@@ -781,6 +806,7 @@ impl Custodian {
                 custody,
                 enforcement: call.facts.enforcement,
                 custodian: me,
+                ledger_owner: keys.ledger_owner(),
                 destination: &prepared.clause.destination,
                 network_policy_allowed: prepared.network_allowed,
                 adapter: adapter_admission.as_ref(),
@@ -1397,7 +1423,12 @@ impl Custodian {
             released_projection(scrubber, output, received, request.handle).map(|release| {
                 match delivered {
                     Ok(()) => release,
-                    Err(error) => release.refused(error),
+                    // The destination took a journaled use: only its answer cannot enter the
+                    // cell. A read that is refused here can simply be made again.
+                    Err(error) => release.refused(match request.effect {
+                        UseEffect::Journaled { .. } => Error::unknown(error.reason),
+                        UseEffect::Internal => error,
+                    }),
                 }
             })
         };
@@ -1590,7 +1621,7 @@ impl Custodian {
         provenance: rtk_secrets::release::Provenance,
     ) -> Result<()> {
         let lineage = record.lineage;
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
         for _ in 0..100 {
@@ -2304,7 +2335,7 @@ fn check_reserve_preflight(
     Ok(command)
 }
 
-fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
+pub(crate) fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
     let log = record.spend.as_ref();
     ReserveProgress {
         through: log.map_or(rtk_types::Seq(0), |log| log.through()),
@@ -2351,7 +2382,6 @@ impl Custodian {
     ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let proposal = self
             .read(|state, _| {
                 let record = state
@@ -2370,14 +2400,8 @@ impl Custodian {
                     state.meta.count_epoch,
                     now,
                 )?;
-                let log = match &record.spend {
-                    Some(log) => log.clone(),
-                    None => rtk_secrets::sealed_register::SealedSpendLog::new(
-                        record.space,
-                        &record.bundle.policy,
-                    )?,
-                };
-                Ok(log.proposal(me, command, 1)?)
+                let me = self.inner.keys.named_in(&record.bundle.policy);
+                Ok(record.register()?.proposal(me, command, 1)?)
             })
             .await?;
         Ok(Signed::sign(proposal, self.inner.keys.device())?)
@@ -2395,7 +2419,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn
@@ -2412,39 +2435,56 @@ impl Custodian {
                 txn.meta().count_epoch,
                 now,
             )?;
-            let broker = record.sequencer.ok_or_else(|| {
-                Error::new(
-                    Outcome::PolicyInputStale,
-                    "the space sequencer's key is unknown",
-                )
-            })?;
-            let policy = record.bundle.policy.clone();
-            let mut log = match record.spend.take() {
-                Some(log) => log,
-                None => rtk_secrets::sealed_register::SealedSpendLog::new(record.space, &policy)?,
-            };
-            let through = log.through();
-            let fresh: Vec<_> = items
-                .iter()
-                .filter(|item| item.annotation.statement.seq > through)
-                .map(ReserveProofItem::borrowed)
-                .collect();
-            if terminal > through && !fresh.is_empty() {
-                let mut custodians: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
-                    .relay_signers
-                    .iter()
-                    .map(|(key, signer)| (CustodianId::from(*key), *signer))
-                    .collect();
-                custodians.insert(me, own);
-                log.replay_page(&policy, &broker, &custodians, terminal, &fresh)?;
-                record.spend = Some(log);
-                let progress = reserve_progress(&record, &command);
-                txn.put_handle(passport.statement.handle, record);
-                return Ok(progress);
+            let me = self.inner.keys.named_in(&record.bundle.policy);
+            if record.advance_register(me, own, terminal, items)? {
+                txn.put_handle(passport.statement.handle, record.clone());
             }
-            record.spend = Some(log);
             Ok(reserve_progress(&record, &command))
         })
         .await
+    }
+}
+
+impl HandleRecord {
+    /// The spend register as this custodian verified it so far, or an unread one.
+    pub(crate) fn register(&self) -> Result<rtk_secrets::sealed_register::SealedSpendLog> {
+        Ok(match &self.spend {
+            Some(log) => log.clone(),
+            None => {
+                rtk_secrets::sealed_register::SealedSpendLog::new(self.space, &self.bundle.policy)?
+            }
+        })
+    }
+
+    /// Verify and apply the space's next positions after this custodian's progress. Whether it
+    /// moved; positions already verified are skipped.
+    pub(crate) fn advance_register(
+        &mut self,
+        me: CustodianId,
+        own: rtk_crypto::VerifyingKey,
+        terminal: rtk_types::Seq,
+        items: &[ReserveProofItem],
+    ) -> Result<bool> {
+        let broker = self.sequencer.ok_or_else(|| {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "the space sequencer's key is unknown",
+            )
+        })?;
+        let mut log = self.register()?;
+        let through = log.through();
+        let fresh: Vec<_> = items
+            .iter()
+            .filter(|item| item.annotation.statement.seq > through)
+            .map(ReserveProofItem::borrowed)
+            .collect();
+        if terminal <= through || fresh.is_empty() {
+            return Ok(false);
+        }
+        let mut custodians = self.signers();
+        custodians.insert(me, own);
+        log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, &fresh)?;
+        self.spend = Some(log);
+        Ok(true)
     }
 }

@@ -99,10 +99,7 @@
   "availability.declare": {
     "dormant_capable": true,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "quiet_hours": {
-      "from": 22,
-      "until": 7
-    }
+    "show_quiet_hours": true
   },
   "availability.list": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -362,6 +359,10 @@
   },
   "controller.veto": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkEdmV0bwEGY2hhbmdlIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QKpUHMBwJai9vumsWz4tLs/7KmsnEZpbVc59rA13+g62nKxGWzpb8j4e6+NRGJ1WcCCBhNdoKDEcf4iJIMbblQ0="
+  },
+  "custodian.get": {},
+  "custodian.rotate": {
+    "replace": "1111111111111111111111111111111111111111111111111111111111111111"
   },
   "daemon.start": {
     "role": "endpoint"
@@ -674,6 +675,14 @@
     },
     "text": ""
   },
+  "message.moderate": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 7,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "hidden": true
+  },
   "message.read": {
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -748,6 +757,7 @@
   "notify.remove": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "org-root.get": {},
   "pair": {},
   "paste": {
     "content": {
@@ -1153,8 +1163,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.invite": {
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": {
+      "kind": "handle",
+      "handle": "bob@example.org"
+    },
+    "note": "join us"
   },
   "space.labels.set": {
     "if_generation": 1,
@@ -1207,6 +1221,13 @@
   "space.remove": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.search": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "query": "",
+    "order": "newest",
+    "limit": 1,
+    "cursor": null
   },
   "space.update": {
     "archive_custodians": null,
@@ -1317,7 +1338,8 @@
       "until": "07:00",
       "utc_offset_minutes": -420,
       "ceiling": "none"
-    }
+    },
+    "principal": null
   },
   "webhook.get": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1374,5 +1396,92 @@
   "gateway.examine": {
     "assistant": "muse",
     "record": null
+  },
+  "security.answer": {
+    "question": "outcome-unknown",
+    "space": null
+  },
+  "defect.report": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae",
+    "thread": null,
+    "target": "build",
+    "steps": [
+      "run it"
+    ],
+    "observed": "it fails",
+    "expected": "it passes",
+    "severity": "high",
+    "fingerprint": null,
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "andon.list": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae"
+  },
+  "consent.publish": {
+    "space": "space:aeaqcaibaeaqcaibaeaqcaibae"
+  },
+  "device.alerts": {},
+  "device.accept-alerts": {
+    "alerts": [
+      "00000000000000000000000000000000"
+    ]
+  },
+  "space.invite-withdraw": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "adapter.status": {},
+  "adapter.hooks": {
+    "harness": "claude-code",
+    "action": "inspect",
+    "directory": null
+  },
+  "inbox.hook": {
+    "event": "SessionStart",
+    "stop_hook_active": false
+  },
+  "inbox.presented": {
+    "messages": [
+      {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 7,
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "ext.remove": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "namespace": "example"
+  },
+  "space.policy.set_padding": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "if_generation": 3,
+    "size_buckets": [
+      256,
+      1024
+    ]
+  },
+  "space.close": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "message.reshare": {
+    "messages": [
+      {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 7,
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "to": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "burn.own_copy": {
+    "message": {
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 7,
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
   }
 }

@@ -12,8 +12,7 @@ mod support;
 use identity::{confirmation, proposed, reported};
 use rtk_api::{dto::*, ops};
 use rtk_types::{Outcome, SpaceId};
-use rtkd_core::endpoint::EndpointRuntime;
-use support::{Fixture, WAIT, until};
+use support::{Fixture, admit, until};
 
 fn text(space: SpaceId, text: &str, key: u8) -> MessageSendRequest {
     serde_json::from_value(serde_json::json!({
@@ -22,52 +21,6 @@ fn text(space: SpaceId, text: &str, key: u8) -> MessageSendRequest {
         "idempotency_key": rtk_types::RequestId::from_bytes([key; 16]),
     }))
     .unwrap()
-}
-
-/// `owner` admits `joiner` to `space`, and `watching` has applied the change.
-async fn admit(
-    owner: &EndpointRuntime,
-    joiner: &EndpointRuntime,
-    watching: &EndpointRuntime,
-    space: SpaceId,
-) {
-    let invitation = owner
-        .endpoint()
-        .invite(space, joiner.principal())
-        .await
-        .unwrap();
-    let rtk_sdk::JoinDecision::Offer(offer) = joiner
-        .endpoint()
-        .consider_invitation(invitation)
-        .await
-        .unwrap()
-    else {
-        panic!("the invitee's manifest allows the join")
-    };
-    let pending = owner.endpoint().admit(*offer).await.unwrap();
-    owner
-        .sequencer()
-        .await
-        .unwrap()
-        .wait_accepted(pending.commit, WAIT)
-        .await
-        .unwrap();
-    joiner
-        .endpoint()
-        .accept_welcome(owner.endpoint().welcome(pending).await.unwrap())
-        .await
-        .unwrap();
-    until(async || joiner.endpoint().create_space_locator(space).await.is_ok()).await;
-    until(async || {
-        watching
-            .endpoint()
-            .space_info(space)
-            .await
-            .unwrap()
-            .members
-            .contains(&joiner.principal())
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -56,6 +56,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    embedded: bool,
     postgres: bool,
     behind_proxy: bool,
     member_operated_log: bool,
@@ -67,6 +68,7 @@ pub struct BrokerBuilder<P, J> {
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    moderators: std::collections::BTreeSet<rtk_types::PrincipalId>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -130,9 +132,11 @@ where
             router: Router::default(),
             secret_revocations: None,
             metadata: None,
+            moderators: Default::default(),
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            embedded: false,
             postgres: false,
             behind_proxy: false,
             member_operated_log: false,
@@ -218,6 +222,16 @@ where
         self
     }
 
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    pub fn moderators(
+        mut self,
+        moderators: impl IntoIterator<Item = rtk_types::PrincipalId>,
+    ) -> Self {
+        self.moderators = moderators.into_iter().collect();
+        self
+    }
+
     /// Peer with other brokers (§18).
     pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
         self.federation = Some(settings);
@@ -266,6 +280,13 @@ where
     /// (including any `LocalOnly` journal) makes the broker fail closed.
     pub fn restored(mut self, restored: bool) -> Self {
         self.restored = restored;
+        self
+    }
+
+    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
+    /// messages flowing for its owner and refuses effects and authority changes.
+    pub fn embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
         self
     }
 
@@ -325,14 +346,26 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals
-            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
+        let mut report = journals
+            .restore(
+                self.restored,
+                self.embedded,
+                self.witnessed.as_ref(),
+                self.clock.now(),
+            )
             .await;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (kind, scope) in &report.unwitnessed {
+            tracing::warn!(
+                ?kind,
+                ?scope,
+                "restored a scope newer than the witnessed heads"
+            );
         }
         tracing::info!(mode = ?report.mode, "journals checked");
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
@@ -342,6 +375,7 @@ where
             &self.state_dir.join("kt.db"),
             &self.kt_origin,
             self.keys.kt_vrf(),
+            self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
@@ -443,6 +477,7 @@ where
             enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
             metadata: self.metadata,
+            moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,
@@ -462,11 +497,11 @@ where
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
+            renewed: Default::default(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
-            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),
@@ -491,7 +526,6 @@ where
             gateway.attach(&shared)?;
             link_service.attach(&shared)?;
         }
-        crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -508,6 +542,8 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        report.kt_complete = crate::kt::recover(&shared).await;
+        crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
@@ -856,13 +892,20 @@ where
     }
 
     /// Append a principal's state to the hosted KT log (the identity authority's path).
-    pub fn kt_append(
+    pub async fn kt_append(
         &self,
         identifier: LookupIdentifier,
         entry: rtk_kt::KtEntry,
         at: Timestamp,
     ) -> BrokerResult<LogAppend> {
-        self.shared.kt.append(identifier, entry, at)
+        crate::kt::publish(
+            &self.shared,
+            crate::kt::Replaces::Any,
+            identifier,
+            entry,
+            at,
+        )
+        .await
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.

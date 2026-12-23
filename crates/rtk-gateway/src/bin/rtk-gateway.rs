@@ -110,7 +110,8 @@ fn text(argument: &str) -> Result<zeroize::Zeroizing<String>> {
 
 async fn join(config: &str, space: &str, note: &str) -> Result<()> {
     let request = dto::JoinRequest {
-        space: space.parse().map_err(|_| Error::from(Outcome::Malformed))?,
+        space: Some(space.parse().map_err(|_| Error::from(Outcome::Malformed))?),
+        link: None,
         note: note.to_owned(),
         introduction: None,
     };

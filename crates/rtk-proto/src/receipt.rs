@@ -3,7 +3,9 @@
 //! signed with a broker key when a broker issues it and a device key otherwise.
 
 use rtk_crypto::StatementClass;
-use rtk_types::{AttemptId, DeviceId, EffectId, LinkId, MessageRef, SecretHandleId, Timestamp};
+use rtk_types::{
+    AttemptId, DeviceId, EffectId, LinkId, MessageRef, SecretHandleId, Timestamp, WakeTier,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
@@ -157,6 +159,7 @@ pub struct Receipt {
     subject: ReceiptSubject,
     issuer: Issuer,
     observed_at: Timestamp,
+    tier: Option<WakeTier>,
 }
 
 impl Receipt {
@@ -186,7 +189,31 @@ impl Receipt {
             subject,
             issuer,
             observed_at,
+            tier: None,
         })
+    }
+
+    /// Name the wake tier that delivered the message (§17.1: "Receipts report which tier
+    /// delivered"). Only a receipt about a dispatch has one, and the tier C wrapper reports
+    /// `written-to-pty`, never `injected-into-context`: anything else is
+    /// [`ProtoError::WrongIssuer`].
+    pub fn delivered_by(mut self, tier: WakeTier) -> Result<Self, ProtoError> {
+        let allowed = match self.kind {
+            ReceiptKind::DispatchAttempted => true,
+            ReceiptKind::InjectedIntoContext => tier != WakeTier::C,
+            ReceiptKind::WrittenToPty => tier == WakeTier::C,
+            _ => false,
+        };
+        if !allowed {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.tier = Some(tier);
+        Ok(self)
+    }
+
+    /// The wake tier that delivered the message, where the issuer named one.
+    pub fn tier(&self) -> Option<WakeTier> {
+        self.tier
     }
 
     /// The kind.
@@ -225,12 +252,17 @@ struct RawReceipt {
     subject: ReceiptSubject,
     issuer: Issuer,
     observed_at: Timestamp,
+    tier: Option<WakeTier>,
 }
 
 impl TryFrom<RawReceipt> for Receipt {
     type Error = ProtoError;
 
     fn try_from(raw: RawReceipt) -> Result<Self, Self::Error> {
-        Receipt::new(raw.kind, raw.subject, raw.issuer, raw.observed_at)
+        let receipt = Receipt::new(raw.kind, raw.subject, raw.issuer, raw.observed_at)?;
+        match raw.tier {
+            Some(tier) => receipt.delivered_by(tier),
+            None => Ok(receipt),
+        }
     }
 }

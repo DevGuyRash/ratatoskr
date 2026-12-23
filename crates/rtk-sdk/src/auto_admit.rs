@@ -90,10 +90,12 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
 /// An approval can wait at its requester for two weeks. It lets somebody in only if it could be
 /// given again now. This is everything that ends one, and where that is asked at admission:
 ///
-/// - The requester is removed or leaves: `governance::follow_roster` ends its requests and every
-///   invitation to it at each member that applies the commit, and `space::accept_welcome` ends
-///   all of them at a device that was away. There is no ban that outlasts a removal.
-/// - The requester came in another way: here.
+/// - The requester is removed or leaves, with one device or with all: `governance::follow_roster`
+///   ends its requests and every invitation to it at each member that applies the commit, and
+///   `space::accept_welcome` ends all of them at a device that was away. An invitation names a
+///   principal, so a removed device would otherwise return by one meant for another. There is no
+///   ban that outlasts a removal.
+/// - The requesting device came in another way: here.
 /// - The approver takes it back: here. Only the device that approved can, because it alone holds
 ///   the invitation.
 /// - A rule ends, names another agent, or no longer covers the requester's org: here.
@@ -122,9 +124,10 @@ pub(crate) fn judge_request(
     }
     let me = ctx.principal()?;
     let requester = intent.requester;
+    // Another device of a member may ask to come in as well.
     let inside = space::roster(ctx, record.space)?
         .iter()
-        .any(|member| member.principal == requester);
+        .any(|member| member.device == intent.device);
     if inside
         || crate::join_flow::withdrawn(ctx, intent.request)?
         || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly
@@ -229,6 +232,21 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the space's rule would let `principal` in again after a removal. A rule names orgs
+    /// and there is no ban, so whoever removes somebody has to end or narrow the rule as well.
+    pub async fn rule_readmits(&self, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let org = facts.credential.statement.org;
+            let rule = record.policy.auto_admit.as_ref();
+            Ok(rule.is_some_and(|rule| rule.agent != principal && rule.admits(org)))
+        })
+        .await
+    }
+
     /// As the admission agent of its spaces, approve the join requests that meet their rules. A
     /// request that does not is left for a member to decide, or to lapse.
     pub(crate) async fn admit_by_rule(&self) -> Result<()> {
@@ -241,7 +259,7 @@ impl Endpoint {
                     &[],
                 )? {
                     if pending.expires <= ctx.now
-                        || crate::join_flow::decision(ctx, pending.request)?
+                        || crate::join_flow::decision(ctx, pending.space, pending.request)?
                             != crate::join_flow::Decision::None
                     {
                         continue;
@@ -253,14 +271,14 @@ impl Endpoint {
                         continue;
                     };
                     if permits(&record.policy, me, facts.credential.statement.org) {
-                        meeting.push(pending.request);
+                        meeting.push((pending.space, pending.request));
                     }
                 }
                 Ok(meeting)
             })
             .await?;
-        for request in requests {
-            if let Err(error) = self.queue_join_decision(request, true).await {
+        for (space, request) in requests {
+            if let Err(error) = self.decide_join(Some(space), request, true).await {
                 if !crate::receive::item_error(&error) {
                     return Err(error);
                 }

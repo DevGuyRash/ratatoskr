@@ -52,6 +52,9 @@ struct Known {
 struct HeadDocument {
     head: JournalHead,
     holder: BrokerId,
+    /// Counts this object's writes. S3 derives an ETag from the content, so without it a head
+    /// written back unchanged would still satisfy a condition on its earlier version.
+    revision: u64,
 }
 struct Object {
     status: StatusCode,
@@ -108,8 +111,16 @@ where
                 .request(Method::GET, "_rtk_cas_probe", None, None)
                 .await?;
         }
+        if matches!(old.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+            return Err(StoreError::Invalid(
+                "the object store refused the first read: the credential is wrong or lacks a \
+                 right. On AWS it needs s3:ListBucket on the bucket, without which a missing \
+                 object is refused instead of reported missing"
+                    .into(),
+            ));
+        }
         if !old.status.is_success() {
-            // Refused credentials or a missing bucket say nothing about the store's writes.
+            // An outage or a missing bucket says nothing about the store's writes.
             return Err(StoreError::Unavailable);
         }
         let tag = old
@@ -370,6 +381,7 @@ where
                 HeadDocument {
                     head: JournalHead::genesis(scope),
                     holder: BrokerId::from_bytes([0; 32]),
+                    revision: 0,
                 },
                 None,
             ));
@@ -458,11 +470,38 @@ where
         }
         Ok(None)
     }
+    /// Resolve a commit whose answer was lost, so that the caller is not told of an outcome
+    /// that a write still on its way changes later. Writing the head again under its present
+    /// ETag makes the condition of any earlier write fail for good.
+    async fn resolve_commit(&self, committed: JournalHead) -> StoreResult<AppendOutcome> {
+        for _ in 0..4 {
+            let (document, tag) = self
+                .load_head(committed.scope)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
+            if document.head == committed {
+                return Ok(AppendOutcome::Committed(committed));
+            }
+            match self.save_head(&document, tag).await {
+                // It did not land, and no longer can.
+                Ok(_) => return Err(StoreError::Unavailable),
+                // Something else wrote the head meanwhile, perhaps that very commit.
+                Err(StoreError::Fenced) => {}
+                Err(_) => return Err(StoreError::CommitUnknown),
+            }
+        }
+        Err(StoreError::CommitUnknown)
+    }
     async fn save_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
     ) -> StoreResult<Option<String>> {
+        let document = HeadDocument {
+            head: document.head,
+            holder: document.holder,
+            revision: document.revision.saturating_add(1),
+        };
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -470,7 +509,7 @@ where
             .request(
                 Method::PUT,
                 &self.key(document.head.scope, "head")?,
-                Some(encode(document)?),
+                Some(encode(&document)?),
                 Some(condition),
             )
             .await?;
@@ -680,8 +719,11 @@ where
         }
         rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
         document.head = entry.head();
-        self.save_head(&document, tag).await?;
-        Ok(AppendOutcome::Committed(entry.head()))
+        match self.save_head(&document, tag).await {
+            Ok(_) => Ok(AppendOutcome::Committed(entry.head())),
+            Err(StoreError::CommitUnknown) => self.resolve_commit(entry.head()).await,
+            Err(error) => Err(error),
+        }
     }
     fn qualification(&self) -> Qualification {
         if self.retention_days.is_some() {

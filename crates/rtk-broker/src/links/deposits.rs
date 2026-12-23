@@ -21,7 +21,7 @@ use rtk_links::{
 };
 use rtk_proto::Signed;
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, RestoreDecision};
-use rtk_types::{HasOutcome, LinkId, Outcome, SpaceId};
+use rtk_types::{LinkId, Outcome, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;

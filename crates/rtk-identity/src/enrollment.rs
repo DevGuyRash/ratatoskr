@@ -425,6 +425,10 @@ pub struct LinkApproval {
 /// signed by the recovery signer a native client derived locally from the code, and the new
 /// device's own signature over the rotation. The code is consumed: once the rotation is
 /// recorded, the old code admits nothing.
+///
+/// It carries the announcement that opens the objection window, signed by the new device. The
+/// authority journals it before anyone can meet the device, so a thief who typed a stolen code
+/// cannot leave it out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryAdmission {
     /// The new device's certificate, admitted by the recovery signer.
@@ -433,6 +437,51 @@ pub struct RecoveryAdmission {
     pub rotation: Signed<crate::core::RecoveryKeyRotation>,
     /// The new device's signature over the rotation.
     pub device_signature: Signature,
+    /// The new device's announcement of the recovery.
+    pub announcement: Signed<crate::journal::RecoveryAnnouncement>,
+}
+
+impl RecoveryAdmission {
+    /// The journal record that opens the objection window for this admission (§4.6), refused
+    /// unless the announcement is the admitted device's own and dated like its certificate, which
+    /// must not be later than `now`: one from the future would never open a window.
+    pub fn announced(
+        &self,
+        now: Timestamp,
+    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+        let certificate = &self.certificate.statement;
+        crate::journal::RecoveryAnnouncement::of_recovered(&self.announcement, certificate)?;
+        if certificate.issued_at > now {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(crate::journal::IdentityRecord::Recovery {
+            announcement: self.announcement.clone(),
+            authority: None,
+            certificate: Some(self.certificate.clone()),
+        })
+    }
+}
+
+/// What a new device asks a person's recovery client for (§4.6): to certify it for `principal`.
+/// None of it is secret, and none of it is trusted: the person compares it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRequest {
+    /// The principal to recover.
+    pub principal: PrincipalId,
+    /// The new device.
+    pub device: DeviceId,
+    /// Its key.
+    pub device_key: VerifyingKey,
+}
+
+/// What the recovery client answers: both statements signed with the recovery signer the code
+/// yields. The new device completes it into a [`RecoveryAdmission`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryProof {
+    /// The new device's certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The recovery signer's rotation to the key of the next code.
+    pub rotation: Signed<crate::core::RecoveryKeyRotation>,
 }
 
 /// The value signed by a newly generated device key to prove possession.
@@ -905,6 +954,9 @@ pub struct DeviceLinkRequest {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// Exact text shown to the user before confirmation.
     pub rendered: String,
+    /// The principal has no separate device yet: the comparison may be confirmed in the approving
+    /// machine's own shell, "without a separated confirmation" (§20.1).
+    pub first_separate_device: bool,
 }
 
 /// An unforgeable result that can be supplied to the device-set append path.
@@ -958,22 +1010,25 @@ pub fn validate_device_link(
     if !approving_device.is_active() || approving_device.current_key() != request.approving_key {
         return Err(IdentityError::NotAdmitted);
     }
+    // Once the principal has a device its agents cannot drive, the person confirms there and not on
+    // the machine that links the new one (§20.1). The caller checks where that device stands.
+    let confirming = device_set
+        .device(request.confirmation.statement.device)
+        .filter(|device| device.is_active())
+        .ok_or(IdentityError::NotAdmitted)?;
     let confirmation = request
         .confirmation
-        .verify(&request.approving_key)
+        .verify(&confirming.current_key())
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmation.proposal != request.proposal.id
         || request.proposal.principal != device_set.principal()
         || request.proposal.class != CeremonyClass::DeviceLinking
         || confirmation.class != request.proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
-        || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || !matches!(
-            confirmation.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || (confirmation.channel == CeremonyChannel::SharedShell
+            && (!request.first_separate_device || confirmation.device != request.approving_device))
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered

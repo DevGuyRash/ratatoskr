@@ -5,10 +5,8 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::*;
-use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot};
+use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
@@ -17,29 +15,6 @@ use rtk_types::{MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
-}
-
-/// Authorizes revoking exactly one secret, as the assembler's owner service would.
-struct OneSecret {
-    principal: rtk_types::PrincipalId,
-    handle: SecretHandleId,
-}
-impl rtk_broker::SecretRevocations for OneSecret {
-    fn authorize(
-        &self,
-        principal: rtk_types::PrincipalId,
-        _space: SpaceId,
-        handle: SecretHandleId,
-    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
-        let allowed = (principal, handle) == (self.principal, self.handle);
-        Box::pin(async move {
-            if allowed {
-                Ok(())
-            } else {
-                Err(rtk_broker::BrokerError::refused(Outcome::PolicyDenied))
-            }
-        })
-    }
 }
 
 fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
@@ -125,15 +100,7 @@ async fn incremental(env: Env) {
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let handle = SecretHandleId::from_bytes(random16());
-    let broker = env
-        .start(Start {
-            secret_revocations: Some(Arc::new(OneSecret {
-                principal: alice_id.principal,
-                handle,
-            })),
-            ..Start::default()
-        })
-        .await;
+    let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
@@ -152,6 +119,17 @@ async fn incremental(env: Env) {
     )
     .unwrap();
 
+    // A certified enrollment status is in the reader's own scope and is no event of it: the burns
+    // and revocations beside it still arrive. Taking the status ends the session it is about.
+    open_or_refusal::<AuthorityAck>(
+        &alice
+            .call(&env.org.principal_status(bob_id.principal, 1, false))
+            .await,
+    )
+    .unwrap();
+    drop(bob);
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+
     // A burn no longer fails the feed: its notice is the burn head's evidence.
     let full = feeds(&mut bob, &broker.key, &[space], &[]).await.unwrap();
     assert!(full.feeds.is_some(), "a complete snapshot claims its heads");
@@ -160,7 +138,15 @@ async fn incremental(env: Env) {
         (full.burns[0].space, full.burns[0].seq),
         (space, first.annotation.statement.seq)
     );
-    assert_eq!(full.revoked_secrets, vec![handle]);
+    // Whose secret it is, only its holders can read: the feed says who asked.
+    assert_eq!(
+        full.revoked_secrets,
+        vec![RevokedSecret {
+            space,
+            handle,
+            issuer: alice_id.principal,
+        }]
+    );
     let cursor = space_cursor(&full, space);
     assert_eq!(full.after, Vec::new());
 

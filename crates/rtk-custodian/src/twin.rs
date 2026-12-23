@@ -151,7 +151,7 @@ impl Custodian {
             release: admitted.release(),
             primary_slice: record.leak_slice,
             twin_slice: twin.leak_slice,
-            custodian: self.inner.keys.custodian_id(),
+            custodian: self.inner.keys.ledger_owner(),
         };
         self.transact(|txn, _| {
             let current = txn

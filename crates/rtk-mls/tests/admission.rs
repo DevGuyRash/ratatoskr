@@ -318,7 +318,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
     let kp = bob.key_package(&w);
     let encoded = kp.encode().unwrap();
     let later = Validation {
-        now: w.now.saturating_add(DurationMs::from_days(2)),
+        now: w.now.saturating_add(DurationMs::from_days(85)),
         ..w.validation()
     };
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
@@ -332,6 +332,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
             key_package_ref: kp.reference(),
             inviter_principal: PrincipalId::from_bytes([1; 16]),
             expiry: w.now,
+            redemption: None,
         },
         signature: rtk_crypto::Signature::from_bytes(&[0; 64]),
     };

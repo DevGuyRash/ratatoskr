@@ -2,7 +2,7 @@
 use super::{Env, Start, TestBroker};
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::*;
-use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
 struct ApplyFailure {
@@ -292,6 +292,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             let _ = stall.released.await;
         }
         value
+    }
+
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.inner.read_cursor(space, recipient).await
     }
 
     fn sequenced(

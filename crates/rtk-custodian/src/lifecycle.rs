@@ -134,6 +134,13 @@ impl Custodian {
                 )?;
                 return Ok(());
             };
+            // Asked again, as its daemon may, it is over already and there is nothing to record.
+            if match event {
+                LedgerEvent::Burn => record.envelope.is_none(),
+                _ => record.revoked,
+            } {
+                return Ok(());
+            }
             match event {
                 LedgerEvent::Burn => {
                     record.state.burn();
@@ -214,7 +221,7 @@ impl Custodian {
                 &HandleEvidence {
                     adapters: Some(&adapters),
                     recovery: Some(&recovery),
-                    custodian: Some(self.inner.keys.custodian_id()),
+                    custodian: Some(self.inner.keys.named_in(&record.bundle.policy)),
                     version: state.registry.version(record.version),
                     // An open issuance closure, AF5's detections included (§7.11 closure
                     // semantics 4, AF5).

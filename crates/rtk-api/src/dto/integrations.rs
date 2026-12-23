@@ -13,7 +13,8 @@ pub struct LinkCreateRequest {
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase_transfer: Option<TransferId>,
-    /// How many deposits a drop box (`verb = post`) takes: its quota (§13.5).
+    /// How many deposits a drop box (`verb = post`) takes: its quota (§13.5). How many guests a
+    /// join link (`verb = join-guest`) admits: one in `once` mode, more in `repeatable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<u32>,
     pub shortener: Option<ShortenerInput>,
@@ -42,6 +43,55 @@ pub struct LinkCreateRequest {
     /// under (§13.5, §7.11). Its origin is `import` and it names no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_intake: Option<Box<crate::dto::SecretMetadataInput>>,
+    /// For a join link (`verb = join-guest`): what its guests may do and how they get in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<LinkJoinInput>,
+    /// For an enrollment link (`verb = enroll`): whom it enrolls in this endpoint's org.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enroll: Option<LinkEnrollInput>,
+}
+
+/// Whom an enrollment link enrolls (§4.2, §13.5). It creates a principal and admits it nowhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkEnrollInput {
+    pub principal: super::TicketPrincipal,
+    /// Compare a short code with the enrolling device first. A human's link always asks for it.
+    pub approve_on_redeem: bool,
+    /// For an agent the org manages: the ticket its enrollment service issued to an operator
+    /// (§4.2). The link hands it over, and the agent redeems it at that service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ticket: Option<OrgTicketInput>,
+}
+
+/// The org's own enrollment ticket. The link lasts no longer than the ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgTicketInput {
+    #[schemars(
+        description = "Canonical RCE artifact: EnrollmentTicket, as the service issued it."
+    )]
+    pub ticket: super::Rce<rtk_identity::EnrollmentTicket>,
+    /// The bearer secret that opens it, which never travels in a request body.
+    pub bearer_transfer: TransferId,
+}
+
+/// How a join link admits, and what its guests may do (§13.5). A guest reads every thread of the
+/// space from the moment it joins and sends text in the named ones. It holds no other right.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkJoinInput {
+    /// The threads a guest may send in.
+    #[schemars(with = "Vec<Via<ThreadId>>")]
+    pub threads: Vec<ThreadId>,
+    /// Compare a short code with each redeeming device before it is admitted. Without it, whoever
+    /// obtains the URL can join, and the space is open-sealed while the link is live.
+    pub approve_on_redeem: bool,
+    /// For a link into a projection (§7.9): the projected message in this space whose manifest
+    /// says what was selected. Its guests read that selection and no other thread of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub projection: Option<MessageRef>,
 }
 
 /// The gateway an L3 link is served through, as the creator declares it. An operator and
@@ -69,6 +119,17 @@ pub struct LinkGatewayHandoff {
     pub authorization: String,
     /// The signed creation the gateway imports, as its configuration file holds it.
     pub creation: serde_json::Value,
+}
+
+/// End a link, and for a join link optionally the stay of whoever came by it (§13.8).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkRevokeRequest {
+    #[schemars(with = "Via<LinkId>")]
+    pub link: LinkId,
+    /// Remove the guests that joined through the link. What they read is not recalled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_guests: bool,
 }
 
 /// Address a link by its public non-credential ID.
@@ -150,6 +211,66 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub shortener_outcome: Option<rtk_types::Outcome>,
+    /// How many redemptions the link takes in all, and how many it has taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redemptions: u32,
+    /// For a join link: how it admits, who waits for its creator, and who came by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<LinkJoinView>,
+    /// For an enrollment link of this endpoint's: the device that waits for its decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolling: Option<LinkRedeemerView>,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// A join link as its space sees it (§13.5, §13.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkJoinView {
+    #[schemars(with = "Vec<Via<ThreadId>>")]
+    pub threads: Vec<ThreadId>,
+    pub approve_on_redeem: bool,
+    /// Whether the link opens a projection, a separate space with selected content.
+    pub projection: bool,
+    /// Devices that redeemed the link and wait for this endpoint, which created it.
+    pub redeemers: Vec<LinkRedeemerView>,
+    /// The guests that came by it and are still here.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub guests: Vec<PrincipalId>,
+}
+
+/// A device that redeemed a join link and is not admitted yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkRedeemerView {
+    /// The exchange its admission runs in: `join.approve` takes it to refuse the device.
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// What to compare with the person at that device, over a channel the host does not control.
+    pub code: String,
+    /// The proposal whose confirmation admits it, where codes are compared.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+    /// Who asks, by the credential its org signed. A device that enrolls is nobody yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<LinkPartyView>,
+}
+
+/// Who made a join link, or who redeemed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkPartyView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    #[schemars(with = "Via<rtk_types::OrgId>")]
+    pub org: rtk_types::OrgId,
+    pub kind: super::RequesterKind,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.
@@ -508,7 +629,8 @@ pub enum WebhookUndeliveredState {
     OutcomeUnknown,
     /// The sink, or a gate at the moment of sending, refused it for good.
     Rejected,
-    /// Never sent: a gate withheld the message from this sink.
+    /// Never sent: a gate withheld the message from this sink. Of an ingest webhook: taken in and
+    /// not sealed into the space.
     Skipped,
     /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
     DeadLettered,
@@ -637,7 +759,9 @@ pub struct BridgeAttachRequest {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
     /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
-    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It
+    /// needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
+    /// only NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 1048576))]
     pub relay_certificate: Option<String>,
@@ -685,6 +809,9 @@ pub struct BridgeLinkRequest {
 /// their own account's, or one the space's policy routes to them as an approver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeProposalView {
+    /// What `proposal.get` and `bridge.confirm` name it by.
+    #[schemars(with = "Via<ProposalId>")]
+    pub id: ProposalId,
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
     #[schemars(with = "Via<SpaceId>")]
@@ -844,21 +971,46 @@ pub struct DelegateCreateRequest {
     pub class: Option<DelegateClass>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    /// The threads it may act in. A local delegate names at least one, `GD` at most one.
+    /// The threads it may act in. A local delegate names at least one; for `GD`, none means the
+    /// space's main thread.
     #[serde(default)]
     #[schemars(with = "Vec<Via<ThreadId>>")]
     pub threads: Vec<ThreadId>,
-    /// Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.
+    /// Rights the caller holds itself, such as `read`, `send` or `claim`.
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
-    /// Handles a local delegate may ask the caller's gate to use, with `secret:use`.
+    /// Handles the delegate may have used for it. Refused in this build: a secret's journal and
+    /// ledger cannot name a delegate yet.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// At most 24 hours from now for a local delegate.
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
     #[serde(default)]
     pub program: Option<DelegateProgram>,
+    /// For `GD`: who else receives the content it reads, such as its model provider. The members
+    /// see these names. While none is named, they see that nobody named them.
+    #[serde(default)]
+    pub services: Vec<DelegateService>,
+    /// For `GD`: the hosted assistant behind it. One that was not examined, or failed, gets no
+    /// credential (§25 A1).
+    #[serde(default)]
+    pub assistant: Option<HostedAssistant>,
+}
+
+/// A service outside the gateway that a delegate hands content to (PRD §7.5, §17.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateService {
+    pub name: String,
+    /// Who operates it.
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    /// Whose infrastructure it runs on, where that is another party's.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<OperatingParty>>")]
+    pub infrastructure: Option<OperatingParty>,
 }
 
 /// What a local delegate runs, confined: only system files, `rtk`, `rtk-mcp`, its own files and

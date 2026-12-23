@@ -334,6 +334,9 @@ async fn seed(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        authority: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -381,6 +384,7 @@ async fn seed(
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
+                recipient_root: None,
             },
         )
         .await
@@ -444,6 +448,28 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     assert!(trace.uses.is_empty());
     assert!(explanation.detail.as_ref().unwrap()["observed"]["policy"].is_object());
     assert!(explanation.mermaid.is_some());
+    // PRD §20: the same handle, as the answer to "Can my agent read this secret?".
+    let answer = daemon
+        .client
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle }, DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result: answer } = answer.reply else {
+        panic!("the handle panel: {answer:?}")
+    };
+    assert!(
+        answer
+            .text()
+            .contains("never given to your agent, but not secret from it if it tries"),
+        "{answer:?}"
+    );
+    let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
+        panic!("UX-8")
+    };
+    assert_eq!(panel.handle, handle);
+    assert_eq!(panel.uses.len(), 1);
+    assert_eq!(panel.uses[0].class, UseClass::Mediated(MraClass::Mra4));
+    assert!(panel.use_ledger.is_empty() && !panel.revoked);
     let up = daemon
         .client
         .call::<ops::Up>(
@@ -614,32 +640,28 @@ async fn secret_list_filters_by_recipient_principal_and_space() {
     daemon.stop().await;
 }
 
-/// Revocation reaches the creator's custodian before the authority journal: a pending import
-/// is discarded there, and the refusal of a broker with no secret-revocation authority service
-/// is reported as that refusal, never as a committed revocation.
+/// SEC-7.11-REVOKE-BURN: a creator's revocation is over for its own custodian and committed to
+/// the space's authority journal by the broker the daemon itself runs, also for an import that
+/// still waits for its activation; asked for again, it is the same one.
 #[tokio::test]
-async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
-    let response = daemon
-        .client
-        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke response: {:?}",
-        response.reply
-    );
+    let revoke = async || {
+        completed(
+            daemon
+                .client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .seq
+    };
+    let first = revoke().await;
+    assert!(first.0 > 0);
+    assert_eq!(revoke().await, first);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(
@@ -1045,116 +1067,6 @@ fn import_metadata(up: &UpResult) -> SecretMetadataInput {
     serde_json::from_value(metadata).unwrap()
 }
 
-/// PRD §12.5: a delegate has only the handles its parent named used for it, and gets no further
-/// than its parent does.
-#[tokio::test]
-async fn a_delegate_reaches_the_gate_only_for_the_secrets_it_was_given() {
-    let directory = rtk_testkit::private_tempdir().unwrap();
-    let daemon = Daemon::start(directory.path()).await;
-    let up = up(&daemon).await;
-    let handle = upload(&daemon, import_metadata(&up)).await;
-    let run = serde_json::json!({
-        "command": ["true"],
-        "secrets": [{"environment_name": "API", "handle": handle, "destination": "https://example.org"}],
-        "enforcement": "X0",
-    })
-    .to_string();
-    let Reply::Completed { result: threads } = daemon
-        .client
-        .call::<ops::ThreadList>(
-            &PageRequest {
-                space: Some(up.solo.space),
-                cursor: None,
-                limit: 1,
-            },
-            DEADLINE,
-        )
-        .await
-        .unwrap()
-        .reply
-    else {
-        panic!("threads");
-    };
-    let mut answers = Vec::new();
-    for (rights, secrets) in [
-        (["read", "secret:use"], vec![handle]),
-        (["read", "secret:use"], vec![]),
-        (["read", "read"], vec![]),
-    ] {
-        let Reply::Completed { result } = daemon
-            .client
-            .call::<ops::DelegateCreate>(
-                &DelegateCreateRequest {
-                    principal: None,
-                    class: None,
-                    space: up.solo.space,
-                    threads: vec![threads.items[0].thread],
-                    rights: rights
-                        .map(|right| rtk_policy::Right::new(right).unwrap())
-                        .into(),
-                    secrets,
-                    expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
-                    program: None,
-                },
-                DEADLINE,
-            )
-            .await
-            .unwrap()
-            .reply
-        else {
-            panic!("delegate");
-        };
-        answers.push(
-            as_delegate(
-                &directory.path().join("api/rtkd.sock"),
-                Path::new(&result.credential_file.unwrap()),
-                "/v1/operations/run",
-                &run,
-            )
-            .await["reply"]["outcome"]
-                .clone(),
-        );
-    }
-    // The import still waits for its activation, for the delegate as for everybody else.
-    assert_eq!(
-        answers,
-        ["ceremony-required", "policy-denied", "policy-denied"]
-    );
-    daemon.stop().await;
-}
-
-async fn as_delegate(
-    socket: &Path,
-    credential: &Path,
-    path: &str,
-    body: &str,
-) -> serde_json::Value {
-    use http_body_util::{BodyExt, Full};
-    let credential = rtkd_core::delegates::DelegateCredential::read(credential).unwrap();
-    let mut request = http::Request::post(path)
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("authorization", credential.authorization())
-        .body(Full::new(bytes::Bytes::copy_from_slice(body.as_bytes())))
-        .unwrap();
-    credential
-        .signer()
-        .unwrap()
-        .sign(path, request.headers_mut(), body.as_bytes())
-        .unwrap();
-    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .unwrap();
-    let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-    let response = sender.send_request(request).await.unwrap();
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    drop(driver);
-    serde_json::from_slice(&body).unwrap()
-}
-
 #[tokio::test]
 async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     use http_body_util::{BodyExt, Full};
@@ -1529,7 +1441,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         "a daemon pinned to another custodian ran"
     );
     configure(SpkiPin::from_certificate(&server.chain()[0]).unwrap().0);
-    // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
+    // No custodian runs beside this daemon: its custodian is the remote one.
     let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
     let local = std::fs::read_dir(state.path())
         .unwrap()
@@ -1543,7 +1455,18 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             .await
             .unwrap(),
     );
-    assert_eq!(status.classes.custodian, CustodianClass::Sc1);
+    // Its statement earned SC-1, and here it runs on this very machine: until something checks
+    // that, the daemon claims no more than SC-3 and says why.
+    assert_eq!(status.classes.custodian, CustodianClass::Sc3);
+    assert!(
+        status
+            .classes
+            .s2_guidance
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another machine")),
+        "{:?}",
+        status.classes
+    );
     let up = up(&daemon).await;
     let (handle, _) = remote_secret(&custodian, up.principal, up.solo.space, now).await;
     let listed = completed(
@@ -1579,6 +1502,34 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     assert_eq!(
         view.handle.decode().unwrap().display_name(),
         "remote fixture"
+    );
+    // Nothing is used there while its class is withheld, and the refusal says why.
+    let used = daemon
+        .client
+        .call::<ops::SecretUse>(
+            &SecretUseRequest {
+                space: up.solo.space,
+                request: RequestId::from_bytes([66; 16]),
+                handle,
+                use_name: "http-header".into(),
+                args: serde_json::json!({}),
+                deadline: SystemClock.now().saturating_add(DurationMs::from_mins(1)),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &used.reply,
+            Reply::Reported {
+                outcome: Outcome::UnsupportedForRecipient,
+                reason: Some(reason),
+                ..
+            } if reason.contains("another machine")
+        ),
+        "{:?}",
+        used.reply
     );
     // Ingest stays on the custodian's own host.
     let put = daemon
@@ -1712,6 +1663,9 @@ async fn remote_secret(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        authority: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -1755,6 +1709,7 @@ async fn remote_secret(
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
+                recipient_root: None,
             },
         )
         .await

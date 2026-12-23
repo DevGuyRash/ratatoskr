@@ -173,6 +173,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             key_package_ref,
             inviter_principal: inviter,
             expiry: Timestamp::from_millis(7_200_000),
+            redemption: None,
         },
         &candidate_key,
     )
@@ -502,6 +503,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             key_package_ref,
             inviter_principal: inviter,
             expiry: Timestamp::from_millis(7_200_000),
+            redemption: None,
         },
         &outsider_consent_key,
     )
@@ -584,6 +586,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         proposal: proposal.clone(),
         confirmation: confirmation.clone(),
         rendered: rendered.to_owned(),
+        first_separate_device: false,
     };
     assert!(
         validate_device_link(
@@ -639,6 +642,43 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     assert!(
         validate_device_link(&request(sas.clone(), outsider.verifying_key()), &device_set).is_err()
     );
+    // PRD §20.1: a person's other device confirms a link this one proposed, with its own key. A
+    // shell counts on the proposing machine only, and nobody outside the set confirms.
+    let stranger = rtk_types::DeviceId::from_bytes([216; 16]);
+    for (device, key, channel, valid) in [
+        (new_device, &new_key, CeremonyChannel::SeparateDevice, true),
+        (new_device, &new_key, CeremonyChannel::SharedShell, false),
+        (
+            approving_device,
+            &approving_key,
+            CeremonyChannel::SharedShell,
+            true,
+        ),
+        (
+            approving_device,
+            &new_key,
+            CeremonyChannel::SeparateDevice,
+            false,
+        ),
+        (stranger, &outsider, CeremonyChannel::SeparateDevice, false),
+    ] {
+        let mut confirmed = request(sas.clone(), approving_key.verifying_key());
+        confirmed.first_separate_device = true;
+        confirmed.confirmation = Signed::sign(
+            CeremonyConfirmation {
+                device,
+                channel,
+                ..confirmation.statement.clone()
+            },
+            key,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_device_link(&confirmed, &device_set).is_ok(),
+            valid,
+            "{device} {channel:?}"
+        );
+    }
 
     let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
         Signed::sign(
@@ -1086,57 +1126,185 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
     }
 }
 
+/// An org's root and three signers, two of whom must agree.
+struct Org {
+    id: rtk_types::OrgId,
+    root: SigningKey,
+    signers: Vec<SigningKey>,
+}
+
+impl Org {
+    fn new(seed: u64) -> (Self, SeededRng) {
+        let mut rng = SeededRng::from_u64(seed);
+        let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+        let signers = (0..3)
+            .map(|_| SigningKey::generate(&mut rng, KeyClass::IdentityAuthority))
+            .collect();
+        let id = rtk_types::OrgId::from_bytes([70; 16]);
+        (Self { id, root, signers }, rng)
+    }
+    fn set(&self) -> OrgSigners {
+        OrgSigners::new(
+            self.signers.iter().map(SigningKey::verifying_key).collect(),
+            2,
+        )
+        .unwrap()
+    }
+    fn pinned(&self) -> OrgRoot {
+        OrgRoot::new(self.id, self.root.verifying_key())
+            .pinned(4, Some(self.set()))
+            .unwrap()
+    }
+    fn rotation(
+        &self,
+        new_root: &SigningKey,
+        authorities: Vec<IdentityAuthorityKeyCertificate>,
+        signers: &[&SigningKey],
+    ) -> SignedOrgRootRotation {
+        let mut signed = SignedOrgRootRotation::sign(
+            OrgRootRotation {
+                org: self.id,
+                old_root: self.root.verifying_key(),
+                new_root: new_root.verifying_key(),
+                generation: 5,
+                issued_at: Timestamp::from_millis(10),
+                agreed_by: self.set(),
+                signers: self.set(),
+                authorities,
+            },
+            &self.root,
+            new_root,
+        )
+        .unwrap();
+        for signer in signers {
+            signed.add_signer(signer).unwrap();
+        }
+        signed
+    }
+}
+
 #[test]
-fn root_rotation_requires_pinned_authority_and_monotone_generation() {
-    let mut rng = SeededRng::from_u64(4);
-    let org = rtk_types::OrgId::from_bytes([70; 16]);
-    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
-    let mut root = OrgRoot::new(org, root_key.verifying_key());
-    let authority = IdentityAuthorityKeyCertificate::sign(
-        org,
-        authority_key.verifying_key(),
-        Timestamp::from_millis(1),
-        Timestamp::from_millis(1000),
-        &root_key,
-    )
-    .unwrap();
-    root.pin_identity_authority(authority.clone(), Timestamp::from_millis(2))
-        .unwrap();
+fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
+    let (org, mut rng) = Org::new(4);
+    let new_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let online = |issued, expiry, root: &SigningKey| {
+        IdentityAuthorityKeyCertificate::sign(
+            org.id,
+            org.signers[0].verifying_key(),
+            Timestamp::from_millis(issued),
+            Timestamp::from_millis(expiry),
+            root,
+        )
+        .unwrap()
+    };
+    let recertified = online(10, 1000, &new_root);
+    let statement = OrgRootStatement::Rotation {
+        rotation: org.rotation(
+            &new_root,
+            vec![recertified.clone()],
+            &[&org.signers[0], &org.signers[2]],
+        ),
+    };
+    // Nobody can pass the rotation on without the org's online keys: they are part of what the
+    // root and its signers signed (§18.6).
+    let mut stripped = statement.clone();
+    let OrgRootStatement::Rotation { rotation } = &mut stripped else {
+        unreachable!()
+    };
+    rotation.rotation.authorities.clear();
+    let mut root = org.pinned();
     assert_eq!(
-        authority
-            .verify(&root, Timestamp::from_millis(1000))
-            .unwrap_err(),
-        IdentityError::NotAdmitted
+        root.apply(&stripped, Timestamp::from_millis(11)),
+        Err(IdentityError::SignatureInvalid)
     );
-    let replacement = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let rotation = SignedOrgRootRotation::sign(
-        org,
-        &root_key,
-        replacement.verifying_key(),
-        &[&authority_key],
-        1,
-        1,
-        Timestamp::from_millis(10),
-    )
-    .unwrap();
-    root.apply_rotation(&rotation, Timestamp::from_millis(11))
+    assert_eq!(root, org.pinned());
+    assert!(root.apply(&statement, Timestamp::from_millis(11)).unwrap());
+    assert_eq!(
+        (root.key(), root.generation()),
+        (new_root.verifying_key(), 5)
+    );
+    assert_eq!(root.authority(&recertified.key), Some(&recertified));
+    // Whoever pins the new root by hand still knows the rotation that ended in it.
+    let anew = OrgRoot::new(org.id, new_root.verifying_key())
+        .pinned(5, Some(org.set()))
         .unwrap();
-    assert_eq!(root.generation(), 1);
-    assert!(
-        root.apply_rotation(&rotation, Timestamp::from_millis(12))
-            .is_err()
+    assert!(anew.ends_here(&statement));
+    // Without the old root's word or the signers' it proves nothing to them either.
+    let altered = |change: fn(&mut SignedOrgRootRotation)| {
+        let mut statement = statement.clone();
+        let OrgRootStatement::Rotation { rotation } = &mut statement else {
+            unreachable!()
+        };
+        change(rotation);
+        statement
+    };
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.signer_signatures.pop();
+    })));
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.old_root_signature = rotation.new_root_signature;
+    })));
+    assert!(!anew.ends_here(&stripped));
+    assert!(!org.pinned().ends_here(&statement));
+    // Under the old root the same key certifies nothing any more.
+    assert_eq!(
+        online(1, 1000, &org.root).verify(&root, Timestamp::from_millis(12)),
+        Err(IdentityError::SignatureInvalid)
     );
-    let compromise = Signed::sign(
-        RootCompromiseStatement {
-            org,
-            root: replacement.verifying_key(),
-            compromised_since: Timestamp::from_millis(20),
-        },
-        &replacement,
+    // A device the org enrolled before the rotation still begins its set, at its own time.
+    let (agent, device, _) = ids(90);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let enrolled = Signed::sign(
+        certificate(agent, device, &key, Admitter::OrgEnrollment(org.id)),
+        &org.signers[0],
     )
     .unwrap();
-    root.apply_compromise(&compromise).unwrap();
+    let old = IdentityAuthorityKeyCertificate::sign(
+        org.id,
+        org.signers[0].verifying_key(),
+        Timestamp::from_millis(10),
+        Timestamp::from_millis(1000),
+        &org.root,
+    )
+    .unwrap();
+    let set = |root: &OrgRoot| {
+        DeviceSet::from_initial_org(
+            enrolled.clone(),
+            root.certified(&old),
+            root,
+            Timestamp::from_millis(10),
+            PrincipalKind::Agent,
+            None,
+        )
+    };
+    set(&org.pinned()).unwrap();
+    set(&root).unwrap();
+    // Relayed again it changes nothing.
+    assert!(!root.apply(&statement, Timestamp::from_millis(12)).unwrap());
+    // A client that was offline until the new certificate lapsed still follows the root.
+    let mut late = org.pinned();
+    assert!(
+        late.apply(&statement, Timestamp::from_millis(2000))
+            .unwrap()
+    );
+    assert_eq!(late.key(), new_root.verifying_key());
+    assert_eq!(
+        recertified.verify(&late, Timestamp::from_millis(2000)),
+        Err(IdentityError::NotAdmitted)
+    );
+
+    let compromise = OrgRootStatement::Compromise(
+        Signed::sign(
+            RootCompromiseStatement {
+                org: org.id,
+                root: new_root.verifying_key(),
+                compromised_since: Timestamp::from_millis(20),
+            },
+            &new_root,
+        )
+        .unwrap(),
+    );
+    assert!(root.apply(&compromise, Timestamp::from_millis(21)).unwrap());
     assert!(root.is_compromised());
     assert_eq!(root.compromised_since(), Some(Timestamp::from_millis(20)));
     assert!(!root.statement_is_suspect(Timestamp::from_millis(19)));
@@ -1144,56 +1312,63 @@ fn root_rotation_requires_pinned_authority_and_monotone_generation() {
 }
 
 #[test]
-fn root_rotation_rejects_unpinned_and_below_threshold_signers() {
-    let mut rng = SeededRng::from_u64(57);
-    let org = rtk_types::OrgId::from_bytes([171; 16]);
-    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
-    let unpinned = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
-    let mut root = OrgRoot::new(org, root_key.verifying_key());
-    root.pin_identity_authority(
-        IdentityAuthorityKeyCertificate::sign(
-            org,
-            authority_key.verifying_key(),
-            Timestamp::from_millis(1),
-            Timestamp::from_millis(1000),
-            &root_key,
+fn a_stolen_root_alone_cannot_rotate_itself() {
+    let (org, mut rng) = Org::new(57);
+    let thief = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let now = Timestamp::from_millis(11);
+    let own: Vec<_> = (0..3)
+        .map(|_| SigningKey::generate(&mut rng, KeyClass::IdentityAuthority))
+        .collect();
+    let refused = |mut root: OrgRoot, rotation: SignedOrgRootRotation| {
+        let before = root.clone();
+        assert!(root.apply_rotation(&rotation, now).is_err());
+        assert_eq!(root, before);
+    };
+    // Signers the thief certified under the stolen root are nobody's signers.
+    let mut root = org.pinned();
+    for key in &own {
+        root.pin_identity_authority(
+            IdentityAuthorityKeyCertificate::sign(
+                org.id,
+                key.verifying_key(),
+                Timestamp::from_millis(1),
+                Timestamp::from_millis(1000),
+                &org.root,
+            )
+            .unwrap(),
+            now,
         )
-        .unwrap(),
-        Timestamp::from_millis(2),
-    )
-    .unwrap();
-    root.set_signer_threshold(2).unwrap();
-    let replacement = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let rotation = SignedOrgRootRotation::sign(
-        org,
-        &root_key,
-        replacement.verifying_key(),
-        &[&authority_key, &unpinned],
-        2,
-        1,
-        Timestamp::from_millis(10),
-    )
-    .unwrap();
-    assert!(
-        root.apply_rotation(&rotation, Timestamp::from_millis(11))
-            .is_err()
+        .unwrap();
+    }
+    refused(
+        root,
+        org.rotation(&thief, Vec::new(), &own.iter().collect::<Vec<_>>()),
     );
-    let wrong_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let wrong_rotation = SignedOrgRootRotation::sign(
-        org,
-        &wrong_root,
-        replacement.verifying_key(),
-        &[&authority_key],
-        1,
-        1,
-        Timestamp::from_millis(10),
-    )
-    .unwrap();
-    assert!(
-        root.apply_rotation(&wrong_rotation, Timestamp::from_millis(11))
-            .is_err()
+    // One signer is below the threshold, and signs once however often it is listed.
+    let mut once = org.rotation(&thief, Vec::new(), &[&org.signers[1]]);
+    let repeated = once.signer_signatures[0].clone();
+    once.signer_signatures.push(repeated);
+    refused(org.pinned(), once);
+    // The old root's signature on something else, and a root pinned without signers.
+    let agreed: Vec<_> = org.signers.iter().collect();
+    let mut other = org.rotation(&thief, Vec::new(), &agreed);
+    let another = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    other.old_root_signature = org.rotation(&another, Vec::new(), &[]).old_root_signature;
+    refused(org.pinned(), other);
+    refused(
+        OrgRoot::new(org.id, org.root.verifying_key())
+            .pinned(4, None)
+            .unwrap(),
+        org.rotation(&thief, Vec::new(), &agreed),
     );
+    // What the signers agreed to cannot be altered afterwards.
+    let mut altered = org.rotation(&thief, Vec::new(), &agreed);
+    altered.rotation.signers = OrgSigners::new(vec![own[0].verifying_key()], 1).unwrap();
+    refused(org.pinned(), altered);
+    // The root is no signer of its own rotation.
+    let own = OrgSigners::new(vec![org.root.verifying_key()], 1).unwrap();
+    let pinned = OrgRoot::new(org.id, org.root.verifying_key()).pinned(4, Some(own));
+    assert_eq!(pinned, Err(IdentityError::PolicyDenied));
 }
 
 #[test]
@@ -2137,81 +2312,6 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
         set.device(device).unwrap().current_key(),
         new.verifying_key()
     );
-}
-
-#[test]
-fn custodian_rotation_requires_the_authenticated_device_certificate() {
-    let mut rng = SeededRng::from_u64(62);
-    let (principal, device, _) = ids(220);
-    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
-    let device_certificate = certificate(principal, device, &device_key, Admitter::Device(device));
-    let signed_device_certificate = Signed::sign(device_certificate.clone(), &device_key).unwrap();
-    let mut set = DeviceSet::from_initial(
-        signed_device_certificate.clone(),
-        &device_key.verifying_key(),
-        None,
-    )
-    .unwrap();
-    let new_device_key = SigningKey::generate(&mut rng, KeyClass::Device);
-    set.apply_device_key_rotation(
-        DeviceKeyRotation::sign(
-            device,
-            &device_key,
-            new_device_key.verifying_key(),
-            Timestamp::from_millis(2),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let old = CustodianKeyCertificate {
-        device,
-        custodian_key: rtk_crypto::X25519Public::from_bytes([1; 32]),
-        custodian_class: rtk_types::CustodianClass::Sc1,
-        issued_at: Timestamp::from_millis(1),
-    };
-    let new = CustodianKeyCertificate {
-        custodian_key: rtk_crypto::X25519Public::from_bytes([2; 32]),
-        issued_at: Timestamp::from_millis(2),
-        ..old.clone()
-    };
-    let rotation = CustodianKeyRotation {
-        old: Signed::sign(old.clone(), &device_key).unwrap(),
-        new: Signed::sign(new, &new_device_key).unwrap(),
-        device_certificate: signed_device_certificate,
-        spent_counters: vec![1, 3, 5],
-    };
-    assert_eq!(rotation.apply(&set).unwrap(), vec![1, 3, 5]);
-
-    let mut backdated = rotation.clone();
-    backdated.new = Signed::sign(
-        CustodianKeyCertificate {
-            custodian_key: rtk_crypto::X25519Public::from_bytes([9; 32]),
-            issued_at: Timestamp::from_millis(1),
-            ..old.clone()
-        },
-        &device_key,
-    )
-    .unwrap();
-    assert_eq!(backdated.apply(&set), Err(IdentityError::SignatureInvalid));
-
-    let unrelated = SigningKey::generate(&mut rng, KeyClass::Device);
-    let mut unrelated_signature = rotation.clone();
-    unrelated_signature.new = Signed::sign(
-        CustodianKeyCertificate {
-            custodian_key: rtk_crypto::X25519Public::from_bytes([10; 32]),
-            ..old.clone()
-        },
-        &unrelated,
-    )
-    .unwrap();
-    assert_eq!(
-        unrelated_signature.apply(&set),
-        Err(IdentityError::SignatureInvalid)
-    );
-
-    let mut forged = rotation.clone();
-    forged.device_certificate.signature = Signature::from_bytes(&[0; 64]);
-    assert!(forged.apply(&set).is_err());
 }
 
 #[test]

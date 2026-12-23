@@ -1,14 +1,17 @@
 //! Bounded handle-only TOML. No parser diagnostic echoes input; serialization goes through the
 //! same validator as file/API input. Bounds come only from rtk-types' registry (§3.9).
-use crate::{Error, Result, platform::InstallType};
+use crate::{
+    Error, Result,
+    operator_files::{self, Writer},
+    platform::InstallType,
+};
 use rtk_types::{
-    DurationMs, Param, SecretHandleId, WakeLevel, WakeTier,
+    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
     defaults::{Unit, Value},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -109,7 +112,13 @@ struct RawConfig {
     #[serde(deserialize_with = "operational_settings")]
     operational: rtk_types::OperationalDefaults,
     loopback: LoopbackConfig,
+    /// The daemon's own agent.
     agent: Option<AgentConfig>,
+    /// Further local agents, by principal or by the name `rtk up --agent` gave them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agents: BTreeMap<String, AgentConfig>,
+    #[serde(skip_serializing_if = "ActivationLimits::is_default")]
+    activation: ActivationLimits,
     #[serde(skip_serializing_if = "ConsentConfig::is_default")]
     consent: ConsentConfig,
     trust: TrustConfig,
@@ -299,6 +308,7 @@ impl RemoteCustodian {
             custodian_key: rtk_crypto::X25519Public::from_bytes(key(&self.custodian_key)?),
             statement_key: rtk_crypto::VerifyingKey::from_bytes(&key(&self.statement_key)?)
                 .map_err(|_| Error::malformed("remote custodian statement key"))?,
+            earlier: Vec::new(),
         })
     }
 }
@@ -361,11 +371,136 @@ impl CallConfig {
 struct TrustConfig {
     release_signers: Vec<rtk_crypto::VerifyingKey>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How wakes reach one local agent (PRD §11.7, §17.1). Only the operator writes it: the
+/// configuration is refused to an agent's own credential, and nothing in a message can name a
+/// command, an argument or a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AgentConfig {
-    wake_tier: WakeTier,
-    wake: WakeLevel,
+pub struct AgentConfig {
+    /// The tier the operator set up for this agent.
+    pub wake_tier: WakeTier,
+    /// The highest wake that may reach it: the recipient's local policy of §11.2.
+    pub wake: WakeLevel,
+    /// The headless command a wake starts, as a program and its arguments. The briefing comes on
+    /// its standard input (`claude -p`, `codex exec`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<rtk_adapters::activation::ActivationCommand>,
+    /// The directory the command works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Run the command inside the platform's confinement (X2), and not at all where it cannot
+    /// be built. `false` runs it directly as this user, which is reported as X0.
+    #[serde(default = "confined")]
+    pub confined: bool,
+    /// How long one run may take.
+    #[serde(default = "run_limit", with = "duration_text")]
+    pub run_limit: DurationMs,
+    /// How long wakes are collected before a run starts, so that a burst makes one run (§11.5).
+    #[serde(default = "wake_window", with = "duration_text")]
+    pub wake_window: DurationMs,
+    /// Variables of the daemon's environment the command also gets, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_environment: Vec<String>,
+    /// A directory verified messages are written to, for agents that can only read files (§11.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_drop: Option<PathBuf>,
+}
+fn confined() -> bool {
+    true
+}
+fn run_limit() -> DurationMs {
+    DurationMs::from_mins(30)
+}
+fn wake_window() -> DurationMs {
+    DurationMs::from_secs(2)
+}
+mod duration_text {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &DurationMs,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{}ms", value.as_millis()))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<DurationMs, D::Error> {
+        duration(&String::deserialize(deserializer)?)
+            .map_err(|_| serde::de::Error::custom("duration"))
+    }
+}
+impl AgentConfig {
+    fn validate(&self) -> Result<()> {
+        if self.wake_tier == WakeTier::G {
+            return Err(Error::malformed("tier G is not an agent's adapter"));
+        }
+        if self.wake_tier == WakeTier::D && self.command.is_none() {
+            return Err(Error::malformed("tier D needs a command"));
+        }
+        if self.wake_tier == WakeTier::F && self.file_drop.is_none() {
+            return Err(Error::malformed("tier F needs a file_drop directory"));
+        }
+        if self.command.is_some() && self.workspace.is_none() {
+            return Err(Error::malformed("an agent command needs a workspace"));
+        }
+        for path in [&self.workspace, &self.file_drop].into_iter().flatten() {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(Error::malformed("agent directory"));
+            }
+        }
+        if !(DurationMs::from_secs(1)..=DurationMs::from_hours(24)).contains(&self.run_limit)
+            || self.wake_window > DurationMs::from_hours(1)
+        {
+            return Err(Error::malformed("agent run_limit or wake_window"));
+        }
+        if self.pass_environment.len() > 64
+            || self.pass_environment.iter().any(|name| {
+                name.len() > 64
+                    || name.starts_with("RTK_")
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || name.bytes().next().is_none_or(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(Error::malformed("agent pass_environment"));
+        }
+        // PRD §14.6, §23.3: a tier C member cannot be interrupted.
+        let facts = rtk_labels::ConfigFacts {
+            tier_c_interrupt: self.wake_tier == WakeTier::C && self.wake == WakeLevel::Interrupt,
+            ..Default::default()
+        };
+        match rtk_labels::combinations::validate(&facts)
+            .prohibited
+            .first()
+        {
+            Some(violation) => Err(Error::refused(
+                violation.outcome.clone(),
+                "prohibited agent configuration",
+            )),
+            None => Ok(()),
+        }
+    }
+}
+/// The bound on agent runs across every local agent (PRD §15.3 W4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ActivationLimits {
+    concurrency: u32,
+}
+impl Default for ActivationLimits {
+    fn default() -> Self {
+        Self { concurrency: 4 }
+    }
+}
+impl ActivationLimits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl<'de> Deserialize<'de> for DaemonConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -452,12 +587,14 @@ impl DaemonConfig {
         raw.try_into()
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
-        let input =
-            std::str::from_utf8(&bytes).map_err(|_| Error::malformed("configuration UTF-8"))?;
-        Self::from_toml(input)
+        let bytes = operator_files::read(path.as_ref())?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Self::from_bytes(&bytes)
+    }
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_toml(
+            std::str::from_utf8(bytes).map_err(|_| Error::malformed("configuration UTF-8"))?,
+        )
     }
     pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
@@ -487,14 +624,61 @@ impl DaemonConfig {
     pub fn socket_directory(&self) -> Option<&Path> {
         self.0.socket_directory.as_deref()
     }
-    pub fn agent_wake(&self) -> Option<(WakeTier, WakeLevel)> {
-        self.0
-            .agent
-            .as_ref()
-            .map(|agent| (agent.wake_tier, agent.wake))
+    /// The local API's socket for a daemon in `state_dir`.
+    pub fn api_socket(&self, state_dir: &Path) -> PathBuf {
+        self.socket_directory()
+            .map_or_else(|| state_dir.join("api"), PathBuf::from)
+            .join("rtkd.sock")
+    }
+    /// The adapter of the daemon's own agent, when the operator configured one.
+    pub fn agent(&self) -> Option<&AgentConfig> {
+        self.0.agent.as_ref()
+    }
+    /// The adapters of further local agents.
+    pub fn agents(&self) -> &BTreeMap<String, AgentConfig> {
+        &self.0.agents
+    }
+    /// How many agent runs may be in progress at once.
+    pub fn activation_concurrency(&self) -> usize {
+        self.0.activation.concurrency as usize
     }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
+    }
+    /// Refuse what an installed service takes from its administrator alone (§17.5): which
+    /// custodian it uses, whose releases it trusts, where it listens and what it attaches to. Its
+    /// own configuration is written through its local API, which the operator's agents can call.
+    pub fn require_installed(&self) -> Result<()> {
+        for (named, setting) in [
+            (self.0.custodian.is_some(), "custodian"),
+            (!self.0.trust.release_signers.is_empty(), "trust"),
+            (self.0.socket_directory.is_some(), "socket_directory"),
+            (self.0.broker_endpoint.is_some(), "broker_endpoint"),
+            (self.0.loopback.enabled, "loopback"),
+        ] {
+            if named {
+                tracing::warn!(target: "rtk_service", setting, "refused a setting that is the administrator's");
+                return Err(Error::denied(
+                    "on a system install the custodian, trust, socket, broker and loopback settings are the administrator's, through the installer",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Refuse a new configuration, written through an installed service's local API, that changes
+    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
+    /// call that API. The administrator writes those sections in the service's own file.
+    pub fn require_reach_of(&self, current: &Self) -> Result<()> {
+        let reach = |config: &Self| {
+            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
+                .map_err(|_| Error::malformed("daemon configuration"))
+        };
+        if reach(self)? != reach(current)? {
+            return Err(Error::denied(
+                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+            ));
+        }
+        Ok(())
     }
     /// The remote custodian this daemon uses instead of its own, if one is configured.
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
@@ -618,22 +802,16 @@ impl DaemonConfig {
                 .check(value)
                 .map_err(|outcome| Error::refused(outcome, "configured bound"))?;
         }
-        let facts = rtk_labels::ConfigFacts {
-            tier_c_interrupt: self
-                .0
-                .agent
-                .as_ref()
-                .is_some_and(|a| a.wake_tier == WakeTier::C && a.wake == WakeLevel::Interrupt),
-            ..Default::default()
-        };
-        if let Some(v) = rtk_labels::combinations::validate(&facts)
-            .prohibited
-            .first()
-        {
-            return Err(Error::refused(
-                v.outcome.clone(),
-                "prohibited agent configuration",
-            ));
+        if self.0.agents.len() > 64 || !(1..=256).contains(&self.0.activation.concurrency) {
+            return Err(Error::malformed("agent count or activation concurrency"));
+        }
+        if self.0.agents.keys().any(|agent| {
+            agent.parse::<PrincipalId>().is_err() && !crate::api::valid_agent_name(agent)
+        }) {
+            return Err(Error::malformed("agent name"));
+        }
+        for agent in self.0.agent.iter().chain(self.0.agents.values()) {
+            agent.validate()?;
         }
         Ok(())
     }
@@ -775,8 +953,14 @@ pub struct ConfigStore {
     active: String,
     active_operational: rtk_types::OperationalDefaults,
     active_consent: ConsentConfig,
-    current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
+    current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
+}
+/// The configuration as this daemon last read or wrote it.
+struct Current {
+    config: DaemonConfig,
+    /// The file it stands for, byte for byte; `None` while there was no file.
+    file: Option<Zeroizing<Vec<u8>>>,
 }
 impl ConfigStore {
     pub fn open(
@@ -784,19 +968,23 @@ impl ConfigStore {
         active: DaemonConfig,
         pool: std::sync::Arc<rtk_crypto::ComputePool>,
     ) -> Result<Self> {
-        let current = if path.try_exists()? {
-            DaemonConfig::load(&path)?
-        } else {
-            active.clone()
+        let file = operator_files::read(&path)?;
+        let config = match &file {
+            Some(bytes) => DaemonConfig::from_bytes(bytes)?,
+            None => active.clone(),
         };
         Ok(Self {
             path,
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
             active_consent: active.consent().clone(),
-            current: std::sync::Arc::new(std::sync::Mutex::new(current)),
+            current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
         })
+    }
+    /// The configuration this daemon runs with. A replacement waits for the next start.
+    pub fn active(&self) -> Result<DaemonConfig> {
+        DaemonConfig::from_toml(&self.active)
     }
     /// The webhook settings as last written. A new listener starts with the next daemon.
     #[cfg(all(any(unix, windows), feature = "notify"))]
@@ -805,11 +993,12 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .config
             .webhooks()
             .clone())
     }
     pub fn active_calls(&self) -> Result<CallConfig> {
-        Ok(DaemonConfig::from_toml(&self.active)?.calls().clone())
+        Ok(self.active()?.calls().clone())
     }
     /// The deployment values in force for this running daemon, including newly minted agents.
     /// A pending replacement becomes active only after the advertised restart.
@@ -825,7 +1014,7 @@ impl ConfigStore {
             .current
             .lock()
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?;
-        let toml = current.to_toml()?;
+        let toml = current.config.to_toml()?;
         Ok(rtk_api::dto::ConfigResult {
             restart_required: toml != self.active,
             toml,
@@ -923,7 +1112,7 @@ impl ConfigStore {
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
-                if next.consent() != current.consent() {
+                if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
                     ));
@@ -938,12 +1127,21 @@ impl ConfigStore {
                 {
                     return Err(Error::denied("configuration must be a regular file"));
                 }
+                let writer = Writer::open(&this.path)?;
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;
                 file.as_file().sync_all()?;
-                file.persist(&this.path)
-                    .map_err(|error| Error::from(error.error))?;
-                *current = next;
+                // The file is the operator's. What was typed into it since this daemon read it is
+                // in no document a caller could have started from, so nothing is written over it.
+                writer.replace(
+                    current.file.as_ref().map(|file| file.as_slice()),
+                    file.into_temp_path(),
+                    "daemon.toml changed since this daemon read it; restart the daemon first",
+                )?;
+                *current = Current {
+                    config: next,
+                    file: Some(Zeroizing::new(toml.clone().into_bytes())),
+                };
                 rtk_crypto::private_fs::sync_directory(parent).map_err(|_| {
                     Error::refused(
                         rtk_types::Outcome::OutcomeUnknown { reason: None },

@@ -1,0 +1,522 @@
+//! Where a principal's controller keys are held (PRD §12.9, §17.5, §25 F1).
+//!
+//! A controller set's class is decided from what was signed about each key, never from a setting:
+//!
+//! - every device states, under its device key, which controller keys it holds (each key signs for
+//!   that), whether it serves agents, and marks of the machine it runs on;
+//! - the org's identity authority states which keys of an org-managed set its services hold.
+//!
+//! The statements are in the principal's identity journal, so a key an agent's machine ever held
+//! stays marked as reachable there: a copy cannot be ruled out. [`controller_custody`] turns them
+//! into a class per key, and says on whose word each class rests where nothing more could be
+//! compared. It cannot detect a person who runs a second machine for the agent and calls it
+//! their own; the basis it returns names the device whose statement that would be.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_proto::{ControllerKeyId, ControllerSet, KeyMaterial, Signed, Statement};
+use rtk_types::{
+    ControllerSeparation, DeviceId, EnforcementClass, PrincipalId, Timestamp, WakeTier,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::controller::ControllerKeyInfo;
+use crate::error::IdentityError;
+use crate::org::IdentityAuthorityKeyCertificate;
+
+/// A device's statement about the keys it holds and the machine it runs on.
+pub const DEVICE_STANDING: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-standing", KeyClass::Device);
+/// A controller key's own word that a device holds it.
+pub const CONTROLLER_HOLDING: StatementClass = StatementClass::new(
+    "ratatoskr.identity.controller-holding",
+    KeyClass::Controller,
+);
+/// A device's word on what Ratatoskr can stop its agents from doing, and how it is woken.
+pub const DEVICE_CLASSES: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-classes", KeyClass::Device);
+/// The identity authority's statement of the controller keys its services hold.
+pub const ORG_CONTROLLER_CUSTODY: StatementClass = StatementClass::new(
+    "ratatoskr.identity.org-controller-custody",
+    KeyClass::IdentityAuthority,
+);
+
+/// A device's statement of its custodian and the conformance that earns its class.
+pub const DEVICE_CUSTODIAN: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-custodian", KeyClass::Device);
+
+/// The most controller keys one device or org states.
+const MAX_KEYS: usize = 16;
+
+/// Marks of the machine a device runs on: digests under the principal, so they compare within it
+/// and link nothing across principals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMark {
+    /// Of the installed system's machine identity.
+    pub machine: Option<[u8; 32]>,
+    /// Of the running kernel, which containers on one machine share.
+    pub boot: Option<[u8; 32]>,
+}
+
+impl HostMark {
+    /// The marks of a machine for `principal`, from what the platform names it by.
+    pub fn new(principal: PrincipalId, machine: Option<&[u8]>, boot: Option<&[u8]>) -> Self {
+        let mark = |kind: &str, value: Option<&[u8]>| {
+            value.and_then(|value| {
+                rtk_proto::tagged_digest(
+                    "ratatoskr.identity.host-mark",
+                    &(kind, principal, serde_bytes::Bytes::new(value)),
+                )
+                .ok()
+            })
+        };
+        Self {
+            machine: mark("machine", machine),
+            boot: mark("boot", boot),
+        }
+    }
+
+    /// Whether both marks are of one machine; `None` when neither can be compared. Equal marks
+    /// decide: two systems on one kernel, or one system seen twice.
+    pub fn same_machine(&self, other: &Self) -> Option<bool> {
+        let same = |a: Option<[u8; 32]>, b: Option<[u8; 32]>| Some(a? == b?);
+        let (machine, boot) = (
+            same(self.machine, other.machine),
+            same(self.boot, other.boot),
+        );
+        if machine == Some(true) || boot == Some(true) {
+            return Some(true);
+        }
+        // A machine that restarted has another boot mark: only its own identity tells two apart.
+        machine
+    }
+}
+
+/// A controller key's signature that `device` holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerHolding {
+    /// The principal whose controller it is.
+    pub principal: PrincipalId,
+    /// The device that holds it.
+    pub device: DeviceId,
+    /// The key.
+    pub key: rtk_crypto::VerifyingKey,
+}
+
+impl Statement for ControllerHolding {
+    fn statement_class(&self) -> StatementClass {
+        CONTROLLER_HOLDING
+    }
+}
+
+/// The classes a member publishes of its own device (§12.6). Only the device can know them, so
+/// they carry its signature wherever they are shown, and no authority repeats them as its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceClasses {
+    /// The device.
+    pub device: DeviceId,
+    /// What stands between its agents and their effects.
+    pub enforcement: EnforcementClass,
+    /// The effect paths of its agents that pass no gate.
+    pub unmediated_paths: BTreeSet<String>,
+    /// How promptly it can be reached.
+    pub wake_tier: WakeTier,
+}
+
+impl Statement for DeviceClasses {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_CLASSES
+    }
+}
+
+/// What a device states about itself, signed by its device key. The latest one a device's
+/// principal journaled is what holds; the earlier ones say which keys were once there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStanding {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The device.
+    pub device: DeviceId,
+    /// The machine it runs on.
+    pub host: HostMark,
+    /// Whether an agent can use this device: it serves the local API. A device that only confirms
+    /// a person's decisions serves none.
+    pub serves_agents: bool,
+    /// The controller keys it holds, each signing for it.
+    pub controllers: Vec<Signed<ControllerHolding>>,
+    /// Its classes, for whoever reads them apart from this statement; none where it serves no
+    /// agent.
+    pub classes: Option<Signed<DeviceClasses>>,
+    /// When it was stated.
+    pub at: Timestamp,
+}
+
+impl Statement for DeviceStanding {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_STANDING
+    }
+}
+
+impl DeviceStanding {
+    /// Check a standing `device` signed with `key` for `principal`, and every key it lists.
+    pub fn verify<'a>(
+        signed: &'a Signed<Self>,
+        principal: PrincipalId,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<&'a Self, IdentityError> {
+        let standing = signed
+            .verify(key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        if standing.principal != principal || standing.controllers.len() > MAX_KEYS {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if let Some(classes) = &standing.classes {
+            let stated = classes
+                .verify(key)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if stated.device != standing.device || stated.unmediated_paths.len() > MAX_KEYS {
+                return Err(IdentityError::PolicyDenied);
+            }
+        }
+        for holding in &standing.controllers {
+            let held = holding
+                .verify(&holding.statement.key)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if held.principal != principal || held.device != standing.device {
+                return Err(IdentityError::PolicyDenied);
+            }
+        }
+        Ok(standing)
+    }
+
+    /// Whether it says the same as `other`, whenever each was stated.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Self {
+            at: other.at,
+            ..self.clone()
+        } == *other
+    }
+
+    /// Whether it lists `key` among the controller keys it holds.
+    pub fn holds(&self, key: &KeyMaterial) -> bool {
+        matches!(key, KeyMaterial::Ed25519(key)
+            if self.controllers.iter().any(|holding| holding.statement.key == *key))
+    }
+}
+
+/// Which service of the org holds a key of an org-managed set (§25 F1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrgHolder {
+    /// The org's approval service, which made the key in its own store.
+    ApprovalService,
+    /// The accountable human operator, by the org's signed deployment statement.
+    Operator(PrincipalId),
+    /// The org's offline recovery controller, named in its root-signed configuration.
+    Recovery,
+}
+
+/// The identity authority's statement of who holds the keys of `principal`'s org-managed set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgControllerCustody {
+    /// The managed principal.
+    pub principal: PrincipalId,
+    /// Each key's holder.
+    pub keys: Vec<(ControllerKeyId, OrgHolder)>,
+    /// When it was stated.
+    pub at: Timestamp,
+}
+
+impl Statement for OrgControllerCustody {
+    fn statement_class(&self) -> StatementClass {
+        ORG_CONTROLLER_CUSTODY
+    }
+}
+
+/// An [`OrgControllerCustody`] with the authority key that signed it, certified by the org root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOrgCustody {
+    /// The statement.
+    pub custody: Signed<OrgControllerCustody>,
+    /// The authority.
+    pub authority: IdentityAuthorityKeyCertificate,
+}
+
+impl SignedOrgCustody {
+    /// Check it against the pinned root of `principal`'s org.
+    pub fn verify(
+        &self,
+        principal: PrincipalId,
+        root: &crate::org::OrgRoot,
+    ) -> Result<&OrgControllerCustody, IdentityError> {
+        let custody = &self.custody.statement;
+        if self.authority.org != root.org() || custody.principal != principal {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.authority.verify(root, custody.at)?;
+        self.custody
+            .verify(&self.authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
+/// A device's custodian, as the device states it: the certificate KT publishes and the digest of
+/// the conformance statement the custodian earns its class with (§25 F2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCustodian {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The certified custodian key and its class.
+    pub certificate: Signed<rtk_proto::CustodianKeyCertificate>,
+    /// The key the custodian signs its statements with.
+    pub statement_key: rtk_crypto::VerifyingKey,
+    /// Keys this custodian rotated away from, newest first. Policies and relay certificates may
+    /// still name them; nothing is sealed to one.
+    pub earlier: Vec<rtk_crypto::X25519Public>,
+    /// The conformance statement's digest.
+    pub conformance: [u8; 32],
+}
+
+impl Statement for DeviceCustodian {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_CUSTODIAN
+    }
+}
+
+/// Everything a principal's journal says about where its controller keys are, verified.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustodyRecords {
+    /// The standings of each device, oldest first.
+    pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
+    /// The org's latest statement.
+    pub org: Option<OrgControllerCustody>,
+    /// The custodian each device stated last.
+    pub custodians: BTreeMap<DeviceId, DeviceCustodian>,
+}
+
+impl CustodyRecords {
+    /// Whether some device that serves no agent was ever stated on a machine no agent-serving
+    /// device was then known to run on. A device removed since still counts.
+    pub fn had_separate_device(&self) -> bool {
+        let agents = || {
+            self.standings
+                .values()
+                .flatten()
+                .filter(|standing| standing.serves_agents)
+        };
+        self.standings
+            .values()
+            .flatten()
+            .filter(|standing| !standing.serves_agents)
+            .any(|own| agents().all(|agent| own.host.same_machine(&agent.host) != Some(true)))
+    }
+
+    /// The standing in force for `device`.
+    pub fn latest(&self, device: DeviceId) -> Option<&DeviceStanding> {
+        self.standings.get(&device)?.last()
+    }
+}
+
+/// What limits a class that rests on a device of the principal: who linked it.
+const LINKED_BY: &str = "This is that installation's own word: a daemon that runs under the account of its agents cannot tell a device they linked from the person's";
+
+/// On what the class of one controller key rests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustodyBasis {
+    /// `device`, on another machine, holds it and serves no agent.
+    OtherMachine { device: DeviceId },
+    /// `device` states that it holds the key and serves no agent; the machines could not be
+    /// compared.
+    StatedByDevice { device: DeviceId },
+    /// The key's own kind needs a person at its authenticator for every signature.
+    Authenticator,
+    /// The org's identity authority states who holds it.
+    StatedByOrg(OrgHolder),
+    /// It is this person's own device, which serves no agent.
+    OwnDevice,
+    /// `device`, which serves agents, holds it or once held it.
+    AgentMachine { device: DeviceId },
+    /// `device` holds it on the same machine the agent's device runs on.
+    SameMachine { device: DeviceId },
+    /// Nothing signed says where it is.
+    Unstated,
+}
+
+impl CustodyBasis {
+    /// The class it earns (§12.9).
+    pub fn separation(&self) -> ControllerSeparation {
+        match self {
+            Self::OtherMachine { .. }
+            | Self::StatedByDevice { .. }
+            | Self::StatedByOrg(_)
+            | Self::OwnDevice => ControllerSeparation::Cc1,
+            Self::Authenticator => ControllerSeparation::Cc2,
+            Self::AgentMachine { .. } | Self::SameMachine { .. } | Self::Unstated => {
+                ControllerSeparation::Cc3
+            }
+        }
+    }
+
+    /// Whether the agent's machine holds, or once held, the key.
+    pub fn on_agent_host(&self) -> bool {
+        matches!(self, Self::AgentMachine { .. } | Self::SameMachine { .. })
+    }
+
+    /// What a person is shown about it, naming whose word it is.
+    pub fn label(&self) -> String {
+        match self {
+            Self::OtherMachine { device } => format!(
+                "on another machine: held by device {device}, which states that it serves no agent. {LINKED_BY}"
+            ),
+            Self::StatedByDevice { device } => format!(
+                "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it. {LINKED_BY}"
+            ),
+            Self::Authenticator => {
+                "a hardware authenticator, by the kind of the key: each signature needs a person at it"
+                    .into()
+            }
+            Self::StatedByOrg(OrgHolder::ApprovalService) => {
+                "stated by the organization's identity authority: its approval service holds the key"
+                    .into()
+            }
+            Self::StatedByOrg(OrgHolder::Operator(operator)) => format!(
+                "stated by the organization's identity authority: operator {operator} holds the key off the agent's machine"
+            ),
+            Self::StatedByOrg(OrgHolder::Recovery) => {
+                "stated by the organization's identity authority: its offline recovery controller"
+                    .into()
+            }
+            Self::OwnDevice => format!("on this device, which serves no agent. {LINKED_BY}"),
+            Self::AgentMachine { device } => {
+                format!("reachable: device {device}, which serves agents, holds or once held it")
+            }
+            Self::SameMachine { device } => {
+                format!("reachable: device {device} holds it on the agent's own machine")
+            }
+            Self::Unstated => "nowhere any signed statement names".into(),
+        }
+    }
+}
+
+/// Where one controller key of a set is, as seen from one device of the principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyCustodyClass {
+    /// The key.
+    pub key: KeyMaterial,
+    /// On what its class rests.
+    pub basis: CustodyBasis,
+}
+
+impl KeyCustodyClass {
+    /// The provenance [`crate::check_template_floor`] takes.
+    pub fn info(&self) -> ControllerKeyInfo {
+        ControllerKeyInfo {
+            key: self.key.clone(),
+            separation: self.basis.separation(),
+            on_agent_host: self.basis.on_agent_host(),
+        }
+    }
+}
+
+/// Where each key of `set` is, for the class of `device` (§12.9). `active` are the principal's
+/// devices now: a removed device that once served agents still taints the keys it held, and one
+/// that is removed vouches for none.
+pub fn controller_custody(
+    set: &ControllerSet,
+    device: DeviceId,
+    active: &BTreeSet<DeviceId>,
+    records: &CustodyRecords,
+) -> Vec<KeyCustodyClass> {
+    set.keys()
+        .iter()
+        .map(|key| KeyCustodyClass {
+            key: key.clone(),
+            basis: basis(key, device, active, records),
+        })
+        .collect()
+}
+
+fn basis(
+    key: &KeyMaterial,
+    device: DeviceId,
+    active: &BTreeSet<DeviceId>,
+    records: &CustodyRecords,
+) -> CustodyBasis {
+    // A device that states nothing about itself earns nothing.
+    let Some(own) = records.latest(device).filter(|_| active.contains(&device)) else {
+        return CustodyBasis::Unstated;
+    };
+    // An agent's machine that ever held the key may have kept it.
+    for (holder, standings) in &records.standings {
+        if standings
+            .iter()
+            .any(|standing| standing.serves_agents && standing.holds(key))
+        {
+            return CustodyBasis::AgentMachine { device: *holder };
+        }
+    }
+    let holders: Vec<&DeviceStanding> = active
+        .iter()
+        .filter_map(|holder| records.latest(*holder))
+        .filter(|standing| standing.holds(key))
+        .collect();
+    let mut compared = true;
+    let history = |device: DeviceId| records.standings.get(&device).into_iter().flatten();
+    for holder in &holders {
+        for agent in active
+            .iter()
+            .filter(|device| records.latest(**device).is_some_and(|s| s.serves_agents))
+        {
+            // Two systems on one kernel share its mark only until it restarts, so every mark
+            // either ever stated counts.
+            if history(holder.device).any(|own| {
+                history(*agent).any(|other| own.host.same_machine(&other.host) == Some(true))
+            }) {
+                return CustodyBasis::SameMachine {
+                    device: holder.device,
+                };
+            }
+            compared &= records
+                .latest(*agent)
+                .is_some_and(|agent| holder.host.same_machine(&agent.host) == Some(false));
+        }
+    }
+    if own.holds(key) {
+        return CustodyBasis::OwnDevice;
+    }
+    if let Some(holder) = holders.first() {
+        let device = holder.device;
+        return if compared {
+            CustodyBasis::OtherMachine { device }
+        } else {
+            CustodyBasis::StatedByDevice { device }
+        };
+    }
+    if let Some(org) = &records.org
+        && let Ok(id) = key.id()
+        && let Some((_, holder)) = org.keys.iter().find(|(stated, _)| *stated == id)
+    {
+        return CustodyBasis::StatedByOrg(*holder);
+    }
+    if needs_a_person(key) {
+        return CustodyBasis::Authenticator;
+    }
+    CustodyBasis::Unstated
+}
+
+/// Whether the key's own kind needs a person's presence for every signature: a passkey, or an SSH
+/// key a FIDO authenticator holds. The kind is what the public key says of itself.
+fn needs_a_person(key: &KeyMaterial) -> bool {
+    match key {
+        KeyMaterial::Passkey { .. } => true,
+        KeyMaterial::Ssh(line) => {
+            rtk_crypto::SshPublicKey::from_openssh(line).is_ok_and(|key| key.needs_presence())
+        }
+        KeyMaterial::Ed25519(_)
+        | KeyMaterial::ExternalEd25519(_)
+        | KeyMaterial::OpenPgp { .. }
+        | KeyMaterial::X509 { .. } => false,
+    }
+}

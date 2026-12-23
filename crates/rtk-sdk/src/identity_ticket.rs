@@ -137,8 +137,6 @@ impl TicketBearer {
 
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
-/// How long the identity authority certifies a principal enrolled by ticket.
-const CREDENTIAL_LIFETIME: DurationMs = DurationMs::from_days(30);
 
 /// A refused ticket is `not-admitted` (§4.2): unknown, already redeemed, expired, or presented
 /// without its bearer token.
@@ -146,7 +144,7 @@ fn not_usable() -> SdkError {
     SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable)
 }
 
-fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
+pub(crate) fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
     Ok(match ctx.inner.keystore.agreement_key(CLAIM_KEY)? {
         Some(key) => key,
         None => {
@@ -228,6 +226,28 @@ fn issue(
     custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
+    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, custody, lifetime)?;
+    let sealed_token = rtk_crypto::hpke_seal(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &ticket.id.0,
+        token.expose(),
+    )?;
+    Ok(TicketGrant {
+        ticket,
+        claim_key,
+        sealed_token,
+    })
+}
+
+/// Issue and record such a ticket, with the key its token is sealed back to. The caller sees to
+/// it that the token leaves only sealed: to a native client, or in a link's box.
+pub(crate) fn issue_bearer(
+    ctx: &mut Ctx<'_>,
+    principal_kind: PrincipalKind,
+    custody: KeyCustody,
+    lifetime: Option<DurationMs>,
+) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;
     // A service is always operated by somebody, and nobody else is: the credential's kind follows
     // from the custody when the ticket is redeemed.
@@ -256,18 +276,91 @@ fn issue(
         None => ticket,
     };
     let claim_key = claim_key(ctx)?.public_key();
-    let sealed_token = rtk_crypto::hpke_seal(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &ticket.id.0,
-        token.expose(),
-    )?;
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
-    Ok(TicketGrant {
-        ticket,
-        claim_key,
-        sealed_token,
-    })
+    Ok((ticket, token, claim_key))
+}
+
+/// Everything a claim has to hold before the ticket it names makes a principal: the ticket, used up
+/// by it, whom it enrolls and with which device. Nothing is stored.
+pub(crate) fn enrollable(
+    ctx: &mut Ctx<'_>,
+    claim: &TicketClaim,
+) -> Result<(EnrollmentTicket, PrincipalId, rtk_identity::EnrollmentClaim)> {
+    let presentation = &claim.presentation;
+    let id = presentation.proof.ticket;
+    let mut ticket: EnrollmentTicket = ctx
+        .tx
+        .get(kind::ENROLLMENT_TICKET, &id.0)?
+        .ok_or_else(not_usable)?;
+    // A re-issuance takes effect only after its objection window closed without a veto
+    // from a surviving device or the recovery signer of the principal it replaces (§4.6).
+    if let Some((previous, announcement)) =
+        ctx.tx
+            .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
+                kind::REISSUE_TICKET,
+                &id.0,
+            )?
+        && !matches!(
+            crate::identity_journal::recovery_state(
+                ctx.tx,
+                &ctx.inner.trust,
+                ctx.now,
+                previous,
+                false,
+                &announcement,
+            )?,
+            Some(rtk_identity::RecoveryState::Applied { .. })
+        )
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = claim_key(ctx)?;
+    let token = rtk_crypto::hpke_open(
+        &key,
+        rtk_identity::TICKET_CLAIM_CONTEXT,
+        &presentation.digest()?,
+        &claim.sealed_token,
+    )
+    .map_err(|_| not_usable())?;
+    let token = EnrollmentToken::from_bytes(&token)?;
+    // A human's first-device ceremony must name exactly the keys presented; the identity
+    // crate then checks its confirmation against this library's rendering.
+    let rendering = match &presentation.ceremony {
+        Some(ceremony) => {
+            let TypedDecision::FirstDeviceEnrollment(decision) =
+                crate::ceremony::decision(&ceremony.proposal)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if decision.ticket != id
+                || decision.device != presentation.proof.device
+                || decision.device_key != presentation.proof.device_key
+                || decision.controllers != presentation.controllers
+                || presentation
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.key != decision.recovery_key)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Some(crate::ceremony::render(&ceremony.proposal)?.text)
+        }
+        None => None,
+    };
+    let enrolled = ticket.redeem_presentation(
+        &token,
+        presentation,
+        rendering.as_deref(),
+        ctx.inner.webauthn(),
+        ctx.now,
+    )?;
+    let principal = ticket.principal.ok_or_else(not_usable)?;
+    if crate::facts::load(ctx.tx, principal)?.is_some()
+        || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
+    {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
+    Ok((ticket, principal, enrolled))
 }
 
 impl Endpoint {
@@ -396,6 +489,29 @@ impl Endpoint {
         .await
     }
 
+    /// On the issuing device: cancel the ticket `id`, so that nobody can enroll with it. Returns
+    /// the principal that already did, whom this no longer touches. A ticket this device did not
+    /// issue is `not-found`.
+    pub async fn cancel_enrollment_ticket(
+        &self,
+        id: EnrollmentTicketId,
+    ) -> Result<Option<PrincipalId>> {
+        self.run_changed(move |ctx| {
+            if let Some((_, approval)) = ctx
+                .tx
+                .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
+            {
+                return Ok(Some(approval.certificate.statement.principal));
+            }
+            if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
+                return Err(Outcome::NotFound.into());
+            }
+            ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
+            Ok(None)
+        })
+        .await
+    }
+
     /// On the issuing device: redeem `claim` once (§4.2). The bearer token sealed back to this
     /// device, the ticket's expiry and single use, and the proof of possession are checked by
     /// `rtk_identity`; then `authority`, the org's identity-authority key this endpoint's own
@@ -427,78 +543,7 @@ impl Endpoint {
                     Err(not_usable())
                 };
             }
-            let mut ticket: EnrollmentTicket = ctx
-                .tx
-                .get(kind::ENROLLMENT_TICKET, &id.0)?
-                .ok_or_else(not_usable)?;
-            // A re-issuance takes effect only after its objection window closed without a veto
-            // from a surviving device or the recovery signer of the principal it replaces (§4.6).
-            if let Some((previous, announcement)) =
-                ctx.tx
-                    .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
-                        kind::REISSUE_TICKET,
-                        &id.0,
-                    )?
-                && !matches!(
-                    crate::identity_journal::recovery_state(
-                        ctx.tx,
-                        &ctx.inner.trust,
-                        ctx.now,
-                        previous,
-                        false,
-                        &announcement,
-                    )?,
-                    Some(rtk_identity::RecoveryState::Applied { .. })
-                )
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let key = claim_key(ctx)?;
-            let token = rtk_crypto::hpke_open(
-                &key,
-                rtk_identity::TICKET_CLAIM_CONTEXT,
-                &presentation.digest()?,
-                &claim.sealed_token,
-            )
-            .map_err(|_| not_usable())?;
-            let token = EnrollmentToken::from_bytes(&token)?;
-            // A human's first-device ceremony must name exactly the keys presented; the identity
-            // crate then checks its confirmation against this library's rendering.
-            let rendering = match &presentation.ceremony {
-                Some(ceremony) => {
-                    let TypedDecision::FirstDeviceEnrollment(decision) =
-                        crate::ceremony::decision(&ceremony.proposal)?
-                    else {
-                        return Err(Outcome::PolicyDenied.into());
-                    };
-                    if decision.ticket != id
-                        || decision.device != presentation.proof.device
-                        || decision.device_key != presentation.proof.device_key
-                        || decision.controllers != presentation.controllers
-                        || presentation
-                            .recovery
-                            .as_ref()
-                            .is_none_or(|recovery| recovery.key != decision.recovery_key)
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    Some(crate::ceremony::render(&ceremony.proposal)?.text)
-                }
-                None => None,
-            };
-            let enrolled = ticket.redeem_presentation(
-                &token,
-                presentation,
-                rendering.as_deref(),
-                ctx.inner.webauthn(),
-                ctx.now,
-            )?;
-            let principal = ticket.principal.ok_or_else(not_usable)?;
-            if crate::facts::load(ctx.tx, principal)?.is_some()
-                || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
-            {
-                return Err(Outcome::DeviceDuplicate.into());
-            }
+            let (ticket, principal, enrolled) = enrollable(ctx, &claim)?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
@@ -513,7 +558,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                     expiry: ctx
                         .now
-                        .saturating_add(CREDENTIAL_LIFETIME)
+                        .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
                         .min(identity.authority.expiry),
                 },
                 &authority,

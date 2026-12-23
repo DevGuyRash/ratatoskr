@@ -706,6 +706,17 @@ async fn authority_applies_without_the_receiver_knowing_the_subjects_posture() {
     common::join(&pki, &alice, &a, &bob, space).await;
     common::join(&pki, &alice, &a, &carol, space).await;
     c.close().await;
+    // Her Welcome introduced Bob with his posture. She may as well have none: there was no room for
+    // it, or it has run out since.
+    let store = rusqlite::Connection::open(&carol.db).unwrap();
+    let forgotten = store
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='member-posture' AND key=?1",
+            [bob.device.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert_eq!(forgotten, 1);
+    drop(store);
     let before = carol.endpoint.space_info(space).await.unwrap().cursor;
     let id = alice
         .endpoint

@@ -88,6 +88,7 @@ pub(crate) struct Deposit {
     pub content: Zeroizing<Vec<u8>>,
 }
 
+mod adapter;
 pub mod command;
 mod connect;
 mod delegate;
@@ -119,6 +120,10 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error("the daemon ended while it started")]
+    DaemonEnded,
+    #[error("the configured credential already names the agent this command acts as")]
+    TwoAgents,
     #[error(
         "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
     )]
@@ -129,21 +134,32 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
     #[error(
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
     Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable
+            | Self::Startup
+            | Self::DaemonEnded
+            | Self::Unanswered
+            | Self::AgentsOff(_) => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
@@ -235,12 +251,6 @@ impl SurfaceClient {
         let Some(authorization) = authorization_from_environment() else {
             return Ok(None);
         };
-        Self::with_token(socket, authorization.as_str()).map(Some)
-    }
-
-    /// The client that uses `authorization` at `socket`, or at the address `RTK_API_LOOPBACK`
-    /// names.
-    pub fn with_token(socket: &Path, authorization: &str) -> Result<Self, SurfaceError> {
         let route = match std::env::var_os("RTK_API_LOOPBACK") {
             Some(address) => Route::Loopback(
                 address
@@ -254,7 +264,7 @@ impl SurfaceClient {
                 uid: expected_uid_from_environment(),
             },
         };
-        Ok(Self::at(route, authorization))
+        Ok(Some(Self::at(route, authorization.as_str())))
     }
 
     /// Network MCP may exchange this client's identity for one scoped call.
@@ -263,6 +273,12 @@ impl SurfaceClient {
         let mut scoped = self.clone();
         scoped.mcp_expiry = Some(expires);
         scoped
+    }
+
+    /// This client under the same call scope as `other`.
+    pub fn scoped_like(mut self, other: &Self) -> Self {
+        self.mcp_expiry = other.mcp_expiry;
+        self
     }
 
     async fn exchange(
@@ -772,7 +788,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::Startup);
+                    return Err(SurfaceError::DaemonEnded);
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);
@@ -839,7 +855,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }

@@ -9,8 +9,18 @@ use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId};
 
 const RECOVERY: &[u8] = b"enrollment-recovery";
+/// The accepted presentation of a person's first device.
+const FIRST_DEVICE: &[u8] = b"first-device-presentation";
+/// The recovery signer the org's authority has recorded.
+const RECORDED: &[u8] = b"recovery-signer-recorded";
 /// The HPKE context of a recovery code released to the native client that confirmed it.
 pub const RECOVERY_CODE_CONTEXT: &[u8] = b"ratatoskr.recovery-code.handoff";
+
+/// A recovery code sealed to the native client its proposal names, and bound to that proposal.
+pub struct ReleasedCode {
+    pub proposal: ProposalId,
+    pub code: HpkeEnvelope,
+}
 
 /// The marker of the recovery signer this endpoint generated for `principal`.
 fn marker(principal: PrincipalId) -> Vec<u8> {
@@ -41,6 +51,11 @@ pub(crate) fn generate(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<(Ver
     Ok((key, true))
 }
 
+/// Whether the recovery code this device generated for `principal` was never handed over.
+pub(crate) fn unreleased(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    ctx.tx.exists("recovery-code", principal.as_bytes())
+}
+
 impl Endpoint {
     /// Idempotently create a recovery signer and keep its code sealed under the endpoint wrap
     /// key until a separated ceremony hands it to the human. The proposal contains no code.
@@ -64,7 +79,7 @@ impl Endpoint {
                         },
                         ctx.inner.keys().signing(),
                     )?);
-                    facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
                 }
@@ -72,6 +87,32 @@ impl Endpoint {
             Ok(setup(ctx, principal, key, None)?.id)
         })
         .await
+    }
+
+    /// The binding of the recovery signer this device made, while its org's authority has not
+    /// recorded it.
+    pub async fn recovery_binding_owed(&self) -> Result<Option<Signed<crate::RecoveryBinding>>> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(None);
+            };
+            let first = facts
+                .chain
+                .first()
+                .is_some_and(|entry| entry.certificate.statement.device == ctx.inner.device);
+            let recorded = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)?;
+            Ok(facts
+                .recovery_binding
+                .filter(|binding| first && recorded != Some(binding.statement.key)))
+        })
+        .await
+    }
+
+    /// The org's authority recorded the recovery signer `key`.
+    pub async fn recovery_binding_recorded(&self, key: VerifyingKey) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, RECORDED, &key))
+            .await
     }
 
     /// The recovery-setup proposal for releasing this principal's recovery code to the native
@@ -97,62 +138,78 @@ impl Endpoint {
     /// client's key. The code is sealed to that key, bound to the proposal, and the sealed code
     /// is kept, so a repeated request with a valid confirmation receives the same envelope and
     /// no request can redirect it.
-    ///
-    /// The confirmation counts from a device whose posture separates it from every agent (§20.1,
-    /// CC-1). A first-device enrollment happens before anybody declares that. `authentication`,
-    /// the passkey's signature over that enrollment, stands in for it: a user-verification step
-    /// that signs the decision (CC-2), checked here like the org's authority checked it.
     pub async fn seal_recovery_handoff(
         &self,
         confirmation: Signed<CeremonyConfirmation>,
-        authentication: Option<rtk_identity::EnrollmentAuthentication>,
     ) -> Result<HpkeEnvelope> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
             let id = confirmation.statement.proposal;
             let proposal = crate::ceremony::pending(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let mut signed_by_passkey = false;
             let (key, recipient) = match crate::ceremony::decision(&proposal)? {
                 TypedDecision::RecoverySetup(RecoverySetupDecision {
                     key,
                     recipient: Some(recipient),
                 }) => (key, recipient),
                 TypedDecision::FirstDeviceEnrollment(decision) => {
-                    if let Some(authentication) = authentication {
-                        authentication.verify(
-                            &rtk_identity::FirstDeviceAuthentication {
-                                ticket: decision.ticket,
-                                principal,
-                                device: decision.device,
-                                device_key: decision.device_key,
-                                controllers: decision.controllers,
-                                recovery_key: decision.recovery_key,
-                                proposal: id,
-                            },
-                            ctx.inner.webauthn(),
-                        )?;
-                        signed_by_passkey = true;
-                    }
                     (decision.recovery_key, decision.recipient)
                 }
                 _ => return Err(Outcome::PolicyDenied.into()),
             };
             confirmed(ctx, principal, &proposal, &confirmation)?;
-            if !signed_by_passkey {
-                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-            }
-            if let Some(sealed) = ctx
+            seal(ctx, principal, id, key, &recipient)
+        })
+        .await
+    }
+
+    /// The recovery code of this device's own first enrollment, sealed to the native client the
+    /// person confirmed it for (§4.2, §4.6). `None` when this is no person's first device.
+    ///
+    /// Nobody can have declared this device's class before it exists, so what stands in for that
+    /// is the passkey's signature over the enrollment: a user-verification step that signs the
+    /// decision (§20.1, CC-2). It is the one in the presentation the org's authority accepted,
+    /// and it is checked here again. The same envelope is returned every time.
+    pub async fn first_device_recovery_code(&self) -> Result<Option<ReleasedCode>> {
+        self.run(move |ctx| {
+            let Some(presentation) = ctx
                 .tx
-                .get::<HpkeEnvelope>(kind::RECOVERY_HANDOFF, id.as_bytes())?
-            {
-                return Ok(sealed);
-            }
-            let code = take(ctx, principal, key)?;
-            let sealed =
-                rtk_crypto::hpke_seal(&recipient, RECOVERY_CODE_CONTEXT, id.as_bytes(), &code)?;
-            ctx.tx.put(kind::RECOVERY_HANDOFF, id.as_bytes(), &sealed)?;
-            Ok(sealed)
+                .get::<rtk_identity::TicketPresentation>(kind::SINGLETON, FIRST_DEVICE)?
+            else {
+                return Ok(None);
+            };
+            let principal = ctx.principal()?;
+            let refused = || SdkError::Outcome(Outcome::PolicyDenied);
+            let ceremony = presentation.ceremony.ok_or_else(refused)?;
+            let authentication = presentation.authentication.ok_or_else(refused)?;
+            let TypedDecision::FirstDeviceEnrollment(decision) =
+                crate::ceremony::decision(&ceremony.proposal)?
+            else {
+                return Err(refused());
+            };
+            let id = ceremony.proposal.id;
+            authentication.verify(
+                &rtk_identity::FirstDeviceAuthentication {
+                    ticket: decision.ticket,
+                    principal,
+                    device: decision.device,
+                    device_key: decision.device_key,
+                    controllers: decision.controllers,
+                    recovery_key: decision.recovery_key,
+                    proposal: id,
+                },
+                ctx.inner.webauthn(),
+            )?;
+            Ok(Some(ReleasedCode {
+                proposal: id,
+                code: seal(
+                    ctx,
+                    principal,
+                    id,
+                    decision.recovery_key,
+                    &decision.recipient,
+                )?,
+            }))
         })
         .await
     }
@@ -177,7 +234,6 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             };
             confirmed(ctx, principal, &proposal, &confirmation)?;
-            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
             take(ctx, principal, key)
         })
         .await
@@ -219,11 +275,44 @@ fn confirmed(
     crate::ceremony::complete(
         proposal,
         confirmation,
-        &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+        &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
         crate::ceremony::Separation::Required,
         ctx.now,
     )?;
+    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)
+}
+
+/// Keep the presentation the org's authority accepted for a person's first device.
+pub(crate) fn enrolled(
+    ctx: &Ctx<'_>,
+    presentation: &rtk_identity::TicketPresentation,
+) -> Result<()> {
+    if presentation.ceremony.is_some() {
+        ctx.tx.put(kind::SINGLETON, FIRST_DEVICE, presentation)?;
+    }
     Ok(())
+}
+
+/// The recovery code of `key`, sealed to `recipient` once and for all.
+fn seal(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    proposal: ProposalId,
+    key: VerifyingKey,
+    recipient: &X25519Public,
+) -> Result<HpkeEnvelope> {
+    if let Some(sealed) = ctx
+        .tx
+        .get::<HpkeEnvelope>(kind::RECOVERY_HANDOFF, proposal.as_bytes())?
+    {
+        return Ok(sealed);
+    }
+    let code = take(ctx, principal, key)?;
+    let sealed =
+        rtk_crypto::hpke_seal(recipient, RECOVERY_CODE_CONTEXT, proposal.as_bytes(), &code)?;
+    ctx.tx
+        .put(kind::RECOVERY_HANDOFF, proposal.as_bytes(), &sealed)?;
+    Ok(sealed)
 }
 
 /// Open and consume the sealed recovery code of `key`.

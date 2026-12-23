@@ -113,8 +113,7 @@ pub(crate) fn apply(
         if r.space != space || r.principal != sender {
             return Err(Outcome::PolicyDenied.into());
         }
-        let signer = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, r.device)?;
-        receiver.verify(&signer)?;
+        crate::facts::sent(ctx, sender, r.device, &receiver)?;
         // A receiver key is stable for the device's membership. A replacement must use a
         // new device identity; no stale control can change where a future secret is sealed.
         let key = receiver_key(space, r.device);
@@ -133,13 +132,7 @@ pub(crate) fn apply(
     }
     let distribution: Signed<Distribution> = rtk_codec::from_slice(bytes)?;
     let d = &distribution.statement;
-    distribution.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        d.issuer,
-    )?)?;
+    crate::facts::sent(ctx, sender, d.issuer, &distribution)?;
     if d.public.space != space
         || d.holders != holder_digest(ctx, space)?
         || d.shares.len() > 64
@@ -553,6 +546,12 @@ pub(crate) fn open_join_request_ctx(
         && card.principal() == request.requester
     {
         card.take(ctx)?;
+    }
+    // Neither the request nor anything before it introduced this device: it may be known later.
+    if crate::facts::load(ctx.tx, request.requester)?
+        .is_none_or(|facts| facts.entry(request.device).is_none())
+    {
+        return Err(Outcome::PolicyInputStale.into());
     }
     value.verify(&crate::facts::device_key(
         ctx.tx,

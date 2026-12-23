@@ -261,7 +261,15 @@ async fn run_owned(
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
     let auth = AuthStore::new(store, pool.clone(), endpoint.clone());
     for path in &config.examinations {
-        examine(&auth, &config, public_file(path)?).await?;
+        let record: crate::classification::ExaminationRecord = public_file(path)?;
+        // A file may stay listed after a newer record was accepted, from a file or from
+        // `rtk gateway examine`.
+        if !auth
+            .superseded(&record.classification.assistant, &record.release)
+            .await?
+        {
+            examine(&auth, &config, record).await?;
+        }
     }
     for delegate in config
         .delegates
@@ -363,13 +371,19 @@ async fn serve(
         )
         .await?,
     );
+    // Before anything is served: what its members and approvers were told has to hold here (§3.5).
+    gateway
+        .endpoint
+        .end_outdated_joins(gateway.declaration.placement())
+        .await?;
+    gateway.leave_unfit_spaces().await?;
     install_links(config, &gateway, service.installation.trust.broker_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let joining = service.client.clone();
     let kt = gateway.observer.clone();
     let joins = JoinDriver::start(gateway.endpoint.clone(), move || {
-        let session = (joining.clone(), std::future::ready(Some(kt.clone())));
+        let session = (joining.clone(), Some(kt.clone()));
         async move { Some(session) }
     });
     tasks.spawn(upkeep(
@@ -479,11 +493,15 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
+            () = gateway.changed.notified() => {
+                note("members were not told of a change", gateway.publish_inventory().await);
+            }
             _ = feeds.tick() => {
                 note(
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
+                note("spaces were not reviewed", gateway.leave_unfit_spaces().await);
                 note("delegates were not reviewed", gateway.end_orphans().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();

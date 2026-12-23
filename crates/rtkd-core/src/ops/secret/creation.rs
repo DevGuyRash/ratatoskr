@@ -76,10 +76,12 @@ pub fn activation_decision(decision: &[u8]) -> Result<(UsePolicy, Option<Creatio
 }
 
 /// How a secret this endpoint created got its value, for the handle's creation-path label.
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) fn origin(record: &crate::secret_state::Record) -> Result<IngestOrigin> {
     Ok(match activation_decision(&record.proposal.decision)?.1 {
-        None => IngestOrigin::Import,
+        None => record
+            .authority
+            .as_ref()
+            .map_or(IngestOrigin::Import, |authority| authority.statement.origin),
         Some(created) => match created.creation {
             Creation::Generate(_) => IngestOrigin::Generate,
             Creation::Exchange(_) => IngestOrigin::Exchange,
@@ -124,7 +126,6 @@ pub(super) async fn create(
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     let custodian = peer(context)?;
-    let info = custodian.describe().await?;
     let request = IngestRequest {
         space: record.space,
         display_name: decision.display_name,
@@ -135,15 +136,15 @@ pub(super) async fn create(
         },
         declared_entropy_bits: decision.declared_entropy_bits,
         policy: crate::secret_state::policy_bundle(
-            endpoint.policy_keys(false).await?.as_ref(),
-            record,
+            &record.policy,
+            &crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?,
+            record
+                .authority
+                .clone()
+                .ok_or_else(|| Error::malformed("secret policy authority"))?,
             endpoint.endpoint().now(),
         )?,
-        recipients: vec![CustodianRecipient {
-            principal: record.creator.principal,
-            device: endpoint.device(),
-            custodian_key: info.identity.custodian_key,
-        }],
+        recipients: record.recipients.clone(),
         value_len: 0,
     };
     match decision.creation {

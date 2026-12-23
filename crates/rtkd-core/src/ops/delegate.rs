@@ -83,12 +83,25 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
     if input.principal.is_some() {
         return Err(Error::malformed("a local delegate is named after its key"));
     }
+    if !input.services.is_empty() || input.assistant.is_some() {
+        return Err(Error::malformed(
+            "services and a hosted assistant belong to a gateway delegate",
+        ));
+    }
     if input.class == Some(DelegateClass::D3) {
         return crate::api::reported(
             OperationId::DelegateCreate,
             Outcome::UnsupportedForReachClass,
             None,
             Some("a D3 subagent is a member with its own device: give it an agent token"),
+        );
+    }
+    if !input.secrets.is_empty() {
+        return crate::api::reported(
+            OperationId::DelegateCreate,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("a secret's journal and ledger cannot name a delegate yet, so none may use one"),
         );
     }
     let program = input
@@ -103,7 +116,6 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
                     space: input.space,
                     threads: input.threads.into_iter().collect(),
                     rights: input.rights.into_iter().collect(),
-                    secrets: input.secrets.into_iter().collect(),
                     expires: input.expiry,
                 },
                 program,
@@ -136,7 +148,7 @@ fn view(
         space: delegate.scope.space,
         threads: delegate.scope.threads.into_iter().collect(),
         rights: delegate.scope.rights.into_iter().collect(),
-        secrets: delegate.scope.secrets.into_iter().collect(),
+        secrets: Vec::new(),
         expires: delegate.scope.expires,
         state,
         credential_proposal: None,
@@ -209,9 +221,11 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                 || !input.attachments.is_empty()
                 || !input.refs.is_empty()
                 || !input.mentions.is_empty()
+                || !input.role_mentions.is_empty()
                 || input.burn.is_some()
                 || input.retention.is_some()
                 || input.derivative_policy.is_some()
+                || input.automatic == Some(false)
             {
                 return Err(Error::refused(
                     Outcome::UnsupportedForReachClass,
@@ -239,7 +253,8 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                         return Err(Error::refused(Outcome::NotFound, "reply target"));
                     }
                     delegated
-                        .reply(scope.space, thread, target, input.text, input.automatic)
+                        // No person stands behind a delegate (§6.7 rule 6).
+                        .reply(scope.space, thread, target, input.text, Some(true))
                         .await
                 }
                 None => delegated.send_text(scope.space, thread, input.text).await,
@@ -268,8 +283,9 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                     "a delegate submits plain requests under its own capability",
                 ));
             }
-            let args = rtk_codec::to_vec(&input.args)
-                .map_err(|_| Error::malformed("request arguments"))?;
+            let args = sdk
+                .encode_arguments(&input.operation, &input.args)
+                .map_err(domain)?;
             let (id, request) = acting(live, input.idempotency_key)
                 .await?
                 .request(
@@ -295,7 +311,20 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
         Request::RequestGet(input) => {
             space(input.space)?;
             request_thread(live, input.request).await?;
-            crate::api::completed(operation, request_view(live, input.request).await?)
+            let snapshot = snapshot(live, input.request).await?;
+            let request = Some(readable(live, snapshot.message).await?);
+            let result = match &snapshot.result {
+                Some((_, message)) => Some(readable(live, *message).await?),
+                None => None,
+            };
+            crate::api::completed(
+                operation,
+                dto::RequestDetail {
+                    status: super::request::view(snapshot),
+                    request,
+                    result,
+                },
+            )
         }
         Request::Claim(input) => {
             space(input.space)?;
@@ -381,8 +410,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
             if held_generation(live, request, None).await? != input.generation {
                 return Err(Error::refused(Outcome::Fenced, "result claim generation"));
             }
-            let output = rtk_codec::to_vec(&input.result.output)
-                .map_err(|_| Error::malformed("request result"))?;
+            let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let id = acting(live, request)
                 .await?
                 .result(scope.space, thread, request, input.result.status, output)
@@ -390,21 +418,6 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                 .map_err(domain)?;
             accepted(live, id).await?;
             crate::api::completed(operation, request_view(live, request).await?)
-        }
-        // The parent's gate under the parent's custodian; the delegate never receives a value.
-        Request::Run(input) => {
-            if input.budget.is_some() || input.secrets.is_empty() {
-                return Err(Error::denied("a run outside the delegate's scope"));
-            }
-            for mount in &input.secrets {
-                may_use(live, mount.handle).await?;
-            }
-            super::secret::dispatch(operation, Request::Run(input), context.clone()).await
-        }
-        Request::SecretUse(input) => {
-            space(input.space)?;
-            may_use(live, input.handle).await?;
-            super::secret::dispatch(operation, Request::SecretUse(input), context.clone()).await
         }
         _ => Err(Error::denied("an operation outside a delegate's reach")),
     }
@@ -422,24 +435,6 @@ async fn acting(live: &Live, request: RequestId) -> Result<rtk_sdk::DelegatedEnd
             .map_err(domain)?;
     }
     sdk.as_local_delegate(live.delegate.principal, request)
-        .await
-        .map_err(domain)
-}
-
-/// Whether the delegate may have this handle used now: its parent named it, it is a secret of the
-/// delegate's space, and `secret:use` still holds.
-async fn may_use(live: &Live, handle: rtk_types::SecretHandleId) -> Result<()> {
-    let scope = &live.delegate.scope;
-    if !scope.secrets.contains(&handle) {
-        return Err(Error::denied("a secret outside the delegate's scope"));
-    }
-    let record = crate::secret_state::load(&live.parent.state_dir, handle)?;
-    let mut operation = rtk_policy::OperationRequest::new("secret.use", Vec::new());
-    operation.space = Some(record.space);
-    operation.thread = scope.threads.iter().copied().next();
-    acting(live, random_request())
-        .await?
-        .authorize(operation)
         .await
         .map_err(domain)
 }
@@ -472,6 +467,24 @@ async fn read(live: &Live, message: rtk_types::MessageRef) -> Result<dto::Messag
         .await
         .map_err(domain)
         .map_err(unseen)
+}
+
+/// A message a request's record names, or why it cannot be shown (§8.7).
+async fn readable(live: &Live, message: rtk_types::MessageRef) -> Result<dto::ReadableMessage> {
+    match read(live, message).await {
+        Ok(view) => Ok(dto::ReadableMessage::Readable {
+            message: Box::new(view),
+        }),
+        Err(error)
+            if super::message::hidden(&error.outcome()) || error.outcome() == Outcome::NotFound =>
+        {
+            Ok(dto::ReadableMessage::Unavailable {
+                message,
+                outcome: error.outcome(),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The messages others wrote in the delegate's threads. The cursor is a position in the space.

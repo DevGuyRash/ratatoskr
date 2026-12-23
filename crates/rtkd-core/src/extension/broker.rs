@@ -11,7 +11,7 @@ use rtk_wasm::{
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
-const FILE: &str = "metadata-extension.rce";
+pub(crate) const FILE: &str = "metadata-extension.rce";
 
 /// What the broker's operator provisions in the broker state directory. The signer vouches for
 /// the package and the pin names its exact bytes; neither is ever read from a message.
@@ -23,6 +23,42 @@ pub struct BrokerProvision {
     pub budgets: Budgets,
     pub runtime: Runtime,
     pub policy: BrokerPolicy,
+}
+
+/// Make `wasm` the header policy of the broker whose state is `state_dir`, replacing any other,
+/// and return the hash that pins it. As for an endpoint's catalog, the signing key is made for
+/// this write and kept nowhere.
+pub fn provision_broker_policy(
+    state_dir: &Path,
+    manifest: rtk_wasm::Manifest,
+    wasm: Vec<u8>,
+    policy: BrokerPolicy,
+) -> Result<[u8; 32]> {
+    let signer = rtk_crypto::SigningKey::generate(
+        &mut rand_core::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let pin = rtk_crypto::sha256(&wasm);
+    let provision = BrokerProvision {
+        signer: signer.verifying_key(),
+        package: ExtensionPackage::sign(manifest, wasm, &signer)
+            .map_err(|error| Error::refused(error.outcome(), "broker extension package"))?,
+        pin,
+        budgets: Budgets::default(),
+        runtime: Runtime::Wasmi,
+        policy,
+    };
+    let bytes = rtk_codec::to_vec(&provision)
+        .map_err(|_| Error::malformed("broker extension provision"))?;
+    std::fs::create_dir_all(state_dir)?;
+    let writer = crate::operator_files::Writer::open(&state_dir.join(FILE))?;
+    let before = writer.read()?;
+    crate::operator_files::OperatorFile::MetadataExtension.replace(
+        &writer,
+        before.as_ref().map(|before| before.as_slice()),
+        &bytes,
+    )?;
+    Ok(pin)
 }
 
 struct Policy(BrokerMetadataHost);

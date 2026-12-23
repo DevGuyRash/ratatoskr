@@ -543,7 +543,7 @@ pub fn quiet_hours_ceiling(hours: Option<&rtk_types::QuietHours>, now: Timestamp
         return WakeLevel::Interrupt;
     };
     let day = i64::from(rtk_types::QuietHours::DAY);
-    let minute = i64::try_from(now.as_millis() / 60_000)
+    let minute = i64::try_from(now.as_millis() / 60_000 % u64::from(rtk_types::QuietHours::DAY))
         .unwrap_or(0)
         .saturating_add(i64::from(hours.utc_offset_minutes))
         .rem_euclid(day);
@@ -558,6 +558,18 @@ pub fn quiet_hours_ceiling(hours: Option<&rtk_types::QuietHours>, now: Timestamp
     } else {
         WakeLevel::Interrupt
     }
+}
+
+/// Whether `new` lets no wake through that `old` held back, at any minute of the day. Anything
+/// else loosens who may wake a principal (§12.9).
+pub fn quiet_hours_tighten(
+    old: Option<&rtk_types::QuietHours>,
+    new: Option<&rtk_types::QuietHours>,
+) -> bool {
+    (0..u64::from(rtk_types::QuietHours::DAY)).all(|minute| {
+        let at = Timestamp::from_millis(minute * 60_000);
+        quiet_hours_ceiling(new, at) <= quiet_hours_ceiling(old, at)
+    })
 }
 
 /// Named broker grant inputs. Consent and quiet hours are evaluated separately for each target.

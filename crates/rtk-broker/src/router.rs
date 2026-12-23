@@ -39,6 +39,13 @@ pub trait DeviceCodeService: Send + Sync {
         principal: rtk_types::PrincipalId,
         device: DeviceId,
     ) -> Pending<'_, BrokerResult<bool>>;
+    /// What the log is to say of `device`'s principal, when the authority enrolled the device and
+    /// the log does not list it yet; `None` for a device it does not know.
+    fn listing(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: DeviceId,
+    ) -> Pending<'_, BrokerResult<Option<Listing>>>;
     fn exchange(
         &self,
         address: std::net::IpAddr,
@@ -46,20 +53,29 @@ pub trait DeviceCodeService: Send + Sync {
     ) -> Pending<'_, BrokerResult<DeviceCodeReply>>;
 }
 
-/// Only an approved poll has an admission to publish. The authority supplies the
-/// current entry independently of the requesting device.
+/// Only an approved poll or a declaration has a principal to list.
 pub struct DeviceCodeReply {
     pub body: zeroize::Zeroizing<Vec<u8>>,
-    pub admission: Option<(
-        rtk_identity::IdentityAuthorityKeyCertificate,
-        rtk_types::DeviceId,
-        rtk_kt::KtEntry,
-    )>,
+    pub admission: Option<Listing>,
 }
 
-/// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
-/// entitlement from a public principal credential: secret ownership and policy are sealed.
-/// The assembler supplies the service that holds that policy. Absence or failure denies.
+/// A principal as the org's authority lists it, supplied independently of the device that asks.
+pub struct Listing {
+    /// The authority's present certificate.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    /// The device it is about.
+    pub device: DeviceId,
+    /// What KT is to say of its principal.
+    pub entry: rtk_kt::KtEntry,
+    /// The announcement of every recovery that admitted one of its devices, journaled before KT
+    /// names that device (§4.6).
+    pub recoveries: Vec<rtk_identity::IdentityRecord>,
+}
+
+/// A deployment's own narrowing of which secret revocations its broker journals (§7.11).
+/// Without one, any current member of the space of creation may ask for one, within its rate. The
+/// broker cannot know whose secret a handle names, since the policy is sealed: it journals who
+/// asked, and each device that holds the secret counts only its creator's word.
 pub trait SecretRevocations: Send + Sync {
     fn authorize(
         &self,

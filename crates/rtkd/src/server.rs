@@ -257,13 +257,23 @@ async fn check(dir: &Path) -> Result<()> {
         fingerprint(&connection)?
     );
     for finding in &findings {
-        println!(
-            "{} {}",
-            if finding.good { "ok      " } else { "look at " },
-            finding.text
-        );
+        let mark = match finding.state {
+            upkeep::State::Good => "ok      ",
+            upkeep::State::Notable => "look at ",
+            upkeep::State::Broken => "BROKEN  ",
+        };
+        println!("{mark} {}", finding.text);
     }
     println!("\nNothing was changed.");
+    if findings
+        .iter()
+        .any(|finding| finding.state == upkeep::State::Broken)
+    {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "members cannot use this server, or soon cannot",
+        ));
+    }
     Ok(())
 }
 
@@ -309,7 +319,7 @@ fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
         );
     } else {
         println!(
-            "Copied the server to {}.\n\nWhoever reads that copy can act as the organization, so encrypt it. What happens from now on is not in it: after restoring it, the broker first has to prove from journals kept elsewhere that nothing is missing, and until then it only lets members read. With journals on the same disk as the rest it cannot. To recover fully after losing this disk, keep the `[journal]` stores on another machine; `witnessed`, if there is one, was left out and belongs in a place of its own.",
+            "Copied the server to {}.\n\nWhoever reads that copy can act as the organization, so encrypt it. What happens from now on is not in it: unless its journals are kept on another machine, a server restored from it lets members read and accepts nothing else, because it cannot know whom you removed since. To move this server, stop it and use --final. `witnessed`, if there is one, was left out and belongs in a place of its own.",
             to.display()
         );
     }
@@ -317,17 +327,23 @@ fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
 }
 
 fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
-    if upkeep::restore(from, &Layout::new(dir)?, witnessed)? {
+    let restored = upkeep::restore(from, &Layout::new(dir)?, witnessed)?;
+    let dir = dir.display();
+    if restored == upkeep::Restored::Whole {
         println!(
-            "The server is in {} as it was when it was stopped.\n\nNext: rtkd server run --dir {0}. If its address changed, members need a new way there: the name in the connection file has to lead to this machine.",
-            dir.display()
+            "The server is in {dir} as it was when it was stopped. The backup is used up: restored again, it only lets members read.\n\nNext: rtkd server run --dir {dir}. If its address changed, members need a new way there: the name in the connection file has to lead to this machine."
         );
-    } else {
-        println!(
-            "The copy is in {}. It may miss what happened after it was made, such as revocations.\n\nNext: rtkd server run --dir {0}. The broker checks its journals and says whether it serves or only lets members read.",
-            dir.display()
-        );
+        return Ok(());
     }
+    let why = match restored {
+        upkeep::Restored::Unmarked => {
+            "This is a final backup, but it could not be marked as used, so it counts as a copy. If nobody restored it before, copy it to a disk you can write to and restore it from there.\n\n"
+        }
+        _ => "",
+    };
+    println!(
+        "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing, unless the broker can prove from journals kept elsewhere that nothing is missing."
+    );
     Ok(())
 }
 
@@ -351,6 +367,13 @@ async fn serve(dir: &Path) -> Result<()> {
     let layout = Layout::new(dir)?;
     layout.require_here()?;
     let _lock = layout.lock()?;
+    if let Some(connection) = upkeep::follow_root(&layout)? {
+        eprintln!(
+            "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
+            layout.connection().display(),
+            fingerprint(&connection)?
+        );
+    }
     let executable = std::env::current_exe()?;
     let mut broker = Command::new(&executable);
     broker
@@ -431,6 +454,6 @@ pub fn restored(report: &rtk_broker::RestoreReport) -> String {
     for (journal, scope, failure) in &report.failures {
         text.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
     }
-    text.push_str("\nPoint [journal] at the independent stores that hold the complete journals and start it again.");
+    text.push_str("\nMembers can still read what is here. To go on writing, set up a new server and invite them again.");
     text
 }

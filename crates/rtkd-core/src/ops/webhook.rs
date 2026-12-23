@@ -119,7 +119,8 @@ async fn declarations(
         }
         let owner = config.registrant == runtime.principal();
         // What an egress webhook is asked and told is read from its typed facts, whatever text
-        // its registrant sent beside them (§6.9). Only its registrant is shown the whole sink.
+        // its registrant sent beside them (§6.9). Every member is told the whole sink, which the
+        // declaration is for: it receives their words.
         let declared = if config.kind == Kind::Egress {
             match config.approval_text() {
                 Ok(text) => text,

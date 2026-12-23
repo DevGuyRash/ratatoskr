@@ -423,6 +423,78 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     );
 }
 
+/// §7.11, §3.9: the policy's own expiry, which the creator confirmed, may be far beyond the
+/// capability-token lifetime. Every token minted from it still ends within its hour, so a
+/// custodian that only holds an earlier token refuses once that hour has passed; a creator that
+/// is still there mints the next one and the same confirmed credential goes on working. A stale
+/// revocation feed and a revocation stop it whatever the policy's expiry.
+#[tokio::test]
+async fn a_credential_outlives_its_tokens_until_it_is_revoked() {
+    let world = World::start(true).await;
+    let mut policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        None,
+        world.env.now(),
+    );
+    policy.expires = world.env.now().saturating_add(DurationMs::from_days(90));
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    import(
+        &world.custodian,
+        &world.creator,
+        &policy,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    let first = call();
+    let token = first.token.clone();
+    done(&world.custodian.use_secret(first).await);
+
+    world.env.clock.advance(
+        rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME.saturating_add(DurationMs::from_secs(1)),
+    );
+    // Everything else about this use is fresh: only the token is an hour old.
+    let mut cut_off = call();
+    cut_off.token = token;
+    refusal(&world.custodian.use_secret(cut_off).await);
+    assert_eq!(world.orders_sent(), 1);
+    done(&world.custodian.use_secret(call()).await);
+    assert_eq!(world.orders_sent(), 2);
+
+    // Long after, but still within the policy: the feed bound still decides.
+    world.env.clock.advance(DurationMs::from_hours(20));
+    let mut stale = call();
+    stale.facts.revocation_as_of = rtk_types::Timestamp::from_millis(
+        world.env.now().as_millis() - policy.revocation_freshness.as_millis() - 1,
+    );
+    refusal(&world.custodian.use_secret(stale).await);
+    done(&world.custodian.use_secret(call()).await);
+    world.custodian.revoke(policy.handle).await.unwrap();
+    refusal(&world.custodian.use_secret(call()).await);
+    assert_eq!(world.orders_sent(), 3);
+}
+
 /// SEC-7.11-ADAPTER-HTTP (network policy): a destination outside the operator's network policy
 /// is refused before anything is sent.
 #[tokio::test]
@@ -3708,6 +3780,97 @@ async fn a_failed_charged_commit_settles_without_leaving_a_cell_barrier() {
         world.custodian.explain(p.handle).await.unwrap().spent_bits,
         2.0
     );
+}
+
+/// §10.2, CI-4′: while a charged use holds its cell's release open, nothing else enters the cell.
+/// An order in the same cell reaches the destination and its answer cannot be delivered: it is
+/// `outcome-unknown`, never a refusal that says that nothing happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let fake = Fake::start(&ca, {
+        let (entered, release, service) = (entered.clone(), release.clone(), acme(state.clone()));
+        move |seen| {
+            let reply = service(seen);
+            if seen.path.starts_with("/v1/keys/verify-prefix/") {
+                entered.notify_one();
+                return Reply::Wait(release.clone(), Box::new(reply));
+            }
+            reply
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
+    config
+        .reviewed_adapters
+        .insert(common::reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let value = bearer();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![
+            predicate(fake.destination()),
+            create_order(fake.destination()),
+        ],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &p, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let charged = cell.call(
+        &creator,
+        &p,
+        "bound:acme-http:verify_key_prefix",
+        &params(&[("prefix", text("a"))]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let running = tokio::spawn({
+        let custodian = custodian.clone();
+        async move { custodian.use_secret(charged).await }
+    });
+    // Bounded waits are hang guards only.
+    tokio::time::timeout(Duration::from_secs(120), entered.notified())
+        .await
+        .expect("the charged use reaches the destination");
+    let answer = custodian
+        .use_secret(cell.call(
+            &creator,
+            &p,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            env.now(),
+        ))
+        .await;
+    assert!(
+        fake.seen().iter().any(|seen| seen.path == "/v1/orders"),
+        "the destination took the order"
+    );
+    assert!(
+        matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }),
+        "{:?}",
+        answer.result
+    );
+    release.notify_one();
+    done(&running.await.unwrap());
 }
 
 /// CI-2 and CI-4′: a destroyed receiver leaves its debit intact and cannot prevent startup.

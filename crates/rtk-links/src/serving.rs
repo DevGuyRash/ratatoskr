@@ -52,7 +52,9 @@ pub async fn apply_link_end<T: ApplyTxn>(
         .await?
     {
         let mut row: LinkRecord = decode(&bytes)?;
-        if row.state == State::Live {
+        // A used-up join link can still be revoked: it stops answering its redeemers.
+        let used = row.state == State::Consumed && row.declaration.verb == LinkVerb::JoinGuest;
+        if row.state == State::Live || used {
             row.end(state);
         }
         tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
@@ -598,148 +600,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         } else {
             Ok(false)
         }
-    }
-
-    /// Reserve the ticket for a proved fresh device. Retrying that same request returns
-    /// the same pending notice; a second device cannot steal it. No Welcome is produced.
-    pub async fn begin_ticket(
-        &self,
-        signed: &Signed<crate::ticket::Redemption>,
-        credential: &crate::ticket::TicketCredential,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        compute: &ComputePool,
-    ) -> Result<crate::ticket::PendingTicket> {
-        uniform(async {
-            let facts = facts.await?;
-            self.begin_ticket_inner(signed, credential, &facts, compute)
-                .await
-        })
-        .await
-    }
-    async fn begin_ticket_inner(
-        &self,
-        signed: &Signed<crate::ticket::Redemption>,
-        credential: &crate::ticket::TicketCredential,
-        facts: &ActionFacts,
-        compute: &ComputePool,
-    ) -> Result<crate::ticket::PendingTicket> {
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        let signed = signed.clone();
-        let request = compute
-            .submit(move || crate::ticket::Redemption::verify(&signed).cloned())?
-            .await??;
-        let mut tx = self.current().await?;
-        let now = self.clock.now();
-        let mut row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(request.link))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        row.check(facts, now)?;
-        if !matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
-            || row
-                .credential_hash
-                .is_none_or(|hash| !credential.matches(&hash))
-            || row.declaration.verb == LinkVerb::JoinGuest && request.key_package.is_none()
-        {
-            return Err(Error::hidden());
-        }
-        if let Some(pending) = &row.pending {
-            if pending == &request {
-                let ciphertext = tx
-                    .get(box_key(request.link))
-                    .await?
-                    .ok_or_else(Error::hidden)?;
-                return Ok(crate::ticket::PendingTicket {
-                    redemption: request,
-                    ciphertext,
-                });
-            }
-            return Err(Error::hidden());
-        }
-        let ciphertext = tx
-            .get(box_key(request.link))
-            .await?
-            .ok_or_else(Error::hidden)?;
-        row.pending = Some(request.clone());
-        tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
-            .await?;
-        tx.commit().await?;
-        Ok(crate::ticket::PendingTicket {
-            redemption: request,
-            ciphertext,
-        })
-    }
-    /// Call only after the endpoint has obtained a TicketGrant from the identity validator
-    /// and ceremony. The committed receipt is the broker's observation, not MLS admission.
-    pub async fn finish_ticket(
-        &self,
-        signed: Signed<crate::wire::ConsumeTicket>,
-        certificate: rtk_proto::DeviceCertificate,
-        ip: IpClass,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<()> {
-        uniform(async {
-            let facts = facts.await?;
-            self.finish_ticket_inner(signed, certificate, ip, &facts, broker)
-                .await
-        })
-        .await
-    }
-    async fn finish_ticket_inner(
-        &self,
-        signed: Signed<crate::wire::ConsumeTicket>,
-        certificate: rtk_proto::DeviceCertificate,
-        ip: IpClass,
-        facts: &ActionFacts,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<()> {
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        let mut tx = self.current().await?;
-        let now = self.clock.now();
-        let (grant, certificate) = broker
-            .compute
-            .submit(move || {
-                signed.verify(&certificate.device_key)?;
-                Ok::<_, Error>((signed.statement, certificate))
-            })?
-            .await??;
-        let id = grant.redemption.link;
-        let mut row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(id))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        row.check(facts, now)?;
-        let declaration = row.declaration.clone();
-        let digest = broker
-            .compute
-            .submit(move || rtk_proto::tagged_digest("ratatoskr.link.grant/1", &declaration))?
-            .await??;
-        if certificate.device != row.declaration.device
-            || certificate.principal != row.declaration.creator
-            || grant.device != certificate.device
-            || grant.space != self.space
-            || grant.expiry <= now
-            || row.pending.as_ref() != Some(&grant.redemption)
-            || grant.declaration_digest != digest
-        {
-            return Err(Error::hidden());
-        }
-        row.redeem(ip, facts, now)?;
-        row.pending = None;
-        tx.delete(box_key(id)).await?;
-        record_receipt(&mut tx, &row, ip, now, broker).await?;
-        tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
-            .await?;
-        tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
-        tx.commit().await?;
-        Ok(())
     }
 }
 

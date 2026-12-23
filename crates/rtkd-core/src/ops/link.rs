@@ -15,8 +15,8 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match config.broker_endpoint() {
-                    Some(origin) => Some(origin.to_owned()),
+                let origin = match endpoint.remote_broker(&config)? {
+                    Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
                 origin
@@ -129,7 +129,9 @@ pub(super) async fn dispatch(
                 .link_get(space, input.link, broker_origin(&endpoint, &context).await?)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(operation, link_view(summary, None))
+            let mut view = link_view(summary, None);
+            add_redeemers(&endpoint, space, &mut view).await?;
+            crate::api::completed(operation, view)
         }
         (OperationId::LinkList, Request::LinkList(input)) => {
             let mut spaces = match input.space {
@@ -178,7 +180,9 @@ pub(super) async fn dispatch(
                 };
                 for row in rows {
                     next_cursor = Some(format!("{}/{}", space, row.declaration.link));
-                    items.push(link_view(row, None));
+                    let mut view = link_view(row, None);
+                    add_redeemers(&endpoint, space, &mut view).await?;
+                    items.push(view);
                 }
                 if items.len() == input.limit as usize {
                     break;
@@ -192,6 +196,15 @@ pub(super) async fn dispatch(
         (OperationId::LinkRevoke, Request::LinkRevoke(input)) => {
             let client = endpoint.sequencer().await?;
             let space = link_scope(&endpoint, &context, input.link).await?;
+            // Whom to remove is settled first, so that nobody who may not remove them ends the
+            // link believing that its guests go too.
+            if input.remove_guests {
+                endpoint
+                    .endpoint()
+                    .remove_link_guests(space, input.link)
+                    .await
+                    .map_err(domain)?;
+            }
             let committed = client
                 .revoke_link(space, input.link)
                 .await
@@ -224,8 +237,8 @@ pub(super) async fn dispatch(
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match config.broker_endpoint() {
-        Some(origin) => origin.to_owned(),
+    let origin = match endpoint.remote_broker(&config)? {
+        Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
             .await?
@@ -292,7 +305,113 @@ fn link_view(
         ),
         short_url: None,
         shortener_outcome: None,
+        uses: d.uses,
+        redemptions: summary.redemptions,
+        join: (d.verb == rtk_policy::LinkVerb::JoinGuest).then(|| rtk_api::dto::LinkJoinView {
+            threads: d.guest_threads.into_iter().collect(),
+            approve_on_redeem: d.approve_on_redeem,
+            projection: matches!(
+                d.join_target,
+                Some(rtk_links::machine::JoinTarget::Projection { .. })
+            ),
+            redeemers: Vec::new(),
+            guests: Vec::new(),
+        }),
+        enrolling: None,
     }
+}
+
+/// Who redeemed a link of this endpoint's and waits for its decision, and who came in by it
+/// (§13.8).
+async fn add_redeemers(
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    view: &mut rtk_api::dto::LinkView,
+) -> Result<()> {
+    let endpoint = endpoint.endpoint();
+    if let Some(join) = &mut view.join {
+        let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
+        join.redeemers = waiting.into_iter().map(redeemer_view).collect();
+        join.guests = endpoint
+            .link_guests(space, view.link)
+            .await
+            .map_err(domain)?;
+    }
+    if view.verb == rtk_policy::LinkVerb::Enroll {
+        view.enrolling = endpoint
+            .enrollment_link_redeemer(view.link)
+            .await
+            .map_err(domain)?
+            .map(redeemer_view);
+    }
+    Ok(())
+}
+
+pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyView {
+    rtk_api::dto::LinkPartyView {
+        principal: party.principal,
+        handle: party.handle,
+        org: party.org,
+        kind: super::governance::requester_kind(party.kind),
+    }
+}
+
+fn redeemer_view(waiting: rtk_sdk::LinkRedemption) -> rtk_api::dto::LinkRedeemerView {
+    rtk_api::dto::LinkRedeemerView {
+        request: waiting.request,
+        principal: waiting.principal,
+        device: waiting.device,
+        code: waiting.code,
+        proposal: waiting.proposal,
+        who: waiting.party.map(party_view),
+    }
+}
+
+/// What redeeming a link takes: its URL, its passphrase, and the network that reaches it.
+pub(crate) type Redeemable = (
+    zeroize::Zeroizing<String>,
+    Option<zeroize::Zeroizing<Vec<u8>>>,
+    rtk_net::Network,
+);
+pub(crate) async fn redeemable(
+    input: &rtk_api::dto::JoinLinkInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<Redeemable> {
+    let transfer = Some(input.credential_transfer);
+    let url = holder_url(endpoint, context, input.link, transfer).await?;
+    let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
+    let network = network_for(endpoint, &url).await?;
+    Ok((url, passphrase, network))
+}
+
+/// `join` with a link (§13.5, §13.8): fetch and open its ticket box, then redeem it. The join
+/// driver carries the redemption to the broker and the exchange to its end.
+pub(super) async fn join(
+    input: rtk_api::dto::JoinLinkInput,
+    endpoint: &Arc<EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<(rtk_sdk::JoinProgress, rtk_sdk::LinkRedemption)> {
+    let (url, passphrase, network) = redeemable(&input, endpoint, context).await?;
+    // The broker the link is on also carries the exchange, so this endpoint has to be its client.
+    let origin = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    if origin.destination().origin().as_str() != broker_origin(endpoint, context).await? {
+        return Err(Error::refused(
+            Outcome::TargetMismatch,
+            "a join link is redeemed at the broker that serves it",
+        ));
+    }
+    let ticket = endpoint
+        .endpoint()
+        .open_join_ticket(&url, passphrase, &network)
+        .await
+        .map_err(domain)?;
+    frontend(context, ticket.declaration.source_label)?;
+    endpoint
+        .endpoint()
+        .redeem_join_ticket(ticket)
+        .await
+        .map_err(domain)
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
@@ -303,7 +422,7 @@ fn link_view(
 /// whatever the custody.
 fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
-    context: &DispatchContext,
+    classes: &rtk_api::dto::ClassReport,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
     let Some(shortener) = &input.shortener else {
         return Ok(None);
@@ -316,8 +435,8 @@ fn shortener_of(
         tags: shortener.tags.clone(),
     };
     spec.check(input.level, input.verb).map_err(domain)?;
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -339,7 +458,7 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
-    let shortener = shortener_of(&input, context)?;
+    let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
@@ -349,11 +468,45 @@ async fn create(
                 .ok_or_else(|| Error::malformed("a drop box needs its quota"))?,
         ),
         rtk_policy::LinkVerb::View => return Err(Error::malformed("a quota is for a drop box")),
-        rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => {
-            return Err(Error::refused(
-                Outcome::CapabilityAbsent,
-                "this link form is not available yet",
-            ));
+        rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => None,
+    };
+    let join = match (input.verb, &input.join) {
+        (rtk_policy::LinkVerb::JoinGuest, Some(join)) => Some(rtk_sdk::links::JoinSpec {
+            threads: join.threads.iter().copied().collect(),
+            approve_on_redeem: join.approve_on_redeem,
+            uses: input.uses.unwrap_or(1),
+            projection: join.projection,
+        }),
+        (rtk_policy::LinkVerb::JoinGuest, None) => {
+            return Err(Error::malformed("a join link names its guests' threads"));
+        }
+        (_, None) => None,
+        (_, Some(_)) => return Err(Error::malformed("only a join link admits guests")),
+    };
+    let enroll = match &input.enroll {
+        None => None,
+        Some(enroll) => {
+            let (kind, custody) = crate::identity::ticket_principal(enroll.principal.clone())?;
+            // A link names no operator, and a service is enrolled only with one.
+            if custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a service enrolls by ticket and not by link",
+                ));
+            }
+            let org_ticket = match &enroll.org_ticket {
+                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                None => {
+                    // Only who keeps the org's identity authority can enroll whoever redeems it.
+                    crate::identity::org_authority(&endpoint).await?;
+                    None
+                }
+            };
+            Some(rtk_sdk::EnrollSpec {
+                kind,
+                approve_on_redeem: enroll.approve_on_redeem,
+                org_ticket,
+            })
         }
     };
     // A secret box's deposits are sealed to a key only the custodian holds (§13.5).
@@ -386,6 +539,8 @@ async fn create(
                     secret_receiver,
                 }),
                 shortener,
+                join,
+                enroll,
             },
             pass,
             gateway,
@@ -395,6 +550,29 @@ async fn create(
         context,
     )
     .await
+}
+
+/// Keep the org's ticket that an enrollment link is to hand over, once its secret opens it.
+async fn hold_org_ticket(
+    input: &rtk_api::dto::OrgTicketInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<rtk_identity::EnrollmentTicketId> {
+    let ticket = input
+        .ticket
+        .decode()
+        .map_err(|_| Error::malformed("org enrollment ticket"))?;
+    let bearer = super::transfer::read_completed(context, input.bearer_transfer, 32).await?;
+    let token = crate::roles::enrollment::bearer_token(&bearer)?;
+    endpoint
+        .endpoint()
+        .enrollment_proof(&ticket, &token)
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .hold_org_ticket(ticket, bearer)
+        .await
+        .map_err(domain)
 }
 
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).
@@ -698,6 +876,8 @@ async fn paste(
                 paste: true,
                 drop: None,
                 shortener: None,
+                join: None,
+                enroll: None,
             },
             pass,
             gateway: None,

@@ -1,7 +1,8 @@
-//! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted
-//! ordinal before returning its signed grant; losing that response consumes the ordinal.
+//! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted ordinal
+//! before returning its signed grant. A device that lost the answer asks with the same receipt and
+//! gets the same grant, until another device's view was recorded after it.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind, seq_key};
+use crate::store::{kind, seq_key};
 use crate::{InboxState, Result, SdkError};
 pub use rtk_broker::read_claim::{ReadClaimGrant, ReadClaimRequest};
 use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
@@ -30,29 +31,6 @@ pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClai
     }
     Ok(grant)
 }
-pub(crate) fn recover(tx: &Tx<'_>) -> Result<()> {
-    let mut after = None;
-    loop {
-        let page = tx.scan_after::<ReadClaimGrant>(GRANT, &[], after.as_deref(), 128)?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, grant) in page {
-            let message = grant.prior.target();
-            let mut claims = grant.prior;
-            claims.attempt_lost();
-            tx.put(kind::CLAIM, &key, &claims)?;
-            if let Some(mut entry) = crate::dispatch::inbox_entry(tx, message)? {
-                entry.state = InboxState::ViewConsumedUnconfirmed;
-                crate::dispatch::store_entry(tx, &entry)?;
-                crate::receive::queue_denial(tx, message, Outcome::ViewConsumedUnconfirmed)?;
-            }
-            after = Some(key);
-        }
-    }
-    tx.delete_prefix(GRANT, &[])?;
-    tx.delete_prefix(INTENT, &[])
-}
 impl Endpoint {
     /// Prepare the exact receipt a broker claim service must serialize for this principal.
     pub async fn request_read_claim(&self, message: MessageRef) -> Result<ReadClaimRequest> {
@@ -65,6 +43,16 @@ impl Endpoint {
             }
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
+            // A view is not counted for a refusal this device already knows. A grant in hand means
+            // it was counted.
+            if ctx
+                .tx
+                .exists(kind::CO_DEVICES, &seq_key(message.space, message.seq))?
+                && !ctx.tx.exists(GRANT, &seq_key(message.space, message.seq))?
+                && let Err(outcome) = crate::dispatch::claimable(ctx, message)?
+            {
+                return Err(outcome.into());
+            }
             // An intent that is still here was never used: its grant, if any, was lost on the
             // way. Asking with the same receipt returns that grant instead of losing the view.
             let key = seq_key(message.space, message.seq);
@@ -154,6 +142,14 @@ impl crate::BrokerClient {
         if !self.endpoint.view_shared(message).await? {
             return Ok(());
         }
+        match self.claim_once(message).await {
+            // The receipt this device kept was overtaken by a view on another one.
+            Err(error) if error.outcome() == Outcome::CasConflict => self.claim_once(message).await,
+            answer => answer,
+        }
+    }
+
+    async fn claim_once(&self, message: MessageRef) -> Result<()> {
         let request = self.endpoint.request_read_claim(message).await?;
         let answer = self
             .domain_request(
@@ -164,23 +160,28 @@ impl crate::BrokerClient {
                 request,
             )
             .await;
-        match answer {
+        let error = match answer {
             Ok(frame) => {
-                self.endpoint
+                return self
+                    .endpoint
                     .apply_read_claim(rtk_codec::from_slice(&frame.body)?)
-                    .await
+                    .await;
             }
-            Err(error) if error.outcome() == Outcome::TargetBurned => {
-                self.endpoint
-                    .run_changed(move |ctx| {
-                        ctx.tx
-                            .delete(INTENT, &seq_key(message.space, message.seq))?;
-                        crate::receive::burn_copy(ctx, message.space, message.seq)
-                    })
-                    .await?;
-                Err(error)
-            }
-            Err(error) => Err(error),
+            Err(error) => error,
+        };
+        let burned = error.outcome() == Outcome::TargetBurned;
+        if burned || error.outcome() == Outcome::CasConflict {
+            self.endpoint
+                .run_changed(move |ctx| {
+                    ctx.tx
+                        .delete(INTENT, &seq_key(message.space, message.seq))?;
+                    if burned {
+                        crate::receive::burn_copy(ctx, message.space, message.seq)?;
+                    }
+                    Ok(())
+                })
+                .await?;
         }
+        Err(error)
     }
 }

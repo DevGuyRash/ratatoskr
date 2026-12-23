@@ -524,7 +524,7 @@ where
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
-            session_prove(server, request, binding).await
+            session_prove(server, request, ip, binding).await
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
@@ -584,6 +584,7 @@ where
 async fn session_prove<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> Response<Body>
 where
@@ -603,7 +604,7 @@ where
     let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, binding, Liveness::https(idle))
+        .prove(&server.shared, prove, ip, binding, Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -893,7 +894,12 @@ where
 }
 
 /// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
-async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+async fn feed<P, J>(
+    server: Arc<Server<P, J>>,
+    path: &str,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -911,20 +917,34 @@ where
         return not_found();
     };
     let shared = &server.shared;
-    let (reply, response) = tokio::sync::oneshot::channel();
-    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
-    if crate::space::handle(shared, space)
-        .submit(crate::space::Command::Feed { reply }, retry)
-        .is_err()
-    {
+    let rate = shared.rates.feeds;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-feed" } else { "feed" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
             Bytes::from_static(b"overloaded"),
         );
     }
-    let Ok(Ok(feed)) = response.await else {
-        return not_found();
+    let feed = match crate::posts::feed(shared, space).await {
+        Ok(feed) => feed,
+        Err(crate::BrokerError::Overloaded { .. }) => {
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+        Err(_) => return not_found(),
     };
     if format == "atom" {
         respond(
@@ -1030,7 +1050,9 @@ where
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => {
+            feed(server, path, ip, relayed).await
+        }
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
             link(server, request, ip, relayed).await
         }
@@ -1371,40 +1393,11 @@ where
             Err(error) => return enrollment_failure(error),
         },
     };
-    if let Some((authority, device, entry)) = reply.admission {
-        let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
-            || shared.journals.mode() != crate::ServingMode::Serving
-        {
-            return not_found();
-        }
-        let kt = shared.kt.clone();
-        let now = shared.now();
-        let publication = crate::space::run_compute(shared, move || {
-            // None requires absence under the KT lock. A racing retry may have
-            // published the very same admission before this attempt.
-            let principal = entry.principal;
-            match kt.publish(org, None, entry.clone(), now) {
-                Ok(_) => Ok(()),
-                Err(BrokerError::Refused(Outcome::CasConflict))
-                    if kt.entry(principal).as_ref() == Some(&entry) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        })
-        .await;
-        if let Err(error) = publication {
-            return enrollment_failure(error);
+    if let Some(listing) = reply.admission {
+        match crate::kt::list(shared, listing).await {
+            Ok(()) => {}
+            Err(BrokerError::Refused(Outcome::NotAdmitted)) => return not_found(),
+            Err(error) => return enrollment_failure(error),
         }
     }
     respond(
@@ -1469,7 +1462,11 @@ where
         };
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    let result = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        kt.lookup(identifier.clone())
+    })
+    .await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1683,6 +1680,7 @@ where
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
         let note = kt.checkpoint(keys.kt_log())?;
         if !member_operated {
             return Ok(note);
@@ -1723,7 +1721,11 @@ where
         size,
         root,
     };
-    match shared.kt.consistency(&old) {
+    match shared
+        .kt
+        .require_complete()
+        .and_then(|()| shared.kt.consistency(&old))
+    {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }
@@ -1760,7 +1762,7 @@ where
         return not_found();
     };
     let upgraded = hyper::upgrade::on(&mut request);
-    let shared = server.shared.clone();
+    let (shared, ip) = (server.shared.clone(), conn.ip);
     shared.tracker.spawn(async move {
         let _permit = permit;
         let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
@@ -1779,7 +1781,7 @@ where
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        if let Err(error) = ws_session(server, ws, binding).await {
+        if let Err(error) = ws_session(server, ws, ip, binding).await {
             tracing::debug!(%error, "websocket session ended");
         }
     });
@@ -1815,6 +1817,7 @@ where
 async fn ws_session<P, J, S>(
     server: Arc<Server<P, J>>,
     mut ws: WebSocketStream<S>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> BrokerResult<()>
 where
@@ -1856,7 +1859,7 @@ where
                     let liveness = Liveness::wss(probes.clone());
                     match server
                         .sessions
-                        .prove(&shared, prove, binding, liveness)
+                        .prove(&shared, prove, ip, binding, liveness)
                         .await
                     {
                         Ok(session) => {

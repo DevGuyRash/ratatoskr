@@ -63,6 +63,10 @@ impl RecipientCopy {
     pub fn state(&self) -> CopyState {
         self.state
     }
+    /// Whether the burn was a global one, of every copy.
+    pub fn burned_globally(&self) -> bool {
+        self.global_burn
+    }
     pub fn is_deleted(&self) -> bool {
         matches!(
             self.state,
@@ -387,6 +391,16 @@ impl ReadClaims {
         self.owner = None;
         Ok(())
     }
+    /// Whether `receipt` was recorded already or is older than the last attempt, so that it can
+    /// never count as the next one: its device has to sign another.
+    pub fn overtook(&self, receipt: &rtk_proto::Signed<rtk_proto::Receipt>) -> Result<bool, Error> {
+        Ok(self
+            .last_attempt
+            .is_some_and(|at| receipt.statement.observed_at() < at)
+            || self
+                .receipts
+                .contains(&crate::integrity::receipt_digest(receipt)?))
+    }
     pub fn record_attempt(
         &mut self,
         signed: &rtk_proto::Signed<rtk_proto::Receipt>,
@@ -403,10 +417,7 @@ impl ReadClaims {
         if receipt.kind() != rtk_proto::ReceiptKind::DispatchAttempted
             || receipt.subject() != &rtk_proto::ReceiptSubject::Message(self.target)
             || authority.principal != self.principal
-            || self.receipts.contains(&digest)
-            || self
-                .last_attempt
-                .is_some_and(|at| receipt.observed_at() < at)
+            || self.overtook(signed)?
         {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
@@ -448,12 +459,6 @@ impl ReadClaims {
         self.owner = None;
         self.recorded = false;
         Ok(self.attempts >= self.limit)
-    }
-    /// The attempt a grant allowed is spent though the grant was never used: its device lost it
-    /// with the process. The state a grant carries is the one before that attempt.
-    pub fn attempt_lost(&mut self) {
-        self.owner = None;
-        self.attempts = self.attempts.saturating_add(1).min(self.limit);
     }
     pub fn recover_unconfirmed(&mut self) -> Option<Outcome> {
         if !self.recorded {

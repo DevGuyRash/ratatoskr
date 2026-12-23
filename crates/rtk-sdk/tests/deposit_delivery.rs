@@ -70,6 +70,8 @@ async fn waiting_secrets(
             }),
         }),
         shortener: None,
+        join: None,
+        enroll: None,
     };
     // The space's authority reaches this device with the broker's first deliveries.
     let prepared = std::sync::Mutex::new(None);

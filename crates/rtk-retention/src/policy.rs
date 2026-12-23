@@ -356,6 +356,39 @@ pub struct TriggerFacts {
     pub(crate) active_read: Option<(rtk_types::DeviceId, u32)>,
 }
 impl TriggerFacts {
+    /// An event trigger that fired at `at`, for the sequencer that sequenced the event itself, or
+    /// an endpoint that has applied the sequenced event. Evidence somebody else presents goes
+    /// through `integrity::verify_trigger_authorization`.
+    pub fn sequenced(
+        target: rtk_types::MessageRef,
+        trigger: BurnTrigger,
+        at: Timestamp,
+        generation: Generation,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            at: Some(at),
+            generation: Some(generation),
+            event: Some(BurnCause::Trigger(trigger)),
+            ..Self::default()
+        }
+    }
+    /// `principal` chose to burn its own copy (§8.2).
+    pub fn own_copy(
+        target: rtk_types::MessageRef,
+        principal: PrincipalId,
+        at: Timestamp,
+        generation: Generation,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            principal: Some(principal),
+            at: Some(at),
+            generation: Some(generation),
+            event: Some(BurnCause::OwnCopy),
+            ..Self::default()
+        }
+    }
     pub fn target(&self) -> Option<rtk_types::MessageRef> {
         self.target
     }
