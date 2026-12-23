@@ -901,8 +901,9 @@ impl Endpoint {
             facts::put_marks(ctx.tx, &marks)?;
             ctx.tx
                 .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            ctx.tx
-                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+            crate::verification::keep_note(ctx.tx, &checkpoint)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))
         })

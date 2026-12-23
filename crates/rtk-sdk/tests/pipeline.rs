@@ -59,6 +59,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
         )
         .await

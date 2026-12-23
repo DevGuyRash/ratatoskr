@@ -1259,6 +1259,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     space::store(ctx.tx, &record)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
+    crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 

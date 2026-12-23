@@ -27,6 +27,7 @@ fn options(required: &[&CapabilityId]) -> rtk_sdk::space_management::CreationOpt
         },
         witness_k: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }
 

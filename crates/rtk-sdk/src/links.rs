@@ -1886,6 +1886,7 @@ impl Endpoint {
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,
                     kt_max_staleness: None,
+                    verified_within: None,
                 },
                 true,
             )?;

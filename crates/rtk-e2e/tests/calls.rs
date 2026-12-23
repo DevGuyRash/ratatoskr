@@ -69,6 +69,7 @@ async fn world(measured: bool) -> World {
                 archive_custodians: vec![],
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

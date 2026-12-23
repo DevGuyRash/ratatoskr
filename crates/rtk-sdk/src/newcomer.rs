@@ -350,7 +350,8 @@ pub(crate) fn epoch_started(
     view.starts.insert(group.epoch, digest);
     view.starts
         .retain(|epoch, _| epoch.saturating_add(EPOCHS) > group.epoch);
-    ctx.tx.put(VIEW, space.as_bytes(), &view)
+    ctx.tx.put(VIEW, space.as_bytes(), &view)?;
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
 }
 
 fn handoff_key(
@@ -496,7 +497,8 @@ pub(crate) fn accept(
             starts: BTreeMap::from([(group.epoch, digest)]),
             anchored: None,
         },
-    )
+    )?;
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
 }
 
 /// The handed open admissions are ones this newcomer could find: its own is the youngest, open

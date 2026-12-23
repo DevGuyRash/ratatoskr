@@ -112,6 +112,7 @@ pub(super) async fn dispatch(
                 retention: input.retention,
                 group: (group != current).then_some(group),
                 kt_max_staleness: input.kt_max_staleness,
+                verified_within: input.verified_within.map(verified_within),
                 witness_k,
                 ..Default::default()
             };
@@ -646,7 +647,17 @@ async fn creation_options(
         group,
         witness_k,
         kt_max_staleness: input.kt_max_staleness,
+        verified_within: input.verified_within.map(verified_within),
     })
+}
+
+fn verified_within(policy: rtk_api::dto::VerifiedWithinPolicy) -> rtk_sdk::VerifiedWithin {
+    use rtk_api::dto::VerifiedWithinPolicy as Policy;
+    match policy {
+        Policy::ByLabel => rtk_sdk::VerifiedWithin::ByLabel,
+        Policy::Off => rtk_sdk::VerifiedWithin::Off,
+        Policy::Within(within) => rtk_sdk::VerifiedWithin::Within(within),
+    }
 }
 
 impl DispatchContext {

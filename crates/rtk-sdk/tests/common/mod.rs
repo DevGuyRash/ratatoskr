@@ -242,6 +242,14 @@ impl Pki {
         self.kt_log.lock().unwrap().consistency(old)
     }
 
+    /// [`feeds`](Self::feeds) for an endpoint that reads KT from the log itself.
+    pub fn feeds_without_kt(&self, position: u64) -> Signed<AuthorityFeeds> {
+        let mut feeds = self.feeds(position).statement;
+        feeds.kt_at = None;
+        feeds.kt_head = None;
+        Signed::sign(feeds, &self.broker).unwrap()
+    }
+
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
         let now = self.now();

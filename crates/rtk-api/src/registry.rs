@@ -83,6 +83,7 @@ impl Profile {
                 },
                 F::SignatureInvalid,
                 F::NotAdmitted,
+                F::VerificationStale,
             ]);
         }
         match self {
@@ -634,28 +635,28 @@ catalogue! {
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
-    Up: "up", 4, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
+    Up: "up", 5, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", 4, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
-    SpaceCreate: "space.create", 5, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
-    SpaceList: "space.list", 4, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
-    SpaceGet: "space.get", 4, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
-    SpaceUpdate: "space.update", 5, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
+    SpaceCreate: "space.create", 6, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
+    SpaceList: "space.list", 5, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
+    SpaceGet: "space.get", 5, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
+    SpaceUpdate: "space.update", 6, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
     SpaceLeave: "space.leave", 2, SpaceRequest => Committed, Identity, false, "Leave a space, reporting pending removal honestly.";
     SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
     SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
-    SpaceFork: "space.fork", 6, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceFork: "space.fork", 7, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
     ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
-    TemplateApply: "template.apply", 5, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
-    Dm: "dm", 5, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair.";
+    TemplateApply: "template.apply", 6, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
+    Dm: "dm", 6, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";

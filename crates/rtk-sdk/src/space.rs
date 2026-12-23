@@ -224,6 +224,8 @@ pub struct SpacePolicy {
     pub rights: BTreeMap<PrincipalId, BTreeSet<Right>>,
     /// `kt-max-staleness` for admissions.
     pub kt_max_staleness: DurationMs,
+    /// How recently a member must have verified the space to send content (§7.7).
+    pub verified_within: crate::VerifiedWithin,
     /// The independent witnesses an admission's KT head needs.
     pub witness_k: u64,
     /// The creating principal.
@@ -306,6 +308,8 @@ struct SpacePolicyFieldsV2 {
     revoked: BTreeMap<Vec<u8>, Timestamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     issuers: BTreeMap<DeviceId, Signed<crate::capability::IssuerKey>>,
+    #[serde(default, skip_serializing_if = "crate::VerifiedWithin::is_default")]
+    verified_within: crate::VerifiedWithin,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -1260,6 +1264,12 @@ pub struct SpaceInfo {
     pub auditor: Option<PrincipalId>,
     /// How sure this endpoint is that it holds the space's state as its members do (§7.7).
     pub confirmation: crate::StateConfirmation,
+    /// Where the comparison with other members stands (§7.7).
+    pub verification: rtk_kt::VerificationState,
+    /// How recently this device must have verified the space to send content there, if at all, and
+    /// whether content waits for that now.
+    pub verified_within: Option<DurationMs>,
+    pub content_held: bool,
 }
 
 /// A thread's sealed title, announced to members inside the group.
@@ -2137,6 +2147,7 @@ pub(crate) fn plan_space(
         capability_root,
         rights: BTreeMap::new(),
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        verified_within: crate::VerifiedWithin::default(),
         witness_k: rtk_types::defaults::KT_WITNESS_K,
         creator: me,
         approval_threshold: 1,
@@ -2301,6 +2312,8 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             (label.label, label_text)
         }
     };
+    let verified_within = crate::verification::required(ctx.tx, &record)?;
+    let content_held = crate::verification::hold(ctx, &record)?.is_some();
     Ok(SpaceInfo {
         name: if record.policy.name.is_empty() {
             record.policy.template.id().to_owned()
@@ -2325,6 +2338,13 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
+        verification: if epoch == 0 && roster.is_empty() {
+            rtk_kt::VerificationState::Unchecked
+        } else {
+            crate::verification::state(ctx, space)?
+        },
+        verified_within,
+        content_held,
     })
 }
 

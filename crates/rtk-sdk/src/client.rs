@@ -433,19 +433,24 @@ impl BrokerClient {
     pub async fn wait_accepted(&self, id: OutboxId, timeout: Duration) -> Result<Seq> {
         let mut changes = self.endpoint.changes();
         self.flush();
-        tokio::time::timeout(timeout, async {
+        let accepted = tokio::time::timeout(timeout, async {
             loop {
                 match self.endpoint.outbox_status(id).await? {
                     OutboxStatus::Accepted { seq } => return Ok(seq),
                     OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued => {}
+                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
                 self.flush();
             }
         })
         .await
-        .map_err(|_| SdkError::Outcome(Outcome::DurablyQueued))?
+        .unwrap_or_else(|_| Err(SdkError::Outcome(Outcome::DurablyQueued)));
+        match (accepted, self.endpoint.outbox_status(id).await?) {
+            // Say what it waits for: a broker that answers does not help it.
+            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (accepted, _) => accepted,
+        }
     }
 
     /// Append an execution-evidence event to the broker's journal and wait for its durable

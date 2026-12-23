@@ -5280,6 +5280,7 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
             archive_custodians: vec![],
             witnesses: None,
             kt_max_staleness: None,
+            verified_within: None,
         })
         .await,
     );

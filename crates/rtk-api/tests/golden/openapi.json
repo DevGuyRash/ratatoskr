@@ -6888,6 +6888,7 @@
               "durably-queued",
               "policy-denied",
               "policy-input-stale",
+              "verification-stale",
               "budget-denied",
               "budget-unboundable",
               "declined-by-recipient-policy",
@@ -18444,6 +18445,17 @@
           "template": {
             "$ref": "#/components/schemas/CapabilityId"
           },
+          "verified_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedWithinPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "witnesses": {
             "anyOf": [
               {
@@ -18636,6 +18648,17 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "verified_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedWithinPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "witnesses": {
             "anyOf": [
               {
@@ -18650,6 +18673,45 @@
         "required": [
           "space",
           "if_generation"
+        ],
+        "type": "object"
+      },
+      "SpaceVerification": {
+        "description": "What this endpoint's comparison with other members says about the space (PRD §7.7), and what\nthe space's `verified_within` makes of it.",
+        "properties": {
+          "content_held": {
+            "description": "Content waits, `verification-stale`, until a comparison agrees again.",
+            "type": "boolean"
+          },
+          "required_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The time within which this device must have verified the space to send content there."
+          },
+          "state": {
+            "$ref": "#/components/schemas/VerificationView"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the last comparison agreed."
+          }
+        },
+        "required": [
+          "state",
+          "content_held"
         ],
         "type": "object"
       },
@@ -18687,6 +18749,9 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/SpaceVerification"
           }
         },
         "required": [
@@ -18697,7 +18762,8 @@
           "label",
           "policy_generation",
           "required_capabilities",
-          "confirmation"
+          "confirmation",
+          "verification"
         ],
         "type": "object"
       },
@@ -19424,6 +19490,43 @@
         ],
         "type": "object"
       },
+      "VerificationView": {
+        "enum": [
+          "verified",
+          "unchecked",
+          "stale",
+          "contradicted"
+        ],
+        "type": "string"
+      },
+      "VerifiedWithinPolicy": {
+        "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+        "oneOf": [
+          {
+            "const": "by-label",
+            "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "description": "No requirement.",
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Within this many milliseconds.",
+            "properties": {
+              "within": {
+                "$ref": "#/components/schemas/DurationMs"
+              }
+            },
+            "required": [
+              "within"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WaitForRequest": {
         "additionalProperties": false,
         "properties": {
@@ -20022,6 +20125,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -20173,7 +20277,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20325,7 +20430,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20474,7 +20580,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20622,7 +20729,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20770,7 +20878,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21354,7 +21463,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21502,7 +21612,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21651,6 +21762,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -21803,7 +21915,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21952,6 +22065,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -22104,7 +22218,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22432,6 +22547,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -22874,7 +22990,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23026,7 +23143,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23194,6 +23312,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -23346,7 +23465,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23497,7 +23617,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23648,7 +23769,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23799,7 +23921,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23950,7 +24073,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24245,7 +24369,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24396,7 +24521,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24544,7 +24670,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24695,7 +24822,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24847,7 +24975,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24995,7 +25124,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25178,6 +25308,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -25363,6 +25494,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -25548,6 +25680,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -25846,7 +25979,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25999,7 +26133,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26152,7 +26287,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26305,7 +26441,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26457,7 +26594,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26610,7 +26748,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26907,7 +27046,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27060,7 +27200,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27228,6 +27369,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -27382,7 +27524,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27535,7 +27678,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27688,7 +27832,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27985,7 +28130,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28138,7 +28284,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28321,6 +28468,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -28619,7 +28767,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28911,7 +29060,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29063,7 +29213,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29215,7 +29366,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29655,7 +29807,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29807,7 +29960,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30194,7 +30348,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/5"
+                          "const": "cli.json.dm/6"
                         }
                       }
                     }
@@ -30219,7 +30373,7 @@
         },
         "summary": "Open a direct space with contact consent using a target or a linked bridged pair.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/5",
+        "x-rtk-json-capability": "cli.json.dm/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -30249,7 +30403,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30401,7 +30556,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30549,7 +30705,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30697,7 +30854,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30845,7 +31003,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30997,7 +31156,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31441,7 +31601,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31624,6 +31785,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -31775,6 +31937,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -31958,6 +32121,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -32109,6 +32273,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -32292,6 +32457,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -32443,6 +32609,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -32735,7 +32902,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -32887,7 +33055,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33184,7 +33353,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33336,7 +33506,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33488,7 +33659,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33816,6 +33988,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -34145,6 +34318,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -34300,7 +34474,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34753,7 +34928,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34921,6 +35097,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -35235,6 +35412,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -35388,7 +35566,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -35541,7 +35720,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -35693,7 +35873,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -35989,7 +36170,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -36140,7 +36322,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -36582,6 +36765,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "view-consumed-unconfirmed"
         ],
         "x-rtk-peer-credentials-required": true
@@ -36733,7 +36917,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -36887,6 +37072,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "view-consumed-unconfirmed"
         ],
         "x-rtk-peer-credentials-required": true
@@ -37038,7 +37224,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -37500,6 +37687,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -37672,6 +37860,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -37844,6 +38033,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -38458,6 +38648,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -38774,6 +38965,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -38924,6 +39116,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -39217,6 +39410,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -39400,6 +39594,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -39635,7 +39830,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -39947,6 +40143,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -40260,6 +40457,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -40444,6 +40642,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -40598,7 +40797,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -41034,7 +41234,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -41202,6 +41403,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -41515,6 +41717,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -41699,6 +41902,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -41884,6 +42088,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -42213,6 +42418,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -42398,6 +42604,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -42871,6 +43078,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -43056,6 +43264,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -43241,6 +43450,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -43426,6 +43636,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -43581,7 +43792,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -43734,7 +43946,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44175,7 +44388,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44334,7 +44548,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44517,6 +44732,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -44820,7 +45036,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44978,7 +45195,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45423,7 +45641,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45580,7 +45799,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45738,7 +45958,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45895,7 +46116,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46052,7 +46274,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46209,7 +46432,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46366,7 +46590,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46524,7 +46749,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46621,7 +46847,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/5"
+                          "const": "cli.json.space.create/6"
                         }
                       }
                     }
@@ -46646,7 +46872,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/5",
+        "x-rtk-json-capability": "cli.json.space.create/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -46676,7 +46902,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46773,7 +47000,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/6"
+                          "const": "cli.json.space.fork/7"
                         }
                       }
                     }
@@ -46798,7 +47025,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/6",
+        "x-rtk-json-capability": "cli.json.space.fork/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -46847,6 +47074,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -46945,7 +47173,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.get/4"
+                          "const": "cli.json.space.get/5"
                         }
                       }
                     }
@@ -46970,7 +47198,7 @@
         },
         "summary": "Read a visible space and its earned label.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.get/4",
+        "x-rtk-json-capability": "cli.json.space.get/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -47290,7 +47518,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47442,7 +47671,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47594,7 +47824,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47746,7 +47977,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47843,7 +48075,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.list/4"
+                          "const": "cli.json.space.list/5"
                         }
                       }
                     }
@@ -47868,7 +48100,7 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.list/4",
+        "x-rtk-json-capability": "cli.json.space.list/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48042,7 +48274,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48194,7 +48427,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48291,7 +48525,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update/5"
+                          "const": "cli.json.space.update/6"
                         }
                       }
                     }
@@ -48316,7 +48550,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update/5",
+        "x-rtk-json-capability": "cli.json.space.update/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48346,7 +48580,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48935,7 +49170,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -49103,6 +49339,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -49275,6 +49512,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -49373,7 +49611,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/5"
+                          "const": "cli.json.template.apply/6"
                         }
                       }
                     }
@@ -49398,7 +49636,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/5",
+        "x-rtk-json-capability": "cli.json.template.apply/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -49428,7 +49666,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -49865,7 +50104,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -50013,7 +50253,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -50305,7 +50546,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -50402,7 +50644,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.up/4"
+                          "const": "cli.json.up/5"
                         }
                       }
                     }
@@ -50427,7 +50669,7 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.up/4",
+        "x-rtk-json-capability": "cli.json.up/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -50457,7 +50699,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -50640,6 +50883,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -51079,6 +51323,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -51229,6 +51474,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -51378,6 +51624,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -51527,6 +51774,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -51677,6 +51925,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true

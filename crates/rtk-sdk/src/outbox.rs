@@ -105,6 +105,10 @@ impl OutboxId {
 pub enum OutboxStatus {
     /// Durably queued, not yet prepared or not yet accepted (`durably-queued`).
     Queued,
+    /// Durably queued, and not sealed or sent until what the outcome names is resolved:
+    /// `verification-stale` until a comparison verifies the space again (§7.7). It then leaves
+    /// without being queued again.
+    Held(Outcome),
     /// Accepted and sequenced by the broker.
     Accepted {
         /// The sequence number the broker assigned.
@@ -394,9 +398,12 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
     Ok(entries)
 }
 
-/// The first open outbox entry of `space`.
-pub(crate) fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
-    if space::load(tx, space)?.pending_commit.is_some() {
+/// The first open outbox entry of `space` that may leave it. Unsealed content a stale
+/// verification holds (§7.7) is passed over.
+pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+    let tx = ctx.tx;
+    let record = space::load(tx, space)?;
+    if record.pending_commit.is_some() {
         // Membership maintenance may pass drafts held by a growth confirmation. Prepared
         // entries still go in chain order; unsealed drafts join only the resulting epoch.
         let mut after = None;
@@ -416,14 +423,85 @@ pub(crate) fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEnt
             }
         }
     }
-    match tx
-        .scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), None, 1)?
-        .into_iter()
-        .next()
-    {
-        Some((key, ())) => tx.get(kind::OUTBOX, &key),
-        None => Ok(None),
+    let holding = crate::verification::hold(ctx, &record)?.is_some();
+    let mut after = None;
+    loop {
+        let limit = if holding { 64 } else { 1 };
+        let page =
+            tx.scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), after.as_deref(), limit)?;
+        if page.is_empty() {
+            return Ok(None);
+        }
+        for (key, ()) in page {
+            let entry = tx.get::<OutboxEntry>(kind::OUTBOX, &key)?;
+            match &entry {
+                Some(open) if holding && unsealed_content(tx, open)? => after = Some(key),
+                _ => return Ok(entry),
+            }
+        }
     }
+}
+
+/// Whether `entry` is content nothing of which was sealed yet. A sealed message was verified when
+/// it was sealed, and what follows is that send repeated.
+fn unsealed_content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if !matches!(
+        (&entry.kind, &entry.state),
+        (EntryKind::Message, EntryState::Queued)
+    ) {
+        return Ok(false);
+    }
+    match body(tx, entry)? {
+        Some(bytes) => carries_content(&crate::store::stored_body(&bytes)?.payload),
+        None => Ok(true),
+    }
+}
+
+/// Whether `payload` says something to the members, as opposed to maintaining the space: who is
+/// in it, what they may do, what they have to stop, the keys and facts that takes, and what they
+/// compare. A space whose verification is stale holds the first and lets the second pass (§7.7),
+/// so that the members can verify it again, and an administrator can change what it requires.
+fn carries_content(payload: &Payload) -> Result<bool> {
+    use rtk_proto::ControlPayload;
+    let Payload::Control(control) = payload else {
+        return Ok(!matches!(payload, Payload::Checkpoint(_)));
+    };
+    Ok(match control {
+        ControlPayload::Cancel { .. }
+        | ControlPayload::Andon { .. }
+        | ControlPayload::Attempt(_) => false,
+        ControlPayload::OutcomeDetails { .. } => true,
+        #[cfg(feature = "calls")]
+        ControlPayload::Domain { name, body } if name == crate::calls::CONTROL => {
+            // One that brings its sender's voice into the space. The others take part of a call
+            // away or describe it.
+            use crate::calls::CallCommand;
+            matches!(
+                rtk_codec::from_slice(body)?,
+                CallCommand::Start { .. } | CallCommand::Join { .. }
+            )
+        }
+        ControlPayload::Domain { name, .. } => {
+            !(crate::newcomer::is_state_control(name)
+                || [
+                    crate::verification::CONTROL,
+                    space::ADMISSION_CONTROL,
+                    crate::rejoin::READMISSION_CONTROL,
+                    crate::space_management::LEAVE_CONTROL,
+                    crate::device_rotation::DEVICE_ROTATION_CONTROL,
+                    crate::identity_link::DEVICE_SET_CONTROL,
+                    crate::identity_journal::IDENTITY_CONTROL,
+                    crate::trust::ORG_ROOT_CONTROL,
+                    crate::withdrawal::CONTROL,
+                    crate::approval::REVOKE_CONTROL,
+                    crate::safety::CONTROL,
+                    crate::admission_key::RECEIVER_CONTROL,
+                    crate::admission_key::KEY_CONTROL,
+                    crate::ops::LOCATOR_KEY_CONTROL,
+                ]
+                .contains(&name.as_str()))
+        }
+    })
 }
 
 fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
@@ -862,7 +940,7 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    if let Some(entry) = next_open(ctx.tx, &record)? {
+    if let Some(entry) = next_open(ctx, &record)? {
         prepare_entry(ctx, &mut record, entry)?;
     }
     space::store(ctx.tx, &record)
@@ -871,10 +949,11 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// The next entry of a space that may leave it. In a contradicted space that is only this
 /// device's own signed side of the conflict (§7.7), after whatever was sealed before the conflict
 /// was found, which the evidence follows in the sender chain.
-fn next_open(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
+fn next_open(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
     if record.is_operational() || record.state == space::SpaceState::Leaving {
-        return first_open(tx, record.space);
+        return first_open(ctx, record.space);
     }
+    let tx = ctx.tx;
     let Some(evidence) = crate::newcomer::evidence(tx, record.space)? else {
         return Ok(None);
     };
@@ -940,7 +1019,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(());
     }
-    if let Some(mut entry) = first_open(ctx.tx, space)?
+    if let Some(mut entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
     {
@@ -971,6 +1050,10 @@ pub(crate) fn prepare_entry(
         return Ok(false);
     }
     if record.pending_commit.is_some() {
+        return Ok(false);
+    }
+    // Content waits for a comparison where the space requires a recent one (§7.7).
+    if crate::verification::hold(ctx, record)?.is_some() && unsealed_content(ctx.tx, &entry)? {
         return Ok(false);
     }
     // Content queued before a growth is sealed only for a membership this device accepted
@@ -1171,7 +1254,7 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     defer_held_prepared(ctx, space)?;
     // Drain earlier sends through the bounded send window before linking the update. Bulk
     // preparation here would encrypt the whole offline backlog inside one send transaction.
-    if let Some(entry) = first_open(ctx.tx, space)?
+    if let Some(entry) = first_open(ctx, space)?
         && (!matches!(entry.state, EntryState::Queued)
             || !matches!(entry_gate(ctx, &entry)?, SendGate::Paused(_)))
     {
@@ -1281,7 +1364,7 @@ pub(crate) fn sendable(
             continue;
         }
         working.space(space.space);
-        working.entry(first_open(ctx.tx, space.space)?.map(|entry| entry.id));
+        working.entry(first_open(ctx, space.space)?.map(|entry| entry.id));
         // A failed self-remove must not block unrelated spaces (§5). Roll back its MLS and
         // outbox writes together before continuing the outbound pass. A fault of this endpoint's
         // own storage or runtime is passed on with the pass's result, for the client to count
@@ -1299,14 +1382,14 @@ pub(crate) fn sendable(
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
-        if let Some(entry) = first_open(ctx.tx, space.space)?
+        if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
         {
             continue;
         }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
-        let next = next_open(ctx.tx, &record)?;
+        let next = next_open(ctx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
             && let Some(carrier) = ctx
@@ -1507,9 +1590,14 @@ impl Endpoint {
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
-            let status = load(ctx.tx, id)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                .status();
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let record = space::load(ctx.tx, entry.space)?;
+            if let Some(outcome) = crate::verification::hold(ctx, &record)?
+                && unsealed_content(ctx.tx, &entry)?
+            {
+                return Ok(OutboxStatus::Held(outcome));
+            }
+            let status = entry.status();
             if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,

@@ -291,4 +291,5 @@ pub use space::{
     SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
+pub use verification::VerifiedWithin;
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

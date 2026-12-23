@@ -390,7 +390,7 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     let principal = PrincipalId::from_bytes([2; 16]);
     check(
         "space.create",
-        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000}),
+        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000,"verified_within":{"within":600000}}),
     );
     check(
         "space.policy.set_envelope",

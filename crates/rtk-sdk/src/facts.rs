@@ -556,11 +556,7 @@ pub(crate) fn record(
             .as_ref()
             .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
         {
-            tx.put(
-                kind::SINGLETON,
-                crate::verification::KT_NOTE,
-                &proof.checkpoint,
-            )?;
+            crate::verification::keep_note(tx, &proof.checkpoint)?;
         }
     }
     if facts

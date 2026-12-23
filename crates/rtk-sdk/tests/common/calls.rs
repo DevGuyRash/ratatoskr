@@ -602,6 +602,7 @@ pub fn calls_space(name: &str) -> rtk_sdk::space_management::CreationOptions {
         },
         witness_k: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }
 

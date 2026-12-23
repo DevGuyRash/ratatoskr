@@ -343,6 +343,7 @@ async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
         )
         .await

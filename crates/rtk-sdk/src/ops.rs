@@ -593,7 +593,13 @@ pub(crate) fn apply_sequenced(
                 crate::mention::apply(ctx, record, sender, bytes)?;
             }
             crate::verification::CONTROL if !history_only => {
-                crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
+                crate::verification::receive(
+                    ctx,
+                    record.space,
+                    (sender, header.statement.sender_device),
+                    (message.seq, at),
+                    bytes,
+                )?;
             }
             space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
                 if let Err(error) = crate::space_management::apply_thread(
@@ -762,6 +768,7 @@ pub(crate) fn apply_sequenced(
                     checkpoint: checkpoint.clone(),
                     kt_checkpoint: crate::verification::note(ctx.tx)?,
                 },
+                at,
             )?;
         }
         Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {

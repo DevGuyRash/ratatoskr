@@ -59,6 +59,7 @@ async fn a_role_confers_call_rights_through_the_shipped_daemon_alone() {
                 archive_custodians: vec![],
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

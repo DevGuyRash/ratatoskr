@@ -1941,7 +1941,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up/4:request",
+      "$id": "urn:ratatoskr:cli.json.up/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -2433,6 +2433,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -2630,13 +2641,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/5:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -2705,6 +2744,17 @@
         "template": {
           "$ref": "#/$defs/CapabilityId"
         },
+        "verified_within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifiedWithinPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "witnesses": {
           "anyOf": [
             {
@@ -2771,7 +2821,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.list/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.list/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2830,7 +2880,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.get/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.get/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3070,6 +3120,17 @@
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -3264,13 +3325,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update/5:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -3368,6 +3457,17 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "verified_within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifiedWithinPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "witnesses": {
           "anyOf": [
@@ -3767,6 +3867,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -3968,13 +4079,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/6:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -4583,6 +4722,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -4793,13 +4943,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/5:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -4903,7 +5081,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/5:request",
+      "$id": "urn:ratatoskr:cli.json.dm/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -7838,6 +8016,7 @@
                 "durably-queued",
                 "policy-denied",
                 "policy-input-stale",
+                "verification-stale",
                 "budget-denied",
                 "budget-unboundable",
                 "declined-by-recipient-policy",
@@ -9171,6 +9350,7 @@
                 "durably-queued",
                 "policy-denied",
                 "policy-input-stale",
+                "verification-stale",
                 "budget-denied",
                 "budget-unboundable",
                 "declined-by-recipient-policy",
@@ -12661,6 +12841,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -12973,6 +13164,34 @@
             "alphabet_bits"
           ],
           "type": "object"
+        },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "WakeLevel": {
           "enum": [

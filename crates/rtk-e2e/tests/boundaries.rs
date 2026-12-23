@@ -2713,6 +2713,7 @@ async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )
@@ -3110,6 +3111,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

@@ -488,6 +488,23 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     }
 }
 
+fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+    use rtk_api::dto::VerificationView as View;
+    use rtk_kt::VerificationState;
+    let (state, verified_at) = match &info.verification {
+        VerificationState::Verified { at } => (View::Verified, Some(*at)),
+        VerificationState::Unchecked => (View::Unchecked, None),
+        VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
+        VerificationState::Contradicted { .. } => (View::Contradicted, None),
+    };
+    rtk_api::dto::SpaceVerification {
+        state,
+        verified_at,
+        required_within: info.verified_within,
+        content_held: info.content_held,
+    }
+}
+
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         label_text: info.label_text.clone(),
@@ -504,5 +521,6 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
                 rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
             }
         },
+        verification: verification_view(info),
     }
 }

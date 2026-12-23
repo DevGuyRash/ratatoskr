@@ -761,11 +761,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/5"
+    "schema": "cli.json.dm/6"
   },
   "enroll": {
     "operation": "enroll",
@@ -8503,11 +8509,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/5"
+    "schema": "cli.json.space.create/6"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -8525,11 +8537,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/6"
+    "schema": "cli.json.space.fork/7"
   },
   "space.get": {
     "operation": "space.get",
@@ -8547,11 +8565,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.get/4"
+    "schema": "cli.json.space.get/5"
   },
   "space.invite": {
     "operation": "space.invite",
@@ -8603,6 +8627,12 @@
             "label_text": "",
             "confirmation": {
               "state": "confirmed"
+            },
+            "verification": {
+              "state": "verified",
+              "verified_at": 1000,
+              "required_within": 3600000,
+              "content_held": false
             }
           }
         ],
@@ -8610,7 +8640,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.list/4"
+    "schema": "cli.json.space.list/5"
   },
   "space.policy.set_envelope": {
     "operation": "space.policy.set_envelope",
@@ -8650,11 +8680,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/5"
+    "schema": "cli.json.space.update/6"
   },
   "state.history": {
     "operation": "state.history",
@@ -8750,11 +8786,17 @@
         "label_text": "",
         "confirmation": {
           "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/5"
+    "schema": "cli.json.template.apply/6"
   },
   "template.get": {
     "operation": "template.get",
@@ -8865,12 +8907,18 @@
           "label_text": "",
           "confirmation": {
             "state": "confirmed"
+          },
+          "verification": {
+            "state": "verified",
+            "verified_at": 1000,
+            "required_within": 3600000,
+            "content_held": false
           }
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/4"
+    "schema": "cli.json.up/5"
   },
   "webhook.get": {
     "operation": "webhook.get",

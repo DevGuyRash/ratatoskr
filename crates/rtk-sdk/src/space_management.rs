@@ -61,6 +61,7 @@ pub struct CreationOptions {
     pub group: GroupPolicy,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
+    pub verified_within: Option<crate::VerifiedWithin>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
@@ -75,6 +76,7 @@ pub struct PolicyChange {
     pub auditor: Option<Option<PrincipalId>>,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
+    pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
 }
@@ -117,6 +119,7 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     rtk_types::defaults::Param::KtMaxStaleness.check(rtk_types::defaults::Value::Duration(
         policy.kt_max_staleness,
     ))?;
+    policy.verified_within.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
     let envelope = policy.envelope()?;
@@ -199,6 +202,9 @@ fn plan_named(
     }
     if let Some(age) = options.kt_max_staleness {
         planned.policy.kt_max_staleness = age;
+    }
+    if let Some(within) = options.verified_within {
+        planned.policy.verified_within = within;
     }
     policy_shape(&planned.policy, &planned.group)?;
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
@@ -440,6 +446,9 @@ impl Endpoint {
             }
             if let Some(value) = options.kt_max_staleness {
                 next.kt_max_staleness = value;
+            }
+            if let Some(value) = options.verified_within {
+                next.verified_within = value;
             }
             if let Some(value) = options.approval_threshold {
                 // At least one approver, and no more than the space can name.
