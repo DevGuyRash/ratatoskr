@@ -195,6 +195,8 @@ pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
+    /// It is the operator's own word: a device in it that came with a recovery code is listed although
+    /// this broker announced that recovery to nobody (§4.6).
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
     /// The members of its spaces operate this broker, and its KT log has no independent

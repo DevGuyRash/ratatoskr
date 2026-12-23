@@ -707,6 +707,11 @@ where
                 }
                 Some(_) => {}
                 None => {
+                    if entry.devices.iter().any(|device| {
+                        matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                    }) {
+                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                    }
                     broker.kt_append(
                         rtk_kt::LookupIdentifier::Principal(principal),
                         entry,
