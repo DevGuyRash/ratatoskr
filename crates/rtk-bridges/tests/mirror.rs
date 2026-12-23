@@ -363,6 +363,26 @@ async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
     assert_eq!(body["ts"], "post-1");
 }
 
+/// The bridge answered its invitation, and the attachment ended before anybody took the answer up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_detached_before_it_was_admitted_stays_out() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let answered = s.bridge.serve_handoffs(s.space).await.unwrap().answered;
+    assert_eq!(answered, [s.id]);
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();
+    let (_, offer) = held.offers.into_iter().next().unwrap();
+    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&offer).unwrap();
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let refused = attach::admit(&s.alice.endpoint, &s.a, None, offer).await;
+    assert_eq!(refused.err().unwrap().0, rtk_types::Outcome::NotAdmitted);
+    let info = s.alice.endpoint.space_info(s.space).await.unwrap();
+    assert!(!info.members.contains(&s.member.principal));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detaching_is_an_authority_event_that_stops_queued_posts() {
     let _serial = SERIAL.lock().await;

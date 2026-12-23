@@ -251,12 +251,15 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::airlock::sent_view(sent))
         }
         (OperationId::SpaceInviteWithdraw, Request::SpaceInviteWithdraw(input)) => {
-            endpoint
+            let withdrawn = endpoint
                 .endpoint()
                 .withdraw_invitation(input.space, input.principal)
                 .await
                 .map_err(domain)?;
             context.lifecycle.introductions.notify_one();
+            if withdrawn == rtk_sdk::Withdrawn::OnItsWay {
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
             crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {

@@ -118,7 +118,7 @@ pub(crate) enum Decision {
     Approved,
     /// The requester's answer is being carried out.
     Admitting,
-    /// Another device approved it, and only that one takes it back.
+    /// Another device approved it: this one ends it only through the space.
     Elsewhere(PrincipalId, DeviceId),
     Final,
 }
@@ -614,6 +614,8 @@ impl Endpoint {
                     AfterSend::Offer,
                 )
             } else {
+                // An invitation made for it without an exchange.
+                permission::end(ctx, space, permission::Which::Exchange(request))?;
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
             ctx.tx

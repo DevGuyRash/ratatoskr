@@ -182,7 +182,7 @@ mod join;
 mod join_flow;
 mod join_packages;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
