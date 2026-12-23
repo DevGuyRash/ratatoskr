@@ -357,13 +357,12 @@ impl Passkey {
     }
 }
 
+/// Ask for a direct space until the other machine answered: its owner's rules accept members of
+/// their own organization, and nothing is created before they did.
 fn open_direct(from: &Machine, to: &str) -> String {
-    let opened = from.done(&["dm", to]);
-    opened["space"]["space"]
-        .as_str()
-        .or(opened["space"].as_str())
-        .unwrap_or_else(|| panic!("{opened}"))
-        .to_owned()
+    from.wait_for(&["dm", to], |opened| {
+        opened["space"].as_str().map(str::to_owned)
+    })
 }
 
 fn say(from: &Machine, space: &str, text: &str) {

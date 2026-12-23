@@ -965,6 +965,7 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             None => text.clone(),
         };
         let request = serde_json::json!({
+            "new_device": false,
             "display_name": "",
             "link": { "step": step, field: artifact.trim() },
         });
@@ -3292,6 +3293,7 @@ where
 async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
     let claim = value["reply"]["result"]["claim"].clone();
     let request = serde_json::json!({
+        "new_device": false,
         "display_name": "",
         "link": { "step": "submit-claim", "claim": claim },
     });
