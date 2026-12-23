@@ -1016,9 +1016,12 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    if let Some(entry) = next_open(ctx, &record)? {
-        prepare_entry(ctx, &mut record, entry)?;
-    }
+    // Every outbound pass comes here for every space: one with nothing to send must not make the
+    // pass a durable commit.
+    let Some(entry) = next_open(ctx, &record)? else {
+        return Ok(());
+    };
+    prepare_entry(ctx, &mut record, entry)?;
     space::store(ctx.tx, &record)
 }
 

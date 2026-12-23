@@ -1521,8 +1521,14 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
+    // Every outbound pass asks this of every space. The roster loads the space's MLS group, so
+    // read it only where somebody is leaving.
+    let leaving = leaving(ctx.tx, space)?;
+    if leaving.is_empty() {
+        return Ok(());
+    }
     let members = space::roster(ctx, space)?;
-    for request in leaving(ctx.tx, space)?.into_values() {
+    for request in leaving.into_values() {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
