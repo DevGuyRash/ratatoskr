@@ -154,6 +154,7 @@ mod lineage;
 pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
+pub mod provision;
 mod mention;
 mod monetary;
 mod native_broker;

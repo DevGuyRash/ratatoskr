@@ -76,6 +76,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Up(UpArgs),
+    /// Join this machine to somebody else's server with the connection file its operator gave
+    /// you. Compare the fingerprint with the operator over another channel first.
+    Connect(ConnectArgs),
     Install(InstallArgs),
     Send(SendArgs),
     Ack(JsonArgs),
@@ -392,6 +395,16 @@ pub struct EnrollArgs {
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// The operator's connection file.
+    pub file: PathBuf,
+    /// The fingerprint the operator told you, over a channel that did not carry the file. Without
+    /// it this only shows what the file says.
+    #[arg(long)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1319,6 +1332,10 @@ fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
         Outcome::PolicyInputStale => Outcome::TargetUnavailable,
         other => other,
     })?;
+    // Only a connection file, whose reader is told so, pins a log without independent witnesses.
+    pins.witnesses
+        .validate_pins()
+        .map_err(|_| Outcome::PolicyDenied)?;
     let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
     rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::Failed)?;
     let path = state.join("kt-trust.rce");
@@ -1372,13 +1389,19 @@ fn native_public_network(
             if provisioned.origin() != pinned.origin() {
                 return Err(Outcome::PolicyDenied);
             }
-            policy
-                .internal_destinations
-                .push(rtk_net::InternalDestination {
-                    origin: pinned.origin().clone(),
-                    addresses: provision.addresses.into_iter().collect(),
-                });
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            if !provision.addresses.is_empty() {
+                policy
+                    .internal_destinations
+                    .push(rtk_net::InternalDestination {
+                        origin: pinned.origin().clone(),
+                        addresses: provision.addresses.into_iter().collect(),
+                    });
+            }
+            if provision.ca.is_empty() {
+                rtk_net::tls::TrustRoots::Public
+            } else {
+                rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => rtk_net::tls::TrustRoots::Public,
         Ok(_) | Err(_) => return Err(Outcome::Malformed),
@@ -1721,7 +1744,7 @@ fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, Sur
 /// Convert the complete command grammar to one typed operation request.
 pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
     let operation = match &command {
-        Command::Completion(_) | Command::Rehearse(_) => return Ok(None),
+        Command::Completion(_) | Command::Rehearse(_) | Command::Connect(_) => return Ok(None),
         _ => operation_hint(&command),
     };
     let result = match command {
@@ -1888,7 +1911,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Run(args) => run_invocation(&args).map(Some),
-        Command::Rehearse(_) | Command::Completion(_) => unreachable!(),
+        Command::Rehearse(_) | Command::Completion(_) | Command::Connect(_) => unreachable!(),
     };
     result.map_err(|error| (operation, error))
 }
@@ -1896,7 +1919,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
 fn operation_hint(command: &Command) -> OperationId {
     match command {
         Command::Up(_) => OperationId::Up,
-        Command::Install(_) => OperationId::Install,
+        Command::Connect(_) | Command::Install(_) => OperationId::Install,
         Command::Send(_) => OperationId::MessageSend,
         Command::Ack(_) => OperationId::Ack,
         Command::Claim { command, .. } => command
@@ -2665,6 +2688,15 @@ where
     } = &cli.command
     {
         return run_daemon(&cli).await;
+    }
+    if let Command::Connect(args) = &cli.command {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        let (text, code) = crate::connect::run(args, &state, cli.json);
+        emit_line(text);
+        return code;
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),

@@ -44,21 +44,23 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 pub enum TrustRoots {
     Public,
     Private(Vec<CertificateDer<'static>>),
+    /// The public roots and these, for a client that reaches peers of both kinds.
+    PublicAnd(Vec<CertificateDer<'static>>),
 }
 impl TrustRoots {
     fn store(&self) -> Result<RootCertStore> {
         let mut store = RootCertStore::empty();
-        match self {
-            Self::Public => store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-            Self::Private(roots) => {
-                if roots.is_empty() || roots.len() > 128 {
-                    return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
-                }
-                for root in roots {
-                    store
-                        .add(root.clone())
-                        .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
-                }
+        if matches!(self, Self::Public | Self::PublicAnd(_)) {
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        if let Self::Private(roots) | Self::PublicAnd(roots) = self {
+            if roots.is_empty() || roots.len() > 128 {
+                return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
+            }
+            for root in roots {
+                store
+                    .add(root.clone())
+                    .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
             }
         }
         Ok(store)

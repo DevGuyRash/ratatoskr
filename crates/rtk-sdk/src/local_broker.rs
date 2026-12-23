@@ -98,6 +98,23 @@ pub async fn provision_identity(directory: &Path, identity: &crate::Identity) ->
 
 /// Preserve the authority's confirmation for agents approved by an external device (§4.2).
 pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) -> Result<()> {
+    provision(
+        directory,
+        &endpoint.identity().await?,
+        attributes(endpoint).await?,
+    )
+    .await
+}
+
+/// What a new broker's log says about `endpoint` before the broker first serves.
+pub async fn endpoint_entry(endpoint: &crate::Endpoint) -> Result<rtk_kt::KtEntry> {
+    Ok(entry(
+        &endpoint.identity().await?,
+        attributes(endpoint).await?,
+    ))
+}
+
+async fn attributes(endpoint: &crate::Endpoint) -> Result<Vec<rtk_kt::KtAttribute>> {
     let identity = endpoint.identity().await?;
     let certificate = &identity.certificate.statement;
     let mut attributes = Vec::new();
@@ -110,7 +127,18 @@ pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) ->
             )));
         }
     }
-    provision(directory, &identity, attributes).await
+    Ok(attributes)
+}
+
+fn entry(identity: &crate::Identity, attributes: Vec<rtk_kt::KtAttribute>) -> rtk_kt::KtEntry {
+    rtk_kt::KtEntry {
+        principal: identity.credential.statement.principal_id,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: vec![],
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes,
+    }
 }
 
 async fn provision(
@@ -144,14 +172,7 @@ async fn provision(
     let result = broker
         .kt_append(
             rtk_kt::LookupIdentifier::Principal(identity.credential.statement.principal_id),
-            rtk_kt::KtEntry {
-                principal: identity.credential.statement.principal_id,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes,
-            },
+            entry(identity, attributes),
             clock.now(),
         )
         .map_err(domain);

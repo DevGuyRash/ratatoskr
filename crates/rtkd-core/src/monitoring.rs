@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use rtk_types::HasOutcome;
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path, sync::Arc};
+use std::{net::IpAddr, path::Path};
 use tokio::{sync::watch, task::JoinSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,7 +56,24 @@ impl Monitor {
         endpoint: rtk_sdk::Endpoint,
         config: MonitoringConfiguration,
     ) -> Result<Self> {
+        let roots = if config.ca.is_empty() {
+            rtk_net::tls::TrustRoots::Public
+        } else {
+            rtk_net::tls::TrustRoots::Private(config.ca.iter().cloned().map(Into::into).collect())
+        };
+        Self::start_with(endpoint, config, roots)
+    }
+
+    /// [`Self::start`] with certificate roots other than the ones `config` lists.
+    pub(crate) fn start_with(
+        endpoint: rtk_sdk::Endpoint,
+        config: MonitoringConfiguration,
+        roots: rtk_net::tls::TrustRoots,
+    ) -> Result<Self> {
         config.kt.witnesses.validate_log().map_err(domain)?;
+        if config.ca.len() > 8 || config.internal_destinations.len() > 128 {
+            return Err(Error::malformed("monitoring destinations"));
+        }
         let mut endpoints = vec![config.broker.clone()];
         // A member-operated log has no witness to reach (§7.6).
         if !config.kt.witnesses.is_member_operated() {
@@ -72,18 +89,25 @@ impl Monitor {
         if let Some((_, endpoint)) = &config.release {
             endpoints.push(endpoint.clone());
         }
-        let internal = config
-            .internal_destinations
+        let destinations = endpoints
             .iter()
-            .map(|destination| (destination.origin.clone(), destination.addresses.clone()))
-            .collect::<Vec<_>>();
-        let network = rtk_net::Network::https(
-            &endpoints,
-            &config.ca,
-            &internal,
-            Arc::new(rtk_env::SystemClock),
-        )
-        .map_err(domain)?;
+            .map(|endpoint| {
+                let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
+                if destination.protocol() != rtk_net::Protocol::Https {
+                    return Err(Error::malformed("monitoring destination"));
+                }
+                let addresses = config
+                    .internal_destinations
+                    .iter()
+                    .find(|internal| {
+                        internal.origin.trim_end_matches('/') == destination.origin().as_str()
+                    })
+                    .map(|internal| internal.addresses.clone())
+                    .unwrap_or_default();
+                Ok((destination, addresses))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let network = crate::endpoint::provisioned_network(&destinations, roots)?;
         let kt = rtk_sdk::KtSource {
             network: network.clone(),
             broker: config.broker.trim_end_matches('/').to_owned(),

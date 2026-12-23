@@ -80,6 +80,7 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+mod connect;
 mod link;
 pub mod session;
 mod ticket;
