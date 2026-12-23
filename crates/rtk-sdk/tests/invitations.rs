@@ -1,0 +1,459 @@
+//! Invitations to a private group space over a real broker (PRD §4.3, §12.9): from a member's
+//! `invite` to a newcomer that reads and writes, for people who share no space before it, and
+//! every way in which an invitation admits nobody.
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+mod enrollment {
+    //! What the deployment enrolls its members with.
+    use super::sdk::{Member, Pki};
+    pub async fn enroll_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: rtk_proto::PrincipalKind,
+        custody: rtk_types::KeyCustody,
+    ) -> Member {
+        Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
+    }
+}
+#[path = "common/mod.rs"]
+mod sdk;
+
+use deployment::Deployment;
+use rtk_env::failpoints::{self, Action};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, PrincipalKind,
+};
+use rtk_sdk::{BrokerClient, IntroductionStatus, SpaceKind};
+use rtk_types::{DurationMs, HasOutcome, KeyCustody, Outcome, SpaceId, Timestamp};
+use sdk::{Member, close_broker_client};
+use std::sync::Arc;
+use std::time::Duration;
+
+static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const STEP: &str = "introduction.after_step";
+const ALICE: usize = 0;
+const BOB: usize = 1;
+const CAROL: usize = 2;
+
+/// A `team` space of Alice's, and people who share no space with her or each other.
+struct Team {
+    world: Deployment,
+    members: Vec<Member>,
+    clients: Vec<Arc<BrokerClient>>,
+    space: SpaceId,
+}
+impl Team {
+    async fn new(seed: u64, people: u64) -> Self {
+        Self::new_on(Arc::new(SystemClock), seed, people).await
+    }
+    async fn new_on(clock: Arc<dyn Clock>, seed: u64, people: u64) -> Self {
+        let world = Deployment::start_on(clock).await;
+        let mut members = Vec::new();
+        let mut clients = Vec::new();
+        for index in 0..people {
+            let member = world
+                .member(
+                    seed + index,
+                    PrincipalKind::Human,
+                    KeyCustody::PrincipalHeld,
+                )
+                .await;
+            let client = world.client(&member).await;
+            // Everybody publishes how a stranger reaches it.
+            let first = member.endpoint.drive_introductions(&client, None).await;
+            first.unwrap();
+            members.push(member);
+            clients.push(client);
+        }
+        let space = members[ALICE]
+            .endpoint
+            .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        world.publish(&members[ALICE], &clients[ALICE], space).await;
+        Self {
+            world,
+            members,
+            clients,
+            space,
+        }
+    }
+    async fn invite(&self, by: usize, whom: usize) {
+        self.members[by]
+            .endpoint
+            .invite_member(self.space, self.members[whom].principal, None)
+            .await
+            .unwrap();
+    }
+    async fn pass(&self, who: usize) -> rtk_sdk::Result<()> {
+        let endpoint = &self.members[who].endpoint;
+        endpoint.drive_introductions(&self.clients[who], None).await
+    }
+    /// Take passes at everybody until `done`.
+    async fn until(&self, what: &str, done: impl AsyncFn() -> bool) {
+        for _ in 0..100 {
+            if done().await {
+                return;
+            }
+            for who in 0..self.members.len() {
+                let _ = self.pass(who).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what} did not come about");
+    }
+    async fn status(&self, by: usize, whom: usize) -> Option<IntroductionStatus> {
+        let sent = self.members[by].endpoint.sent_introductions().await;
+        sent.unwrap()
+            .into_iter()
+            .find(|sent| sent.recipient == self.members[whom].principal)
+            .map(|sent| sent.status)
+    }
+    /// Take passes until what `by` sent `whom` is over.
+    async fn settled(&self, by: usize, whom: usize) -> IntroductionStatus {
+        self.until("an end", async || {
+            !matches!(
+                self.status(by, whom).await,
+                None | Some(IntroductionStatus::Pending)
+            )
+        })
+        .await;
+        self.status(by, whom).await.unwrap()
+    }
+    async fn is_in(&self, who: usize) -> bool {
+        let info = self.members[who].endpoint.space_info(self.space).await;
+        info.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
+    }
+    async fn size(&self, seen_by: usize) -> usize {
+        let info = self.members[seen_by].endpoint.space_info(self.space).await;
+        info.unwrap().members.len()
+    }
+    /// `who`'s manifest answers `action` with `decision`.
+    async fn answer(&self, who: usize, action: ConsentAction, decision: ConsentDecision) {
+        let member = &self.members[who];
+        let held = member.endpoint.consent_manifest(member.principal).await;
+        let mut next = held.unwrap().unwrap().statement;
+        let of_action = |rule: &ConsentRule| rule.action() == action;
+        let expiry = next
+            .rules
+            .iter()
+            .find(|rule| of_action(rule))
+            .and_then(ConsentRule::expiry);
+        next.rules.retain(|rule| !of_action(rule));
+        next.rules.push(
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                action,
+                decision,
+                None,
+                ConsentScope::Global,
+                expiry,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        next.base_version = Some(next.version);
+        next.version += 1;
+        next.issued_at = member.endpoint.now();
+        member.endpoint.narrow_consent(next).await.unwrap();
+    }
+    /// `from` writes, and everybody in `to` reads it.
+    async fn say(&self, from: usize, to: &[usize]) {
+        let sender = &self.members[from].endpoint;
+        let _ = sender.acknowledge_membership(self.space, None).await;
+        let thread = sender.space_info(self.space).await.unwrap().main_thread;
+        let text = format!("hello from {from}");
+        let id = sender.send_text(self.space, thread, text).await.unwrap();
+        let client = &self.clients[from];
+        client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        let message = sender.sent_ref(id).await.unwrap();
+        for reader in to {
+            let endpoint = &self.members[*reader].endpoint;
+            sdk::eventually(endpoint, || async { endpoint.body(message).await.is_ok() }).await;
+        }
+    }
+    /// End the process of `who` and start it again.
+    async fn restart(&mut self, who: usize) {
+        close_broker_client(self.clients.remove(who)).await;
+        self.members[who].reopen(&self.world.pki).await;
+        let client = self.world.client(&self.members[who]).await;
+        self.clients.insert(who, client);
+    }
+    async fn close(self) {
+        for client in self.clients {
+            close_broker_client(client).await;
+        }
+        self.world.broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_join_a_team_and_talk() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7301, 3).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.say(BOB, &[ALICE]).await;
+
+    // Carol and Bob never met either.
+    team.invite(ALICE, CAROL).await;
+    assert_eq!(
+        team.settled(ALICE, CAROL).await,
+        IntroductionStatus::Accepted
+    );
+    team.until("Carol's join", async || team.is_in(CAROL).await)
+        .await;
+    for who in [ALICE, BOB, CAROL] {
+        team.until("three members", async || team.size(who).await == 3)
+            .await;
+    }
+    team.say(CAROL, &[ALICE, BOB]).await;
+    team.say(ALICE, &[BOB, CAROL]).await;
+    team.close().await;
+}
+
+/// The invitee's controller sees who invites it, to what, and with which label. Whether it says no
+/// or its manifest did, the inviter reads the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_decides_and_a_refusal_says_no_more_than_that() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7311, 3).await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    let bob = &team.members[BOB].endpoint;
+    team.members[ALICE]
+        .endpoint
+        .invite_member(
+            team.space,
+            team.members[BOB].principal,
+            Some("join us".into()),
+        )
+        .await
+        .unwrap();
+    team.invite(ALICE, CAROL).await;
+    team.until("Bob's airlock", async || {
+        !bob.airlock().await.unwrap().is_empty()
+    })
+    .await;
+    let item = bob.airlock().await.unwrap().remove(0);
+    let policy = team.members[ALICE].endpoint.managed_policy(team.space);
+    let policy = policy.await.unwrap();
+    assert_eq!(item.inviter, team.members[ALICE].principal);
+    assert_eq!(item.space, team.space);
+    assert_eq!(item.label, policy.label);
+    assert_eq!(item.name, policy.name);
+    assert_eq!(item.note.as_deref(), Some("join us"));
+    assert!(item.introduction && !item.direct);
+    let shown = bob.proposal(item.proposal).await.unwrap().text;
+    assert!(shown.contains(&policy.label.to_string()), "{shown}");
+    assert!(
+        !shown.contains("join us"),
+        "a peer's words are not rendered"
+    );
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+
+    bob.decline_from_airlock(team.space).await.unwrap();
+    let declined = IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(team.settled(ALICE, BOB).await, declined);
+    assert_eq!(team.settled(ALICE, CAROL).await, declined);
+
+    // It is asked again, and now its controller accepts.
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's airlock", async || {
+        !bob.airlock().await.unwrap().is_empty()
+    })
+    .await;
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    assert_eq!(team.size(ALICE).await, 2);
+    team.close().await;
+}
+
+/// Who refuses contact with strangers is not reached by a stranger's invitation to a group either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_principal_closed_to_strangers_is_not_added_by_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7321, 2).await;
+    team.answer(BOB, ConsentAction::Contact, ConsentDecision::Deny)
+        .await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.settled(ALICE, BOB).await,
+        IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy)
+    );
+    assert!(!team.is_in(BOB).await);
+    team.close().await;
+}
+
+/// Bob consents, and then Alice withdraws: his consent admits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_invitation_admits_nobody() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7331, 3).await;
+    let alice = &team.members[ALICE].endpoint;
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.invite(ALICE, CAROL).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.pass(CAROL).await.unwrap();
+    let carol = &team.members[CAROL].endpoint;
+    assert_eq!(carol.airlock().await.unwrap().len(), 1);
+    for whom in [BOB, CAROL] {
+        let principal = team.members[whom].principal;
+        alice
+            .withdraw_invitation(team.space, principal)
+            .await
+            .unwrap();
+        assert_eq!(team.status(ALICE, whom).await, None);
+    }
+    for _ in 0..5 {
+        for who in [ALICE, BOB, CAROL] {
+            team.pass(who).await.unwrap();
+        }
+    }
+    assert!(!team.is_in(BOB).await);
+    assert_eq!(team.size(ALICE).await, 1);
+    assert!(carol.airlock().await.unwrap().is_empty());
+    // There is nothing left to withdraw, and Bob can be invited again.
+    let again = alice.withdraw_invitation(team.space, team.members[BOB].principal);
+    assert_eq!(again.await.unwrap_err().outcome(), Outcome::NotFound);
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
+/// Every reply of the broker is lost once, and the process that waited for it starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_at_any_step_costs_nobody_the_space() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7341, 2).await;
+    team.invite(ALICE, BOB).await;
+    let mut lost = 0;
+    for _ in 0..40 {
+        for who in [ALICE, BOB] {
+            failpoints::set(STEP, Action::Error);
+            let step = team.pass(who).await;
+            failpoints::remove(STEP);
+            if step.is_err_and(|error| matches!(error, rtk_sdk::SdkError::Failpoint(_))) {
+                lost += 1;
+                team.restart(who).await;
+                let _ = team.pass(who).await;
+            }
+        }
+        if team.is_in(BOB).await
+            && team.status(ALICE, BOB).await == Some(IntroductionStatus::Accepted)
+        {
+            break;
+        }
+    }
+    // The invitation, the answer, the Welcome and the end.
+    assert!(lost >= 4, "{lost} replies were lost");
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.say(BOB, &[ALICE]).await;
+    team.close().await;
+}
+
+/// The inviter is away for longer than a join-consent lasts, and then the invitee is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn either_side_may_be_away_for_hours() {
+    let _serial = FAILPOINTS.lock().await;
+    let start = SystemClock.now().as_millis() - DurationMs::from_days(1).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7351, 2).await;
+    let refresh = async |position| {
+        for member in &team.members {
+            let feeds = team.world.pki.feeds(position);
+            member.endpoint.apply_feeds(feeds).await.unwrap();
+        }
+    };
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    clock.advance(DurationMs::from_mins(90));
+    refresh(2).await;
+    // The consent lapsed meanwhile: it admits nobody, and Bob signs it again when he is there.
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 1);
+    team.pass(BOB).await.unwrap();
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 2);
+    clock.advance(DurationMs::from_mins(150));
+    refresh(3).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.say(BOB, &[ALICE]).await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_invitation_admits_nobody() {
+    let _serial = FAILPOINTS.lock().await;
+    let window = DurationMs::from_days(15);
+    let start = SystemClock.now().as_millis() - window.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7361, 2).await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    let bob = &team.members[BOB];
+    let confirmation = sdk::confirm_airlock(bob, team.space).await;
+    clock.advance(window);
+    let late = bob
+        .endpoint
+        .accept_from_airlock(team.space, confirmation)
+        .await;
+    assert_eq!(late.unwrap_err().outcome(), Outcome::NotFound);
+    for _ in 0..3 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(BOB).await;
+    }
+    assert_eq!(team.status(ALICE, BOB).await, None);
+    assert_eq!(team.size(ALICE).await, 1);
+    assert!(!team.is_in(BOB).await);
+    team.close().await;
+}
+
+/// Bob's manifest turns against it after he consented and was added: he reads nothing of the
+/// Welcome, and his device leaves the group again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_welcome_takes_the_device_out_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7371, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 2, "Bob's device was added");
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.until("the removal", async || team.size(ALICE).await == 1)
+        .await;
+    assert!(!team.is_in(BOB).await);
+    team.until("an end", async || {
+        team.status(ALICE, BOB).await
+            == Some(IntroductionStatus::Ended(
+                Outcome::DeclinedByRecipientPolicy,
+            ))
+    })
+    .await;
+    team.close().await;
+}

@@ -221,23 +221,23 @@ pub(super) async fn dispatch(
             .await
         }
         (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
-            let invitation = endpoint
+            let principal = super::handle::target(&context, &endpoint, input.target).await?;
+            endpoint
                 .endpoint()
-                .invite(input.space, input.principal)
+                .invite_member(input.space, principal, input.note)
                 .await
                 .map_err(domain)?;
-            let proposal = endpoint
+            let sent = context.decided(&endpoint, principal, input.space).await?;
+            crate::api::completed(operation, super::airlock::sent_view(sent))
+        }
+        (OperationId::SpaceInviteWithdraw, Request::SpaceInviteWithdraw(input)) => {
+            endpoint
                 .endpoint()
-                .prepare_outgoing_invitation(invitation)
+                .withdraw_invitation(input.space, input.principal)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::ProposalView {
-                    proposal: rtk_api::dto::Rce::new(&proposal)
-                        .map_err(|_| Error::malformed("invitation proposal"))?,
-                },
-            )
+            context.lifecycle.introductions.notify_one();
+            crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
             remove(operation, input.space, input.principal, &endpoint).await
@@ -246,7 +246,7 @@ pub(super) async fn dispatch(
             remove(operation, input.space, endpoint.principal(), &endpoint).await
         }
         (OperationId::Dm, Request::Dm(input)) => {
-            use rtk_api::dto::{DmRequest, PrincipalTarget};
+            use rtk_api::dto::DmRequest;
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
@@ -256,14 +256,7 @@ pub(super) async fn dispatch(
                         .await
                 }
                 DmRequest::Direct { target, new, note } => {
-                    let peer = match target {
-                        PrincipalTarget::Id { principal } => principal,
-                        PrincipalTarget::Handle { handle } => endpoint
-                            .endpoint()
-                            .resolve_known_handle(handle)
-                            .await
-                            .map_err(domain)?,
-                    };
+                    let peer = super::handle::target(&context, &endpoint, target).await?;
                     endpoint
                         .endpoint()
                         .open_direct(template, peer, new, note)
@@ -292,8 +285,13 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(domain)?;
                     let peer = invitation.statement.invitee;
-                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
-                        return crate::api::completed(operation, space_view(&info));
+                    let sent = context.decided(&endpoint, peer, space).await?;
+                    if sent.status == rtk_sdk::IntroductionStatus::Accepted {
+                        let info = endpoint.endpoint().space_info(space).await;
+                        return crate::api::completed(
+                            operation,
+                            space_view(&info.map_err(domain)?),
+                        );
                     }
                     let proposal = endpoint
                         .endpoint()
@@ -457,6 +455,13 @@ fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
     match profile {
         rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
         rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
+    }
+}
+pub(super) fn history_choice(history: &rtk_mls::HistoryPolicy) -> rtk_api::dto::HistoryPolicy {
+    match history {
+        rtk_mls::HistoryPolicy::None => rtk_api::dto::HistoryPolicy::None,
+        rtk_mls::HistoryPolicy::ReShare => rtk_api::dto::HistoryPolicy::ReShare,
+        rtk_mls::HistoryPolicy::Archive { .. } => rtk_api::dto::HistoryPolicy::Archive,
     }
 }
 fn history_for(

@@ -1039,6 +1039,11 @@ pub struct AirlockItem {
     pub introduction: bool,
     /// Whether it opens a direct space with the sender.
     pub direct: bool,
+    /// What the inviter calls the space: untrusted.
+    pub name: String,
+    /// The label the space is meant to earn, and whether newcomers see earlier messages.
+    pub label: ConfidentialityLabel,
+    pub history: rtk_mls::HistoryPolicy,
     /// The sender's note: untrusted.
     pub note: Option<String>,
     /// When it burns unaccepted.
@@ -1397,6 +1402,9 @@ impl Endpoint {
                         .map(|facts| facts.credential.statement.org),
                     introduction: entry.introduction,
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
+                    name: statement.policy.name.clone(),
+                    label: statement.policy.label,
+                    history: statement.group.history.clone(),
                     note: statement.note.clone(),
                     until: entry.until,
                     proposal: entry.proposal,
@@ -1445,16 +1453,14 @@ impl Endpoint {
         .await
     }
 
-    /// Decline an airlock entry: it is burned, and its sender learns nothing more.
+    /// Decline every invitation to `space` in the airlock: they are burned, and their senders learn
+    /// nothing more.
     pub async fn decline_from_airlock(&self, space: SpaceId) -> Result<()> {
         self.run_changed(move |ctx| {
-            if let Some(entry) = ctx
-                .tx
-                .get::<AirlockEntry>(kind::AIRLOCK, space.as_bytes())?
-            {
-                ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
+            for (key, entry) in airlock_entries(ctx, space)? {
+                burn(ctx, &key, &entry)?;
             }
-            ctx.tx.delete(kind::AIRLOCK, space.as_bytes())
+            Ok(())
         })
         .await
     }
@@ -1566,7 +1572,7 @@ impl Endpoint {
     /// Invite `invitee` into `space`. Requires `invite`; a locked space admits only its locked
     /// principals.
     pub async fn invite(&self, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
-        self.run(move |ctx| invite(ctx, space, invitee)).await
+        self.run(move |ctx| invite(ctx, space, invitee, None)).await
     }
 
     /// Evaluate an invitation under this principal's consent manifest (§4.3, §12.9). On `allow`
@@ -2246,8 +2252,16 @@ pub(crate) fn invite(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     invitee: PrincipalId,
+    note: Option<String>,
 ) -> Result<Signed<Invitation>> {
-    invite_with_intent(ctx, space, invitee, None, false)
+    invite_with_intent(ctx, space, invitee, note, None, false)
+}
+/// Whether `space` still is what `invitation` asked its invitee to join. Who else is a member, and
+/// with which rights, may have changed since: the consent was to the space's terms (§4.3).
+pub(crate) fn invitation_stands(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
+    let record = load(ctx.tx, invitation.space)?;
+    Ok(record.group == invitation.group
+        && policy_digest(&record.policy)? == policy_digest(&invitation.policy)?)
 }
 pub(crate) fn invite_requested(
     ctx: &mut Ctx<'_>,
@@ -2256,7 +2270,7 @@ pub(crate) fn invite_requested(
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
-    invite_with_intent(ctx, space, invitee, Some(intent), false)
+    invite_with_intent(ctx, space, invitee, None, Some(intent), false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
 pub(crate) fn readmission_right(
@@ -2283,7 +2297,7 @@ pub(crate) fn readmit(
 ) -> Result<PendingAdmission> {
     let space = request.space;
     let certificate = &request.certificate.statement;
-    let invitation = invite_with_intent(ctx, space, certificate.principal, None, true)?;
+    let invitation = invite_with_intent(ctx, space, certificate.principal, None, None, true)?;
     let egress = ctx.tx.get(
         "admission-egress",
         &[space.as_bytes().as_slice(), certificate.device.as_bytes()].concat(),
@@ -2305,6 +2319,7 @@ fn invite_with_intent(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     invitee: PrincipalId,
+    note: Option<String>,
     join_intent: Option<Signed<crate::JoinIntent>>,
     readmission: bool,
 ) -> Result<Signed<Invitation>> {
@@ -2345,7 +2360,7 @@ fn invite_with_intent(
         group: record.group.clone(),
         main_thread: record.main_thread,
         expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
-        note: None,
+        note,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
         sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
@@ -2518,7 +2533,8 @@ pub(crate) fn consent_withdrawn(
 /// space is `contact` (§6.11): with a principal sharing a space, the manifest's `allow`, `ask`
 /// or `deny` decides it; with one sharing none it is an introduction, which lands in the
 /// airlock unless denied (§12.9) or allowed by a rule this principal's controller signed. Any
-/// other invitation is `admission`. Without a manifest the §12.9 defaults apply; an agent's
+/// other invitation is `admission`, which a principal that denies strangers contact also denies
+/// to them. Without a manifest the §12.9 defaults apply; an agent's
 /// allowances also need its operator's policy (F3).
 fn admission_consent(
     ctx: &mut Ctx<'_>,
@@ -2563,6 +2579,16 @@ fn admission_consent(
     )?;
     world.shared_space = shares_a_space;
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
+    // `deny` there ends an invitation to a group too (§12.9).
+    if action == ConsentAction::Admission
+        && !shares_a_space
+        && manifest.as_ref().is_some_and(|held| {
+            rtk_policy::withdraws(ctx.now, held, ConsentAction::Contact, &world)
+        })
+    {
+        return Ok((rtk_proto::ConsentDecision::Deny, true));
+    }
     let result = rtk_policy::evaluate_private_consent(
         ctx.now,
         manifest.as_ref(),
@@ -2571,14 +2597,14 @@ fn admission_consent(
         identity.credential.statement.kind,
         policy.as_ref(),
     );
-    let introduction = direct && !shares_a_space;
+    let introduction = !shares_a_space;
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
             // The controller accepts an introduction: in a ceremony, or beforehand by signing the
             // rule that allows it (§4.3, F3). No other allowance speaks for the controller.
             rtk_policy::ConsentResult::Allow { .. }
-                if !introduction
+                if !(direct && introduction)
                     || crate::consent_review::controller_allows(ctx, action, &world)? =>
             {
                 rtk_proto::ConsentDecision::Allow
@@ -2620,15 +2646,11 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
         ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
     }
     burn_lapsed_airlock(ctx)?;
-    let previous: Option<AirlockEntry> = ctx
-        .tx
-        .get(kind::AIRLOCK, invitation.statement.space.as_bytes())?;
+    let key = airlock_key(&invitation.statement);
+    let previous: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, &key)?;
     let (decision, introduction) = admission_consent(ctx, &invitation.statement)?;
     if let Some(previous) = &previous {
-        ctx.tx
-            .delete(kind::PROPOSAL, previous.proposal.as_bytes())?;
-        ctx.tx
-            .delete(kind::AIRLOCK, invitation.statement.space.as_bytes())?;
+        burn(ctx, &key, previous)?;
     }
     match rtk_identity::JoinState::invited(decision, ctx.now, ctx.operational()?.airlock_window) {
         rtk_identity::JoinState::Ended => Ok(JoinDecision::Declined),
@@ -2646,14 +2668,11 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
             // controller decides in a ceremony over the typed proposal kept here.
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
-            let decision = if introduction {
+            let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
                         sender: statement.inviter,
-                        invitation_digest: rtk_proto::tagged_digest(
-                            "ratatoskr.sdk.invitation",
-                            &invitation,
-                        )?,
+                        invitation_digest: invitation_digest(&invitation)?,
                         org: facts::load(ctx.tx, statement.inviter)?
                             .map(|facts| facts.credential.statement.org),
                         space: statement.space,
@@ -2665,10 +2684,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                         space: statement.space,
                         inviter: statement.inviter,
                         direct,
-                        invitation_digest: rtk_proto::tagged_digest(
-                            "ratatoskr.sdk.invitation",
-                            &invitation,
-                        )?,
+                        invitation_digest: invitation_digest(&invitation)?,
                         policy: statement.policy.clone(),
                     },
                 ))
@@ -2677,7 +2693,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
             crate::ceremony::keep(ctx.tx, &proposal)?;
             ctx.tx.put(
                 kind::AIRLOCK,
-                statement.space.as_bytes(),
+                &key,
                 &AirlockEntry {
                     invitation: invitation.clone(),
                     until,
@@ -2762,37 +2778,55 @@ fn offer_of(ctx: &Ctx<'_>, pending: PendingJoin) -> Result<Option<JoinOffer>> {
 /// A join-consent is signed again when less than this is left of it.
 const CONSENT_RENEWAL: DurationMs = DurationMs::from_mins(15);
 
-/// The latest join this device consented to for `space` through an invitation.
-fn latest_join(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<PendingJoin>> {
+/// The latest join this device consented to through exactly this invitation.
+fn latest_join(ctx: &Ctx<'_>, asked: &InvitationDigest) -> Result<Option<PendingJoin>> {
     Ok(ctx
         .tx
         .scan::<PendingJoin>(kind::JOIN, &[])?
         .into_iter()
         .map(|(_, pending)| pending)
         .filter(|pending| {
-            pending
-                .invitation
-                .as_ref()
-                .is_some_and(|invitation| invitation.statement.space == space)
+            pending.invitation.as_ref().is_some_and(|invitation| {
+                invitation_digest(invitation).is_ok_and(|digest| digest == *asked)
+            })
         })
         .max_by_key(|pending| pending.consent.statement.expiry))
 }
 
-/// Whether the latest consent given for `space` still stands long enough to be admitted.
-pub(crate) fn offer_stands(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(latest_join(ctx, space)?.is_some_and(|pending| {
+/// Whether this principal's manifest still gives the consent this device signed to an invitation: a
+/// tightening since takes it back before any Welcome (§4.3).
+pub(crate) fn still_consents(ctx: &mut Ctx<'_>, asked: &InvitationDigest) -> Result<bool> {
+    let Some(pending) = latest_join(ctx, asked)? else {
+        return Ok(false);
+    };
+    let Some(invitation) = pending.invitation else {
+        return Ok(false);
+    };
+    Ok(match admission_consent(ctx, &invitation.statement)?.0 {
+        rtk_proto::ConsentDecision::Allow => true,
+        rtk_proto::ConsentDecision::Ask => pending.accepted_in_ceremony,
+        rtk_proto::ConsentDecision::Deny => false,
+    })
+}
+
+/// Whether the latest consent given to this invitation still stands long enough to be admitted.
+pub(crate) fn offer_stands(ctx: &Ctx<'_>, asked: &InvitationDigest) -> Result<bool> {
+    Ok(latest_join(ctx, asked)?.is_some_and(|pending| {
         pending.consent.statement.expiry > ctx.now.saturating_add(CONSENT_RENEWAL)
     }))
 }
 
-/// The offer this principal's consent to join `space` stands for, signed again over a fresh
-/// KeyPackage when it is about to lapse. `None` when it consented to nothing there. An earlier
+/// The offer this principal's consent to this invitation stands for, signed again over a fresh
+/// KeyPackage when it is about to lapse. `None` when it did not consent to it. An earlier
 /// consent keeps its key until its Welcome can no longer arrive.
-pub(crate) fn standing_offer(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<JoinOffer>> {
-    let Some(pending) = latest_join(ctx, space)? else {
+pub(crate) fn standing_offer(
+    ctx: &mut Ctx<'_>,
+    asked: &InvitationDigest,
+) -> Result<Option<JoinOffer>> {
+    let Some(pending) = latest_join(ctx, asked)? else {
         return Ok(None);
     };
-    if offer_stands(ctx, space)? {
+    if offer_stands(ctx, asked)? {
         return offer_of(ctx, pending);
     }
     let Some(invitation) = pending.invitation else {
@@ -2804,10 +2838,59 @@ pub(crate) fn standing_offer(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option
     }
 }
 
-/// Whether an invitation to `space` still waits for this principal's controller.
-pub(crate) fn in_airlock(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+/// What names one signed invitation, whoever else invites to the same space.
+pub(crate) type InvitationDigest = [u8; 32];
+pub(crate) fn invitation_digest(invitation: &Signed<Invitation>) -> Result<InvitationDigest> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.sdk.invitation",
+        invitation,
+    )?)
+}
+
+/// Each inviting device holds one place in the airlock for a space, so invitations of two members
+/// wait side by side and a newer one of the same device replaces its older one.
+fn airlock_key(invitation: &Invitation) -> Vec<u8> {
+    [
+        invitation.space.as_bytes().as_slice(),
+        invitation.inviter_device.as_bytes(),
+    ]
+    .concat()
+}
+fn airlock_entries(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, AirlockEntry)>> {
+    ctx.tx.scan(kind::AIRLOCK, space.as_bytes())
+}
+fn burn(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
+    ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
+    ctx.tx.delete(kind::AIRLOCK, key)
+}
+
+/// Whether this invitation to `space` still waits for this principal's controller.
+pub(crate) fn in_airlock(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    asked: &InvitationDigest,
+) -> Result<bool> {
     burn_lapsed_airlock(ctx)?;
-    ctx.tx.exists(kind::AIRLOCK, space.as_bytes())
+    for (_, entry) in airlock_entries(ctx, space)? {
+        if invitation_digest(&entry.invitation)? == *asked {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Take this invitation out of the airlock: it was withdrawn, or answered elsewhere.
+pub(crate) fn burn_invitation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    asked: &InvitationDigest,
+) -> Result<()> {
+    for (key, entry) in airlock_entries(ctx, space)? {
+        if invitation_digest(&entry.invitation)? == *asked {
+            burn(ctx, &key, &entry)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reuse the pending consent to create the same audience-bound permission after an airlock.
@@ -2851,8 +2934,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
         }
         for (key, entry) in entries {
             if entry.until <= ctx.now {
-                ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
-                ctx.tx.delete(kind::AIRLOCK, &key)?;
+                burn(ctx, &key, &entry)?;
             }
             after = Some(key);
         }
@@ -2866,9 +2948,9 @@ fn accept_from_airlock(
     confirmation: Signed<rtk_proto::CeremonyConfirmation>,
 ) -> Result<JoinDecision> {
     burn_lapsed_airlock(ctx)?;
-    let entry: AirlockEntry = ctx
-        .tx
-        .get(kind::AIRLOCK, space.as_bytes())?
+    let (key, entry) = airlock_entries(ctx, space)?
+        .into_iter()
+        .find(|(_, entry)| entry.proposal == confirmation.statement.proposal)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -2884,8 +2966,7 @@ fn accept_from_airlock(
         ctx.now,
     )?;
     verify_invitation(ctx, &entry.invitation)?;
-    ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
-    ctx.tx.delete(kind::AIRLOCK, space.as_bytes())?;
+    burn(ctx, &key, &entry)?;
     // A deny since the entry was held still declines.
     let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
     if decision == rtk_proto::ConsentDecision::Deny {
@@ -2902,22 +2983,18 @@ pub(crate) fn answer_airlock(
     answer: rtk_proto::AskAnswer,
 ) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
-    let entry: AirlockEntry = ctx
-        .tx
-        .get(kind::AIRLOCK, space.as_bytes())?
+    let (key, entry) = airlock_entries(ctx, space)?
+        .into_iter()
+        .find(|(_, entry)| entry.proposal == proposal)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if entry.proposal != proposal {
-        return Err(Outcome::PolicyDenied.into());
-    }
     if answer == rtk_proto::AskAnswer::Allow {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
         if decision == rtk_proto::ConsentDecision::Deny {
             return Err(Outcome::DeclinedByRecipientPolicy.into());
         }
-        join_offer(ctx, entry.invitation, true)?;
+        join_offer(ctx, entry.invitation.clone(), true)?;
     }
-    ctx.tx.delete(kind::AIRLOCK, space.as_bytes())?;
-    ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())
+    burn(ctx, &key, &entry)
 }
 
 /// The admission lock in rtk-identity's terms.
@@ -3450,7 +3527,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     let authorized = |pending: &PendingJoin| {
         pending.consent.statement.space == statement.space
             && pending.consent.statement.inviter_principal == statement.inviter
-            && pending.consent.statement.expiry > ctx.now
+            // What the inviter had to beat was the lapse of the consent, and it did if the commit was
+            // sequenced before: how long this device was away since changes nothing.
+            && pending.consent.statement.expiry > commit.delivered_at
             && (decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony)
     };
     // On Ask the ceremony must cover this exact signed invitation before even
@@ -3479,6 +3558,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
+        let v = &rtk_mls::Validation {
+            now: commit.delivered_at,
+            ..*v
+        };
         let kp = KeyPackage::decode(&pending.key_package, p, v)?;
         let consent = rtk_mls::VerifiedJoinConsent::verify(
             pending.consent.clone(),

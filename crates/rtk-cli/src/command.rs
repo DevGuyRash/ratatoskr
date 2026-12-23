@@ -240,6 +240,8 @@ pub enum Command {
         command: TemplateCommand,
     },
     Dm(DmArgs),
+    /// Invite a principal to a group space, by ID or handle.
+    Invite(InviteArgs),
     Pair(JsonArgs),
     Role {
         #[command(subcommand)]
@@ -452,6 +454,18 @@ pub struct DmArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct InviteArgs {
+    pub space: String,
+    pub target: String,
+    /// A short note for the invitee's controller; it is shown as untrusted text.
+    #[arg(long, conflicts_with = "withdraw")]
+    pub note: Option<String>,
+    /// Withdraw the invitation instead, by the principal's ID.
+    #[arg(long)]
+    pub withdraw: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct DaemonArgs {
     #[arg(long)]
     pub role: Option<String>,
@@ -561,7 +575,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1053,6 +1067,42 @@ fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 
+fn principal_target(target: &str) -> PrincipalTarget {
+    match parse_id::<PrincipalId>(target) {
+        Ok(principal) => PrincipalTarget::Id { principal },
+        Err(_) => PrincipalTarget::Handle {
+            handle: target.to_owned(),
+        },
+    }
+}
+
+fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
+    let space = parse_id(&args.space)?;
+    let request = if args.withdraw {
+        serde_json::to_vec(&MemberRequest {
+            space,
+            principal: parse_id(&args.target)?,
+        })
+    } else {
+        serde_json::to_vec(&InviteRequest {
+            space,
+            target: principal_target(&args.target),
+            note: args.note.clone(),
+        })
+    };
+    Ok(Invocation::new(
+        invite_operation(args),
+        request.map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+fn invite_operation(args: &InviteArgs) -> OperationId {
+    if args.withdraw {
+        OperationId::SpaceInviteWithdraw
+    } else {
+        OperationId::SpaceInvite
+    }
+}
+
 fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = args.args.as_deref() {
         if args.target.is_some() || args.new || args.from_bridged.is_some() || args.note.is_some() {
@@ -1067,12 +1117,7 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         (Some(target), None) => DmRequest::Direct {
             new: args.new,
             note: args.note.clone(),
-            target: match parse_id::<PrincipalId>(target) {
-                Ok(principal) => PrincipalTarget::Id { principal },
-                Err(_) => PrincipalTarget::Handle {
-                    handle: target.to_owned(),
-                },
-            },
+            target: principal_target(target),
         },
         _ => return Err(SurfaceError::Malformed),
     };
@@ -1771,6 +1816,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Space { command } => generic(operation, command.request().1).map(Some),
         Command::Template { command } => generic(operation, command.request().1).map(Some),
         Command::Dm(args) => dm_invocation(&args).map(Some),
+        Command::Invite(args) => invite_invocation(&args).map(Some),
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
@@ -1922,6 +1968,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Space { command } => command.request().0,
         Command::Template { command } => command.request().0,
         Command::Dm(_) => OperationId::Dm,
+        Command::Invite(args) => invite_operation(args),
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,

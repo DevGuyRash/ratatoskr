@@ -1,6 +1,7 @@
-//! Introductions between principals that share no space (PRD §12.9, §13.3): the sender leaves a
-//! sealed invitation for one principal, and the two answer each other through it until the direct
-//! space is live. The broker sees who writes to whom and when, and nothing else.
+//! Introductions between principals that need share no space (PRD §12.9, §13.3), and invitations
+//! to a group space, which go to somebody outside it (§4.3): the sender leaves a
+//! sealed invitation for one principal, and the two answer each other through it until the join is
+//! made or refused. The broker sees who writes to whom and when, and nothing else.
 //!
 //! An introduction is kept in its recipient's authority scope, whose lock serializes every step.
 //! It lapses with the airlock window (14 days), and an ended one keeps only its tombstone until
@@ -13,7 +14,7 @@ use crate::wire::{
 use crate::{BrokerError, BrokerResult};
 use rtk_proto::{DedupKey, Frame, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, IntroductionId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
@@ -43,7 +44,7 @@ struct Introduction {
     welcomed: Option<[u8; 32]>,
 }
 
-type Index = BTreeMap<SpaceId, IntroductionEntry>;
+type Index = BTreeMap<IntroductionId, IntroductionEntry>;
 /// What the index says of an introduction, so a list reads no content.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct IntroductionEntry {
@@ -52,11 +53,17 @@ struct IntroductionEntry {
     org: rtk_types::OrgId,
 }
 
+/// A step introduces the members of a space to whoever joins it, so it may take a frame but for the
+/// eighth that its envelope and the rest of an answer have.
+fn step_limit(max_frame: usize) -> usize {
+    max_frame - max_frame / 8
+}
+
 fn index_key() -> DedupKey {
     state_key("introduction-index", &[])
 }
-fn introduction_key(space: SpaceId) -> DedupKey {
-    state_key("introduction", space.as_bytes())
+fn introduction_key(id: IntroductionId) -> DedupKey {
+    state_key("introduction", id.as_bytes())
 }
 fn cards_key() -> DedupKey {
     state_key("introduction-cards", &[])
@@ -210,10 +217,11 @@ where
     let bytes = match &request.step {
         IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
+        | IntroductionStep::Refuse(bytes)
         | IntroductionStep::Welcome(bytes) => Some(bytes),
         IntroductionStep::End => None,
     };
-    if bytes.is_some_and(|b| b.is_empty() || b.len() > shared.limits.max_frame_bytes / 2) {
+    if bytes.is_some_and(|b| b.is_empty() || b.len() > step_limit(shared.limits.max_frame_bytes)) {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     if matches!(request.step, IntroductionStep::Introduce(_)) {
@@ -239,17 +247,17 @@ where
         .begin_apply(JournalKind::Authority, scope, None)
         .await?;
     let mut index: Index = read(&mut txn, index_key()).await?.unwrap_or_default();
-    let lapsed: Vec<SpaceId> = index
+    let lapsed: Vec<IntroductionId> = index
         .iter()
         .filter(|(_, entry)| entry.expires <= now)
-        .map(|(space, _)| *space)
+        .map(|(id, _)| *id)
         .collect();
-    for space in lapsed {
-        index.remove(&space);
-        txn.delete(introduction_key(space)).await?;
+    for id in lapsed {
+        index.remove(&id);
+        txn.delete(introduction_key(id)).await?;
     }
-    let key = introduction_key(request.space);
-    let held = if index.contains_key(&request.space) {
+    let key = introduction_key(request.id);
+    let held = if index.contains_key(&request.id) {
         read::<Introduction, _>(&mut txn, key).await?
     } else {
         None
@@ -313,10 +321,16 @@ where
             }
             match step {
                 IntroductionStep::Answer(bytes) if recipient && !held.ended => {
-                    if held.welcome.is_some() && held.answer.as_ref() != Some(&bytes) {
+                    if held.welcomed.is_some() && held.answer.as_ref() != Some(&bytes) {
                         return Err(BrokerError::refused(Outcome::CasConflict));
                     }
                     held.answer = Some(bytes);
+                }
+                IntroductionStep::Refuse(bytes)
+                    if recipient && !held.ended && held.welcomed.is_some() =>
+                {
+                    held.answer = Some(bytes);
+                    held.welcome = None;
                 }
                 IntroductionStep::Welcome(bytes)
                     if !recipient && held.welcomed == Some(rtk_crypto::sha256(&bytes)) =>
@@ -343,14 +357,12 @@ where
             held
         }
     };
-    let org = index
-        .get(&request.space)
-        .map_or(caller.org, |entry| entry.org);
+    let org = index.get(&request.id).map_or(caller.org, |entry| entry.org);
     index.insert(
-        request.space,
+        request.id,
         IntroductionEntry {
             summary: IntroductionSummary {
-                space: request.space,
+                id: request.id,
                 sender: introduction.sender,
                 answered: introduction.answer.is_some(),
                 welcomed: introduction.welcome.is_some(),
@@ -401,7 +413,7 @@ where
         .journals
         .authority_state(
             Scope::Principal(request.recipient),
-            introduction_key(request.space),
+            introduction_key(request.id),
         )
         .await?
         .map(|bytes| decode(&bytes))

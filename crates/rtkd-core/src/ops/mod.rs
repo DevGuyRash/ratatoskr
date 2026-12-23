@@ -351,6 +351,7 @@ pub async fn dispatch_with_caller(
         | SpaceUpdate
         | SpaceLeave
         | SpaceInvite
+        | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
         | SpacePolicySetEnvelope

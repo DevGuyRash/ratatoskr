@@ -158,7 +158,7 @@ pub struct BackupHistoryView {
     pub next: Option<MessageRef>,
 }
 
-/// What waits for this principal's controller, and the introductions it sent.
+/// What waits for this principal's controller, and the introductions and invitations it sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AirlockView {
     pub held: Vec<AirlockItemView>,
@@ -178,6 +178,13 @@ pub struct AirlockItemView {
     pub introduction: bool,
     /// Whether it proposes a direct space.
     pub direct: bool,
+    /// What the sender calls the space.
+    pub name: String,
+    /// The label the space is meant to earn.
+    #[schemars(with = "Via<ConfidentialityLabel>")]
+    pub label: ConfidentialityLabel,
+    /// What a newcomer sees of earlier messages (§7.3).
+    pub history: HistoryPolicy,
     pub note: Option<String>,
     /// When it burns unaccepted.
     #[schemars(with = "Via<Timestamp>")]
@@ -195,7 +202,7 @@ pub struct SentIntroductionView {
     #[schemars(with = "Via<Timestamp>")]
     pub until: Timestamp,
     pub accepted: bool,
-    /// How it ended without a space; none while it waits, whatever it waits for.
+    /// How it ended without the recipient in the space; none while it waits, whatever it waits for.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
 }

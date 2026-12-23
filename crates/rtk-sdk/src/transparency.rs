@@ -153,7 +153,12 @@ impl Endpoint {
                 }
                 _ => Vec::new(),
             };
-            let lookup = fetch_lookup(network, broker, expected.principal).await?;
+            let lookup = fetch_lookup(
+                network,
+                broker,
+                &rtk_kt::LookupIdentifier::Principal(expected.principal),
+            )
+            .await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
             // A member-operated log has no witness to reach: its broker dated the checkpoint.
@@ -282,22 +287,8 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let (network, broker) = (&source.network, source.broker.as_str());
-        // The log can grow between the two reads; the pair is retried once before giving up.
-        let mut attempt = 0;
-        let proof = loop {
-            let lookup = fetch_lookup(network, broker, principal).await?;
-            let checkpoint = CheckpointNote::from_note(
-                fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
-            )?;
-            if checkpoint.head() == &lookup.head {
-                break crate::KtProof { checkpoint, lookup };
-            }
-            attempt += 1;
-            if attempt == 2 {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-        };
+        let identifier = rtk_kt::LookupIdentifier::Principal(principal);
+        let proof = fetch_proof(source, &identifier).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -584,16 +575,36 @@ impl Endpoint {
     }
 }
 
-/// `principal`'s exact-match lookup as the broker answers it; every caller verifies it.
+/// The current lookup of `identifier` with the checkpoint it was answered at. Every caller verifies
+/// it.
+pub(crate) async fn fetch_proof(
+    source: &KtSource,
+    identifier: &rtk_kt::LookupIdentifier,
+) -> Result<crate::KtProof> {
+    let (network, broker) = (&source.network, source.broker.as_str());
+    // The log can grow between the two reads; the pair is retried once before giving up.
+    for _ in 0..2 {
+        let lookup = fetch_lookup(network, broker, identifier).await?;
+        let checkpoint = CheckpointNote::from_note(
+            fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
+        )?;
+        if checkpoint.head() == &lookup.head {
+            return Ok(crate::KtProof { checkpoint, lookup });
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
+/// An exact-match lookup as the broker answers it; every caller verifies it.
 async fn fetch_lookup(
     network: &rtk_net::Network,
     broker: &str,
-    principal: rtk_types::PrincipalId,
+    identifier: &rtk_kt::LookupIdentifier,
 ) -> Result<rtk_kt::LookupResponse> {
     let lookup = fetch(
         network,
         &format!("{broker}/v1/kt/lookup"),
-        rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(principal))?,
+        rtk_codec::to_vec(identifier)?,
     )
     .await?;
     Ok(rtk_codec::from_slice_with_limits(
