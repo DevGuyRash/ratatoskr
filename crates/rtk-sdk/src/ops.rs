@@ -449,13 +449,26 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
-                crate::reputation::apply_response(
+                if let Err(error) = crate::reputation::apply_response(
                     ctx,
                     message,
                     sender,
                     header.statement.sender_device,
                     bytes,
-                )?;
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::reputation::SIGNAL_CONTROL if !own && !history_only => {
+                if let Err(error) = crate::reputation::apply_signal(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
             }
             "link-created" if !history_only => {
                 crate::egress::record_link_declaration(
@@ -524,6 +537,20 @@ pub(crate) fn apply_sequenced(
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
             }
+            crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_request(
+                    ctx,
+                    record,
+                    annotation.statement.seq,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::space_archive::PAGE_CONTROL if !own && !history_only => {
+                let device = header.statement.sender_device;
+                crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
+            }
             "rtk-sdk.disclosure" => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
@@ -582,13 +609,20 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
                 }
             }
-            crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
-                if let Err(error) = crate::trust::receive(ctx, bytes) {
+            // Also from a stale bundle: it authenticates itself, only ever moves the root on, and a
+            // control behind it may be signed under the new root.
+            crate::trust::ORG_ROOT_CONTROL if !own => {
+                if let Err(error) = crate::trust::receive(ctx, record.space, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
                 }
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
             // so one read from history applies as a live one does (§23.4).
+            crate::availability::CONTROL => {
+                if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::withdrawal::CONTROL => {
                 if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));
@@ -708,7 +742,7 @@ pub(crate) fn apply_sequenced(
                     checkpoint: checkpoint.clone(),
                     kt_checkpoint: crate::verification::note(ctx.tx)?,
                 },
-                at,
+                Some(at),
             )?;
         }
         Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {
@@ -724,6 +758,9 @@ pub(crate) fn apply_sequenced(
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
             ctx.tx
                 .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+        }
+        Payload::DefectReport(_) if own && !history_only => {
+            crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
         }
         Payload::State(write) => {
             let key = register_key(record.space, &write.register);
@@ -1712,6 +1749,12 @@ impl Endpoint {
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
             crate::safety::retire(ctx, space, &lifecycle)?;
+            // Until somebody takes the request, an executor's refusal is what became of it.
+            let open = record.claim.is_none() && record.result.is_none();
+            let declined = match open && record.requester == ctx.principal()? {
+                true => crate::client::denial(ctx.tx, record.message())?,
+                false => None,
+            };
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 request: record.request_id(),
@@ -1719,7 +1762,7 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: lifecycle.outcome_at(ctx.now),
+                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record

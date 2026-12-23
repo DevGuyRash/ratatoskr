@@ -7,6 +7,8 @@ pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
+    /// Asks for an introduction pass now, by whoever waits for one to finish.
+    pub(super) introductions: Arc<tokio::sync::Notify>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -14,6 +16,7 @@ impl Default for Lifecycle {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
             reminders: Default::default(),
+            introductions: Default::default(),
         }
     }
 }
@@ -57,6 +60,7 @@ pub(super) async fn dispatch(
                         peer.clone().start().await?;
                     } else {
                         context.endpoint()?.start_embedded_broker().await?;
+                        context.agents.attach().await;
                     }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
@@ -197,12 +201,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
     }
     let mut held = None;
+    let mut rejoining = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
         {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
+        rejoining = endpoint
+            .endpoint()
+            .awaited_readmissions()
+            .await
+            .map_err(domain)?;
         // A broker client that stopped at something it could not handle, a delivery it could not
         // apply, a queued message it could not prepare or a step of its session it could not take,
         // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
@@ -236,7 +246,17 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                     outcome,
                 })
             }
-            _ => None,
+            // Or a position the broker says burned without proving it.
+            _ => endpoint
+                .endpoint()
+                .unproven_burn()
+                .await
+                .map_err(domain)?
+                .map(|(space, seq, outcome)| rtk_api::dto::Held::Delivery {
+                    space,
+                    seq,
+                    outcome,
+                }),
         };
     }
     crate::api::completed(
@@ -250,6 +270,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running,
             classes: context.classes.clone(),
             held,
+            rejoining,
         },
     )
 }

@@ -558,9 +558,23 @@ pub fn complete(
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     confirmation.verify(&device.current_key())?;
+    if devices.principal() != proposal.principal {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    decided(proposal, confirmed, separation, now)
+}
+
+/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves:
+/// it confirms exactly this proposal, in time, over a channel that `separation` accepts. Whose
+/// device signed it is not among them.
+pub(crate) fn decided(
+    proposal: &Proposal,
+    confirmed: &CeremonyConfirmation,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
     let rendered = render(proposal)?;
-    if devices.principal() != proposal.principal
-        || confirmed.proposal != proposal.id
+    if confirmed.proposal != proposal.id
         || confirmed.class != proposal.class
         || confirmed.rendered != rendered.digest
     {
@@ -602,7 +616,15 @@ impl Endpoint {
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
-            let proposal = pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // A send that a growth pauses leaves nothing behind, so its proposal is made again from
+            // the growth itself; that also asks anew once the last time to confirm it lapsed.
+            let proposal = match crate::space::pending_growth(ctx, id)? {
+                Some(proposal) => {
+                    keep(ctx.tx, &proposal)?;
+                    proposal
+                }
+                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+            };
             render(&proposal)
         })
         .await

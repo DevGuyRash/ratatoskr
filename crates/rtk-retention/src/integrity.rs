@@ -116,11 +116,28 @@ pub fn verify_tombstone(
     tombstone: &Signed<Tombstone>,
     context: &BurnVerification<'_>,
 ) -> Result<VerifiedTombstone, Error> {
+    verify(tombstone, context, false)
+}
+
+/// [`verify_tombstone`] for a message whose signed header the caller authenticated when it took
+/// it: its sender may have replaced the key it signed with since (§4.5).
+pub fn verify_authenticated_tombstone(
+    tombstone: &Signed<Tombstone>,
+    context: &BurnVerification<'_>,
+) -> Result<VerifiedTombstone, Error> {
+    verify(tombstone, context, true)
+}
+
+fn verify(
+    tombstone: &Signed<Tombstone>,
+    context: &BurnVerification<'_>,
+    header_authenticated: bool,
+) -> Result<VerifiedTombstone, Error> {
     // A forged outer signature cannot implicate the broker. Missing historical inputs
     // require synchronization, not the stop-sending response for authenticated suppression.
     tombstone.verify(context.broker_key)?;
     context.annotation.verify(context.broker_key)?;
-    verify_tombstone_inner(tombstone, context).map_err(|error| match error {
+    verify_tombstone_inner(tombstone, context, header_authenticated).map_err(|error| match error {
         Error::Unverifiable(_) => error,
         _ => Error::Contradicted("invalid tombstone authorization"),
     })
@@ -129,9 +146,10 @@ pub fn verify_tombstone(
 fn verify_tombstone_inner(
     tombstone: &Signed<Tombstone>,
     c: &BurnVerification<'_>,
+    header_authenticated: bool,
 ) -> Result<VerifiedTombstone, Error> {
     let t = &tombstone.statement;
-    let (cause, principal) = verify_authorization(t, c)?;
+    let (cause, principal) = verify_authorization(t, c, header_authenticated)?;
     require(
         t.time >= c.envelope.floor_at(c.annotation.statement.delivered_at)?,
         "burn before floor",
@@ -157,10 +175,11 @@ pub fn verify_trigger_authorization(
         burn_authorization: authorization.clone(),
         time: now,
     };
-    let (cause, principal) = verify_authorization(&record, c).map_err(|error| match error {
-        Error::Contradicted(_) => Error::Refused(rtk_types::Outcome::PolicyDenied),
-        _ => error,
-    })?;
+    let (cause, principal) =
+        verify_authorization(&record, c, false).map_err(|error| match error {
+            Error::Contradicted(_) => Error::Refused(rtk_types::Outcome::PolicyDenied),
+            _ => error,
+        })?;
     Ok(TriggerFacts {
         target: Some(c.annotation.statement.message_ref()),
         principal,
@@ -175,13 +194,16 @@ pub fn verify_trigger_authorization(
 fn verify_authorization(
     t: &Tombstone,
     c: &BurnVerification<'_>,
+    header_authenticated: bool,
 ) -> Result<(BurnCause, Option<PrincipalId>), Error> {
     let h = &t.signed_header.statement;
     let sender = c
         .devices
         .get(&h.sender_device)
         .ok_or(Error::Unverifiable("unknown sender"))?;
-    t.signed_header.verify(&sender.key)?;
+    if !header_authenticated {
+        t.signed_header.verify(&sender.key)?;
+    }
     h.validate()?;
     let a = c.annotation.verify(c.broker_key)?;
     require(

@@ -16,6 +16,10 @@
     "out_of_band_verified": true,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "airlock.decline": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "airlock.list": {},
   "andon": {
     "control": "pause-dispatch",
     "raised": false,
@@ -40,6 +44,14 @@
     "approval": null,
     "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "archive.read": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "after": null,
+    "limit": 16
+  },
+  "archive.rotate": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "attachment.read": {
     "index": 0,
     "length": 1,
@@ -55,6 +67,66 @@
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
+  },
+  "authority.set": {
+    "authority": {
+      "withheld_rights": [
+        "send"
+      ],
+      "withheld_operations": [
+        "call:start"
+      ],
+      "minimum_enforcement": [
+        {
+          "right": "read",
+          "enforcement": "X1"
+        }
+      ],
+      "host_exports": false,
+      "exports": [],
+      "contained_secret_uses": []
+    },
+    "if_generation": 2,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "availability.declare": {
+    "dormant_capable": true,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "quiet_hours": {
+      "from": 22,
+      "until": 7
+    }
+  },
+  "availability.list": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "backup.create": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "history": {
+      "kind": "messages",
+      "messages": [
+        {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 0,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "recovery_key": "0000000000000000000000000000000000000000000000000000000000000000",
+    "passphrase": null,
+    "expires": 5000
+  },
+  "backup.read": {
+    "after": null,
+    "limit": 16
+  },
+  "backup.restore": {
+    "backup": "00000000000000000000000000000000",
+    "key": {
+      "kind": "recovery",
+      "upload": "01010101010101010101010101010101"
+    }
   },
   "blob.read": {
     "length": 1,
@@ -290,6 +362,31 @@
   "device.rotate": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "directory.card": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.edit": {
+    "card": {
+      "description": "Reviews Rust",
+      "gateway": ""
+    },
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.list": {
+    "card": {
+      "accepted_operations": [
+        "review"
+      ],
+      "accepts_introductions": true,
+      "capabilities": [
+        "template.team"
+      ],
+      "gateway": "https://gw.example",
+      "handle": "ada@org.example",
+      "name": "Ada",
+      "wake_tier": "D"
+    }
+  },
   "directory.search": {
     "page": {
       "cursor": null,
@@ -297,6 +394,9 @@
       "space": null
     },
     "query": ""
+  },
+  "directory.unlist": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "disclosure.detail": {
     "ledger": "00000000000000000000000000000000",
@@ -426,6 +526,14 @@
     "approve": false,
     "proposal": null,
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.get": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   },
   "key.bind": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw=",
@@ -858,6 +966,21 @@
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "use_name": ""
+  },
+  "space.auto_admit": {
+    "if_generation": 3,
+    "label": "open-sealed",
+    "rule": {
+      "agent": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "agent_operator": "Example Org",
+      "orgs": [
+        {
+          "operator": "Example Org",
+          "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.create": {
     "archive_custodians": [],

@@ -87,6 +87,10 @@ mod andon;
 mod approval;
 mod archive;
 mod attachment;
+mod auto_admit;
+pub use auto_admit::AutoAdmitRule;
+mod availability;
+pub use availability::{MemberAvailability, QuietHours};
 mod authority;
 mod backup;
 mod bridge_approval;
@@ -106,6 +110,7 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod consent_review;
 mod coordination;
 mod delegate;
 mod derivation;
@@ -113,6 +118,8 @@ mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
+mod directory;
+pub use directory::{CardEdit, Listing, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -123,6 +130,8 @@ mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
+pub use consent_review::{ConsentReview, ConsentUnderReview};
+pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
@@ -135,17 +144,22 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+mod identity_card;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
 pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
+mod contact;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod space_archive;
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 pub use introduction::Introduction;
+pub use space_archive::{ArchivedMessage, SpaceArchive};
 mod keys;
 mod label_state;
 mod ledger_retention;
@@ -218,7 +232,8 @@ pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
+    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
@@ -261,6 +276,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use identity_card::IdentityCard;
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
@@ -290,8 +306,8 @@ pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
 pub use reputation::{
-    REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
-    SignalKind,
+    REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
+    ReputationView, SignalId, SignalKind,
 };
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{

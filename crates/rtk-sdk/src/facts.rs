@@ -14,7 +14,7 @@ use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
     Signed, Statement, Tombstone,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
@@ -361,6 +361,15 @@ impl PrincipalFacts {
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
@@ -511,6 +520,22 @@ pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<Princip
     tx.get(kind::PEER, principal.as_bytes())
 }
 
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
+}
+
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 /// How many principal lookups the facts of one principal keep (the newest by head).
 const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
@@ -519,6 +544,34 @@ pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    record_credential_at(tx, trust, now, now, facts)
+}
+
+/// Record the facts of somebody whose signature on a document of a space's state has to be checked
+/// and who left it since. They show whose key it was. Whether the person is still who the org said
+/// is no question then, so a credential that has run out counts as it did before that (§4.2).
+pub(crate) fn record_signer(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let ends = facts
+        .credential
+        .statement
+        .expiry
+        .min(facts.authority.expiry);
+    let last = Timestamp::from_millis(ends.as_millis().saturating_sub(1));
+    record_credential_at(tx, trust, now, now.min(last), facts)
+}
+
+fn record_credential_at(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    credential_at: Timestamp,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -529,8 +582,13 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    let credential = crate::trust::verify_credential(
+        tx,
+        trust,
+        &facts.credential,
+        &facts.authority,
+        credential_at,
+    )?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -750,18 +808,16 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     Ok(owners.get(&device).copied())
 }
 
-fn admission_key(
+fn admission_prefix(
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
 ) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(candidate.as_bytes());
     key.extend_from_slice(committer.as_bytes());
     key.extend_from_slice(&package.0);
-    key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -778,28 +834,33 @@ pub(crate) fn record_committer_admission(
         claim.committer,
     )?;
     let statement = admission.verify(&key)?;
-    let key = admission_key(
+    let mut key = admission_prefix(
         statement.space,
         statement.candidate_principal,
         statement.committer,
         statement.key_package_ref,
-        statement.policy_generation,
     );
+    key.extend_from_slice(&statement.policy_generation.to_be_bytes());
     ctx.tx.put(kind::ADMISSION, &key, &admission)
 }
 
+/// The committer's latest claim to admit `candidate` with `package`, among those made under a policy
+/// no newer than `generation`. A change sequenced between the claim and its commit voids no claim:
+/// whether the committer may still admit is asked of the policy itself.
 pub(crate) fn committer_admission(
     tx: &Tx<'_>,
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
+    generation: Generation,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    let admission: Option<Signed<CommitterAdmission>> = tx.get(
-        kind::ADMISSION,
-        &admission_key(space, candidate, committer, package, generation),
-    )?;
+    let claims = admission_prefix(space, candidate, committer, package);
+    let admission = tx
+        .scan::<Signed<CommitterAdmission>>(kind::ADMISSION, &claims)?
+        .into_iter()
+        .map(|(_, admission)| admission)
+        .rfind(|admission| admission.statement.policy_generation <= generation.0);
     if let Some(admission) = &admission {
         let facts = load(tx, admission.statement.committer_principal)?
             .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
@@ -828,6 +889,26 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
 }
 
 pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, advance)
+}
+
+/// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
+/// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
+/// against a head over others; only its time may not go back.
+pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, |old, new| {
+        if old.is_some_and(|(_, at)| new.1 < at) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    })
+}
+
+fn apply_heads(
+    ctx: &Ctx<'_>,
+    signed: Signed<AuthorityFeeds>,
+    advance: impl Fn(Option<(FeedHead, Timestamp)>, (FeedHead, Timestamp)) -> Result<()>,
+) -> Result<()> {
     let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
     if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
@@ -1033,7 +1114,8 @@ pub(crate) fn verify_tombstone_with(
             .policy
             .rights
             .keys()
-            .filter(|principal| record.policy.holds_at(**principal, "burn", ctx.now))
+            // The right counts when the burn was decided, whenever this endpoint learns of it.
+            .filter(|principal| record.policy.holds_at(**principal, "burn", statement.time))
             .copied(),
     );
     if verified_generation.is_some()
@@ -1043,27 +1125,12 @@ pub(crate) fn verify_tombstone_with(
         // The exact proof was already authorized, before any later rights withdrawal.
         burners.insert(requester.principal);
     }
-    if let Some(held) = &held {
-        // The device may have rotated or retired the key it signed this message with (§4.5). An
-        // explicit request of the same device needs its current key all the same.
-        let device = statement.signed_header.statement.sender_device;
-        let requests = matches!(&statement.burn_authorization,
-            rtk_proto::BurnAuthorization::Explicit(request)
-                if request.statement.requester == device);
-        if let Some(certificate) = &held.sender_certificate
-            && !requests
-            && roster
-                .get(&device)
-                .is_none_or(|known| held.header.verify(&known.key).is_err())
-        {
-            roster.insert(
-                device,
-                rtk_retention::integrity::DeviceAuthority {
-                    principal: held.sender,
-                    key: certificate.device_key,
-                },
-            );
-        }
+    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
+        && let Some(requester) = roster.get_mut(&request.statement.requester)
+        && request.verify(&requester.key).is_err()
+        && let Some(key) = replaced_key(ctx.tx, requester.principal, request)?
+    {
+        requester.key = key;
     }
     let closure = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::SpaceClose { .. } => Some(
@@ -1164,7 +1231,16 @@ pub(crate) fn verify_tombstone_with(
         state_messages: &state_messages,
         authorized_space_close: closure.as_ref().map(crate::space_close::Closure::statement),
     };
-    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    // The header of a message this endpoint took was authenticated then, with the key its sender
+    // had. The sender may have replaced that key since (§4.5).
+    let authenticated = held
+        .as_ref()
+        .is_some_and(|held| !matches!(held.status, crate::receive::MessageStatus::Denied(_)));
+    let verified = if authenticated {
+        rtk_retention::integrity::verify_authenticated_tombstone(tombstone, &context)?
+    } else {
+        rtk_retention::integrity::verify_tombstone(tombstone, &context)?
+    };
     ctx.tx.put(
         "burn-policy-generation",
         &proof_digest,
@@ -1173,7 +1249,7 @@ pub(crate) fn verify_tombstone_with(
     Ok(Some(verified))
 }
 
-/// The key `device` signed `signed` with, among those its recorded certificates ever named.
+/// The key `device` signed `signed` with, among those its certificates and rotations ever named (§4.5).
 pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
     tx: &Tx<'_>,
     device: DeviceId,
@@ -1186,8 +1262,34 @@ pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
                 return Ok(Some(certificate.device_key));
             }
         }
+        for record in &facts.rotations {
+            if record.rotation.device == device && signed.verify(&record.rotation.new_key).is_ok() {
+                return Ok(Some(record.rotation.new_key));
+            }
+        }
     }
     Ok(None)
+}
+
+/// The key that `request` verifies with among those its device replaced after it signed it (§4.5).
+fn replaced_key(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    request: &Signed<rtk_proto::BurnRequest>,
+) -> Result<Option<VerifyingKey>> {
+    let Some(facts) = load(tx, principal)? else {
+        return Ok(None);
+    };
+    Ok(facts
+        .rotations
+        .iter()
+        .map(|record| &record.rotation)
+        .find(|rotation| {
+            rotation.device == request.statement.requester
+                && request.statement.requested_at <= rotation.rotated_at
+                && request.verify(&rotation.old_key).is_ok()
+        })
+        .map(|rotation| rotation.old_key))
 }
 
 /// Resolve authenticated historical keys for an already verified proof or the held header

@@ -567,6 +567,26 @@ fn fired(
     Ok(TriggerFacts::default())
 }
 
+/// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
+/// A message for others and one it refused were delivered, as far as they were meant to be (§8.5).
+fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
+    let header = &held.header.statement;
+    let never_came = held.sender_certificate.is_none()
+        && held.refused_at.is_none()
+        && header.sender_device != ctx.inner.device
+        && crate::ops::addressed(
+            ctx.tx,
+            &space::load(ctx.tx, header.space)?,
+            header,
+            ctx.principal()?,
+        )?;
+    Ok(if never_came {
+        Outcome::BurnedBeforeDelivery
+    } else {
+        Outcome::TargetBurned
+    })
+}
+
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's
@@ -591,7 +611,7 @@ pub(crate) fn retention_gate(
         return Ok(Err(Outcome::TargetMismatch));
     }
     match held.status {
-        MessageStatus::Burned => return Ok(Err(Outcome::TargetBurned)),
+        MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
         _ => {}
     }
@@ -761,6 +781,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             // Authority or consent that held at delivery no longer holds at dispatch: the
             // message is not injected, and its sender is told why (§6.4).
             receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
+            crate::reputation::bounced(ctx, entry.message, &outcome)?;
             return Ok(Gate::Settled(InboxState::Held(outcome)));
         }
     };
@@ -910,6 +931,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    let mut looped = false;
     if level != WakeLevel::None && !handling_retry {
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
@@ -924,9 +946,13 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         {
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
+            looped = true;
         }
     }
     drop(wake);
+    if looped {
+        crate::reputation::quarantined(ctx, message)?;
+    }
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         return Ok(Gate::Settled(InboxState::InboxOnly));

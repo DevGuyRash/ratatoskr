@@ -149,9 +149,6 @@ pub struct Departed {
     pub roles: BTreeMap<String, BTreeSet<PrincipalId>>,
     /// The principals whose current authority snapshot is from before they left.
     pub snapshots: BTreeSet<PrincipalId>,
-    /// Principals whose device is being readmitted with a fresh leaf (§4.6), by the KeyPackage it
-    /// returns with. They keep their standing.
-    pub returning: BTreeMap<PrincipalId, rtk_proto::KeyPackageRef>,
 }
 impl Departed {
     pub(crate) fn is_empty(&self) -> bool {
@@ -195,6 +192,41 @@ const MAX_STOPPED: usize = 256;
 pub(crate) struct Conferral<T> {
     pub statement: Signed<T>,
     pub postures: Vec<Signed<crate::MemberPosture>>,
+}
+
+/// Let `policy` say what it will once this device's own change of authority `name` is sequenced, as far
+/// as the change can take a right away.
+pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> Result<()> {
+    match name {
+        ROLE_CONTROL => {
+            let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            if role.statement.mutation == RoleMutation::ReplaceAuthority {
+                // Every grant from before it ends.
+                policy.replacement = Some(Replacement {
+                    generation: role.statement.authority_generation,
+                    since: rtk_types::Seq(u64::MAX),
+                    stop: role.statement.stop.clone(),
+                });
+            }
+            policy.roles.insert(role.statement.role.clone(), role);
+        }
+        GRANT_REVOKE_CONTROL => {
+            let revoked: rtk_proto::Signed<GrantRevocation> = rtk_codec::from_slice(bytes)?;
+            let ids = &revoked.statement.ids;
+            policy
+                .grants
+                .retain(|grant| !grant.statement.revocation.iter().any(|id| ids.contains(id)));
+        }
+        crate::authority::CONTROL => {
+            type Snapshot = Conferral<crate::authority::AuthoritySnapshot>;
+            let snapshot = rtk_codec::from_slice::<Snapshot>(bytes)?.statement;
+            policy
+                .authority
+                .insert(snapshot.statement.principal, snapshot);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
@@ -562,7 +594,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                 });
             rtk_policy::validate_narrowing(&old, &manifest)?;
-            publish_narrowing(ctx, &old, &manifest)?;
+            publish_narrowing(ctx, Some(&old), &manifest)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -1624,31 +1656,30 @@ impl SpacePolicy {
     }
 }
 
-/// Follow the roster after a commit (§12.2). A device that left certifies no key any more, and the
-/// grants it issued under that key end with it. A principal in `gone` lost its last device: it
-/// leaves the table of members, the grants to it end, and what roles and an authority snapshot
-/// conferred on it by name lapses, unless its device is being readmitted (§4.6).
+/// Follow the roster after a commit that took out the leaves in `removes` (§12.2). A device whose
+/// leaf is gone certifies no key any more, and the grants it issued under that key end with it;
+/// one readmitted with a fresh leaf (§4.6) certifies a key anew. A principal that lost its last
+/// device leaves the table of members, the grants to it end, and what roles and an authority
+/// snapshot conferred on it by name lapses.
 pub(crate) fn follow_roster(
     ctx: &Ctx<'_>,
     policy: &mut SpacePolicy,
     roster: &[DeviceCertificate],
-    gone: &BTreeSet<PrincipalId>,
+    removes: &[DeviceCertificate],
     at: Timestamp,
 ) -> Result<()> {
-    policy
-        .departed
-        .returning
-        .retain(|principal, _| roster.iter().all(|member| member.principal != *principal));
-    policy
-        .issuers
-        .retain(|device, _| roster.iter().any(|member| member.device == *device));
-    let mut left = BTreeSet::new();
-    for principal in gone {
-        if !policy.departed.returning.contains_key(principal) {
-            lapse(policy, *principal);
-            policy.rights.remove(principal);
-            left.insert(*principal);
-        }
+    policy.issuers.retain(|device, _| {
+        roster.iter().any(|member| member.device == *device)
+            && removes.iter().all(|removed| removed.device != *device)
+    });
+    let left: BTreeSet<PrincipalId> = removes
+        .iter()
+        .map(|removed| removed.principal)
+        .filter(|left| roster.iter().all(|member| member.principal != *left))
+        .collect();
+    for principal in &left {
+        lapse(policy, *principal);
+        policy.rights.remove(principal);
     }
     let creator = policy.creator;
     let issuers = &policy.issuers;
@@ -1666,23 +1697,8 @@ pub(crate) fn follow_roster(
     retire(ctx, policy, ended, at)
 }
 
-/// `principal` joins with the KeyPackage `package`. A readmission that was under way ends with it:
-/// it keeps the principal's standing only if this is the KeyPackage its device consented to
-/// return with.
-pub(crate) fn arrived(
-    policy: &mut SpacePolicy,
-    principal: PrincipalId,
-    package: rtk_proto::KeyPackageRef,
-) {
-    if policy
-        .departed
-        .returning
-        .remove(&principal)
-        .is_some_and(|expected| expected != package)
-    {
-        lapse(policy, principal);
-        policy.rights.remove(&principal);
-    }
+/// `principal` joins, with the rights a member has by default unless it is one already.
+pub(crate) fn arrived(policy: &mut SpacePolicy, principal: PrincipalId) {
     let rights = space::expected_rights(policy, principal);
     policy.rights.entry(principal).or_insert(rights);
 }
@@ -1703,6 +1719,30 @@ fn lapse(policy: &mut SpacePolicy, principal: PrincipalId) {
     }
 }
 
+/// Require this principal's controller set to have signed `statement` at its use threshold.
+pub(crate) fn require_use_threshold(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let set = current_controller_set(ctx)?;
+    let count = rtk_identity::valid_controller_signature_count(
+        &set,
+        statement,
+        &crate::identity_bindings::live(ctx, statement.statement.principal)?,
+        ctx.now,
+        ctx.now,
+        crate::facts::marks(ctx.tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
+        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.inner.webauthn(),
+    )?;
+    if count == 0 || count < usize::from(set.use_threshold()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
 /// the set's use threshold. Everything else is an authority event of the principal's journal.
 fn apply_routine(
@@ -1719,22 +1759,7 @@ fn apply_routine(
     ) {
         return Err(Outcome::JournalUnavailable.into());
     }
-    let set = current_controller_set(ctx)?;
-    let count = rtk_identity::valid_controller_signature_count(
-        &set,
-        &statement,
-        &crate::identity_bindings::live(ctx, principal)?,
-        ctx.now,
-        ctx.now,
-        crate::facts::marks(ctx.tx)?
-            .kt_at
-            .unwrap_or(Timestamp::from_millis(0)),
-        rtk_types::defaults::KT_MAX_STALENESS,
-        ctx.inner.webauthn(),
-    )?;
-    if count == 0 || count < usize::from(set.use_threshold()) {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    require_use_threshold(ctx, &statement)?;
     match &statement.statement.body {
         ControllerStatementBody::AskAnswer { proposal, answer } => {
             let held = crate::ceremony::pending(ctx.tx, *proposal)?
@@ -1802,6 +1827,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx
                 .put(kind::SINGLETON, b"consent-manifest", &replacement)?;
+            crate::consent_review::reviewed(ctx, &replacement, statement.statement.signed_at)?;
         }
         ControllerStatementBody::ConsentReplace(manifest) => {
             let old = ctx
@@ -1813,6 +1839,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             }
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
+            crate::consent_review::reviewed(ctx, manifest, statement.statement.signed_at)?;
         }
         ControllerStatementBody::BridgeOptIn {
             target,
@@ -1887,14 +1914,18 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .cloned()
         .collect()
 }
-fn publish_narrowing(
+pub(crate) fn publish_narrowing(
     ctx: &mut Ctx<'_>,
-    old: &ConsentManifest,
+    old: Option<&ConsentManifest>,
     manifest: &ConsentManifest,
 ) -> Result<()> {
+    use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
         let rules = derivative_rules(manifest, record.space);
-        if rules == derivative_rules(old, record.space) {
+        let unchanged =
+            old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
+        // A space this device sends nothing to any more holds up no narrowing elsewhere.
+        if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
             continue;
         }
         let projection = rtk_proto::Signed::sign(
@@ -1922,6 +1953,16 @@ fn publish_narrowing(
         )?;
     }
     Ok(())
+}
+/// The highest version of `principal`'s consent manifest that the members of a space this endpoint
+/// knows hold (§12.9 "Rollback"): they refuse a later one that is not above it.
+pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
+    let held = ctx
+        .tx
+        .scan::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &[])?;
+    let own = held.iter().map(|(_, projection)| &projection.statement);
+    let versions = own.filter(|manifest| manifest.principal == principal);
+    Ok(versions.map(|manifest| manifest.version).max().unwrap_or(0))
 }
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,

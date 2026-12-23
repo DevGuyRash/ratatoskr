@@ -348,6 +348,14 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let bytes = rtk_codec::to_vec(&admitted).unwrap();
     assert_eq!(decode::<Roster>(&bytes).unwrap(), admitted);
     vectors.push(("roster-journal-admitted", bytes));
+    // A device a commit removed keeps the stay it had.
+    let mut departed = roster.clone();
+    departed.remove(s.device, Seq(9));
+    assert!(departed.members.is_empty());
+    assert_eq!(departed.departed[&s.device].until, Seq(9));
+    let bytes = rtk_codec::to_vec(&departed).unwrap();
+    assert_eq!(decode::<Roster>(&bytes).unwrap(), departed);
+    vectors.push(("roster-departed", bytes));
 
     // A membership commit sent before rotations, framed as the commit operation.
     let commit = LegacyMembershipCommit {
@@ -372,9 +380,11 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
             rotation: None,
             consents: Vec::new(),
             permissions: Vec::new(),
+            rests_on: None,
         }
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), legacy);
+    let legacy_commit = vectors.len();
     vectors.push(("legacy-membership-commit", legacy));
     let rotating = MembershipCommit {
         rotation: Some(Box::new(rotation(&s))),
@@ -414,6 +424,17 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let bytes = rtk_codec::to_vec(&permitted).unwrap();
     assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), permitted);
     vectors.push(("membership-commit-permissions", bytes));
+    // A commit that rests on a right says what its committer knew.
+    let resting = MembershipCommit {
+        rests_on: Some(rtk_broker::wire::CommitBasis {
+            after: Seq(4),
+            until: Some(s.at),
+        }),
+        ..decode::<MembershipCommit>(&vectors[legacy_commit].1).unwrap()
+    };
+    let bytes = rtk_codec::to_vec(&resting).unwrap();
+    assert_eq!(decode::<MembershipCommit>(&bytes).unwrap(), resting);
+    vectors.push(("membership-commit-rests-on", bytes));
 
     // Identity-journal submissions and reads sent before an identity authority's access.
     let submit = LegacyIdentitySubmit { event: event(&s) };

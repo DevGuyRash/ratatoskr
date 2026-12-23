@@ -77,9 +77,19 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::NOTICE
                 | wire::ops::POLICY
                 | wire::ops::JOIN_REQUEST
+                | wire::ops::READMITTERS_READ
+                | wire::ops::READMITTERS
                 | wire::ops::BRIDGE_HANDOFF
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_HANDOFFS
+                | wire::ops::INTRODUCTION_PUBLISH
+                | wire::ops::INTRODUCTION_CARD_READ
+                | wire::ops::INTRODUCTION_CARDS
+                | wire::ops::INTRODUCTION_SUBMIT
+                | wire::ops::INTRODUCTION_LIST
+                | wire::ops::INTRODUCTIONS
+                | wire::ops::INTRODUCTION_READ
+                | wire::ops::INTRODUCTION_CONTENT
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
                 | wire::ops::POST
@@ -1149,7 +1159,12 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        if self.spaces.contains_key(&cursor.space) {
+        // A device that was removed and added again subscribes anew.
+        if self
+            .spaces
+            .get(&cursor.space)
+            .is_some_and(|sub| !sub.removed)
+        {
             return Ok(());
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
@@ -1159,6 +1174,7 @@ impl Outbox {
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: session.caller.clone(),
+                after: cursor.after,
                 subscriber: Subscriber {
                     session: session.id,
                     tx: self.tx.clone(),
@@ -1359,7 +1375,7 @@ impl Outbox {
         let last = items.last().map(|item| item.seq);
         let recipient = sub.recipient;
         let phase = sub.catch_up;
-        let wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
+        let mut wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
             .into_iter()
             .filter_map(|(seq, generation, record)| {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
@@ -1376,6 +1392,10 @@ impl Outbox {
             .iter()
             .find(|(_, _, record, _)| removes(record, recipient.device))
             .map(|(seq, ..)| *seq);
+        // What follows the removal in the same page is not for it.
+        if let Some(removal) = removed_at {
+            wanted.retain(|(seq, ..)| *seq <= removal);
+        }
         let keys = shared.keys.clone();
         let frames = if wanted.is_empty() {
             Vec::new()
@@ -1459,7 +1479,9 @@ fn after(seq: Seq) -> Seq {
 
 /// Whether `record` removes `device` from the space.
 fn removes(record: &LogRecord, device: DeviceId) -> bool {
-    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device))
+    // A readmission replaces the device's leaf: it stays a member (§4.6).
+    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device)
+        && !c.adds.iter().any(|cert| cert.statement.device == device))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's
@@ -1970,6 +1992,16 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
+        (
+            caps::SIGNATURE_BINDING,
+            wire::ops::INTRODUCTION_PUBLISH
+            | wire::ops::INTRODUCTION_CARD_READ
+            | wire::ops::INTRODUCTION_SUBMIT
+            | wire::ops::INTRODUCTION_LIST
+            | wire::ops::INTRODUCTION_READ,
+        ) => Ok(vec![
+            crate::introduction::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
             let parts = [&input.invitation, &input.offer, &input.welcome];
@@ -2021,6 +2053,14 @@ where
             })
             .await?;
             Ok(vec![Frame::wrap(0, &handoffs)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
+            let request: wire::ReadmittersRead = frame.open()?;
+            let named = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::Readmitters { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &named)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
@@ -2363,7 +2403,10 @@ where
             // who holds `bridge:attach` need not administer the space, and an administrator
             // without it cannot attach. Admission of the bridge has its own checks.
             let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH) {
+            // A probationary identity attaches none, whatever its role says (§13.3).
+            if caller.probationary
+                || !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH)
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let authority = crate::context::authority(shared);
@@ -2490,8 +2533,18 @@ where
         }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
-            let ack = crate::authority::publish_card(shared, &caller, publish).await?;
+            let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+            let edit: wire::CardEdit = frame.open()?;
+            let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+            let _: wire::CardRead = frame.open()?;
+            let state = crate::authority::card_state(shared, &caller).await?;
+            Ok(vec![Frame::wrap(0, &state)?])
         }
         (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
             let unlist: wire::CardUnlist = frame.open()?;
@@ -2710,6 +2763,9 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
+            frame.open::<wire::ReadmittersRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             frame.open::<wire::BridgeHandoffSubmit>().ok()?.space
@@ -2985,6 +3041,7 @@ where
     let caller_owned = caller.clone();
     let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
+        after: read.after,
         reply,
     })
     .await?;
@@ -3084,6 +3141,7 @@ where
     ask(retry, handle(shared, denial.message.space), |reply| {
         Command::Member {
             caller: caller_owned,
+            after: denial.message.seq,
             reply,
         }
     })

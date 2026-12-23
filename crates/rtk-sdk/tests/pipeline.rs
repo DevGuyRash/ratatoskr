@@ -842,12 +842,25 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     let entry = history.iter().find(|e| e.message == message).unwrap();
     assert_eq!(
         entry.status,
-        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
     })
     .await;
+    // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
+    for endpoint in [&bob.endpoint, &alice.endpoint] {
+        eventually(endpoint, || async {
+            let views = endpoint.reputation_observations(None).await.unwrap();
+            views.iter().any(|view| {
+                view.signal.subject == alice.principal
+                    && view.signal.kind == rtk_sdk::SignalKind::Bounce
+                    && view.signal.evidence == message
+                    && !view.evidence_unavailable
+            })
+        })
+        .await;
+    }
     a.close().await;
     b.close().await;
 }

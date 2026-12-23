@@ -39,13 +39,24 @@ fn is_named(name: &str) -> bool {
         crate::governance::GRANT_REVOKE_CONTROL,
         crate::space_management::CONTROL,
         crate::space_management::LEAVE_CONTROL,
-        crate::rejoin::READMISSION_CONTROL,
         crate::andon::ANDON_CONTROL,
         crate::andon::LEGACY_ANDON_CONTROL,
         crate::capability::CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
+}
+/// Whether the control `name` may change what a member may do in the space, and with it whether a
+/// commit counts.
+pub(crate) fn changes_authority(name: &str) -> bool {
+    [
+        crate::authority::CONTROL,
+        crate::governance::ROLE_CONTROL,
+        crate::governance::GRANT_CONTROL,
+        crate::governance::GRANT_REVOKE_CONTROL,
+        crate::space_management::CONTROL,
+    ]
+    .contains(&name)
 }
 #[cfg(feature = "calls")]
 fn is_call_control(name: &str) -> bool {
@@ -152,6 +163,10 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
+    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let author = Author::of(&roster, header.statement.sender_device)?;
     let changes_rights = match name {
         crate::newcomer::ANCHOR_CONTROL => {
@@ -162,9 +177,6 @@ pub(crate) fn apply(
         }
         crate::space_management::LEAVE_CONTROL => {
             return crate::space_management::apply_leave(ctx, space, &roster, &author, bytes);
-        }
-        crate::rejoin::READMISSION_CONTROL => {
-            return crate::rejoin::record_readmission(ctx, space, &roster, &author, bytes);
         }
         #[cfg(feature = "calls")]
         crate::calls::CONTROL => {

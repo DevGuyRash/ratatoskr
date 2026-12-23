@@ -11,12 +11,16 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+mod airlock;
+mod archive;
+mod backup;
 pub(crate) mod bridge;
 mod call;
 pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+mod directory;
 pub mod extension;
 pub mod gateway;
 pub mod governance;
@@ -89,9 +93,12 @@ impl DispatchContext {
         }
     }
     pub async fn resume_joins(&self) {
-        let Ok(endpoint) = self.endpoint() else {
-            return;
-        };
+        if let Ok(endpoint) = self.endpoint() {
+            self.resume_joins_of(endpoint).await;
+        }
+    }
+    /// Keep the join exchanges of `endpoint` moving while this daemon runs.
+    pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
         if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
@@ -99,7 +106,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_reader().await.ok()))
+            }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),
@@ -131,7 +141,10 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    Error::refused(error.outcome(), "daemon operation")
+    match error.proposal() {
+        Some(proposal) => Error::Ceremony(proposal),
+        None => Error::refused(error.outcome(), "daemon operation"),
+    }
 }
 
 /// Route an exhaustive typed request to exactly one family module.
@@ -190,6 +203,9 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::BackupCreate
+                | OperationId::BackupRestore
+                | OperationId::BackupRead
                 | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
@@ -363,6 +379,12 @@ pub async fn dispatch_with_caller(
             daemon::dispatch(operation, request, context).await
         }
         Up => up::dispatch(operation, request, context).await,
+        DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
+            directory::dispatch(operation, request, context).await
+        }
+        AvailabilityDeclare | AvailabilityList => {
+            directory::availability(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
@@ -374,6 +396,7 @@ pub async fn dispatch_with_caller(
         | SpaceList
         | SpaceGet
         | SpaceUpdate
+        | SpaceAutoAdmit
         | SpaceLeave
         | SpaceClose
         | SpaceInvite
@@ -394,6 +417,11 @@ pub async fn dispatch_with_caller(
         | ProgressSend | IntroductionSend | Report | Burn | BurnOwnCopy | Checkpoint
         | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
+        }
+        AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
+        ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
+        BackupCreate | BackupRestore | BackupRead => {
+            Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
@@ -439,6 +467,7 @@ pub async fn dispatch_with_caller(
         RoleList
         | RoleGet
         | AuthorityGet
+        | AuthoritySet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority
@@ -463,6 +492,8 @@ pub async fn dispatch_with_caller(
         | ProposalGet
         | Join
         | JoinApprove
+        | JoinList
+        | JoinGet
         | Andon
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste

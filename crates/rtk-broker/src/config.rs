@@ -162,6 +162,10 @@ pub struct StateConfig {
     /// RCE-encoded principal KT entries installed by an operator before first service use.
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
+    /// The members of its spaces operate this broker, and its KT log has no independent
+    /// witness (§5.1, §7.6): the broker dates its own checkpoints.
+    #[serde(default)]
+    pub member_operated_log: bool,
 }
 
 /// The primary store.
@@ -418,6 +422,13 @@ pub struct RateLimits {
     pub card_creation: Rate,
     /// Join requests, per identity and per org.
     pub join_requests: Rate,
+    /// Joins, per joining identity and per org.
+    pub joins: Rate,
+    /// Introductions to a principal, per identity and per org.
+    pub introductions: Rate,
+    /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
+    /// they do not count as a stranger's join requests.
+    pub readmissions: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
@@ -444,6 +455,9 @@ impl Default for RateLimits {
             space_creation: Rate::new(30, 60_000),
             card_creation: Rate::new(5, 3_600_000),
             join_requests: Rate::new(10, 3_600_000),
+            joins: Rate::new(120, 3_600_000),
+            introductions: Rate::new(20, 3_600_000),
+            readmissions: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
             sessions: Rate::new(30, 60_000),
