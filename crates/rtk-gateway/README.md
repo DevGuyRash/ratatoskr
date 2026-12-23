@@ -38,6 +38,8 @@ An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gat
 
 **Moving it.** A gateway that is declared to run on the host's side, and that a space does not permit there, leaves that space by itself before it serves again, if the host must not read the space or its members were told something else. A request to join that was made under another declaration ends as `not-admitted`; ask again.
 
+**When the organization's root changes.** A gateway follows a rotation that the old root and the organization's signers approved: it asks its broker at start and every minute, and keeps the new root across restarts. Nothing has to be done. A root that was declared compromised is not followed. Every operation that depends on the organization is then refused until the operator gets the new connection file, compares its fingerprint, puts it where `connection` points and restarts the gateway.
+
 **A gateway on the host's side.** The broker's signed operator statement names who operates the host. A gateway whose operator or infrastructure is one of those parties is host-operated (PRD §3.4, path 4). A host-confidential space does not admit it, even if an approver says yes. The same holds for a service that declares nothing. Elsewhere it lowers the space's label, and publishing it needs the space's permission for host exports.
 
 Under a daemon the gateway is a separate program with its own state and custodian. `rtk gateway start` takes the declared operator and infrastructure, the listen address and, as `custodian`, the device that `declare` printed. All four have to match.
