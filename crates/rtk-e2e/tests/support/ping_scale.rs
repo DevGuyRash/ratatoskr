@@ -1,5 +1,11 @@
 //! PRD §§15.3 W6, 17.3. Consume real broker worker deliveries. TestHost
 //! supplies the policy decisions, evidence journals and a controllable retry clock.
+//!
+//! What this measures: 200 sinks fed from the broker's own `Webhooks` worker pool, through
+//! `rtk_webhooks::dispatcher`, beside a space that sequences 1,200 messages. The ping webhooks a
+//! broker ships with run elsewhere, one loop for each registration (`rtk-broker/src/ping_hook.rs`),
+//! and nothing in production calls this dispatcher. So the run bounds what that pool costs
+//! sequencing, and says nothing of 200 shipped ping workers (docs/FOLLOWUPS.md, "Webhooks").
 use super::{
     common::{Identity, Item, TestBroker},
     hooks,

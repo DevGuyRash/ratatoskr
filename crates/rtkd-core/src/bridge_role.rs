@@ -100,7 +100,7 @@ pub struct ConnectorKeys {
     pub addresses: Vec<std::net::IpAddr>,
 }
 impl InboundConfig {
-    fn destination(&self) -> Result<rtk_net::Destination> {
+    pub(crate) fn destination(&self) -> Result<rtk_net::Destination> {
         let url = rtk_net::Destination::parse(&self.url)
             .map_err(|_| Error::malformed("bridge callback URL"))?;
         if url.protocol() != rtk_net::Protocol::Https {
@@ -286,9 +286,15 @@ async fn run<G: Gate + 'static>(
             // No endpoint, broker or credential yet is the normal state of a starting bridge.
             tracing::debug!(outcome = %error.outcome(), "bridge round skipped");
         }
+        if let Err(error) = uses.tell_rejections(false).await {
+            tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+        }
     }
     if let Some(callback) = callback {
         callback.shutdown().await;
+    }
+    if let Err(error) = uses.tell_rejections(true).await {
+        tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
     }
 }
 
@@ -542,6 +548,13 @@ async fn round<G: Gate + 'static>(
     ));
     let store = store(context)?;
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+    // Twilio takes no files: it fetches them, from the endpoint it calls (PRD §17.6).
+    let media = match &role.config.inbound {
+        Some(inbound) if platform == rtk_bridges::Platform::Sms && inbound.public_key.is_none() => {
+            Some(crate::bridge_callback::media_base(inbound)?)
+        }
+        _ => None,
+    };
     let bridge = Arc::new(
         Bridge::new(
             runtime.endpoint().clone(),
@@ -563,7 +576,8 @@ async fn round<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
-        .with_kt(runtime.kt_source().await),
+        .with_kt(runtime.kt_source().await)
+        .with_media(media),
     );
     if let Some(callback) = callback
         && !callback.taking()
