@@ -357,14 +357,20 @@ impl Endpoint {
                 evidence: found.evidence,
             };
             let planned = space::plan_reinitialized(ctx, template.clone(), membership)?;
+            // Another member may have signed two conflicting statements since, or before. They are no
+            // proof against this one, and every member would refuse the plan for them.
+            let mut proof = crate::verification::conflicting(ctx.tx, source)?;
+            if let Some(claims) = &proof
+                && (excluded.is_none()
+                    || crate::verification::convicts(ctx, source, claims)? != excluded)
+            {
+                proof = None;
+            }
             let plan = ReinitializationPlan {
                 source,
                 destination: planned.space,
                 excluded,
-                proof: match excluded {
-                    Some(_) => crate::verification::conflicting(ctx.tx, source)?,
-                    None => None,
-                },
+                proof,
                 checkpoint,
                 survivors,
                 carry,
