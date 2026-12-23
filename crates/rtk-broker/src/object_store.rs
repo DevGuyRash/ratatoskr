@@ -50,8 +50,20 @@ fn read_credentials(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
 
 /// The secret the keys of both journals are derived from: the cluster's key file, or this
 /// broker's seed.
-fn master_key(config: &BrokerConfig, store: &ObjectStoreConfig) -> BrokerResult<ObjectSecret> {
+fn master_key(
+    config: &BrokerConfig,
+    store: &ObjectStoreConfig,
+    restored: bool,
+) -> BrokerResult<ObjectSecret> {
     let Some(path) = &store.key else {
+        if restored && !crate::keys::has_seed(&config.state.dir) {
+            // A new seed would call everything in the journals forged.
+            return Err(BrokerError::Config(format!(
+                "{} holds no broker.seed: a restore needs the one that the journals were written \
+                 with, from the copy kept apart from the disk",
+                config.state.dir.display()
+            )));
+        }
         let keys = BrokerKeys::load_or_create(&config.state.dir, crate::launch::KT_KEY_NAME)?;
         return Ok(keys.object_journal().clone());
     };
@@ -162,6 +174,7 @@ impl Client {
 pub(crate) async fn journals(
     config: &BrokerConfig,
     store: &ObjectStoreConfig,
+    restored: bool,
     clock: Arc<dyn Clock>,
 ) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
     let ca = match &store.ca {
@@ -227,7 +240,7 @@ pub(crate) async fn journals(
         compliance_retention_days: store.retention_days,
     };
     let endpoint = store.endpoint.trim_end_matches('/');
-    let master = master_key(config, store)?;
+    let master = master_key(config, store, restored)?;
     let open = |name: &str| {
         let key = ObjectKey::new(Zeroizing::new(rtk_crypto::hmac_sha256(
             master.as_slice(),

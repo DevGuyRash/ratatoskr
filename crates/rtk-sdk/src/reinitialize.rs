@@ -94,6 +94,8 @@ pub struct ReinitializationDecision {
     pub proven: bool,
     /// The other members who are not to go on. They can be invited later.
     pub left_out: BTreeSet<PrincipalId>,
+    /// Where this device's own evidence names nobody, whose statement or change it disagreed with.
+    pub disputed: BTreeSet<PrincipalId>,
     /// The kind of this device's own evidence; empty when its copy of the space was not stopped.
     pub kind: String,
     pub evidence: [u8; 32],
@@ -133,6 +135,7 @@ fn digest(plan: &ReinitializationPlan) -> Result<[u8; 32]> {
 /// What this device's own evidence about `source` shows.
 struct Found {
     named: Option<PrincipalId>,
+    disputed: BTreeSet<PrincipalId>,
     /// The last position before the space stopped here.
     before: rtk_types::Seq,
     kind: String,
@@ -143,11 +146,13 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
     let Some(fork) = crate::contradiction::fork(ctx, source)? else {
         return Ok(Found {
             named: None,
+            disputed: BTreeSet::new(),
             before: cursor,
             kind: String::new(),
             evidence: [0; 32],
         });
     };
+    let disputed = crate::contradiction::disputed(ctx.tx, source, fork.response.as_ref())?;
     let (named, before) = match fork.response {
         Some(ForkResponse::MemberReinitialize { member, checkpoint }) => (Some(member), checkpoint),
         // No local acknowledgment replaces a valid succession (§18.4).
@@ -159,6 +164,7 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
     };
     Ok(Found {
         named,
+        disputed,
         before,
         kind: fork.kind,
         evidence: fork.evidence,
@@ -235,6 +241,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         named: found.named,
         proven,
         left_out,
+        disputed: found.disputed,
         kind: found.kind,
         evidence: found.evidence,
     })
@@ -357,14 +364,20 @@ impl Endpoint {
                 evidence: found.evidence,
             };
             let planned = space::plan_reinitialized(ctx, template.clone(), membership)?;
+            // Another member may have signed two conflicting statements since, or before. They are no
+            // proof against this one, and every member would refuse the plan for them.
+            let mut proof = crate::verification::conflicting(ctx.tx, source)?;
+            if let Some(claims) = &proof
+                && (excluded.is_none()
+                    || crate::verification::convicts(ctx, source, claims)? != excluded)
+            {
+                proof = None;
+            }
             let plan = ReinitializationPlan {
                 source,
                 destination: planned.space,
                 excluded,
-                proof: match excluded {
-                    Some(_) => crate::verification::conflicting(ctx.tx, source)?,
-                    None => None,
-                },
+                proof,
                 checkpoint,
                 survivors,
                 carry,

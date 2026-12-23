@@ -75,7 +75,7 @@ impl Endpoint {
                         crate::RecoveryBinding {
                             principal,
                             key,
-                            bound_at: ctx.now,
+                            bound_at: facts.next_change_at(ctx.now),
                         },
                         ctx.inner.keys().signing(),
                     )?);
@@ -107,6 +107,101 @@ impl Endpoint {
                 .filter(|binding| first && recorded != Some(binding.statement.key)))
         })
         .await
+    }
+
+    /// On a person's own device that is about to be linked: make the recovery code that will take the
+    /// place of the one the agent's machine made (§4.6, §12.9). It stays sealed here until the person
+    /// has it on paper.
+    pub async fn make_recovery_code(&self, principal: PrincipalId) -> Result<VerifyingKey> {
+        self.run(move |ctx| generate(ctx, principal).map(|(key, _)| key))
+            .await
+    }
+
+    /// The code this device made that is in force and that nobody wrote down yet. One that never came
+    /// into force is destroyed.
+    pub async fn unsaved_recovery_code(&self) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.run(|ctx| {
+            let principal = ctx.principal()?;
+            if !unreleased(ctx, principal)? {
+                return Ok(None);
+            }
+            let key = ctx
+                .tx
+                .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
+                .ok_or_else(|| crate::store::corrupt("recovery code"))?;
+            if in_force(ctx, principal)? != Some(key) {
+                ctx.tx.delete("recovery-code", principal.as_bytes())?;
+                return Ok(None);
+            }
+            open(ctx, principal, key).map(Some)
+        })
+        .await
+    }
+
+    /// The person has that code on paper: destroy it here.
+    pub async fn recovery_code_saved(&self) -> Result<()> {
+        self.run(|ctx| {
+            let principal = ctx.principal()?;
+            ctx.tx.delete("recovery-code", principal.as_bytes())
+        })
+        .await
+    }
+
+    /// On the agent's machine: put `next`, the code of the person's own device, in the place of the
+    /// one made here, and destroy that. Nobody ever wrote it down, and whoever can read this
+    /// machine's key store could recover with it. Whether there was one; a code that was handed over
+    /// stays the person's.
+    pub async fn replace_unreleased_code(
+        &self,
+        client: &crate::BrokerClient,
+        next: VerifyingKey,
+    ) -> Result<bool> {
+        let replaced = self
+            .run(move |ctx| {
+                let principal = ctx.principal()?;
+                if !unreleased(ctx, principal)? {
+                    return Ok(false);
+                }
+                let key = ctx
+                    .tx
+                    .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
+                    .ok_or_else(|| crate::store::corrupt("recovery code"))?;
+                if in_force(ctx, principal)? != Some(key) {
+                    ctx.tx.delete("recovery-code", principal.as_bytes())?;
+                    return Ok(false);
+                }
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let rotation = rtk_identity::RecoveryKeyRotation {
+                    principal,
+                    new_key: next,
+                    rotated_at: facts.next_change_at(ctx.now),
+                };
+                let keys = ctx.inner.keys();
+                let device_signature = keys
+                    .signing()
+                    .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)?;
+                let code = rtk_identity::RecoveryCode::from_bytes(&open(ctx, principal, key)?)
+                    .map_err(|_| crate::store::corrupt("recovery code"))?;
+                let change = rtk_identity::DeviceSetChange::RecoveryRotated {
+                    rotation: Signed {
+                        signature: code.sign(&rotation)?,
+                        statement: rotation,
+                    },
+                    device_signature,
+                    signer: keys.verifying_key(),
+                };
+                crate::identity_journal::apply_device_set(ctx, &change)?;
+                if in_force(ctx, principal)? != Some(next) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                crate::identity_journal::journal_device_set(ctx, change)?;
+                ctx.tx.delete("recovery-code", principal.as_bytes())?;
+                Ok(true)
+            })
+            .await?;
+        self.submit_device_set_changes(client).await?;
+        Ok(replaced)
     }
 
     /// The org's authority recorded the recovery signer `key`.
@@ -157,7 +252,12 @@ impl Endpoint {
                 }
                 _ => return Err(Outcome::PolicyDenied.into()),
             };
-            confirmed(ctx, principal, &proposal, &confirmation)?;
+            crate::ceremony::complete_own(
+                ctx,
+                &proposal,
+                &confirmation,
+                crate::ceremony::Separation::Required,
+            )?;
             seal(ctx, principal, id, key, &recipient)
         })
         .await
@@ -233,7 +333,12 @@ impl Endpoint {
             else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            confirmed(ctx, principal, &proposal, &confirmation)?;
+            crate::ceremony::complete_own(
+                ctx,
+                &proposal,
+                &confirmation,
+                crate::ceremony::Separation::Required,
+            )?;
             take(ctx, principal, key)
         })
         .await
@@ -261,25 +366,6 @@ fn setup(
             Ok(proposal)
         }
     }
-}
-
-/// The confirmation completes `proposal` on a separated device of this principal.
-fn confirmed(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    proposal: &rtk_proto::Proposal,
-    confirmation: &Signed<CeremonyConfirmation>,
-) -> Result<()> {
-    let facts =
-        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    crate::ceremony::complete(
-        proposal,
-        confirmation,
-        &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
-        crate::ceremony::Separation::Required,
-        ctx.now,
-    )?;
-    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)
 }
 
 /// Keep the presentation the org's authority accepted for a person's first device.
@@ -315,8 +401,28 @@ fn seal(
     Ok(sealed)
 }
 
+/// The recovery signer in force for `principal`, as this endpoint knows it.
+fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey>> {
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    Ok(facts
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
+        .recovery_key())
+}
+
 /// Open and consume the sealed recovery code of `key`.
 fn take(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    key: VerifyingKey,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let bytes = open(ctx, principal, key)?;
+    ctx.tx.delete("recovery-code", principal.as_bytes())?;
+    Ok(bytes)
+}
+
+/// The sealed recovery code of `key`.
+fn open(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     key: VerifyingKey,
@@ -336,6 +442,5 @@ fn take(
     if code.verifying_key() != key {
         return Err(crate::store::corrupt("recovery code"));
     }
-    ctx.tx.delete("recovery-code", principal.as_bytes())?;
     Ok(bytes)
 }

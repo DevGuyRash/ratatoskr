@@ -353,6 +353,7 @@ fn release_packages(programs: &str, output: &str, channels: Option<String>) -> S
     let made = package::all(
         &root,
         &inventory::metadata(&root)?,
+        package::COMPONENTS,
         programs.as_ref(),
         channels.as_deref().map(std::path::Path::new),
         output.as_ref(),

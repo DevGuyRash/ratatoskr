@@ -14,6 +14,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
 use rtkd_core::delegates::{DelegateCredential, DelegateRoute, DelegateSigner};
+use rtkd_core::supervisor::START_PATIENCE;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::{
@@ -28,7 +29,6 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
@@ -780,7 +780,7 @@ impl DaemonLease {
         }
         let socket = state_dir.join("api").join("rtkd.sock");
         let client = SurfaceClient::new(&socket, rtk_ipc::current_user_id(), authorization);
-        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + START_PATIENCE;
         let startup = async {
             loop {
                 if child
@@ -808,12 +808,12 @@ impl DaemonLease {
         };
         #[cfg(windows)]
         let ready = tokio::select! {
-            ready = startup => ready,
+            ready = patiently("The daemon is starting", startup) => ready,
             _ = tokio::signal::ctrl_c() => Err(SurfaceError::Startup),
         };
         #[cfg(unix)]
         let ready = tokio::select! {
-            ready = startup => ready,
+            ready = patiently("The daemon is starting", startup) => ready,
             _ = interrupt.recv() => Err(SurfaceError::Startup),
             _ = terminate.recv() => Err(SurfaceError::Startup),
         };
@@ -851,6 +851,25 @@ impl DaemonLease {
         if !matches!(stopped, Ok(Ok(_))) {
             let _ = self.child.kill().await;
             let _ = self.child.wait().await;
+        }
+    }
+}
+
+/// Say on stderr what is waited for when it takes longer than anybody expects of a command, and
+/// again every minute.
+pub(crate) async fn patiently<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(wait);
+    let begun = tokio::time::Instant::now();
+    let mut next = begun + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut wait => return done,
+            () = tokio::time::sleep_until(next) => {
+                let seconds = begun.elapsed().as_secs();
+                eprintln!("{what}, for {seconds} s now. A slow or busy computer takes longer; it is still at work.");
+                next += Duration::from_secs(60);
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Broker frame and notice binding (§5, §8.5, §13.9). Both SDK session bindings apply
 //! authenticated notices here, in sequence, using the owning SDK admission and burn paths.
 use crate::SdkError;
+use crate::receive::BurnedItem;
 use crate::{Endpoint, OutboxId, Result};
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
@@ -288,12 +289,14 @@ fn apply_notice_payload(
             if burn.space != annotation.space || burn.seq >= annotation.seq {
                 return Err(Outcome::Malformed.into());
             }
-            if let Some(held) = crate::receive::message(ctx.tx, burn.space, burn.seq)?
-                && held.reference().header_digest != burn.header_digest
-            {
-                return Err(
-                    rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
-                );
+            match crate::receive::burned_item(ctx, notice, burn)? {
+                BurnedItem::Same | BurnedItem::NotShown => {}
+                BurnedItem::Another => return Ok(()),
+                BurnedItem::Unproven => {
+                    return Err(
+                        rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
+                    );
+                }
             }
             // A sequencer signature alone cannot authorize suppression (§8.6). Reuse the
             // full feed's retention verifier before deleting any controlled copy or excerpt.

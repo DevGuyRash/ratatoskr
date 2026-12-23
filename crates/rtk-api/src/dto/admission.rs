@@ -15,6 +15,9 @@ pub struct JoinRequestView {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub requester: PrincipalId,
+    /// Who the requester is: one's own agent by its name here, anybody else with their org and how
+    /// far their name is verified.
+    pub who: String,
     /// The org that vouches for the requester.
     #[schemars(with = "Via<OrgId>")]
     pub org: OrgId,

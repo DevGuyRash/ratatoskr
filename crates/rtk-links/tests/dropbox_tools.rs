@@ -133,14 +133,17 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
                 let posted = store
                     .post_deposit(
                         posting(&deposit),
-                        queue::Admission::Bearer(&credential),
+                        queue::Admission::Bearer {
+                            credential: &credential,
+                            depositor_stands: true,
+                        },
                         IpClass::Private,
                         &facts(),
                         &broker,
                     )
                     .await;
-                match posted {
-                    Ok((id, _)) => {
+                match posted.unwrap() {
+                    queue::PostResult::Stands(id, _) => {
                         let taken = store
                             .accept_deposit(
                                 id,
@@ -161,8 +164,8 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
                         );
                         pages::response(200, "text/plain", b"accepted".to_vec())
                     }
-                    Err(e) if e.outcome() == Outcome::NotFound => pages::not_found(),
-                    Err(_) => panic!("deposit failed"),
+                    queue::PostResult::Refused => pages::not_found(),
+                    queue::PostResult::InDoubt => panic!("deposit failed"),
                 }
             };
             let headers: Vec<_> = response

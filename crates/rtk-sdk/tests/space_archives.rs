@@ -425,3 +425,47 @@ async fn a_restored_member_recovers_its_gap_and_a_member_that_left_erases_what_l
         close_broker_client(client).await;
     }
 }
+
+/// A custodian's copy of a reply lost its excerpt when the quoted message burned, so no member
+/// could check it against its author's signature. It stays out of the archive, and what was said
+/// after it is archived all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_whose_quoted_message_burned_holds_up_no_archive() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7341).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let from: Seat<'_> = (&alice, &a);
+    let words = "the quick brown fox";
+    let seq = say(from, space, words, |_| {}).await;
+    let history = alice.endpoint.history(space).await.unwrap();
+    let said = history.iter().find(|entry| entry.message.seq == seq);
+    let target = said.unwrap().message;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let excerpt = Some("quick brown".into());
+    let reply = alice
+        .endpoint
+        .reply(target, thread, "indeed".into(), excerpt)
+        .await
+        .unwrap();
+    a.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(reply).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(reply).await.is_ok()
+    })
+    .await;
+    let request = alice.endpoint.request_burn(target).await.unwrap();
+    a.burn(request).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.reply_state(reply).await.unwrap() == rtk_sdk::ReplyState::TargetBurned
+    })
+    .await;
+    say(from, space, "later", |_| {}).await;
+    archived(&bob, space, 1).await;
+    assert_eq!(texts(&bob, space).await, ["later"]);
+    for client in [a, b] {
+        close_broker_client(client).await;
+    }
+}

@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 const READS: &str = "gateway-read-disclosures";
+/// How long a gateway asks after its post: a little longer than the broker keeps one that nobody
+/// takes, so that the answer is certain while the broker is there.
+const POST_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
 
 /// Declaration supplied by the operator, never by the delegate request body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,10 +115,11 @@ impl DelegatedEndpoint {
         self.endpoint
             .run_changed(move |ctx| {
                 recipients.validate()?;
-                let body = match content(ctx, message, &recipients.gateway)? {
-                    Ok(body) => body,
-                    Err(outcome) => return Ok(Err(outcome)),
-                };
+                let body =
+                    match content(ctx, message, &recipients.gateway, crate::delegate::require)? {
+                        Ok(body) => body,
+                        Err(outcome) => return Ok(Err(outcome)),
+                    };
                 let disclosure = record(
                     ctx,
                     message.space,
@@ -216,7 +220,7 @@ impl crate::Endpoint {
                     seq: *seq,
                     header_digest: *header_digest,
                 };
-                match content(ctx, message, &recipients.gateway)? {
+                match content(ctx, message, &recipients.gateway, require_own_read)? {
                     Ok(body) => bodies.push(view(ctx, message, &body)?),
                     Err(outcome) => return Ok(Err(outcome)),
                 }
@@ -467,10 +471,25 @@ fn record(
     )?;
     Ok(disclosure)
 }
+/// What [`crate::delegate::require`] asks besides the delegate, for a read that this endpoint
+/// makes on its own authority: a link's reader holds a credential of the link and no right.
+fn require_own_read(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
+    crate::space::require_sendable(&record)?;
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+/// The body of `message` for a read through the gateway, once `authorize` allows the read and
+/// nothing else forbids it.
 fn content(
     ctx: &Ctx<'_>,
     message: MessageRef,
     gateway: &GatewayDeclaration,
+    authorize: impl FnOnce(&Ctx<'_>, &OperationRequest) -> Result<()>,
 ) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
     let held =
         crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
@@ -482,7 +501,7 @@ fn content(
         thread: Some(held.header.statement.thread),
         ..OperationRequest::new(GATEWAY_READ, Vec::new())
     };
-    crate::delegate::require(ctx, &operation)?;
+    authorize(ctx, &operation)?;
     let record = crate::space::load(ctx.tx, message.space)?;
     let rules = record.policy.rules(ctx.principal()?);
     if !gateway.independent()
@@ -545,26 +564,68 @@ impl crate::BrokerClient {
     }
 
     /// Queue a deposit this gateway sealed for the receiver of a drop box it serves (§13.5), and
-    /// wait for the receiver to take it. The claim is stable across retries.
+    /// ask until the receiver took it. The claim is stable across retries.
+    ///
+    /// `not-found` says that nothing was or will be redeemed for it, and `outcome-unknown` that it
+    /// may be. After any other error nothing was queued.
     pub async fn gateway_post(
         &self,
         claim: rtk_links::gateway::PostRequest,
         deposit: rtk_links::dropbox::Deposit,
     ) -> Result<Signed<rtk_links::gateway::PostPermit>> {
-        let claim = self
+        use rtk_links::gateway::PostAnswer;
+        let unknown = || SdkError::from(Outcome::OutcomeUnknown { reason: None });
+        let capability: rtk_types::CapabilityId = "link.l3"
+            .parse()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        let request = claim.clone();
+        let signed = self
             .endpoint
-            .run(move |ctx| Ok(Signed::sign(claim, ctx.inner.keys().signing())?))
+            .run(move |ctx| Ok(Signed::sign(request, ctx.inner.keys().signing())?))
             .await?;
-        let response = self
+        let package = rtk_broker::gateway::GatewayPost {
+            claim: signed,
+            deposit,
+        };
+        let deadline = tokio::time::Instant::now() + POST_WAIT;
+        let mut answer = self
             .domain_request(
-                "link.l3"
-                    .parse()
-                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                capability.clone(),
                 rtk_broker::gateway::POST.into(),
-                rtk_broker::gateway::GatewayPost { claim, deposit },
+                package,
             )
-            .await?;
-        Ok(rtk_codec::from_slice(&response.body)?)
+            .await
+            .map_err(|error| match error.outcome() {
+                // It was on its way when the answer or the connection was lost.
+                Outcome::TimedOut | Outcome::TargetUnavailable => unknown(),
+                _ => error,
+            })?;
+        let mut pause = std::time::Duration::from_millis(100);
+        loop {
+            match rtk_codec::from_slice(&answer.body).map_err(|_| unknown())? {
+                PostAnswer::Redeemed(permit) => return Ok(permit),
+                PostAnswer::Gone => return Err(Outcome::NotFound.into()),
+                PostAnswer::Waiting => {}
+            }
+            answer = loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(unknown());
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
+                let asked = self
+                    .domain_request(
+                        capability.clone(),
+                        rtk_broker::gateway::STANDING.into(),
+                        claim.clone(),
+                    )
+                    .await;
+                // It is queued, so an error on the way to the answer says nothing of it.
+                if let Ok(answer) = asked {
+                    break answer;
+                }
+            };
+        }
     }
 }
 

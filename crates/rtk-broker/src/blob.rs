@@ -144,6 +144,53 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
     }
 }
 
+/// Whether the blob in `dir` was given an end that has come.
+async fn ended(dir: &Path, now: Timestamp) -> BrokerResult<bool> {
+    Ok(read_optional(&dir.join(UNTIL))
+        .await?
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .is_some_and(|until| Timestamp::from_millis(u64::from_be_bytes(until)) <= now))
+}
+
+/// The directories in `dir`, none if there is no `dir` yet.
+async fn entries(dir: &Path) -> BrokerResult<Vec<PathBuf>> {
+    let mut listing = match tokio::fs::read_dir(dir).await {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io(error)),
+    };
+    let mut entries = Vec::new();
+    while let Some(entry) = listing.next_entry().await.map_err(io)? {
+        if entry.file_type().await.map_err(io)?.is_dir() {
+            entries.push(entry.path());
+        }
+    }
+    Ok(entries)
+}
+
+/// How often blobs that have ended are looked for. None is served meanwhile.
+const SWEEP: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Delete the blobs that ended while the broker was away, and then those that end.
+pub(crate) async fn run<P, J>(shared: std::sync::Arc<crate::context::Shared<P, J>>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let mut interval = tokio::time::interval(SWEEP);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = shared.cancel.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        if let Err(error) = shared.blobs.sweep(shared.now()).await {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
+        }
+    }
+}
+
 impl BlobStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -232,8 +279,11 @@ impl BlobStore {
         write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
     }
 
-    /// Chunk `index` of a sealed blob, with the blob's chunk count.
-    pub(crate) async fn get(&self, get: &BlobGet) -> BrokerResult<BlobChunk> {
+    /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
+    pub(crate) async fn get(&self, get: &BlobGet, now: Timestamp) -> BrokerResult<BlobChunk> {
+        if ended(&self.path(get.space, &get.blob), now).await? {
+            return Err(BrokerError::not_found());
+        }
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
             return Err(BrokerError::not_found());
         };
@@ -260,30 +310,23 @@ impl BlobStore {
         self.owner(space, blob).await
     }
 
-    /// Note when the blob of `device` ends, and delete those of the space that have. A blob is
-    /// given an end when it replaces another, so what ended is found when the next one comes.
-    pub(crate) async fn expire(
-        &self,
-        device: DeviceId,
-        expire: &BlobExpire,
-        now: Timestamp,
-    ) -> BrokerResult<()> {
+    /// Note when the blob of `device` ends.
+    pub(crate) async fn expire(&self, device: DeviceId, expire: &BlobExpire) -> BrokerResult<()> {
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
         let until = expire.until.as_millis().to_be_bytes();
         let blob = self.path(expire.space, &expire.blob);
-        write_atomic(&blob.join(UNTIL), &until).await?;
-        let mut blobs = tokio::fs::read_dir(self.dir.join(hex(expire.space.as_bytes())))
-            .await
-            .map_err(io)?;
-        while let Some(blob) = blobs.next_entry().await.map_err(io)? {
-            let ended = read_optional(&blob.path().join(UNTIL))
-                .await?
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                .is_some_and(|until| Timestamp::from_millis(u64::from_be_bytes(until)) <= now);
-            if ended {
-                tokio::fs::remove_dir_all(blob.path()).await.map_err(io)?;
+        write_atomic(&blob.join(UNTIL), &until).await
+    }
+
+    /// Delete the blobs that have ended, in every space.
+    pub(crate) async fn sweep(&self, now: Timestamp) -> BrokerResult<()> {
+        for space in entries(&self.dir).await? {
+            for blob in entries(&space).await? {
+                if ended(&blob, now).await? {
+                    tokio::fs::remove_dir_all(blob).await.map_err(io)?;
+                }
             }
         }
         Ok(())

@@ -260,6 +260,19 @@ pub(crate) fn host_parties(
     space: SpaceId,
     policy: &SpacePolicy,
 ) -> Result<BTreeSet<rtk_types::OperatingParty>> {
+    let mut parties = stated_host_parties(ctx, space, policy)?;
+    for observed in member_host_parties(ctx, space)?.into_values() {
+        parties.extend(observed);
+    }
+    Ok(parties)
+}
+/// Who the host is by the space's policy and by operator statements the broker signed, without
+/// what single members say about it.
+pub(crate) fn stated_host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+) -> Result<BTreeSet<rtk_types::OperatingParty>> {
     let mut parties = policy.labels.host_parties.clone();
     parties.extend(
         ctx.tx
@@ -271,9 +284,6 @@ pub(crate) fn host_parties(
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
-    for observed in member_host_parties(ctx, space)?.into_values() {
-        parties.extend(observed);
-    }
     Ok(parties)
 }
 pub(crate) fn inputs(

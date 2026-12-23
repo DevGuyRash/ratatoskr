@@ -1122,11 +1122,6 @@ impl ConfigStore {
                     .parent()
                     .ok_or_else(|| Error::malformed("configuration path"))?;
                 rtk_ipc::ensure_secure_socket_dir(parent)?;
-                if let Ok(metadata) = std::fs::symlink_metadata(&this.path)
-                    && !metadata.is_file()
-                {
-                    return Err(Error::denied("configuration must be a regular file"));
-                }
                 let writer = Writer::open(&this.path)?;
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;

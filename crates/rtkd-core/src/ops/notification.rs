@@ -382,7 +382,8 @@ const ONLY_LONGER: &str = "PRD §12.9: an agent may lengthen its quiet hours; as
 
 /// What the person is told whose device dated the hours too far ahead for the broker.
 const CLOCK_AHEAD: &str = "PRD §11.2: this device's clock runs ahead of the broker's. The quiet \
-    hours hold on this device alone; the broker takes them once the clock is right";
+    hours hold on this device alone; the broker takes them once the clock is right, unless another \
+    of your devices chose meanwhile";
 
 async fn quiet_hours_view(operation: OperationId, runtime: &EndpointRuntime) -> Result<Value> {
     let clock = |minute: u16| format!("{:02}:{:02}", minute / 60, minute % 60);

@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rtk_proto::DispatchableMessage;
-use rtk_types::{CustodianClass, EnforcementClass, Outcome, PrincipalId, WakeLevel};
+use rtk_proto::WakeCleared;
+use rtk_types::{CustodianClass, EnforcementClass, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
@@ -140,23 +140,13 @@ impl Activation {
     /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
     pub fn authorize<'a>(
         agent: PrincipalId,
-        wakes: impl IntoIterator<Item = &'a DispatchableMessage>,
+        wakes: impl IntoIterator<Item = &'a WakeCleared>,
         settings: RunSettings,
         briefing: &Rendered,
         directory: PathBuf,
     ) -> Result<Self, AdapterError> {
         let mut wakes = wakes.into_iter().peekable();
-        if wakes.peek().is_none()
-            || !wakes.all(|wake| {
-                matches!(wake.level(), WakeLevel::Normal | WakeLevel::Urgent)
-                    && wake
-                        .message()
-                        .header()
-                        .statement
-                        .wake_targets
-                        .contains(&agent)
-            })
-        {
+        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
             return Err(AdapterError::NotValidated);
         }
         Ok(Self {
@@ -328,7 +318,15 @@ pub enum Recovered {
 pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
     match fs::symlink_metadata(directory) {
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Recovered::NotStarted),
+        // Nothing can have run from a directory that was never made.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Recovered::NotStarted);
+        }
         Err(error) => return Err(error.into()),
     }
     let lock = open_lock(directory)?;

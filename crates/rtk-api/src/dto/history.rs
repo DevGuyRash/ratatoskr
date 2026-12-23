@@ -174,6 +174,9 @@ pub struct AirlockItemView {
     pub sender: PrincipalId,
     #[schemars(with = "Option<Via<OrgId>>")]
     pub org: Option<OrgId>,
+    /// Who the sender is, in the words the confirmation uses: one's own agent by its name here,
+    /// anybody else with their org and how far their name is verified.
+    pub who: String,
     /// Whether the sender shares no space with this principal.
     pub introduction: bool,
     /// Whether it proposes a direct space.
@@ -210,4 +213,6 @@ pub struct SentIntroductionView {
     /// How it ended without the recipient in the space; none while it waits, whatever it waits for.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+    /// What happens to the recipient before it is asked, where that is more than the invitation.
+    pub notice: Option<String>,
 }

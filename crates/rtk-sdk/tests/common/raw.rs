@@ -240,18 +240,57 @@ impl RawDevice {
         FrankingKey::generate(&mut self.rng)
     }
 
+    /// A KeyPackage of this device.
+    pub fn package(&mut self, pki: &Pki) -> Vec<u8> {
+        let cert = self.certificate.statement.clone();
+        self.with(pki, |p, v, signer| {
+            KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)
+                .unwrap()
+                .encode()
+                .unwrap()
+        })
+    }
+
+    /// Sign a commit's `header` as this device's next message.
+    fn next(&mut self, mut header: PublicHeader) -> SignedHeader {
+        header.prev_link = self.chain_link;
+        let signed = self.signer.sign_statement(header).unwrap();
+        self.chain_position += 1;
+        self.chain_link = self.chain_link.next(self.chain_position, &signed).unwrap();
+        signed
+    }
+
+    /// A malicious member's commit that adds the device `package` is of to a locked space.
+    pub fn add_against_the_lock(
+        &mut self,
+        pki: &Pki,
+        space: SpaceId,
+        header: PublicHeader,
+        package: &[u8],
+    ) -> SendMessage {
+        let signed = self.next(header);
+        let mls = self.with(pki, |p, v, signer| {
+            let package = KeyPackage::decode(package, p, v).unwrap();
+            Group::from_space(space)
+                .add_against_the_lock(p, signer, &signed, &package, v)
+                .unwrap()
+        });
+        SendMessage {
+            header: signed,
+            mls,
+            device_generation: 1,
+        }
+    }
+
     /// A malicious member can construct an MLS-valid Remove without SDK role checks.
     pub fn remove(
         &mut self,
         pki: &Pki,
         space: SpaceId,
-        mut header: PublicHeader,
+        header: PublicHeader,
         target: DeviceId,
     ) -> SendMessage {
-        header.prev_link = self.chain_link;
-        let signed = self.signer.sign_statement(header).unwrap();
-        self.chain_position += 1;
-        self.chain_link = self.chain_link.next(self.chain_position, &signed).unwrap();
+        let signed = self.next(header);
         let mls = self.with(pki, |p, v, signer| {
             Group::from_space(space)
                 .remove_member(p, signer, &signed, target, v)

@@ -18,7 +18,8 @@
 //!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
 //!   from a backup (`restored = true`) over a `LocalOnly` authority journal, which can never prove
 //!   its completeness, is fail-closed too. Over a complete authority journal and a `LocalOnly`
-//!   evidence journal, E2/E3 work and authority changes stay closed while messages flow.
+//!   evidence journal, and in a member's own daemon over two `LocalOnly` journals (§5.1), E2/E3
+//!   work and authority changes stay closed while messages flow.
 //!   Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
 //!   heads, completeness is judged against the primary's applied positions, and the gap window
 //!   starts at the epoch (over-marking, never under-marking).
@@ -50,6 +51,9 @@ use crate::wire::{decode, encode, state_key};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
     pub(crate) sequenced_at: Option<Timestamp>,
+    /// With the announcement of a recovery: the principal's devices immediately before it, as the
+    /// transparency log named them. Each may object to it, also once it is removed (§4.6).
+    pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -68,7 +72,10 @@ pub(crate) struct AuthorityData {
 impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
+        let legacy = self.legacy_encoding
+            && self.burn_proof.is_none()
+            && self.retention.is_none()
+            && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
                 "AuthorityDataV1",
@@ -77,6 +84,7 @@ impl Serialize for AuthorityData {
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
                 4 + usize::from(self.retention.is_some())
+                    + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
@@ -85,6 +93,9 @@ impl Serialize for AuthorityData {
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.present.is_some() {
+            fields.serialize_field("present", &self.present)?;
         }
         if self.retention.is_some() {
             fields.serialize_field("retention", &self.retention)?;
@@ -116,9 +127,18 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut burn_proof = None;
                 let mut retention = None;
                 let mut sequenced_at = None;
+                let mut present = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
+                        "present" => {
+                            let value =
+                                map.next_value::<Option<Vec<rtk_proto::DeviceCertificate>>>()?;
+                            if value.is_none() {
+                                return Err(serde::de::Error::custom("empty device extension"));
+                            }
+                            present = value;
+                        }
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -138,6 +158,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "present",
                                     "retention",
                                     "sequenced_at",
                                 ],
@@ -147,6 +168,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 }
                 Ok(AuthorityData {
                     sequenced_at,
+                    present,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,
@@ -195,8 +217,10 @@ pub enum ServingMode {
     /// Both journals are complete.
     Serving,
     /// Restored from a backup with a complete authority journal, over an execution-evidence
-    /// journal that nothing shows to be complete (§19 step 4): the evidence-gap requests are `outcome-unknown: evidence-gap`,
-    /// and new E2/E3 attempts and authority events are refused; messages flow.
+    /// journal that nothing shows to be complete (§19 step 4), or embedded in a member's own
+    /// daemon without an independent store (§5.1): the evidence-gap requests are
+    /// `outcome-unknown: evidence-gap`, and new E2/E3 attempts and authority events are refused;
+    /// messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
     /// head, or a backup was restored over an authority journal with no independent store, which
@@ -955,6 +979,7 @@ where
     pub(crate) async fn restore(
         &self,
         restored: bool,
+        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> RestoreReport {
@@ -1077,7 +1102,7 @@ where
                 ));
             }
         }
-        let mode = if decision.evidence_gap_only() {
+        let mode = if decision.evidence_gap_only() || embedded && decision.local_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
