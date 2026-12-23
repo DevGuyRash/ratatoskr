@@ -17,6 +17,8 @@ pub enum IdentityDecision {
     /// Rotate the key of this device (§4.5): only the device holding the key signs over its
     /// replacement.
     RotateDevice { device: DeviceId },
+    /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
+    RemoveDevice { device: DeviceId },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -41,9 +43,10 @@ pub enum IdentityDecision {
 impl IdentityDecision {
     pub(crate) fn class(&self) -> CeremonyClass {
         match self {
-            Self::LinkDevice { .. } | Self::RotateDevice { .. } | Self::AcceptAlerts { .. } => {
-                CeremonyClass::DeviceLinking
-            }
+            Self::LinkDevice { .. }
+            | Self::RotateDevice { .. }
+            | Self::AcceptAlerts { .. }
+            | Self::RemoveDevice { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
@@ -59,6 +62,9 @@ impl IdentityDecision {
             ),
             Self::RotateDevice { device } => format!(
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
+            ),
+            Self::RemoveDevice { device } => format!(
+                "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
             ),
             Self::Recover {
                 principal,
@@ -159,6 +165,32 @@ impl Endpoint {
             vrf.copy_from_slice(&bytes[..32]);
             log.copy_from_slice(&bytes[32..]);
             Ok((vrf, log))
+        })
+        .await
+    }
+
+    /// Whether removing `device` is for a person to decide (§4.6): where some device of this
+    /// principal decides, and always for the one its controllers are on. An agent could
+    /// otherwise remove the only device that decides about it. A removal the person confirmed
+    /// waits for nothing any more, so one that was cut off is finished by asking again.
+    pub async fn removal_needs_decision(&self, device: DeviceId) -> Result<bool> {
+        self.run(move |ctx| {
+            if ctx
+                .tx
+                .exists(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())?
+            {
+                return Ok(false);
+            }
+            let principal = ctx.principal()?;
+            let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set
+            else {
+                return Ok(false);
+            };
+            let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+            Ok(records.holds_controllers(device, &set)
+                || active
+                    .iter()
+                    .any(|other| records.decides(*other, &set, &active)))
         })
         .await
     }
@@ -453,6 +485,10 @@ impl Endpoint {
                         all &= crate::facts::principal_of(ctx.tx, *device)? == Some(principal);
                     }
                     all
+                }
+                IdentityDecision::RemoveDevice { device } => {
+                    *device != ctx.inner.device
+                        && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

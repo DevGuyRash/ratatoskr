@@ -50,6 +50,17 @@ enum DeviceStep {
         #[arg(long)]
         code: String,
     },
+    /// On the daemon's machine, as root: remove a device of an installed service's principal,
+    /// also the one its person decides on. Everybody else has to be confirmed on that device.
+    #[cfg(target_os = "linux")]
+    Revoke {
+        /// The installed service: `endpoint` or `bridge-<platform>`.
+        #[arg(long)]
+        service: String,
+        /// The device, as `rtk device list` names it.
+        #[arg(long)]
+        device: rtk_types::DeviceId,
+    },
     /// Take on the identity the daemon's machine approved.
     Finish {
         #[arg(long)]
@@ -630,6 +641,10 @@ fn entry() -> Result<()> {
                 #[cfg(target_os = "linux")]
                 DeviceStep::Admit { service, code } => {
                     second_device::admit_as_root(Service::parse(&service)?, code).await
+                }
+                #[cfg(target_os = "linux")]
+                DeviceStep::Revoke { service, device } => {
+                    second_device::revoke_as_root(Service::parse(&service)?, device).await
                 }
                 DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
                 DeviceStep::Confirm { state_dir } => {
