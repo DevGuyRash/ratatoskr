@@ -202,15 +202,16 @@ pub fn impostor(socket: &Path) {
 
 // ---- Steps taken under other accounts -------------------------------------------------------
 
-/// Enroll the principal's second device and move the controller key to it, as the installed
+/// Enroll the principal's second device and move the controller keys to it, as the installed
 /// service's own user while the service is stopped. A deployment links the device through its
 /// two daemons (§4.3); this is the enrollment every process test of this crate starts from.
 pub fn enroll(state: &Path, second: &Path) {
-    let (bootstrap, _) = large_runtime(async move {
-        let (state, second) = (state.to_owned(), second.to_owned());
-        devices::enroll(&state, &second).await
+    large_runtime(async {
+        let (_, keys) = devices::enroll(state, second).await;
+        // The other controller key leaves this host as well, so that the operator's declaration
+        // of where they are is true.
+        devices::move_recovery_controller(state, second, &keys);
     });
-    drop(bootstrap);
 }
 
 /// Stream a value to the custodian's ingest socket as the operator, as `rtk secret put` does.
@@ -585,7 +586,7 @@ async fn proof(report: &mut Report) {
     let bridge = env.path("bridge.toml");
     fs::write(
         &bridge,
-        "operator = \"Acme Bridges\"\nspaces = []\nworkspace = \"team\"\ntarget = \"C-mirror\"\n",
+        "operator = \"Acme Bridges\"\nspaces = []\nworkspace = \"team\"\ntarget = \"C-mirror\"\ncontrollers_off_host = true\n",
     )
     .unwrap();
     let bridge = format!("slack={}", bridge.display());
@@ -648,7 +649,7 @@ async fn proof(report: &mut Report) {
         "an interrupted installation is finished by the next run, each service under its own user",
     );
 
-    // ---- A broker both principals use, and the endpoint's second device ----
+    // ---- A broker both principals use, and each one's second device ----
     stays_sc3("endpoint", "conformance record");
     stays_sc3("bridge-slack", "conformance record");
     refused(
@@ -657,41 +658,37 @@ async fn proof(report: &mut Report) {
     );
     systemctl(&["stop", "rtkd-run.service", "rtkd-bridge-slack.service"]);
     let endpoint_state = Service::Endpoint.state();
-    let phone = endpoint_state.join("phone");
-    must(as_user(uid("rtk-endpoint"), program("program")).args([
-        "enroll",
-        endpoint_state.to_str().unwrap(),
-        phone.to_str().unwrap(),
-    ]));
-    let confirming = Path::new("/home/phone/device");
-    fs::rename(&phone, confirming)
-        .or_else(|_| {
-            must(
-                Command::new("/usr/bin/cp")
-                    .arg("-a")
-                    .arg(&phone)
-                    .arg(confirming),
-            );
-            fs::remove_dir_all(&phone)
-        })
-        .unwrap();
-    must(
-        Command::new("/usr/bin/chown")
-            .args(["-R", "phone:phone"])
-            .arg(confirming),
-    );
+    let slack = Service::parse("bridge-slack").unwrap();
+    for service in [Service::Endpoint, slack] {
+        let (state, user) = (service.state(), uid(&service.user()));
+        let linked = state.join("phone");
+        must(as_user(user, program("program")).args([
+            "enroll",
+            state.to_str().unwrap(),
+            linked.to_str().unwrap(),
+        ]));
+        let device = confirming(service);
+        must(Command::new("/usr/bin/mv").arg(&linked).arg(&device));
+        must(
+            Command::new("/usr/bin/chown")
+                .args(["-R", "phone:phone"])
+                .arg(&device),
+        );
+    }
     let bootstrap = |directory: &Path| -> rtkd_core::endpoint::PublicBootstrap {
         rtk_codec::from_slice(&fs::read(directory.join("endpoint-bootstrap.rce")).unwrap()).unwrap()
     };
-    let slack = Service::parse("bridge-slack").unwrap();
     let members = [bootstrap(&endpoint_state), bootstrap(&slack.state())];
     let broker_state = env.path("broker");
     fs::create_dir_all(&broker_state).unwrap();
-    for (index, member) in members.iter().enumerate() {
-        let mut devices = vec![member.identity.certificate.statement.clone()];
-        if index == 0 {
-            devices.push(bootstrap(confirming).identity.certificate.statement);
-        }
+    for (index, (member, service)) in members.iter().zip([Service::Endpoint, slack]).enumerate() {
+        let devices = vec![
+            member.identity.certificate.statement.clone(),
+            bootstrap(&confirming(service))
+                .identity
+                .certificate
+                .statement,
+        ];
         let credential = &member.identity.credential.statement;
         fs::write(
             broker_state.join(format!("kt-bootstrap-{index}.rce")),
@@ -774,10 +771,12 @@ async fn proof(report: &mut Report) {
     .unwrap();
     let mut provisioned = release.options(&rtkd, false);
     provisioned.extend(brokers);
-    provisioned.extend([
-        "--network".into(),
-        format!("endpoint={}", network.display()),
-    ]);
+    for service in ["endpoint", "bridge-slack"] {
+        provisioned.extend([
+            "--network".into(),
+            format!("{service}={}", network.display()),
+        ]);
+    }
     installed(&provisioned);
     // Attached, published, and still without a release signer's word that this construction holds.
     std::thread::sleep(Duration::from_secs(10));
@@ -787,36 +786,43 @@ async fn proof(report: &mut Report) {
     earns_sc2("bridge-slack");
     report.step("SC-2 is reported once a pinned signer recorded the proof of this build and KT carries the statement, and not before");
 
-    // ---- The operator creates a credential; the endpoint uses it by reference ----
-    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
-    assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
-    let handle = create(&up, &api, &value);
-    use_once(&api, &handle, 1);
-    let denied = rtk(
-        OPERATOR,
-        &[
-            "--service",
-            "endpoint",
-            "secret",
-            "use",
-            "--args",
-            &json!({
-                "space": up["solo"]["space"], "request": rtk_types::RequestId::from_bytes([50; 16]),
-                "handle": handle, "use_name": "x", "args": {}, "deadline": 1,
-            })
-            .to_string(),
-        ],
-        b"",
-    );
-    assert_ne!(denied["reply"]["status"], "completed", "{denied}");
-    for state in [&endpoint_state, &custody_root()] {
+    // ---- The operator creates each service's credential, held by that service's custodian ----
+    let mut handles = Vec::new();
+    for service in ["endpoint", "bridge-slack"] {
+        let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
+        assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
+        let handle = create(service, &up, &api, &value);
+        let listed = result(rtk(
+            OPERATOR,
+            &[
+                "--service",
+                service,
+                "secret",
+                "get",
+                "--args",
+                &json!({"handle": handle}).to_string(),
+            ],
+            b"",
+        ));
+        assert!(!listed.to_string().contains(&value), "{listed}");
+        handles.push(handle);
+    }
+    use_once("endpoint", &api, &handles[0], 1);
+    // One service's custodian holds nothing for another, and a bridge is given no use a tool of
+    // its own could read the value back from: it uses its credential through the platform's
+    // bound adapter, as the worker journeys below do (§17.5).
+    refused_use("bridge-slack", &api, &handles[0]);
+    refused_use("bridge-slack", &api, &handles[1]);
+    for state in [&endpoint_state, &slack.state(), &custody_root()] {
         assert!(
             !holds(state, value.as_bytes()),
             "the value is stored in {}",
             state.display()
         );
     }
-    report.step("the operator creates a credential straight into the custodian and the endpoint uses it by reference");
+    let handle = handles[0];
+    let use_once = |total: usize| use_once("endpoint", &api, &handle, total);
+    report.step("the operator creates a credential straight into each service's custodian, and only that service can use it, by reference");
 
     // ---- The attacks ----
     assert_eq!(
@@ -952,10 +958,10 @@ async fn proof(report: &mut Report) {
             run(Command::new("/usr/bin/systemctl").args(["is-active", "rtkd-custodian.service"]));
         status.success().then_some(()).ok_or(state)
     });
-    use_once(&api, &handle, 2);
+    use_once(2);
     systemctl(&["restart", "rtkd-custodian.service"]);
     earns_sc2("endpoint");
-    use_once(&api, &handle, 3);
+    use_once(3);
     report.step("a killed or restarted custodian comes back with its secrets, and SC-2 with it");
 
     // ---- Upgrades ----
@@ -974,7 +980,7 @@ async fn proof(report: &mut Report) {
     let mut other_signer = release.options(&next, true);
     other_signer.extend(["--release-signer".into(), stranger.signer()]);
     refused(&install(&other_signer), "policy-denied");
-    use_once(&api, &handle, 4);
+    use_once(4);
     installed(&release.options(&next, true));
     assert_eq!(
         fs::read("/opt/ratatoskr/rtkd").unwrap(),
@@ -983,7 +989,7 @@ async fn proof(report: &mut Report) {
     assert!(!Path::new("/opt/ratatoskr/rtkd.previous").exists());
     earns_sc2("endpoint");
     earns_sc2("bridge-slack");
-    use_once(&api, &handle, 5);
+    use_once(5);
     let broken = env.path("rtkd-broken");
     fs::copy("/usr/bin/true", &broken).unwrap();
     let failed = install(&release.options(&broken, true));
@@ -1000,7 +1006,7 @@ async fn proof(report: &mut Report) {
         fs::read(&next).unwrap()
     );
     earns_sc2("endpoint");
-    use_once(&api, &handle, 6);
+    use_once(6);
     // An upgrade cut off after its files are in place is finished by the next run.
     let cut_off = run(Command::new(&rtkd)
         .args(["install", "--system"])
@@ -1009,7 +1015,7 @@ async fn proof(report: &mut Report) {
     assert!(!cut_off.0.success());
     installed(&release.options(&rtkd, true));
     earns_sc2("endpoint");
-    use_once(&api, &handle, 7);
+    use_once(7);
     report.step("an upgrade keeps state and secrets, needs the pinned signer, and puts the previous version back when the new one does not come up");
 
     // ---- The operator's agents ----
@@ -1076,6 +1082,10 @@ async fn proof(report: &mut Report) {
     report.step("removal leaves no service, account, key or file, keeps what the administrator added, and allows a new installation");
 }
 
+/// Where the human keeps the confirming device of `service`'s principal.
+fn confirming(service: Service) -> PathBuf {
+    Path::new("/home/phone").join(service.name())
+}
 fn custody_root() -> PathBuf {
     rtkd_core::service::custody_root()
 }
@@ -1097,7 +1107,7 @@ fn holds(directory: &Path, value: &[u8]) -> bool {
 
 /// The operator creates a credential for `api` with `rtk secret put`, confirms its activation on
 /// their other device, and gets its handle.
-fn create(up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
+fn create(service: &str, up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
     let golden: Value = serde_json::from_slice(include_bytes!(
         "../../../rtk-api/tests/golden/requests.json"
     ))
@@ -1127,7 +1137,7 @@ fn create(up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
         OPERATOR,
         &[
             "--service",
-            "endpoint",
+            service,
             "secret",
             "put",
             "--metadata",
@@ -1140,7 +1150,7 @@ fn create(up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
         OPERATOR,
         &[
             "--service",
-            "endpoint",
+            service,
             "proposal",
             "get",
             "--args",
@@ -1152,20 +1162,21 @@ fn create(up: &Value, api: &CredentialApi, value: &str) -> SecretHandleId {
         serde_json::from_value(proposal["proposal"].clone()).unwrap();
     let proposal = proposal.decode().unwrap();
     let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
-    let confirmation = confirm(&proposal);
+    let confirmation = confirm(service, &proposal);
     result(rtk(
         OPERATOR,
-        &["--service", "endpoint", "confirm", "--args", &confirmation],
+        &["--service", service, "confirm", "--args", &confirmation],
         b"",
     ));
     policy.handle
 }
 
 /// The human reads the decision on their other device and types back the code it shows.
-fn confirm(proposal: &rtk_proto::Proposal) -> String {
+fn confirm(service: &str, proposal: &rtk_proto::Proposal) -> String {
     use std::io::BufRead;
     let mut device = as_user(PHONE, program("rtkd"))
-        .args(["secret-confirm", "--state-dir", "/home/phone/device"])
+        .args(["secret-confirm", "--state-dir"])
+        .arg(confirming(Service::parse(service).unwrap()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1184,29 +1195,33 @@ fn confirm(proposal: &rtk_proto::Proposal) -> String {
     request
 }
 
-/// One confined tool uses `handle` at `api`, which then has authorized `total` requests.
-fn use_once(api: &CredentialApi, handle: &SecretHandleId, total: usize) {
+/// One confined tool of `service` asks `api` for its resource with `handle`.
+fn request(service: &str, api: &CredentialApi, handle: &SecretHandleId) -> Value {
     let mount = format!("CREDENTIAL={handle}@{}", api.origin());
     let script = format!(
         "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" {}/resource",
         api.origin()
     );
-    let ran = eventually("a use of the credential", || {
-        let reply = rtk(
-            OPERATOR,
-            &[
-                "--service",
-                "endpoint",
-                "run",
-                "--secret",
-                &mount,
-                "--",
-                "/usr/bin/sh",
-                "-c",
-                &script,
-            ],
-            b"",
-        );
+    rtk(
+        OPERATOR,
+        &[
+            "--service",
+            service,
+            "run",
+            "--secret",
+            &mount,
+            "--",
+            "/usr/bin/sh",
+            "-c",
+            &script,
+        ],
+        b"",
+    )
+}
+/// That use succeeds, and `api` has then authorized `total` requests.
+fn use_once(service: &str, api: &CredentialApi, handle: &SecretHandleId, total: usize) {
+    let ran = eventually(&format!("{service} uses the credential"), || {
+        let reply = request(service, api, handle);
         // A service that just started may still be attaching to its broker.
         if reply["reply"]["status"] == "completed" {
             Ok(reply)
@@ -1216,6 +1231,12 @@ fn use_once(api: &CredentialApi, handle: &SecretHandleId, total: usize) {
     });
     assert_eq!(ran["reply"]["result"]["exit"], 0, "{ran}");
     assert_eq!(api.authorized(), total);
+}
+fn refused_use(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
+    let before = api.authorized();
+    let reply = request(service, api, handle);
+    assert_ne!(reply["reply"]["status"], "completed", "{reply}");
+    assert_eq!(api.authorized(), before);
 }
 
 /// Run a worker journey as `service`'s own user with the seed systemd hands that service, and

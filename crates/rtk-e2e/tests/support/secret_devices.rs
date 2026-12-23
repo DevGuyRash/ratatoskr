@@ -50,6 +50,13 @@ pub fn hold_controller(second: &Path, name: &str, key: &rtk_crypto::SigningKey) 
     keys(second).put_signing_key(name, key).unwrap();
 }
 
+/// Leave the importing device with no controller key of the set at all.
+pub fn move_recovery_controller(state: &Path, second: &Path, held: &Keys) {
+    const NAME: &str = "daemon-recovery-controller";
+    hold_controller(second, NAME, &held.recovery_controller);
+    assert!(keys(state).remove(NAME).unwrap());
+}
+
 pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::PublicBootstrap, Keys) {
     let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
@@ -104,7 +111,7 @@ pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::Public
             principal: identity.certificate.statement.principal,
             device_key: endpoint.device_key(),
             client_class: ClientClass::Native,
-            key_custody: KeyCustody::PrincipalHeld,
+            key_custody: identity.certificate.statement.key_custody.clone(),
             admitted_by: rtk_proto::Admitter::Device(first.device()),
             issued_at: clock.now(),
         })
