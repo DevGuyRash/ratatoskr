@@ -202,7 +202,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(
         declared.quiet_hours,
-        Some(QuietHours { from: 22, until: 7 })
+        Some(DeclaredQuietHours { from: 22, until: 7 })
     );
     assert!(declared.dormant_capable);
 
