@@ -274,9 +274,14 @@ pub(crate) fn joined(
     heads: &[rtk_proto::ChainHead],
 ) -> Result<()> {
     let left = space::find(ctx.tx, space)?.map_or(Seq(0), |record| record.cursor);
-    let (from, mut owed) = match ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
-        Some(before) if !before.owed.is_empty() => (before.from, before.owed),
-        _ => (left, Positions::default()),
+    let (from, mut owed, omitted) = match ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
+        Some(before) => {
+            let answered = |device: &DeviceId| before.answered.contains_key(device);
+            let finished = !before.declared.is_empty() && before.first.iter().all(answered);
+            let from = if finished { left } else { before.from };
+            (from, before.owed, before.omitted)
+        }
+        None => (left, Positions::default(), Positions::default()),
     };
     for head in heads {
         let known = crate::chain::load(ctx.tx, space, head.sender)?.map_or(0, |held| held.position);
@@ -291,7 +296,7 @@ pub(crate) fn joined(
         &Fetch {
             from,
             owed,
-            omitted: Positions::default(),
+            omitted,
             declared: Vec::new(),
             first: BTreeSet::new(),
             answered: BTreeMap::new(),
@@ -578,7 +583,7 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -
         let member = roster
             .iter()
             .any(|m| m.device == asked.device && m.principal == asked.principal);
-        if !member || !record.policy.holds(asked.principal, "read") {
+        if !member || !record.policy.holds_at(asked.principal, "read", ctx.now) {
             continue;
         }
         let mut page = build_page(ctx, space, archive, asked.ask.after, asked.at)?;
@@ -748,7 +753,7 @@ fn unanswered(
 /// answer.
 fn fetch(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -> Result<bool> {
     let space = record.space;
-    if !record.policy.holds(ctx.principal()?, "read") {
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(false);
     }
     let waiting = unanswered(ctx, record, custodians)?;
@@ -1124,7 +1129,7 @@ impl Endpoint {
             if policy(&record).is_none() {
                 return Err(Outcome::NotFound.into());
             }
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let archive = archive_id(space)?;

@@ -51,7 +51,7 @@ async fn approve(
     if identity.credential.statement.kind != PrincipalKind::Human
         || identity.credential.statement.org != provision.anchor.org
         || identity.credential.statement.expiry <= now
-        || !provision.anchor.authorities.contains(&identity.authority)
+        || !provision.anchor.names(&identity.authority)
         || selection.device == runtime.device()
         || selection.plan.kind != PrincipalKind::Agent
     {

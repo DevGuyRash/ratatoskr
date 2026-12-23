@@ -33,7 +33,7 @@ impl crate::Endpoint {
             if !record.policy.policy.notify_allowed {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let mut world = world(ctx, &record, ctx.principal()?, None)?;
@@ -191,7 +191,7 @@ pub(crate) fn world(
         space: Some(record.space),
         thread,
         shared_space: true,
-        sender_rights: record.policy.rights_of(sender),
+        sender_rights: record.policy.rights_at(sender, ctx.now),
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     })

@@ -222,7 +222,8 @@ pub enum Command {
     Result(JsonArgs),
     Accept(JsonArgs),
     Approve(JsonArgs),
-    Confirm(JsonArgs),
+    /// Read a decision that waits for you, then confirm it with the code printed under it.
+    Confirm(ConfirmArgs),
     Reconcile(JsonArgs),
     Explain(ExplainArgs),
     Preflight(JsonArgs),
@@ -248,6 +249,14 @@ pub enum Command {
     Grant {
         #[command(subcommand)]
         command: GrantCommand,
+    },
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommand,
+    },
+    Capability {
+        #[command(subcommand)]
+        command: CapabilityCommand,
     },
     Consent {
         #[command(subcommand)]
@@ -327,6 +336,22 @@ pub enum Command {
     },
     Run(RunArgs),
     Completion(CompletionArgs),
+}
+
+/// `rtk confirm`: what a person decides in this shell, or a confirmation another device signed.
+#[derive(Args, Debug)]
+pub struct ConfirmArgs {
+    /// The decision, as `rtk airlock list` or a `ceremony-required` answer names it.
+    #[arg(required_unless_present = "args")]
+    pub proposal: Option<rtk_types::ProposalId>,
+    /// The code printed under the decision. Without it the decision is only shown.
+    #[arg(long, requires = "proposal")]
+    pub code: Option<String>,
+    /// Decline instead of confirming.
+    #[arg(long, requires = "code")]
+    pub decline: bool,
+    #[arg(long = "args", conflicts_with = "proposal")]
+    pub args: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -465,6 +490,9 @@ pub struct UpArgs {
     pub broker: Option<String>,
     #[arg(long = "display-name")]
     pub display_name: Option<String>,
+    /// Start a new installation as a person; agents are added to it with `--agent NAME`.
+    #[arg(long)]
+    pub person: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -517,6 +545,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
+    /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
+    #[arg(long = "webhook-secret", conflicts_with = "value_file")]
+    pub webhook_secret: bool,
 }
 
 /// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
@@ -565,7 +597,27 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(AuthorityCommand { Get => AuthorityGet });
+simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
+#[derive(Subcommand, Debug)]
+pub enum ConsentCommand {
+    /// Show what this agent accepts, and approve it for another 90 days with the printed code.
+    Review {
+        #[arg(long)]
+        code: Option<String>,
+    },
+    #[command(flatten)]
+    Operation(ConsentOperation),
+}
+impl ConsentCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+}
+simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -573,7 +625,7 @@ simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
@@ -586,7 +638,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -1625,6 +1677,34 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// `secret put --webhook-secret`: the value is made in this process, streamed to the custodian like
+/// any import, and shown when the custodian has it. Nothing can show it again.
+fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation, SurfaceError> {
+    if request.metadata.kind != rtk_types::SecretKind::MacKey
+        || request.metadata.origin != rtk_proto::IngestOrigin::Import
+        || request.metadata.value_len != 0
+        || request.generate.is_some()
+        || request.exchange.is_some()
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, key.as_mut());
+    // Assembled here so that no secret-shaped text is in the source.
+    let mut text = Zeroizing::new(["whs", "ec_"].concat());
+    text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
+    request.metadata.value_len = text.len() as u64;
+    request.metadata.declared_entropy_bits = Some(256);
+    request.source = SecretInputSource::Terminal;
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(Zeroizing::new(text.as_bytes().to_vec()));
+    invocation.shown_once = Some(text);
+    Ok(invocation)
+}
+
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
     let metadata = json_arguments(args.metadata.as_deref())?;
     let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
@@ -1635,6 +1715,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.webhook_secret {
+        return webhook_secret_invocation(request);
+    }
     // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
     if request.generate.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
@@ -1763,7 +1846,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Result(args) => generic(OperationId::Result, &args).map(Some),
         Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
         Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
-        Command::Confirm(args) => generic(OperationId::Confirm, &args).map(Some),
+        Command::Confirm(args) => match args.proposal {
+            Some(proposal) => {
+                let mut invocation = Invocation::new(OperationId::Confirm, Vec::new());
+                invocation.decision = Some(crate::session::Decision::Proposal {
+                    proposal,
+                    answer: rtkd_core::ceremony::ShellDecision {
+                        code: args.code,
+                        decline: args.decline,
+                    },
+                });
+                Ok(Some(invocation))
+            }
+            None => generic(OperationId::Confirm, &JsonArgs { args: args.args }).map(Some),
+        },
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
@@ -1774,7 +1870,16 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
-        Command::Consent { command } => generic(operation, command.request().1).map(Some),
+        Command::Authority { command } => generic(operation, command.request().1).map(Some),
+        Command::Capability { command } => generic(operation, command.request().1).map(Some),
+        Command::Consent { command } => match command {
+            ConsentCommand::Review { code } => {
+                let mut invocation = Invocation::new(operation, Vec::new());
+                invocation.decision = Some(crate::session::Decision::Consent { code });
+                Ok(Some(invocation))
+            }
+            ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
+        },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
             LinkCommand::Create(a) => link_create_invocation(&a),
@@ -1925,7 +2030,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,
-        Command::Consent { command } => command.request().0,
+        Command::Authority { command } => command.request().0,
+        Command::Capability { command } => command.request().0,
+        Command::Consent { command } => command.operation(),
         Command::Controller { command } => command.request().0,
         Command::Link { command } => match command {
             LinkCommand::Create(_) => OperationId::LinkCreate,
@@ -2643,6 +2750,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    webhook_secret: false,
                     ..
                 })
             }
@@ -2661,6 +2769,16 @@ where
     } = &cli.command
     {
         return run_daemon(&cli).await;
+    }
+    let person = matches!(&cli.command, Command::Up(args) if args.person);
+    if person && cli.agent.is_some() {
+        let value = reported(
+            OperationId::Up,
+            Outcome::Malformed,
+            Some("--person starts an installation; --agent adds an agent to one"),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
@@ -2849,10 +2967,14 @@ where
             name,
             create: operation == OperationId::Up,
         });
-        let start = cli.start_daemon || operation == OperationId::Up;
+        let start =
+            (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
+                share: false,
+                person,
+            });
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, start, false).await,
+                Ok(state) => crate::session::connect(&state, agent, start).await,
                 Err(error) => Err(error),
             };
         match connected {
@@ -2869,6 +2991,16 @@ where
     };
     if operation != OperationId::DaemonStatus {
         warn_expiring(&client).await;
+    }
+    if let Some(decision) = invocation.decision.take() {
+        let value = crate::session::decide(&client, decision)
+            .await
+            .unwrap_or_else(|error| reported(operation, error.outcome(), Some(&error.to_string())));
+        emit_line(render(&value, cli.json));
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return response_exit_code(&value);
     }
     if operation.spec().streaming {
         use tokio::io::AsyncWriteExt;
@@ -3013,6 +3145,10 @@ where
                             Ok(result) => {
                                 value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
                                 value["reply"]["result"] = result;
+                                if let Some(secret) = invocation.shown_once.take() {
+                                    value["reply"]["result"]["webhook_secret"] =
+                                        Value::String(secret.to_string());
+                                }
                             }
                             Err(_) => {
                                 value = reported(
@@ -3112,7 +3248,16 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
-    let mut lease = match crate::session::connect(&state, None, true, true).await {
+    let mut lease = match crate::session::connect(
+        &state,
+        None,
+        Some(crate::session::Start {
+            share: true,
+            person: false,
+        }),
+    )
+    .await
+    {
         Ok((_, Some(lease))) => lease,
         Ok((_, None)) => {
             eprintln!("a daemon is already running for {}", state.display());

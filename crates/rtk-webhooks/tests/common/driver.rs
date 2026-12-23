@@ -98,6 +98,7 @@ pub fn event(reg: &Registration, n: u8) -> FrozenEvent {
                 message,
                 ledger: rtk_proto::LedgerId([n; 16]),
                 provenance: "member",
+                kind: &rtk_types::Kind::Text,
                 content: Content::Text("message text"),
                 attachment_handles: &[],
                 burn: &BurnClass::none(),

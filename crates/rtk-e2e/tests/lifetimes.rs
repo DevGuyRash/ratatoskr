@@ -1,6 +1,10 @@
 //! An installation has to keep working (PRD §4.1, §4.7, §17.5), proved with the shipped `rtk` and
 //! `rtkd` under a clock the test moves. Nothing here calls the library or prepares any state: a
 //! user sets up two agents, leaves them, and uses them now and then for more than a year.
+//!
+//! It runs with the ordinary test command. It needs Linux, a C compiler as `cc`, and bubblewrap
+//! with unprivileged user namespaces, and fails where one of them is missing. A daemon that keeps
+//! running notices the passed time in its next maintenance round, so expect several minutes.
 #![cfg(target_os = "linux")]
 #[path = "support/moved_clock.rs"]
 mod moved_clock;

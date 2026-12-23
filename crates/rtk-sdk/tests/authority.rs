@@ -674,7 +674,7 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn authority_waits_for_missing_posture_without_skipping_the_snapshot() {
+async fn authority_applies_without_the_receiver_knowing_the_subjects_posture() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 7631, PrincipalKind::Human).await;
@@ -723,7 +723,7 @@ async fn authority_waits_for_missing_posture_without_skipping_the_snapshot() {
         )
         .await
         .unwrap();
-    let grant_seq = a.wait_accepted(id, WAIT).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
     let id = alice
         .endpoint
         .publish_authority(
@@ -744,23 +744,12 @@ async fn authority_waits_for_missing_posture_without_skipping_the_snapshot() {
     {
         carol.endpoint.process_delivery(delivery).await.unwrap();
     }
-    let waiting = carol.endpoint.space_info(space).await.unwrap();
-    assert_eq!(waiting.policy_generation, Generation(1));
-    assert!(
-        waiting.cursor < grant_seq,
-        "an unapplied snapshot cannot advance the cursor"
-    );
-    carol
-        .endpoint
-        .record_posture(bob.endpoint.posture(bob.device).await.unwrap().unwrap())
-        .await
-        .unwrap();
+    // The snapshot that confers a floor right carries the org-signed posture it was issued on, so
+    // Carol decides as the others do instead of waiting for a fact nobody sends her (§25 F1).
+    assert_eq!(carol.endpoint.posture(bob.device).await.unwrap(), None);
     let applied = carol.endpoint.space_info(space).await.unwrap();
     assert_eq!(applied.policy_generation, Generation(3));
-    assert!(
-        applied.cursor >= narrow_seq,
-        "both generations drain when posture arrives"
-    );
+    assert!(applied.cursor >= narrow_seq);
     eventually(&bob.endpoint, || async {
         bob.endpoint
             .space_info(space)
@@ -990,7 +979,7 @@ async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_ret
     let revoked_rows = || {
         database
             .query_row(
-                "SELECT COUNT(*) FROM sdk_records WHERE kind='grant-revoked'",
+                "SELECT COUNT(*) FROM sdk_records WHERE kind='grant-revoked-until'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -1000,7 +989,7 @@ async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_ret
     database
         .execute_batch(
             "CREATE TRIGGER fail_grant_revocation BEFORE INSERT ON sdk_records
-        WHEN NEW.kind='grant-revoked'
+        WHEN NEW.kind='grant-revoked-until'
         BEGIN SELECT RAISE(ABORT, 'injected revocation write failure'); END;",
         )
         .unwrap();

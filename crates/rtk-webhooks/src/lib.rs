@@ -16,6 +16,7 @@ pub mod member;
 pub mod records;
 pub mod registration;
 pub mod rotation;
+pub mod send;
 pub mod signing;
 pub mod workers;
 

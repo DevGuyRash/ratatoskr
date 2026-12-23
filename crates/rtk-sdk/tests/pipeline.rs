@@ -59,6 +59,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
         )
         .await
@@ -331,7 +332,6 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             raw.signer.verifying_key().unwrap(),
             BTreeSet::from([rtk_policy::Right::new("send").unwrap()]),
             pki.now().saturating_add(DurationMs::from_mins(5)),
-            None,
             None,
         )
         .await
@@ -842,10 +842,10 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     let entry = history.iter().find(|e| e.message == message).unwrap();
     assert_eq!(
         entry.status,
-        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
     })
     .await;
     a.close().await;

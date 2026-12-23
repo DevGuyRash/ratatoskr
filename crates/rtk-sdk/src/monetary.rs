@@ -166,7 +166,7 @@ impl Endpoint {
                     let content = held.header.statement.content_commitment.0;
                     let record = crate::space::load(ctx.tx, space)?;
                     if held.requester != ctx.principal()?
-                        && !record.policy.holds(ctx.principal()?, "spend")
+                        && !record.policy.holds_at(ctx.principal()?, "spend", ctx.now)
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }

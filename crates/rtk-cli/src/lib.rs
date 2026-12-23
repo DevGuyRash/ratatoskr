@@ -562,15 +562,15 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
-        Self::start_owned(state_dir, false).await
+        Self::start_owned(state_dir, session::Start::default()).await
     }
 
-    /// As [`Self::start`]; `share` lets this account's other commands use the daemon meanwhile.
+    /// As [`Self::start`], started as `start` says.
     pub async fn start_owned(
         state_dir: impl AsRef<Path>,
-        share: bool,
+        start: session::Start,
     ) -> Result<Self, SurfaceError> {
-        Self::spawn(state_dir.as_ref(), &daemon_binary(), share).await
+        Self::spawn(state_dir.as_ref(), &daemon_binary(), start).await
     }
 
     /// Start an owned daemon using an explicit executable path.
@@ -578,10 +578,19 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
-        Self::spawn(state_dir.as_ref(), binary.as_ref(), false).await
+        Self::spawn(
+            state_dir.as_ref(),
+            binary.as_ref(),
+            session::Start::default(),
+        )
+        .await
     }
 
-    async fn spawn(state_dir: &Path, binary: &Path, share: bool) -> Result<Self, SurfaceError> {
+    async fn spawn(
+        state_dir: &Path,
+        binary: &Path,
+        start: session::Start,
+    ) -> Result<Self, SurfaceError> {
         #[cfg(unix)]
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -613,7 +622,8 @@ impl DaemonLease {
             .args(["run", "--state-dir"])
             .arg(&state_dir)
             .args(["--token-stdin", "--resume-embedded"])
-            .args(share.then_some("--share-token"))
+            .args(start.share.then_some("--share-token"))
+            .args(start.person.then_some("--person"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -731,11 +741,14 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    /// A secret this process made, shown with the answer that says it is in custody.
+    pub(crate) shown_once: Option<Zeroizing<String>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
     pub(crate) ticket: Option<ticket::Pending>,
+    pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     pub(crate) bundle_output: Option<PathBuf>,
@@ -747,11 +760,13 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            shown_once: None,
             generated_idempotency_key: None,
             trust_bundle: None,
             native_open: None,
             native_public_open: None,
             ticket: None,
+            decision: None,
             uploads: Vec::new(),
             passphrase: None,
             bundle_output: None,
@@ -829,8 +844,42 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     }
     reply.get("result").map_or_else(
         || "completed".to_owned(),
-        |result| serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned()),
+        |result| {
+            let text =
+                serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
+            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
+                Some(note) => format!("{note}\n{text}"),
+                None => text,
+            }
+        },
     )
+}
+
+/// PRD §20.1: a proposal is shown in the fixed wording of its decision, which the confirming
+/// device renders again and signs. A secret's decision is rendered on that device only.
+fn proposal_text(result: &serde_json::Value) -> Option<String> {
+    let proposal = serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Proposal>>(
+        result.get("proposal")?.clone(),
+    )
+    .ok()?
+    .decode()
+    .ok()?;
+    Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
+}
+
+/// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
+/// call says it is unproven. The call views carry the machine-readable status as `assurance`,
+/// directly or under `call`.
+fn call_media_note(result: &serde_json::Value) -> Option<&'static str> {
+    let status = result
+        .get("assurance")
+        .or_else(|| result.pointer("/call/assurance"))?
+        .as_str()?;
+    matches!(
+        status,
+        "unimplemented" | "implemented-unproven" | "unreviewed"
+    )
+    .then_some("call media is unproven in this build")
 }
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
@@ -1002,6 +1051,37 @@ mod tests {
         let text = render(&value, false);
         assert!(text.contains("proposal_id=\"proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa\""));
         assert!(text.contains("retry_after=30"));
+    }
+
+    fn completed(result: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"reply": {"status": "completed", "result": result}})
+    }
+
+    #[test]
+    fn human_call_output_says_the_media_is_unproven() {
+        // A call view, and the media status that holds one.
+        let view = serde_json::json!({"active": true, "assurance": "unreviewed"});
+        let status = serde_json::json!({"connected": true, "call": view});
+        for result in [view, status] {
+            let text = render(&completed(result.clone()), false);
+            assert!(text.starts_with("call media is unproven in this build\n"));
+            // The state itself follows, unchanged.
+            assert!(text.ends_with(&serde_json::to_string_pretty(&result).unwrap()));
+        }
+        // The machine-readable envelope keeps the status and gains nothing.
+        let envelope = completed(serde_json::json!({"active": true, "assurance": "unreviewed"}));
+        assert_eq!(
+            render(&envelope, true),
+            serde_json::to_string(&envelope).unwrap()
+        );
+        // Other results, and a status that has a review record behind it, are left alone.
+        for result in [
+            serde_json::json!({"active": true}),
+            serde_json::json!({"assurance": "reviewed"}),
+        ] {
+            let text = render(&completed(result.clone()), false);
+            assert_eq!(text, serde_json::to_string_pretty(&result).unwrap());
+        }
     }
 
     #[test]

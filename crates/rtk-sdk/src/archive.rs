@@ -146,7 +146,10 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     crate::recovery_evidence::require_ready(ctx)?;
     let space = crate::space::load(ctx.tx, plan.space)?;
     crate::space::require_sendable(&space)?;
-    if !space.policy.holds(ctx.principal()?, "declassify") {
+    if !space
+        .policy
+        .holds_at(ctx.principal()?, "declassify", ctx.now)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::identity_journal::require_high_risk(ctx)?;
@@ -305,7 +308,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if !crate::space::load(ctx.tx, package.plan.space)?
                 .policy
-                .holds(issuer, "declassify")
+                .holds_at(issuer, "declassify", ctx.now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }

@@ -491,6 +491,11 @@ where
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
     }
+    if method == Method::POST
+        && let Some(registration) = path.strip_prefix("/ratatoskr-ingest/")
+    {
+        return ingest(&server, registration, request, ip).await;
+    }
     if !session_path {
         return public_read(server, request, ip, false).await;
     }
@@ -1167,6 +1172,74 @@ fn enrollment_failure(error: BrokerError) -> Response<Body> {
             "text/plain",
             Bytes::from_static(b"target-unavailable"),
         ),
+    }
+}
+
+/// A provider's delivery to a host-terminated ingest registration (§17.3 I-2).
+async fn ingest<P, J>(
+    server: &Server<P, J>,
+    registration: &str,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let Ok(id) = registration.parse::<rtk_types::RegistrationId>() else {
+        return closing(not_found());
+    };
+    let later = rtk_types::DurationMs::from_secs(30);
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return closing(overloaded(StatusCode::SERVICE_UNAVAILABLE, later));
+    }
+    if !shared.limiter.allow(
+        "ingest",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(StatusCode::TOO_MANY_REQUESTS, later));
+    }
+    let (parts, body) = request.into_parts();
+    // What one sealed message still holds beside the event's own provenance.
+    let limit = shared
+        .limits
+        .max_body_bytes
+        .min(rtk_proto::MAX_FRAME_LEN / 2 - 1024);
+    let mut event = zeroize::Zeroizing::new(Vec::new());
+    if let Err(refused) =
+        read_parts(shared, body, limit, |data| event.extend_from_slice(&data)).await
+    {
+        return refused.response();
+    }
+    match crate::ingest_hook::receive(shared, id, &parts.headers, event).await {
+        Ok(()) => respond(
+            StatusCode::OK,
+            "text/plain",
+            Bytes::from_static(b"accepted"),
+        ),
+        Err(error) => {
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            tracing::info!(registration = %id, %outcome, "host-terminated ingest not accepted");
+            match outcome {
+                Outcome::NotFound => not_found(),
+                Outcome::SignatureInvalid => unauthorized(),
+                Outcome::Malformed => respond(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    Bytes::from_static(b"malformed"),
+                ),
+                Outcome::BoundViolated { .. } => BodyRefused::TooLarge.response(),
+                Outcome::PolicyInputStale => respond(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    Bytes::from_static(b"policy-input-stale"),
+                ),
+                // Not stored: the sender should try again.
+                _ => overloaded(StatusCode::SERVICE_UNAVAILABLE, later),
+            }
+        }
     }
 }
 

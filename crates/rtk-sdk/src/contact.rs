@@ -861,7 +861,7 @@ impl Endpoint {
             } => {
                 match self.outbox_status(pending.commit).await? {
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
-                    crate::OutboxStatus::Queued => {
+                    crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_) => {
                         // The space went live here with the offer: its sequencer learns of it now.
                         self.publish_space(client, space).await?;
                         client.flush();

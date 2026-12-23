@@ -132,6 +132,12 @@ pub mod ops {
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const PING_HOOK: &str = "authority.ping-hook";
+    pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
+    pub const INGEST_HOOK: &str = "authority.ingest-hook";
+    pub const INGEST_HOOK_STATUS: &str = "authority.ingest-hook-status";
+    pub const WEBHOOK_DECLARE: &str = "authority.webhook-declare";
+    pub const WEBHOOK_GET: &str = "authority.webhook-get";
     pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
     pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
@@ -991,6 +997,127 @@ pub struct OriginChallenge {
 frame_body!(MemberHook, AUTHORITY_CAP, ops::MEMBER_HOOK);
 frame_body!(MemberHookStatus, AUTHORITY_CAP, ops::MEMBER_HOOK_STATUS);
 
+/// §17.3. A ping registration, which the broker itself delivers for and so holds the sink of.
+/// Only its registrant can act on it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHook {
+    pub space: SpaceId,
+    pub action: PingHookAction,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum PingHookAction {
+    /// Needs `webhook:register:ping`. The registrant's endpoint chose the ID, which its sealed
+    /// `webhook-declared` control already names to every member.
+    Declare {
+        registration: rtk_types::RegistrationId,
+        sink_url: String,
+        expires: Timestamp,
+        signing: rtk_webhooks::SigningMode,
+        /// Add the kind of what was last said, and the highest wake granted, to every ping.
+        kind: bool,
+        wake_granted: bool,
+    },
+    Inspect(rtk_types::RegistrationId),
+    /// Fetch the origin's proof, or issue a new challenge when one is due.
+    Verify(rtk_types::RegistrationId),
+    /// Sign with a new key beside the current one, and challenge the origin again.
+    Rotate(rtk_types::RegistrationId),
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub generation: rtk_types::Generation,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+    /// The Ed25519 keys the sink pins: the one in force first, then those being retired.
+    pub keys: Vec<[u8; 32]>,
+    /// The `compat-hmac` secret, in the one answer that made it.
+    pub secret: Option<String>,
+    /// Failed attempts of the ping now waiting.
+    pub retrying: u32,
+    /// Pings given up after the retry horizon, newest last.
+    pub dead: Vec<rtk_webhooks::records::DeadLettered>,
+}
+frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
+frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
+
+/// §17.3, I-2. An ingest registration this broker terminates and verifies for its registrant's
+/// device, which seals what it is handed on the broker's word alone.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestHook {
+    pub space: SpaceId,
+    pub action: IngestHookAction,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum IngestHookAction {
+    /// Needs `webhook:register:ingest`. A sender that shares a secret is given one the broker
+    /// makes; any other is known by its public key.
+    Declare {
+        registration: rtk_types::RegistrationId,
+        sender: rtk_webhooks::ingest::Sender,
+        /// The broker's own origin, as the registrant reaches it.
+        origin: String,
+        key: Option<[u8; 32]>,
+        expires: Timestamp,
+    },
+    Inspect(rtk_types::RegistrationId),
+    /// Accept a new key beside the current one: the sender's next public key, or a new secret.
+    Rotate {
+        registration: rtk_types::RegistrationId,
+        key: Option<[u8; 32]>,
+    },
+    /// The oldest event waiting to be sealed. It stays until it is reported sealed.
+    Take(rtk_types::RegistrationId),
+    Sealed {
+        registration: rtk_types::RegistrationId,
+        event: rtk_proto::DedupKey,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestHookStatus {
+    pub expires: Timestamp,
+    pub removed: bool,
+    pub generation: rtk_types::Generation,
+    /// The sender's accepted public keys, newest first.
+    pub keys: Vec<[u8; 32]>,
+    /// The secret to give the sender, in the one answer that made it.
+    pub secret: Option<String>,
+    /// What `Take` found.
+    pub event: Option<HostVerified>,
+}
+/// An event whose signature this broker says it verified (`provenance: host-asserted`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostVerified {
+    pub key: rtk_proto::DedupKey,
+    pub event_id: String,
+    pub received_at: Timestamp,
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+frame_body!(IngestHook, AUTHORITY_CAP, ops::INGEST_HOOK);
+frame_body!(IngestHookStatus, AUTHORITY_CAP, ops::INGEST_HOOK_STATUS);
+
+/// §17.3. Record an egress or ingest registration, which its member's own endpoint serves, in the
+/// authority journal. The broker learns that it exists and whose it is, never a sink URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// Which right the registrant must hold.
+    pub ingest: bool,
+}
+frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
+/// The registrant's read of its registration's journaled state, answered as [`NotifyStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
+
 /// §17.3. Only the principal recorded in the authority journal can remove its webhook.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookRemove {
@@ -1524,6 +1651,16 @@ pub struct TrustAnchor {
     pub namespace: Option<Signed<rtk_identity::OrgNamespace>>,
     /// Whether the org is untrusted: its principals are probationary (§13.3).
     pub probationary: bool,
+}
+
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
+    }
 }
 
 /// One record of a space log.

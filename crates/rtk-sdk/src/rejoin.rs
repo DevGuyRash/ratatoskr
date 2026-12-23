@@ -541,7 +541,7 @@ fn readmitter(
             willing.push(*principal);
         }
     }
-    willing.sort_by_key(|p| *p != me && !record.policy.holds(*p, "invite"));
+    willing.sort_by_key(|p| *p != me && !record.policy.holds_at(*p, "invite", ctx.now));
     let turn = (lapsed as usize).checked_rem(willing.len());
     turn.map(|turn| willing[turn])
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
