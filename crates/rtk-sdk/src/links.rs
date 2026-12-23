@@ -927,7 +927,7 @@ fn plan(
             .unwrap_or_default(),
         enrollment_org: match input.enroll {
             Some(enroll) => {
-                crate::link_enroll::check_spec(ctx, enroll, input.expiry)?;
+                crate::link_enroll::check_spec(ctx, link, enroll, input.expiry)?;
                 Some(ctx.identity()?.credential.statement.org)
             }
             None => None,

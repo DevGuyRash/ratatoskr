@@ -733,6 +733,71 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     shutdown(world).await;
 }
 
+/// Two links hand over an org's tickets. An administrator revoked the first one, which the creator's
+/// endpoint has not heard of: the second one's device still gets its ticket. A ticket is behind
+/// one live link at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orgs_tickets_are_handed_over_one_link_each() {
+    let world = world().await;
+    let (space, _, bob, bob_client) = room(&world).await;
+    empower(&world, space, &bob, &["link:create:L1"]).await;
+    let alice = &world.alice.endpoint;
+    let org = world.pki.org;
+    let mut made = Vec::new();
+    for n in [71u8, 72] {
+        let agent = PrincipalId::from_bytes([n; 16]);
+        let (ticket, _) = rtk_identity::EnrollmentTicket::issue(
+            rtk_identity::TicketIssuer::Org(org),
+            org,
+            Some(agent),
+            rtk_identity::EnrollmentMode::OrgManaged,
+            alice.now(),
+            DurationMs::from_hours(2),
+            &mut rtk_crypto::SeededRng::from_u64(n.into()),
+        )
+        .unwrap();
+        let bearer = zeroize::Zeroizing::new(vec![n; 32]);
+        let held = alice.hold_org_ticket(ticket, bearer).await.unwrap();
+        let mut input = enrollment(&world, space);
+        input.expiry = input.expiry.saturating_add(DurationMs::from_mins(n.into()));
+        input.enroll.as_mut().unwrap().org_ticket = Some(held);
+        let (link, url) = create(&world, input.clone()).await;
+        input.expiry = input.expiry.saturating_add(DurationMs::from_mins(1));
+        let again = alice.prepare_link(input, world.origin(), None).await;
+        assert_eq!(refused(again.map(drop)), Outcome::CasConflict);
+
+        let device = new_device(&world, 450 + u64::from(n)).await;
+        let network = world.holder();
+        let opened = device.open_enrollment_link(&url, None, &network).await;
+        assert_eq!(opened.unwrap().1.principal, Some(agent));
+        let seen = device.redeem_org_enrollment_link(link).await.unwrap();
+        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        assert!(answer.is_none(), "the box alone opens no ticket");
+        made.push((device, link, agent, n, seen.code));
+    }
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    for (_, link, _, _, code) in &made {
+        let waiting = alice.enrollment_link_redeemer(*link).await.unwrap();
+        let proposal = waiting.unwrap().proposal.unwrap();
+        confirm(&world, proposal, code, CeremonyDecision::Confirm).await;
+    }
+    bob_client.revoke_link(space, made[0].1).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let network = world.holder();
+    let (first, link, ..) = &made[0];
+    let answer = first.enrollment_link_answer(*link, &network).await;
+    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    let (second, link, agent, n, _) = &made[1];
+    let answer = second.enrollment_link_answer(*link, &network).await;
+    let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
+        panic!("the org's ticket")
+    };
+    assert_eq!(ticket.principal, Some(*agent));
+    assert_eq!(bearer[..], [*n; 32]);
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// Revoking an enrollment link reaches whoever waited for it: its creator revokes it before their
 /// human answered, and an administrator does after they said yes, which the creator's device has
 /// not heard of. Nobody is enrolled from then on, and no principal was made (§13.8).

@@ -170,7 +170,11 @@ pub(crate) fn content(
     let (ticket, token, claim_key) = if let Some(id) = spec.org_ticket {
         let (ticket, bearer) = org_ticket(ctx, id)?;
         private_put(ctx, ORG_BEARER, declaration.link, &bearer)?;
-        ctx.tx.put(ORG_LINK, declaration.link.as_bytes(), &ticket)?;
+        let handed = HandedOver {
+            ticket: ticket.clone(),
+            until: declaration.expiry,
+        };
+        ctx.tx.put(ORG_LINK, declaration.link.as_bytes(), &handed)?;
         (ticket, None, None)
     } else {
         let lifetime = declaration.expiry.saturating_since(ctx.now);
@@ -216,15 +220,33 @@ fn org_ticket(
     Ok((ticket, bearer))
 }
 
-/// A link that hands over the org's ticket lasts no longer than the ticket and enrolls whom the
-/// ticket does.
-pub(crate) fn check_spec(ctx: &Ctx<'_>, spec: EnrollSpec, expiry: Timestamp) -> Result<()> {
+/// The org's ticket behind a link of this device's.
+#[derive(Serialize, Deserialize)]
+struct HandedOver {
+    ticket: EnrollmentTicket,
+    /// The link's expiry.
+    until: Timestamp,
+}
+
+/// The link `link` that hands over the org's ticket lasts no longer than the ticket and enrolls whom
+/// the ticket does. A ticket is good once, so it is behind one live link at a time.
+pub(crate) fn check_spec(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+    spec: EnrollSpec,
+    expiry: Timestamp,
+) -> Result<()> {
     let Some(id) = spec.org_ticket else {
         return Ok(());
     };
     let (ticket, _) = org_ticket(ctx, id)?;
     if spec.kind != rtk_proto::PrincipalKind::Agent || expiry > ticket.expiry {
         return Err(Outcome::PolicyDenied.into());
+    }
+    for (key, handed) in ctx.tx.scan::<HandedOver>(ORG_LINK, &[])? {
+        if key != link.as_bytes() && handed.ticket.id == id && ctx.now < handed.until {
+            return Err(Outcome::CasConflict.into());
+        }
     }
     Ok(())
 }
@@ -600,7 +622,7 @@ pub(crate) fn receive(
     let Ok(claim) = rtk_codec::from_slice::<Claim>(&task.claim) else {
         return Ok(false);
     };
-    let handed: Option<EnrollmentTicket> = ctx.tx.get(ORG_LINK, link.as_bytes())?;
+    let handed: Option<HandedOver> = ctx.tx.get(ORG_LINK, link.as_bytes())?;
     let fits = match (&claim, &handed) {
         (Claim::Ticket(claim), None) => {
             let proof = &claim.presentation.proof;
@@ -608,8 +630,8 @@ pub(crate) fn receive(
                 && proof.device_key == redemption.public_key
                 && claim.presentation.certificate.statement.principal == redemption.principal
         }
-        (Claim::Handover(request), Some(ticket)) => {
-            ticket.principal == Some(redemption.principal)
+        (Claim::Handover(request), Some(handed)) => {
+            handed.ticket.principal == Some(redemption.principal)
                 && request
                     .verify(&redemption.public_key)
                     .is_ok_and(|request| request.link == link)
@@ -951,10 +973,8 @@ impl BrokerClient {
                     }),
                     // Its answer went with the use, and the org does the rest.
                     Claim::Handover(_) => {
-                        if let Some(ticket) =
-                            ctx.tx.get::<EnrollmentTicket>(ORG_LINK, link.as_bytes())?
-                        {
-                            ctx.tx.delete(ORG_TICKET, &ticket.id.0)?;
+                        if let Some(handed) = ctx.tx.get::<HandedOver>(ORG_LINK, link.as_bytes())? {
+                            ctx.tx.delete(ORG_TICKET, &handed.ticket.id.0)?;
                         }
                         for kind in [ORG_LINK, ORG_BEARER, WAITING] {
                             ctx.tx.delete(kind, link.as_bytes())?;
