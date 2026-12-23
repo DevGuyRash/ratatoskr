@@ -116,8 +116,8 @@ impl KtLog {
                 LookupResult::Found(found) if found.entry.principal != entry.principal => {
                     return Err(BrokerError::refused(Outcome::HandleUnavailable));
                 }
-                LookupResult::Found(found)
-                    if handles(&found.entry).any(|held| held == binding) => {}
+                LookupResult::Found(found) if handles(&found.entry).any(|held| held == binding) => {
+                }
                 _ => unlisted.push(identifier),
             }
         }

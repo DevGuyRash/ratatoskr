@@ -516,7 +516,10 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     server
         .machine
         .done(&["handle", "rename", "--args", &rename.to_string()]);
-    assert_eq!(resolve(&bob, "carolyn@example.org")["result"]["principal"], carol);
+    assert_eq!(
+        resolve(&bob, "carolyn@example.org")["result"]["principal"],
+        carol
+    );
     // Asked by somebody who did not look it up before: a lookup stays good for a while.
     assert_eq!(
         resolve(&ada, "carol@example.org")["outcome"],
