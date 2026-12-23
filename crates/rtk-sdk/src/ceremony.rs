@@ -611,7 +611,15 @@ impl Endpoint {
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
-            let proposal = pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // A send that a growth pauses leaves nothing behind, so its proposal is made again from
+            // the growth itself; that also asks anew once the last time to confirm it lapsed.
+            let proposal = match crate::space::pending_growth(ctx, id)? {
+                Some(proposal) => {
+                    keep(ctx.tx, &proposal)?;
+                    proposal
+                }
+                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+            };
             render(&proposal)
         })
         .await
