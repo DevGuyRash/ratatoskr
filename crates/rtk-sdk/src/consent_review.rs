@@ -84,6 +84,9 @@ fn signed_version<'a>(
     let ControllerStatementBody::ConsentReplace(next) = &statement.statement.body else {
         return Err(Outcome::PolicyDenied.into());
     };
+    if reference(ctx)?.is_none() {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let principal = ctx.principal()?;
     if statement.statement.principal != principal || next.principal != principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
@@ -220,8 +223,10 @@ impl Endpoint {
             if crate::ops::consent_config(ctx.tx)?.0.is_some() {
                 return Ok(());
             }
-            let manifest = reference(ctx)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            match reference(ctx)? {
+                Some(manifest) => ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest),
+                None => Ok(()),
+            }
         })
         .await
     }
@@ -230,13 +235,16 @@ impl Endpoint {
     /// manifest when none is in force, or the one in force with its reviewed allowances issued
     /// again. `None` when nothing is due.
     pub async fn consent_to_issue(&self) -> Result<Option<ConsentManifest>> {
-        self.run(
-            |ctx| match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
-                (None, _) => reference(ctx).map(Some),
+        self.run(|ctx| {
+            let Some(reference) = reference(ctx)? else {
+                return Ok(None);
+            };
+            match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
+                (None, _) => Ok(Some(reference)),
                 (Some(held), Some(review)) => renewal(&held, &review, ctx.now),
                 (Some(_), None) => Ok(None),
-            },
-        )
+            }
+        })
         .await
     }
 
@@ -245,7 +253,7 @@ impl Endpoint {
     pub async fn consent_under_review(&self) -> Result<ConsentUnderReview> {
         self.run(|ctx| {
             let (held, policy) = crate::ops::consent_config(ctx.tx)?;
-            let reference = reference(ctx)?;
+            let reference = reference(ctx)?.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
             let manifest = held.unwrap_or_else(|| reference.clone());
             let loosenings = rtk_policy::loosenings(&reference, &manifest)
                 .into_iter()
@@ -357,14 +365,23 @@ impl Endpoint {
     }
 }
 
-fn reference(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
+/// The reference manifest of this principal (F3), as it would be issued now.
+///
+/// Only an agent has one, because an operator's lists stand behind it. A person is asked about
+/// each contact and admission, and a service declines contact and asks about admission (§12.9),
+/// so nothing here issues, renews or approves a version for them.
+fn reference(ctx: &Ctx<'_>) -> Result<Option<ConsentManifest>> {
     let identity = ctx.identity()?;
-    Ok(rtk_policy::reference_agent_manifest(
+    let credential = &identity.credential.statement;
+    if credential.kind != rtk_proto::PrincipalKind::Agent {
+        return Ok(None);
+    }
+    Ok(Some(rtk_policy::reference_agent_manifest(
         ctx.now,
         ctx.principal()?,
         &AgentConsentPolicy {
-            own_org: Some(identity.credential.statement.org),
+            own_org: Some(credential.org),
             ..Default::default()
         },
-    )?)
+    )?))
 }

@@ -416,6 +416,15 @@ impl AgentDirectory {
             .find(|entry| entry.0 == Some(token))
             .map(|entry| (entry.1.clone(), entry.2.clone()))
     }
+    /// The endpoint this daemon runs for the agent `principal`, and its state directory.
+    pub(crate) async fn runtime_of(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> Option<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
+        let state = self.0.lock().await;
+        let (_, endpoint, directory) = state.agents.get(&principal)?;
+        Some((endpoint.clone(), directory.clone()))
+    }
     /// The credential of the agent its user calls `name`, which `create` adds to the
     /// installation when there is none.
     async fn named(
