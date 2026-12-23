@@ -2072,7 +2072,7 @@ async fn ingest() {
     }
     let told = messages().await.0 - before.0;
     assert!(
-        told <= 4,
+        told <= 3,
         "60 forged events left {told} messages in the space"
     );
 
@@ -2121,6 +2121,13 @@ async fn ingest() {
             .await
             .iter()
             .any(|body| body.contains("waiting when the right went"))
+    );
+    let dropped = r.view(view.registration).await.undelivered;
+    assert!(
+        dropped
+            .iter()
+            .any(|row| row.reason == Some(Outcome::PolicyDenied)),
+        "its registrant is told: {dropped:?}"
     );
 
     completed(

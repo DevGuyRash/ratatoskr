@@ -508,7 +508,8 @@ pub enum WebhookUndeliveredState {
     OutcomeUnknown,
     /// The sink, or a gate at the moment of sending, refused it for good.
     Rejected,
-    /// Never sent: a gate withheld the message from this sink.
+    /// Never sent: a gate withheld the message from this sink. Of an ingest webhook: taken in and
+    /// not sealed into the space.
     Skipped,
     /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
     DeadLettered,

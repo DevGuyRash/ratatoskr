@@ -142,6 +142,9 @@ pub(crate) struct Job {
     pub author: PrincipalId,
     /// It waits for its author's decision, which nobody else's message waits for.
     pub undecided: bool,
+    /// An earlier request of a delivery that may be repeated, whose attempt may have arrived. If
+    /// nothing says later that the event was delivered, this is what is unknown about it.
+    pub arrived: Option<RequestId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JobState {
@@ -202,13 +205,30 @@ pub(crate) fn directory(state: &Path) -> Result<PathBuf> {
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     Ok(directory)
 }
+const PARTIAL: &str = ".partial-";
+/// Held while a file is written, so that a sweep takes only what a crash left.
+static WRITING: Mutex<()> = Mutex::new(());
+/// Delete what a crash left half written: it may hold a message's words, and nothing names it.
+fn sweep(state: &Path) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in std::fs::read_dir(directory(state)?)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(PARTIAL) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("webhook state path"))?;
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     // A temporary file is private from creation.
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(PARTIAL)
+        .tempfile_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| Error::Io(error.error))?;
@@ -528,6 +548,9 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         context.clone(),
         gate.clone(),
     ));
+    if let Err(error) = sweep(&context.state_dir) {
+        tracing::warn!(outcome = %error.outcome(), "unfinished webhook files not deleted");
+    }
     let mut listener = ingest::Listener::default();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -830,16 +853,22 @@ async fn let_go(
 ) -> Result<Option<Job>> {
     let endpoint = runtime.endpoint();
     let (carrier, _) = runtime.ensure_solo().await?;
-    let standing = match job.request {
-        Some((request, _)) => EffectRunner::new(endpoint.clone())
-            .hand_over(carrier, request)
-            .await
-            .map_err(domain)?,
+    let runner = EffectRunner::new(endpoint.clone());
+    let mut standing = match job.request {
+        Some((request, _)) => runner.hand_over(carrier, request).await.map_err(domain)?,
         None => EffectStanding::NotDone,
     };
     forget(context, endpoint, carrier, hook, &job).await?;
     job.kept = false;
     job.at = endpoint.now();
+    if !matches!(
+        standing,
+        EffectStanding::Done | EffectStanding::AwaitsReconciler
+    ) && let Some(earlier) = job.arrived.take()
+    {
+        standing = runner.hand_over(carrier, earlier).await.map_err(domain)?;
+        job.request = Some((earlier, job.at));
+    }
     match standing {
         EffectStanding::Done => return Ok(None),
         EffectStanding::Started | EffectStanding::AwaitsReconciler => {
@@ -945,7 +974,6 @@ pub(crate) async fn authorized(
 ) -> std::result::Result<(), Outcome> {
     let endpoint = runtime.endpoint();
     let view = async {
-        endpoint.require_fresh_authority().await?;
         if !endpoint.webhooks_allowed(space).await? {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
@@ -953,11 +981,14 @@ pub(crate) async fn authorized(
     }
     .await
     .map_err(|error| error.outcome())?;
-    rights
-        .into_iter()
-        .all(|right| holds(&view.rights, right))
-        .then_some(())
-        .ok_or(Outcome::PolicyDenied)
+    // What is known to be gone is gone, however old the rest of what is known.
+    if !rights.into_iter().all(|right| holds(&view.rights, right)) {
+        return Err(Outcome::PolicyDenied);
+    }
+    endpoint
+        .require_fresh_authority()
+        .await
+        .map_err(|error| error.outcome())
 }
 
 impl Round<'_> {
@@ -1039,6 +1070,7 @@ impl Round<'_> {
                     kept: false,
                     author: row.author,
                     undecided: false,
+                    arrived: None,
                 };
                 // Judged as one more message of the approval's reach.
                 hook.spent += 1;
@@ -1105,15 +1137,7 @@ impl Round<'_> {
             .await
             .map(drop)
             .map_err(|error| error.outcome());
-        let network = self
-            .network
-            .validate(
-                rtk_net::Destination::parse(&config.sink_url).map_err(domain)?,
-                rtk_net::Limits::default(),
-            )
-            .await
-            .map(drop)
-            .map_err(|error| error.outcome());
+        let network = reachable(&self.network, &config.sink_url).await;
         Ok(authorize_egress(&EgressAuthorization {
             registration: hook
                 .registration
@@ -1228,9 +1252,7 @@ impl Round<'_> {
                 }
                 let carried = job.request.is_some_and(|(_, until)| now < until);
                 if !carried {
-                    if let Some((replaced, _)) = job.request.take() {
-                        drop_request(self.endpoint(), self.carrier, replaced).await?;
-                    }
+                    self.replace(&mut job).await?;
                     // Named before it is authored, so nothing that holds the words is ever unknown
                     // to the record.
                     let mut bytes = [0u8; 16];
@@ -1320,8 +1342,7 @@ impl Round<'_> {
                         | Outcome::JournalUnavailable
                         | Outcome::DurablyQueued
                 ) {
-                    job.request = None;
-                    drop_request(self.endpoint(), self.carrier, request).await?;
+                    self.replace(&mut job).await?;
                 }
                 self.retry(hook, index, job, refusal.unwrap_or(outcome))
                     .await
@@ -1377,6 +1398,25 @@ impl Round<'_> {
             }
         }
     }
+    /// Let go of the request that carried a delivery so far, and remember if it may have arrived.
+    async fn replace(&self, job: &mut Job) -> Result<()> {
+        let Some((request, _)) = job.request.take() else {
+            return Ok(());
+        };
+        let standing = EffectRunner::new(self.endpoint().clone())
+            .standing(self.carrier, request)
+            .await
+            .map_err(domain)?;
+        if matches!(
+            standing,
+            EffectStanding::Started | EffectStanding::AwaitsReconciler
+        ) {
+            job.arrived = Some(request);
+        }
+        drop_request(self.endpoint(), self.carrier, request)
+            .await
+            .map(drop)
+    }
     async fn finish(
         &self,
         hook: &mut Egress,
@@ -1387,8 +1427,21 @@ impl Round<'_> {
     ) -> Result<()> {
         // A dead letter keeps its exact bytes: a redrive sends the same event.
         if state != JobState::Dead {
-            forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
-            job.kept = false;
+            // One that may have arrived is not reported as if it had not, whatever ends it.
+            let reason = reason.or(job.reason.clone()).unwrap_or(Outcome::Failed);
+            match let_go(self.context, &self.runtime, hook, job, reason).await? {
+                Some(mut left) => {
+                    if left.state != JobState::Unknown {
+                        left.state = state;
+                    }
+                    hook.jobs[index] = left;
+                }
+                None => {
+                    hook.jobs.remove(index);
+                }
+            }
+            hook.trim();
+            return store(&self.context.state_dir, hook);
         }
         job.state = state;
         job.reason = reason.or(job.reason);
@@ -1418,7 +1471,12 @@ impl Round<'_> {
         let external = match &view.payload {
             rtk_proto::Payload::External(payload) => Some(
                 endpoint
-                    .external(config.space, view.facts.author, payload.clone())
+                    .external(
+                        config.space,
+                        view.facts.author,
+                        view.facts.at,
+                        payload.clone(),
+                    )
                     .await
                     .map_err(domain)?,
             ),
@@ -1517,6 +1575,23 @@ fn burn_by(burn: &BurnClass, created: Timestamp) -> Option<Timestamp> {
         })
         .min()
         .or_else(|| Some(created.saturating_add(DurationMs::from_days(30))))
+}
+/// Whether the network policy lets this endpoint call `sink`. An address it refuses is final. A name
+/// that does not resolve now says nothing about the sink: the attempt resolves it again and is
+/// repeated while nothing reached it (PRD §17.3 `rejected`, "retried automatically").
+async fn reachable(network: &rtk_net::Network, sink: &str) -> std::result::Result<(), Outcome> {
+    let checked = async {
+        network
+            .validate(
+                rtk_net::Destination::parse(sink)?,
+                rtk_net::Limits::default(),
+            )
+            .await
+    };
+    match checked.await.map_err(|error| error.outcome()) {
+        Ok(_) | Err(Outcome::TargetUnavailable) => Ok(()),
+        Err(outcome) => Err(outcome),
+    }
 }
 pub(crate) fn holds(rights: &std::collections::BTreeSet<rtk_policy::Right>, right: &str) -> bool {
     rtk_policy::Right::new(right)
@@ -1894,4 +1969,39 @@ pub(crate) async fn redrive(
     job.failures = 0;
     job.request = None;
     save(&context.state_dir, id, &Hook::Egress(hook))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reachable;
+    use rtk_types::Outcome;
+    use std::sync::Arc;
+
+    /// A name that does not resolve is retried like anything else that kept an attempt from
+    /// leaving. An address the policy refuses never becomes a different one.
+    #[tokio::test]
+    async fn only_a_refused_address_is_final() {
+        let network = |answers: Vec<Vec<std::net::IpAddr>>| {
+            rtk_net::Network::new(
+                rtk_net::NetworkPolicy::default(),
+                rtk_testkit::FakeDns::new(answers),
+                rtk_net::tls::ClientTls::new(
+                    rtk_net::tls::TrustRoots::Public,
+                    None,
+                    None,
+                    Arc::new(rtk_env::SystemClock),
+                )
+                .unwrap(),
+            )
+        };
+        let sink = "https://hooks.example.org/in";
+        assert_eq!(reachable(&network(Vec::new()), sink).await, Ok(()));
+        let public = vec!["93.184.215.14".parse().unwrap()];
+        assert_eq!(reachable(&network(vec![public]), sink).await, Ok(()));
+        let private = vec!["10.0.0.7".parse().unwrap()];
+        assert_eq!(
+            reachable(&network(vec![private]), sink).await,
+            Err(Outcome::PolicyDenied)
+        );
+    }
 }

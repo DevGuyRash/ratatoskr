@@ -469,6 +469,9 @@ pub(crate) fn apply_sequenced(
             crate::bridge_approval::ATTACHMENT => {
                 crate::bridge_approval::record_announcement(ctx, record, sender, at, bytes)?;
             }
+            crate::bridge_approval::DETACHED => {
+                crate::bridge_approval::record_detached(ctx, record, sender, at, bytes)?;
+            }
             crate::external::INGEST_DECLARED => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
             }

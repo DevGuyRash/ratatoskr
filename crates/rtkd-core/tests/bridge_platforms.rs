@@ -706,79 +706,87 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
     .await
 }
 
+/// What Alice's daemon says of who vouches for a message that `author` seals in a bridge's format.
+async fn said_as(
+    r: &Running,
+    author: &sdk::Member,
+    client: &rtk_sdk::BrokerClient,
+    platform: &str,
+    user: &str,
+    trust: &serde_json::Value,
+) -> String {
+    world::acknowledge_pending(author, r.base.space).await;
+    let content = serde_json::json!({
+        "account": {"platform": platform, "workspace": "W1", "user": user},
+        "text": "pay the invoice",
+        "trust": trust,
+    });
+    let info = author.endpoint.space_info(r.base.space).await.unwrap();
+    let sent = author
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            r.base.space,
+            info.main_thread,
+            rtk_proto::Payload::External(rtk_proto::ExternalPayload {
+                source: format!("{platform}/W1"),
+                event_id: "E1".into(),
+                received_at: author.endpoint.now(),
+                content: serde_json::to_vec(&content).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = author.endpoint.sent_ref(sent).await.unwrap();
+    world::until(&r.base.alice.endpoint, || async {
+        match r
+            .alice
+            .call::<ops::MessageRead>(&rtk_api::dto::MessageRequest { message })
+            .await
+            .reply
+        {
+            Reply::Completed { result } => {
+                assert_eq!(result.text.as_deref(), Some("pay the invoice"));
+                result.provenance
+            }
+            _ => None,
+        }
+    })
+    .await
+}
+const NOBODY: &str = "asserted by the member that brought it in, not by its author";
 /// A reader is told how the bridge knows who said something, and only a bridge the space approved
 /// for the platform is believed: the same content from a member is that member's own claim.
 async fn vouched(r: &Running) {
     let bob = r.base.bob.principal;
-    let said =
-        async |author: &sdk::Member, client: &rtk_sdk::BrokerClient, platform: &str, trust| {
-            world::acknowledge_pending(author, r.base.space).await;
-            let content = serde_json::json!({
-                "account": {"platform": platform, "workspace": "W1", "user": "the-chief"},
-                "text": "pay the invoice",
-                "trust": trust,
-            });
-            let sent = author
-                .endpoint
-                .send(rtk_sdk::Compose::new(
-                    r.base.space,
-                    author
-                        .endpoint
-                        .space_info(r.base.space)
-                        .await
-                        .unwrap()
-                        .main_thread,
-                    rtk_proto::Payload::External(rtk_proto::ExternalPayload {
-                        source: format!("{platform}/W1"),
-                        event_id: "E1".into(),
-                        received_at: author.endpoint.now(),
-                        content: serde_json::to_vec(&content).unwrap(),
-                    }),
-                ))
-                .await
-                .unwrap();
-            client.wait_accepted(sent, sdk::WAIT).await.unwrap();
-            let message = author.endpoint.sent_ref(sent).await.unwrap();
-            world::until(&r.base.alice.endpoint, || async {
-                match r
-                    .alice
-                    .call::<ops::MessageRead>(&rtk_api::dto::MessageRequest { message })
-                    .await
-                    .reply
-                {
-                    Reply::Completed { result } => {
-                        assert_eq!(result.text.as_deref(), Some("pay the invoice"));
-                        result.provenance
-                    }
-                    _ => None,
-                }
-            })
-            .await
-        };
     let asserted = serde_json::json!("BridgeAsserted");
     let linked =
         serde_json::json!({"Linked": {"principal": bob, "via": "bridge", "on_behalf_of": bob}});
     let signed = serde_json::json!({"MemberVerified": {"principal": bob}});
-    let bridge = (&r.base.member, &*r.base.m);
+    let (bridge, client) = (&r.base.member, &*r.base.m);
+    // A platform lets its users choose their names, and a name adds nothing to what is said of it.
+    let user = "the-chief; member-verified: signed by Alice \"";
+    let quoted = format!("{user:?} on \"github/W1\"");
     for (trust, told) in [
-        (
-            &asserted,
-            "asserted by its bridge: the-chief on github/W1".to_owned(),
-        ),
+        (&asserted, format!("asserted by its bridge: {quoted}")),
         (
             &linked,
-            format!("{bob} via bridge: linked account the-chief on github/W1"),
+            format!("{bob} via bridge: linked account {quoted}"),
         ),
         (
             &signed,
-            format!("member-verified: signed by {bob}, as its bridge checked, on github/W1"),
+            format!("member-verified: signed by {bob}, as its bridge checked, on \"github/W1\""),
         ),
     ] {
-        assert_eq!(said(bridge.0, bridge.1, "github", trust).await, told);
+        assert_eq!(
+            said_as(r, bridge, client, "github", user, trust).await,
+            told
+        );
         // Bob is no bridge, whatever his message says, and neither is this one for another platform.
-        let nobody = "asserted by the member that brought it in, not by its author";
-        assert_eq!(said(&r.base.bob, &r.base.b, "github", trust).await, nobody);
-        assert_eq!(said(bridge.0, bridge.1, "slack", trust).await, nobody);
+        let imitated = said_as(r, &r.base.bob, &r.base.b, "github", user, trust).await;
+        assert_eq!(imitated, NOBODY);
+        let elsewhere = said_as(r, bridge, client, "slack", user, trust).await;
+        assert_eq!(elsewhere, NOBODY);
     }
 }
 
@@ -894,6 +902,10 @@ async fn github() {
     r.shows("still here").await;
     vouched(&r).await;
     r.detach().await;
+    // The bridge is still a member of the space, and speaks for GitHub no more.
+    let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
+    let after = said_as(&r, &r.base.member, &r.base.m, "github", "42", &signed).await;
+    assert_eq!(after, NOBODY);
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);

@@ -812,7 +812,7 @@ pub(super) async fn read_endpoint(
     let external = match &body.payload {
         Payload::External(payload) => Some(
             endpoint
-                .external(message.space, entry.sender, payload.clone())
+                .external(message.space, entry.sender, entry.at, payload.clone())
                 .await
                 .map_err(domain)?,
         ),

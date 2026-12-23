@@ -109,6 +109,18 @@ pub(super) async fn fill(
                     ProviderKeyKind::Secret(_) | ProviderKeyKind::Host => None,
                 })
                 .collect();
+            entry.view.undelivered = ingest
+                .dropped
+                .iter()
+                .map(|(event, reason, at)| WebhookUndelivered {
+                    event: event.clone(),
+                    message: None,
+                    state: WebhookUndeliveredState::Skipped,
+                    reason: Some(reason.clone()),
+                    request: None,
+                    at: *at,
+                })
+                .collect();
             if !entry.revoked {
                 // Nothing proves an ingest URL but the provider's own signature on each event.
                 let right = [rtk_webhooks::registration::Kind::Ingest.right()];
@@ -764,6 +776,7 @@ async fn register_ingest(
         keys: vec![ProviderKey { key, retired: None }],
         expires: expiry(&input, now)?,
         removed: false,
+        dropped: Vec::new(),
     };
     ingest.registration(now)?;
     let client = runtime.sequencer().await?;
@@ -842,6 +855,7 @@ async fn register_host_ingest(
         keys: host_keys(&status),
         expires,
         removed: false,
+        dropped: Vec::new(),
     };
     // Nothing is taken in for a space that has not been told the host sees it.
     if let Err(error) = announce_ingest(context, runtime, &client, &input, ingest).await {
