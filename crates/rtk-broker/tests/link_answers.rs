@@ -36,6 +36,7 @@ on_both! {
     a_space_that_cannot_load_is_busy_for_its_holder_only => space_cannot_load;
     faults_around_the_deposit => faults;
     an_upload_that_never_arrived_is_busy_for_every_link => uploads;
+    a_log_that_cannot_be_read_says_nothing_about_a_depositor => unreadable_log;
     a_deposit_of_a_revoked_depositor_stands => revoked_depositor;
 }
 
@@ -108,6 +109,24 @@ impl DropBox {
 
     fn sealed(&self, content: &[u8]) -> Vec<u8> {
         self.opened.seal_external(content).unwrap().ciphertext
+    }
+
+    /// What `depositor` sends to put `value` into this secret box.
+    fn secret(&self, depositor: &Identity, value: &[u8]) -> Vec<u8> {
+        let receiver = self.declaration.receiver.as_ref().unwrap();
+        let key: age::x25519::Recipient = receiver.age_recipient.parse().unwrap();
+        let ciphertext = age::encrypt(&key, value).unwrap();
+        let deposit =
+            Deposit::from_custodian(&self.declaration, depositor.principal, ciphertext).unwrap();
+        let authorization = deposit
+            .authorize(&depositor.certificate.statement, &depositor.key)
+            .unwrap();
+        rtk_codec::to_vec(&SecretDepositSubmission {
+            deposit,
+            authorization,
+            introduction: Default::default(),
+        })
+        .unwrap()
     }
 
     /// The three posts of `body` that have to be told apart by the credential alone: the holder's,
@@ -510,6 +529,39 @@ async fn uploads(env: Env) {
     assert_eq!(answers[4], answers[5]);
 }
 
+/// The broker's transparency log shows `depositor`.
+fn show_in_log(broker: &TestBroker, depositor: &Identity) {
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(depositor.principal),
+        kt_entry_of(
+            depositor.principal,
+            &depositor.credential,
+            &[&depositor.certificate],
+        ),
+    );
+}
+
+async fn unreadable_log(env: Env) {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
+    let depositor = env.org.identity();
+    show_in_log(&broker, &depositor);
+    let body = made.secret(&depositor, b"signed by somebody");
+    failpoints::set("kt.lookup", Action::Error);
+    let https = Https::new(broker.addr, &env.ca);
+    let unread = made.posting(https, body.clone()).await.unwrap();
+    failpoints::remove("kt.lookup");
+    assert_busy(&unread);
+    assert!(made.waiting(&mut client).await.is_empty());
+    let taken = made.posting(Https::new(broker.addr, &env.ca), body);
+    made.arrived(&mut client).await;
+    taken.abort();
+    client.close().await;
+    broker.stop().await;
+}
+
 async fn revoked_depositor(env: Env) {
     let _turn = ONE_AT_A_TIME.lock().await;
     let broker = env.start(Start::default()).await;
@@ -517,36 +569,9 @@ async fn revoked_depositor(env: Env) {
     let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
     let laptop = env.org.identity();
     let phone = env.org.device_of(laptop.principal);
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(phone.principal),
-        kt_entry_of(phone.principal, &phone.credential, &[&phone.certificate]),
-    );
-    let secret = |value: &[u8]| {
-        let receiver = made.declaration.receiver.as_ref().unwrap();
-        let key: age::x25519::Recipient = receiver.age_recipient.parse().unwrap();
-        let deposit = Deposit::from_custodian(
-            &made.declaration,
-            phone.principal,
-            age::encrypt(&key, value).unwrap(),
-        )
-        .unwrap();
-        let authorization = deposit
-            .authorize(&phone.certificate.statement, &phone.key)
-            .unwrap();
-        rtk_codec::to_vec(&SecretDepositSubmission {
-            deposit,
-            authorization,
-            introduction: Default::default(),
-        })
-        .unwrap()
-    };
+    show_in_log(&broker, &phone);
+    let secret = |value: &[u8]| made.secret(&phone, value);
     let https = || Https::new(broker.addr, &env.ca);
-    // A log that cannot be read says nothing about the depositor.
-    failpoints::set("kt.lookup", Action::Error);
-    let unread = made.posting(https(), secret(b"unread")).await.unwrap();
-    failpoints::remove("kt.lookup");
-    assert_busy(&unread);
-    assert!(made.waiting(&mut client).await.is_empty());
     let (redeemed, waiting) = (secret(b"redeemed"), secret(b"waiting"));
     let first = made.posting(https(), redeemed.clone());
     let head = made.arrived(&mut client).await;
