@@ -9,7 +9,7 @@ use rtk_proto::{
     ControllerStatementBody, KeyMaterial, Proposal, Signed, SignedControllerStatement, Statement,
     rendered_digest,
 };
-use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, Timestamp};
+use rtk_types::{ControllerSeparation, DeviceId, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{DeviceSet, JournalPoint};
