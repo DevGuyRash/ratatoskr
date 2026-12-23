@@ -67,6 +67,7 @@ pub struct BrokerBuilder<P, J> {
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    moderators: std::collections::BTreeSet<rtk_types::PrincipalId>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -130,6 +131,7 @@ where
             router: Router::default(),
             secret_revocations: None,
             metadata: None,
+            moderators: Default::default(),
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
@@ -215,6 +217,16 @@ where
         extension: Arc<dyn crate::metadata::MetadataExtension>,
     ) -> Self {
         self.metadata = Some(extension);
+        self
+    }
+
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    pub fn moderators(
+        mut self,
+        moderators: impl IntoIterator<Item = rtk_types::PrincipalId>,
+    ) -> Self {
+        self.moderators = moderators.into_iter().collect();
         self
     }
 
@@ -344,7 +356,10 @@ where
             self.keys.kt_vrf(),
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?;
+        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            self.witnessing.as_ref(),
+            &self.state_dir,
+        )?)?;
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -439,6 +454,7 @@ where
             enrollment: self.enrollment,
             secret_revocations: self.secret_revocations,
             metadata: self.metadata,
+            moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,

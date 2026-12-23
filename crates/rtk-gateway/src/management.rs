@@ -1,4 +1,5 @@
 //! Trusted parent control channel. It is never exposed on the delegate HTTP listener.
+use crate::classification::{Assistant, ExaminationRecord};
 use crate::{DelegateRegistration, Error, Gateway, Result};
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
@@ -80,7 +81,11 @@ impl Parent {
         Ok(())
     }
 
-    pub async fn serve(&mut self, gateway: &Arc<Gateway>, state: &Path) -> Result<()> {
+    pub async fn serve(
+        &mut self,
+        gateway: &Arc<Gateway>,
+        config: &crate::launch::GatewayConfig,
+    ) -> Result<()> {
         loop {
             let bytes = match ipc::read_frame(&mut self.input, LIMIT).await {
                 Ok(bytes) => bytes,
@@ -102,7 +107,8 @@ impl Parent {
                     self.stopped = true;
                     return Ok(());
                 }
-                Request::DelegateCreate(input) => create(gateway, state, input).await,
+                Request::GatewayExamine(input) => examine(gateway, config, input).await,
+                Request::DelegateCreate(input) => create(gateway, &config.state, input).await,
                 Request::DelegateRevoke(input) => {
                     match gateway.auth.revoke(input.principal).await {
                         // The SDK persists the local hold but has no principal-journal receipt.
@@ -136,6 +142,49 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
         operator: gateway.declaration.operator.to_string(),
         infrastructure: gateway.declaration.infrastructure.clone(),
         delegates: delegates.into_iter().collect(),
+    })
+    .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+/// Record a dated examination of a named assistant (§25 A1): a signed record, or the
+/// operator's own failed check.
+async fn examine(
+    gateway: &Gateway,
+    config: &crate::launch::GatewayConfig,
+    input: dto::GatewayExamineRequest,
+) -> Result<serde_json::Value> {
+    let assistant = match input.assistant {
+        dto::HostedAssistant::Grokbot => Assistant::Grokbot,
+        dto::HostedAssistant::Muse => Assistant::Muse,
+        dto::HostedAssistant::Dots => Assistant::Dots,
+    };
+    match input.record {
+        Some(record) => {
+            let record: ExaminationRecord = serde_json::from_value(record)
+                .map_err(|_| Error::new(Outcome::Malformed, "examination record"))?;
+            if record.classification.assistant != assistant {
+                return Err(Error::new(
+                    Outcome::PolicyDenied,
+                    "the record is about another assistant",
+                ));
+            }
+            crate::launch::examine(&gateway.auth, config, record).await?;
+        }
+        None => {
+            gateway
+                .auth
+                .record_failed_examination(assistant.clone())
+                .await?
+        }
+    }
+    let record = gateway.auth.classification(assistant).await?;
+    serde_json::to_value(dto::GatewayExaminationView {
+        assistant: input.assistant,
+        reach: record.reach.display(),
+        enforcement: record.enforcement.display(),
+        wake: record.wake.display(),
+        delegates_permitted: record.permits_delegate(gateway.endpoint.now()),
+        demoted_at: record.demoted_at,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
 }

@@ -1,7 +1,7 @@
 //! Fetch signed broker operator declarations for live labels (PRD §3.5 input 3 and §3.8).
 use crate::{Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_types::SpaceId;
-use std::{future::Future, sync::Arc};
+use std::future::Future;
 
 /// Wait for the next PRD §7.10 / §25 C1 retirement pass while observing operator facts (§3.8).
 /// Observation never extends the fixed deadline; an unfinished read is dropped at the tick.
@@ -35,7 +35,7 @@ impl EndpointRuntime {
     /// Monitor the attached broker once per pass, rather than fetching once per space.
     /// The SDK projects the authenticated observation into every space's history (§3.8).
     pub async fn refresh_broker_operator_labels(&self) -> Result<()> {
-        let (origin, certificate, addresses) = self.broker_http_parameters().await?;
+        let origin = self.broker_origin().await?;
         let mut url =
             url::Url::parse(&origin).map_err(|_| crate::Error::malformed("broker origin"))?;
         url.set_path("/v1/operator-statement");
@@ -46,29 +46,7 @@ impl EndpointRuntime {
             .map_err(domain)?;
         let destination =
             rtk_net::Destination::parse_with_defaults(url.as_str(), &settings).map_err(domain)?;
-        let mut policy = rtk_net::NetworkPolicy::default();
-        policy.allowed_ports.clear();
-        policy
-            .allowed_ports
-            .insert((rtk_net::Protocol::Https, destination.port()));
-        policy
-            .internal_destinations
-            .push(rtk_net::InternalDestination {
-                origin: destination.origin().clone(),
-                addresses: addresses.into_iter().collect(),
-            });
-        let tls = rtk_net::tls::ClientTls::new(
-            rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),
-            None,
-            None,
-            Arc::new(rtk_env::SystemClock),
-        )
-        .map_err(domain)?;
-        let network = rtk_net::Network::new(
-            policy,
-            Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-            tls,
-        );
+        let network = self.broker_network().await?;
         let response = network
             .send(
                 rtk_net::HttpRequest::new(

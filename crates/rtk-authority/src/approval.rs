@@ -140,7 +140,8 @@ pub fn approval_proposal(
 pub fn render_approval(statement: &ControllerStatement) -> Result<String> {
     Ok(format!(
         "Approve the following controller statement. This approval does not grant rights or membership.\n{}",
-        serde_json::to_string_pretty(statement).map_err(|_| Error::Refused(Outcome::Malformed))?
+        rtk_policy::render_statement(statement)
+            .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?
     ))
 }
 

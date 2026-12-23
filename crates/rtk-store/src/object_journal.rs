@@ -1,5 +1,5 @@
-//! Conditional S3 object protocol. rtk-net/rtk-broker supplies the pinned, no-redirect,
-//! no-proxy TLS client; rtk-custodian's AWS adapter supplies request signing. This crate
+//! Conditional S3 object protocol. The assembler supplies the transport: it signs each request
+//! and sends it over `rtk-net`, which pins the destination and follows no redirect. This crate
 //! constructs no outbound connections and stores no credentials. C3 deployment/retention
 //! facts come from the installation verifier; the qualified constructor checks C3 resource
 //! separation and durability, probes CAS and verifies compliance locks on every write.
@@ -7,28 +7,46 @@ use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
 };
-use reqwest::{Client, Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use rtk_proto::BrokerId;
 use rtk_types::Generation;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
-const MAX_BODY: usize = 16 * 1024 * 1024;
+/// The largest object the journal writes or reads; a transport may refuse anything larger.
+pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 /// For independent journals, readers need conditional write access to the head object.
 /// A previously unverified retention lock must be repaired and verified before returning
 /// the head, including during a dedup retry that may never reach append_cas. The repair
 /// preserves the holder and generation and can fence a concurrent writer once.
+///
+/// `T` signs one request and returns the store's response to exactly that request, or
+/// [`StoreError::Unavailable`] when no byte of it was sent and [`StoreError::CommitUnknown`]
+/// when the store may have received it.
 #[derive(Clone)]
-pub struct ObjectJournalStore<S> {
-    client: Client,
+pub struct ObjectJournalStore<T> {
+    transport: T,
     endpoint: String,
-    sign: S,
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
+    known: Arc<Mutex<Known>>,
+}
+
+/// Committed heads remembered at every multiple of this position.
+const WAYPOINT: u64 = 128;
+
+/// What this process has read from the journal and can never change: the chain only grows.
+#[derive(Default)]
+struct Known {
+    /// Scopes the registry lists.
+    registered: BTreeSet<Scope>,
+    /// An entry's key names its hash, so a page can only be reached by walking back from a
+    /// later head. These heads let the pages of one inspection share a single walk instead of
+    /// each starting again from the end of the journal.
+    waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -40,36 +58,35 @@ struct Object {
     tag: Option<String>,
     version_id: Option<String>,
     body: Vec<u8>,
-    headers: reqwest::header::HeaderMap,
+    headers: HeaderMap,
 }
 
-impl<S, F> ObjectJournalStore<S>
+impl<T, F> ObjectJournalStore<T>
 where
-    S: Fn(Request) -> F + Send + Sync,
-    F: Future<Output = StoreResult<Request>> + Send,
+    T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
+    F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
-    /// Accepts the network owner's configured client and a custodian signing operation.
     /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
     /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
-    pub async fn new(client: Client, endpoint: &str, sign: S) -> StoreResult<Self> {
-        let url = reqwest::Url::parse(endpoint).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+    pub async fn new(endpoint: &str, transport: T) -> StoreResult<Self> {
+        let uri: http::Uri = endpoint
+            .parse()
+            .map_err(|_| StoreError::Invalid("object journal endpoint".into()))?;
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS)
+            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+            || uri.query().is_some()
+            || endpoint.contains('#')
         {
             return Err(StoreError::Invalid(
                 "object journal requires a credential-free HTTPS endpoint".into(),
             ));
         }
         let store = Self {
-            client,
+            transport,
             endpoint: endpoint.trim_end_matches('/').into(),
-            sign,
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
+            known: Arc::default(),
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -90,6 +107,10 @@ where
             old = store
                 .request(Method::GET, "_rtk_cas_probe", None, None)
                 .await?;
+        }
+        if !old.status.is_success() {
+            // Refused credentials or a missing bucket say nothing about the store's writes.
+            return Err(StoreError::Unavailable);
         }
         let tag = old
             .tag
@@ -136,14 +157,13 @@ where
     /// acknowledgement contract. Unknown topology cannot qualify. Actual retained versions
     /// are checked here and on every write, including mutable head/registry versions.
     pub async fn new_independent(
-        client: Client,
         endpoint: &str,
-        sign: S,
+        transport: T,
         deployment: crate::ObjectJournalDeployment,
         clock: Arc<dyn rtk_env::Clock>,
     ) -> StoreResult<Self> {
         deployment.validate()?;
-        let mut store = Self::new(client, endpoint, sign).await?;
+        let mut store = Self::new(endpoint, transport).await?;
         store.retention_days = Some(deployment.compliance_retention_days);
         store.clock = clock;
         let old = store
@@ -173,6 +193,9 @@ where
         }
         Ok(store)
     }
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
@@ -183,7 +206,7 @@ where
         body: Option<Vec<u8>>,
         condition: Option<(&str, String)>,
     ) -> StoreResult<Object> {
-        if body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
+        if body.as_ref().is_some_and(|b| b.len() > MAX_OBJECT_BYTES) {
             return Err(StoreError::Invalid(
                 "object body exceeds journal limit".into(),
             ));
@@ -204,10 +227,10 @@ where
         } else {
             None
         };
-        let mut builder = self
-            .client
-            .request(method, format!("{}/{key}", self.endpoint))
-            .timeout(Duration::from_secs(10));
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(format!("{}/{key}", self.endpoint));
+        let body = body.unwrap_or_default();
         if let Some(until) = retain_until {
             let until = until
                 .format(&time::format_description::well_known::Rfc3339)
@@ -215,91 +238,50 @@ where
             builder = builder
                 .header("x-amz-object-lock-mode", "COMPLIANCE")
                 .header("x-amz-object-lock-retain-until-date", &until)
+                // S3 refuses a locked upload that carries no payload checksum.
+                .header(
+                    "x-amz-checksum-sha256",
+                    data_encoding::BASE64.encode(&rtk_crypto::sha256(&body)),
+                )
                 // This signed metadata belongs to the same stored version as its lock.
                 // Readers compare the returned retention with this original request,
                 // never with the server's Last-Modified or a later client's clock.
                 .header(REQUESTED_RETENTION, until);
         }
-        if let Some(body) = body {
-            builder = builder.body(body);
-        }
         if let Some((name, value)) = condition {
             builder = builder.header(name, value);
         }
         let request = builder
-            .build()
+            .body(body)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let headers = request.headers().clone();
-        let digest = rtk_crypto::sha256(
-            request
-                .body()
-                .and_then(|b| b.as_bytes())
-                .unwrap_or_default(),
-        );
-        let url = request.url().clone();
-        let method = request.method().clone();
-        let signed = (self.sign)(request).await?;
-        if headers
-            .iter()
-            .any(|(k, v)| signed.headers().get(k) != Some(v))
-            || rtk_crypto::sha256(signed.body().and_then(|b| b.as_bytes()).unwrap_or_default())
-                != digest
-            || signed.url() != &url
-            || signed.method() != method
-            || !signed
-                .headers()
-                .contains_key(reqwest::header::AUTHORIZATION)
-        {
-            return Err(StoreError::Invalid(
-                "custodian must authenticate the original object request".into(),
-            ));
-        }
         let commit_write = method == Method::PUT && key.ends_with("/head");
-        let mut response = self.client.execute(signed).await.map_err(|error| {
-            if commit_write && !error.is_builder() {
-                StoreError::CommitUnknown
-            } else {
-                StoreError::Unavailable
-            }
-        })?;
-        if response.url() != &url || response.status().is_redirection() {
+        let response = (self.transport)(request)
+            .await
+            .map_err(|error| match error {
+                // Only the head commits. An entry or index that may have landed is found again by
+                // the retry that writes it.
+                StoreError::CommitUnknown if !commit_write => StoreError::Unavailable,
+                error => error,
+            })?;
+        let status = response.status();
+        if status.is_redirection() {
             return Err(StoreError::Invalid("object redirect refused".into()));
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_BODY as u64)
-        {
-            return Err(StoreError::Invalid(
-                "object response exceeds journal limit".into(),
-            ));
-        }
-        let status = response.status();
         let response_headers = response.headers().clone();
-        let tag = response
-            .headers()
-            .get(reqwest::header::ETAG)
+        let tag = response_headers
+            .get(header::ETAG)
             .map(|v| v.to_str().map(str::to_owned))
             .transpose()
             .map_err(|_| StoreError::Invalid("object ETag is not text".into()))?;
-        let version_id = response
-            .headers()
+        let version_id = response_headers
             .get("x-amz-version-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            if commit_write {
-                StoreError::CommitUnknown
-            } else {
-                StoreError::Unavailable
-            }
-        })? {
-            if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
-                return Err(StoreError::Invalid(
-                    "object response exceeds journal limit".into(),
-                ));
-            }
-            body.extend_from_slice(&chunk);
+        let body = response.into_body();
+        if body.len() > MAX_OBJECT_BYTES {
+            return Err(StoreError::Invalid(
+                "object response exceeds journal limit".into(),
+            ));
         }
         if status.is_success()
             && let Some(until) = retain_until
@@ -500,6 +482,9 @@ where
         }
     }
     async fn register_scope(&self, scope: Scope) -> StoreResult<()> {
+        if self.known().registered.contains(&scope) {
+            return Ok(());
+        }
         for _ in 0..16 {
             let object = self.request(Method::GET, "scopes", None, None).await?;
             let mut scopes: BTreeSet<Scope> = if object.status == StatusCode::NOT_FOUND {
@@ -510,6 +495,7 @@ where
                 return Err(StoreError::Unavailable);
             };
             if !scopes.insert(scope) {
+                self.known().registered = scopes;
                 return Ok(());
             }
             let condition = if object.status == StatusCode::NOT_FOUND {
@@ -531,6 +517,7 @@ where
                 )
                 .await?;
             if result.status.is_success() {
+                self.known().registered = scopes;
                 return Ok(());
             }
             if result.status != StatusCode::PRECONDITION_FAILED {
@@ -540,10 +527,10 @@ where
         Err(StoreError::Fenced)
     }
 }
-impl<S, F> JournalStore for ObjectJournalStore<S>
+impl<T, F> JournalStore for ObjectJournalStore<T>
 where
-    S: Fn(Request) -> F + Send + Sync,
-    F: Future<Output = StoreResult<Request>> + Send,
+    T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
+    F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         let object = self.request(Method::GET, "scopes", None, None).await?;
@@ -578,8 +565,23 @@ where
         let mut head = self.head(scope).await?;
         let start = position.max(1);
         let end = start.saturating_add(max as u64 - 1);
+        if let Some((_, waypoint)) = self
+            .known()
+            .waypoints
+            .get(&scope)
+            .and_then(|heads| heads.range(end..head.position).next())
+        {
+            head = *waypoint;
+        }
         let mut result = Vec::new();
         while head.position >= start {
+            if head.position.is_multiple_of(WAYPOINT) {
+                self.known()
+                    .waypoints
+                    .entry(scope)
+                    .or_default()
+                    .insert(head.position, head);
+            }
             let entry = self.entry(head).await?;
             head = JournalHead {
                 scope,
@@ -694,10 +696,7 @@ where
 fn encode<T: Serialize>(value: &T) -> StoreResult<Vec<u8>> {
     rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
 }
-fn retention_date(
-    headers: &reqwest::header::HeaderMap,
-    name: &str,
-) -> Option<time::OffsetDateTime> {
+fn retention_date(headers: &HeaderMap, name: &str) -> Option<time::OffsetDateTime> {
     headers.get(name)?.to_str().ok().and_then(|value| {
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
     })

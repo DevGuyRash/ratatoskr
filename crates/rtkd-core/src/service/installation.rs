@@ -66,6 +66,10 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// While a failed upgrade is undone: the installation that is put back. The next run finishes
+    /// that before anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Box<Receipt>>,
 }
 impl Receipt {
     pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
@@ -77,6 +81,7 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
+            restoring: None,
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.
@@ -363,6 +368,25 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
     file.persist(target).map_err(|error| error.error)?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
+}
+
+/// The installed service whose state is `state` and whose remote broker the administrator set:
+/// [`adopt`] writes that over the service's own at every start.
+pub fn administered(state: &Path) -> Result<Option<Service>> {
+    let state = state.canonicalize()?;
+    for service in std::iter::once(Service::Endpoint)
+        .chain(crate::process::BridgePlatform::ALL.map(Service::Bridge))
+    {
+        if service
+            .state()
+            .canonicalize()
+            .is_ok_and(|held| held == state)
+            && service.configured("broker", "rce").try_exists()?
+        {
+            return Ok(Some(service));
+        }
+    }
+    Ok(None)
 }
 
 /// One of the seeds systemd hands this service from root's own directory (`LoadCredential=`),

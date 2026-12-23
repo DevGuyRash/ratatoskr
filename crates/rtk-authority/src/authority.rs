@@ -204,8 +204,15 @@ pub struct PrincipalRecord {
 pub struct Recovery {
     /// The recovery signer that admitted the device.
     pub signer: VerifyingKey,
-    /// What was admitted, and the rotation that spent the code.
-    pub admission: rtk_identity::RecoveryAdmission,
+    /// The device it admitted.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The rotation that spent the code.
+    pub rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+    /// The device's signature over the rotation.
+    pub device_signature: rtk_crypto::Signature,
+    /// The device's announcement, for the journal its principal's devices read. A recovery this
+    /// authority took over from another was announced there.
+    pub announcement: Option<Signed<rtk_identity::RecoveryAnnouncement>>,
 }
 impl PrincipalRecord {
     /// The recovery signer the device set began with.
@@ -1228,8 +1235,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ) {
                 let recovery = recoveries.next().ok_or_else(missing)?;
                 set.rotate_recovery_key(
-                    recovery.admission.rotation.clone(),
-                    recovery.admission.device_signature,
+                    recovery.rotation.clone(),
+                    recovery.device_signature,
                     &certificate.statement.device_key,
                 )?;
             }
@@ -1380,19 +1387,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let digest = custodian.conformance;
-        self.publish_custodian_with(stated.statement.certificate, Some(digest))
+        let attribute = rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: custodian.certificate.statement.custodian_key,
+            statement_key: custodian.statement_key,
+            earlier: custodian.earlier.clone(),
+            digest: custodian.conformance,
+        };
+        self.publish_custodian_with(stated.statement.certificate, Some(attribute))
             .await
     }
     async fn publish_custodian_with(
         &self,
         certificate: Signed<rtk_proto::CustodianKeyCertificate>,
-        conformance: Option<[u8; 32]>,
+        attribute: Option<rtk_kt::KtAttribute>,
     ) -> Result<()> {
-        let attribute = conformance.map(|digest| rtk_kt::KtAttribute::CustodianConformance {
-            custodian_key: certificate.statement.custodian_key,
-            digest,
-        });
         let c = &certificate.statement;
         certificate.verify(&self.active_device(c.device).await?)?;
         if c.issued_at > self.clock.now() {
@@ -1630,11 +1638,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
         }
-        if record
-            .recoveries
-            .iter()
-            .any(|recovery| recovery.admission == admission)
-        {
+        admission.announced(now)?;
+        if record.recoveries.iter().any(|recovery| {
+            recovery.certificate == admission.certificate && recovery.rotation == admission.rotation
+        }) {
             if record.revoked_devices.contains(&c.device) {
                 return Err(missing());
             }
@@ -1675,7 +1682,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record.recovery_key = Some(rotation.new_key);
         record.recoveries.push(Recovery {
             signer,
-            admission: admission.clone(),
+            certificate: admission.certificate.clone(),
+            rotation: admission.rotation.clone(),
+            device_signature: admission.device_signature,
+            announcement: Some(admission.announcement.clone()),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
         if self.device_set(&record).await?.is_none() {
