@@ -66,6 +66,9 @@ pub(crate) struct Prepared {
     pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) network_allowed: bool,
     pub(crate) revocation_as_of: Timestamp,
+    /// Set once the destination may have been asked: from then on only what it answered, or a
+    /// request that provably never left, is a definite failure.
+    calling: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What admission decided.
@@ -379,16 +382,29 @@ impl Custodian {
                 reserve: Some(reserve),
                 before_call: true,
             })),
+            // An earlier call of this attempt may have reached the destination.
             Admitted::Resume(bound, binding) => self
                 .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
                 .await
-                .map(Some),
-            Admitted::Use(admitted, attempt) => self
-                .perform_use(
+                .map(Some)
+                .map_err(|error| Error::unknown(error.reason)),
+            Admitted::Use(admitted, attempt) => {
+                let calling = prepared.calling.clone();
+                self.perform_use(
                     &record, &request, prepared, cell_id, *admitted, attempt, now,
                 )
                 .await
-                .map(Some),
+                .map(Some)
+                // What fails here is this custodian's own record of the use, such as a store that
+                // another holder took over. It says nothing of what the destination did.
+                .map_err(|error| {
+                    if calling.load(std::sync::atomic::Ordering::Acquire) {
+                        Error::unknown(error.reason)
+                    } else {
+                        error
+                    }
+                })
+            }
         }
     }
 
@@ -425,6 +441,7 @@ impl Custodian {
             network_allowed: true,
             revocation_as_of: facts.revocation_as_of,
             clause,
+            calling: Default::default(),
         };
         if matches!(prepared.clause.form, UseForm::Contained { .. }) {
             #[cfg(feature = "egress-proxy")]
@@ -1173,7 +1190,7 @@ impl Custodian {
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
             let whole = self.release_check(record, &prepared).await? == Check::Whole;
-            self.mark_calling(attempt.as_ref()).await?;
+            self.mark_calling(attempt.as_ref(), &prepared).await?;
             let result = async {
                 let release = self
                     .execute_contained(
@@ -1232,7 +1249,11 @@ impl Custodian {
             )?;
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                    if self
+                        .mark_calling(attempt.as_ref(), &prepared)
+                        .await
+                        .is_err()
+                    {
                         return 1;
                     }
                     let run = Box::pin(self.execute_assertion(plan, record, &admitted, &value));
@@ -1328,7 +1349,11 @@ impl Custodian {
             let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                    if self
+                        .mark_calling(attempt.as_ref(), &prepared)
+                        .await
+                        .is_err()
+                    {
                         return 1;
                     }
                     let run = self.execute(
@@ -1382,7 +1407,7 @@ impl Custodian {
                     )
                     .await;
             }
-            self.mark_calling(attempt.as_ref()).await?;
+            self.mark_calling(attempt.as_ref(), &prepared).await?;
             let received = Received::for_release(
                 check,
                 &value,
@@ -1587,7 +1612,7 @@ impl Custodian {
         Err(Error::failed("adapter plan did not finish"))
     }
 
-    async fn mark_calling(&self, attempt: Option<&Bound>) -> Result<()> {
+    async fn mark_calling(&self, attempt: Option<&Bound>, prepared: &Prepared) -> Result<()> {
         let Some(attempt) = attempt else {
             return Ok(());
         };
@@ -1607,6 +1632,9 @@ impl Custodian {
             Ok(())
         })
         .await?;
+        prepared
+            .calling
+            .store(true, std::sync::atomic::Ordering::Release);
         rtk_env::failpoint!("custodian.use.after_calling")?;
         Ok(())
     }
@@ -1778,7 +1806,7 @@ impl Custodian {
             record.bundle.policy.evidence.kind,
             prepared.plan.as_ref(),
         )?;
-        self.mark_calling(Some(&bound)).await?;
+        self.mark_calling(Some(&bound), &prepared).await?;
         let keys = &self.inner.keys;
         let run = async {
             if check == Check::Whole && !scrubber.comparable() {
