@@ -551,7 +551,15 @@ pub async fn configured_server(
             name,
             create: false,
         });
-        let (client, lease) = rtk_cli::session::connect(&state, agent, true, true).await?;
+        let (client, lease) = rtk_cli::session::connect(
+            &state,
+            agent,
+            Some(rtk_cli::session::Start {
+                share: true,
+                person: false,
+            }),
+        )
+        .await?;
         return Ok((McpServer::new(Some(client)), lease));
     }
     Ok((McpServer::new(None), None))
