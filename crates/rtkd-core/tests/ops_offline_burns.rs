@@ -10,9 +10,7 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_proto::{Audience, Payload, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, StateConfirmation};
-use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, RequestId, RetentionClass, WakeLevel,
-};
+use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, RetentionClass};
 use support::{Fixture, WAIT, until};
 
 struct Away {
@@ -254,34 +252,8 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
     })
     .await;
     away.leave().await;
-    let request = MessageSendRequest {
-        space,
-        thread: None,
-        text: "for a minute".into(),
-        idempotency_key: RequestId::from_bytes([91; 16]),
-        reply_to: None,
-        quote: None,
-        mentions: Vec::new(),
-        refs: Vec::new(),
-        attachments: Vec::new(),
-        wake: WakeLevel::None,
-        wake_targets: Vec::new(),
-        retention: None,
-        burn: None,
-        derivative_policy: None,
-    };
-    // The same send again names the message once the sequencer accepted it.
-    let gone = tokio::time::timeout(WAIT, async {
-        loop {
-            let response = owner.call::<ops::MessageSend>(&request).await;
-            if let Reply::Completed { result, .. } = response.reply {
-                break result.message;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("accepted");
+    // It names no trigger of its own: the space's default applies.
+    let gone = away.send(away.compose("for a minute").await).await;
     envelope.if_generation = set.generation;
     envelope.retention =
         RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(6))).unwrap();
