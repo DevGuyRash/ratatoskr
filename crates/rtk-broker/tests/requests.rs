@@ -1074,7 +1074,16 @@ async fn readmission_removal(env: Env) {
         .assignments
         .insert(holder_id.principal, ["inviter".to_owned()].into());
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut holder, &mut bob]).await;
-    let removal = |epoch| commit(&holder_id, space, epoch, Generation(1), &[], &[bob_id.device]);
+    let removal = |epoch| {
+        commit(
+            &holder_id,
+            space,
+            epoch,
+            Generation(1),
+            &[],
+            &[bob_id.device],
+        )
+    };
     assert_eq!(
         refused(&holder.call(&removal(1)).await),
         Outcome::PolicyDenied
