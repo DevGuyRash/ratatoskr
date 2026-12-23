@@ -114,6 +114,8 @@ mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
+mod directory;
+pub use directory::{CardEdit, Listing};
 mod dispatch;
 mod effect;
 mod egress;

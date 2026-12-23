@@ -399,6 +399,7 @@ impl Endpoint {
     }
 }
 
+/// The reference manifest of this principal (F3), as it would be issued now.
 ///
 /// Only an agent has one, because an operator's lists stand behind it. A person is asked about
 /// each contact and admission, and a service declines contact and asks about admission (§12.9),

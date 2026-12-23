@@ -2553,8 +2553,18 @@ where
         }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
-            let ack = crate::authority::publish_card(shared, &caller, publish).await?;
+            let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+            let edit: wire::CardEdit = frame.open()?;
+            let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+            let _: wire::CardRead = frame.open()?;
+            let state = crate::authority::card_state(shared, &caller).await?;
+            Ok(vec![Frame::wrap(0, &state)?])
         }
         (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
             let unlist: wire::CardUnlist = frame.open()?;
