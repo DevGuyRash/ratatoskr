@@ -789,7 +789,9 @@ pub(crate) fn operation_authority_constraints(
 )> {
     let gateway_registry;
     let registry = if intersect_member {
-        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
+        let mut amended = crate::delegate::authority_registry(ctx, &operation.op)?;
+        crate::links::amend_registry(&mut amended, operation);
+        gateway_registry = amended;
         &gateway_registry
     } else {
         &ctx.inner.registry
