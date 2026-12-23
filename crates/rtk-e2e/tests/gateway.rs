@@ -176,6 +176,17 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         curl.operation("message.read", &other, &json!({"message": task}))["status"],
         "completed"
     );
+    let elsewhere = organization.space("another space of the same agent");
+    join(&organization, &gateway, elsewhere).await;
+    let errands = organization.thread(elsewhere, "errands");
+    let errand = organization.send(elsewhere, errands, "Still served");
+    let there = gateway.delegate(
+        second,
+        elsewhere,
+        &[errands],
+        &["read"],
+        DurationMs::from_mins(30),
+    );
     organization.operation(
         "space.remove",
         &json!({"space": space, "principal": principal}),
@@ -196,6 +207,19 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         )["status"],
         "completed"
     );
+    until(
+        "the gateway takes the removed space's credentials away",
+        || {
+            gateway.call("gateway.status", &json!({}))["delegates"] == json!([second])
+                && curl.operation("message.read", &other, &json!({"message": task}))["outcome"]
+                    == "policy-denied"
+        },
+    )
+    .await;
+    until("the agent goes on in its other space", || {
+        curl.operation("message.read", &there, &json!({"message": errand}))["status"] == "completed"
+    })
+    .await;
     gateway.stop().await;
 }
 

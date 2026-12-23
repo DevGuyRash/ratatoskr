@@ -645,6 +645,25 @@ impl AuthStore {
     pub async fn revoke(&self, principal: PrincipalId) -> Result<Option<DelegateRegistration>> {
         let _transition = self.transitions.lock().await;
         self.endpoint.set_delegate_revoked(principal, true).await?;
+        self.end(move |registration| registration.principal == principal)
+            .await
+    }
+
+    /// End every registration for `space`, which this gateway no longer serves. The same
+    /// principals go on in the other spaces they were given credentials for.
+    pub(crate) async fn end_space(&self, space: SpaceId) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.end(move |registration| registration.space == space)
+            .await
+            .map(drop)
+    }
+
+    /// Mark the registrations that `ended` names revoked for good; returns the one of them that
+    /// would have lasted longest.
+    async fn end(
+        &self,
+        ended: impl Fn(&DelegateRegistration) -> bool + Send + 'static,
+    ) -> Result<Option<DelegateRegistration>> {
         let private = self.private.clone();
         let now = self.endpoint.now();
         Ok(self
@@ -667,7 +686,7 @@ impl AuthStore {
                     let mut latest: Option<DelegateRegistration> = None;
                     for (key, bytes) in records {
                         let mut record = decode_record(&bytes)?;
-                        if record.registration.principal == principal {
+                        if ended(&record.registration) {
                             record.revoked = true;
                             record.operator_revoked = true;
                             record.revoked_at = Some(now);

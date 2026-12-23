@@ -9,7 +9,10 @@ use rtk_sdk::services::{
     proto::BridgeMode,
     types::{CustodianClass, DelegateClass, DurationMs, Generation, HasOutcome, Outcome, SpaceId},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 /// A declaration is renewed well before members would call it stale after a day.
 const RENEW: DurationMs = DurationMs::from_hours(12);
@@ -138,7 +141,7 @@ impl Gateway {
         &self,
         space: SpaceId,
         wanted: Vec<Destination>,
-        host: std::collections::BTreeSet<rtk_sdk::services::types::OperatingParty>,
+        host: BTreeSet<rtk_sdk::services::types::OperatingParty>,
     ) -> Result<()> {
         let generation = self.endpoint.space_info(space).await?.policy_generation;
         let now = self.endpoint.now();
@@ -172,18 +175,23 @@ impl Gateway {
     /// so that a later stay in the space starts without them.
     pub(crate) async fn end_orphans(&self) -> Result<()> {
         let joined = self.spaces().await?;
-        for delegate in self.auth.registrations().await? {
-            if joined.contains(&delegate.space) {
-                continue;
-            }
+        let served: BTreeSet<_> = self
+            .auth
+            .registrations()
+            .await?
+            .into_iter()
+            .map(|delegate| delegate.space)
+            .filter(|space| !joined.contains(space))
+            .collect();
+        for space in served {
             // A space that is being repaired or left is not gone yet.
-            let gone = match self.endpoint.space_info(delegate.space).await {
+            let gone = match self.endpoint.space_info(space).await {
                 Ok(info) => info.state == rtk_sdk::SpaceState::Removed,
                 Err(error) if error.outcome() == Outcome::NotFound => true,
                 Err(error) => return Err(error.into()),
             };
             if gone {
-                self.auth.revoke(delegate.principal).await?;
+                self.auth.end_space(space).await?;
             }
         }
         Ok(())

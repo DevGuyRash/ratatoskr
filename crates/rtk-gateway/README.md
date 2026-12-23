@@ -34,7 +34,7 @@ An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gat
 
 `rtk-gateway status` shows the gateway, `stop` ends it, and `call` also takes `request.get`, `delegate.revoke` and `space.leave`. These commands use a private socket in the state directory that only the gateway's own user can open. SIGTERM and SIGINT stop it cleanly.
 
-**Taking it out of service.** `delegate.revoke` ends a delegate at once, with everything it had queued. When a member removes the gateway from a space, or its device is revoked, its delegates there are refused as soon as the gateway learns of it, and in any case once its revocation feed is older than five minutes.
+**Taking it out of service.** `delegate.revoke` ends a delegate at once, with everything it had queued, and for good: give its agent a new principal ID to let it in again. When a member removes the gateway from a space, or its device is revoked, its delegates there are refused as soon as the gateway learns of it, and in any case once its revocation feed is older than five minutes.
 
 **A gateway on the host's side.** The broker's signed operator statement names who operates the host. A gateway whose operator or infrastructure is one of those parties is host-operated (PRD §3.4, path 4). A host-confidential space does not admit it, even if an approver says yes. The same holds for a service that declares nothing. Elsewhere it lowers the space's label, and publishing it needs the space's permission for host exports.
 
