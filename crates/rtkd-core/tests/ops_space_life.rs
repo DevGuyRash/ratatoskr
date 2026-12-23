@@ -11,6 +11,7 @@ mod support;
 
 use api::{Api, completed};
 use rtk_api::{dto::*, ops};
+use rtk_sdk::BlobTransport;
 use rtk_store::PrimaryStore;
 use rtk_types::{
     BurnTrigger, DurationMs, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
@@ -645,5 +646,66 @@ async fn sizes_are_padded_by_default_and_to_the_buckets_a_space_chose() {
     assert_eq!(size(padded).await.0, 16_384);
     let large = life.send(1, life.message(&"d".repeat(20_000), None)).await;
     assert_eq!(size(large).await.0, 32_768);
+    life.close().await;
+}
+
+/// PRD §8.1, §8.5: a burned photo leaves the host too, whether somebody burned its message or its
+/// time ran out, and no other message loses its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_attachments_of_a_burned_message_leave_the_host() {
+    let life = Life::new().await;
+    let sender = life.f.members[0].endpoint();
+    let client = life.f.members[0].sequencer().await.unwrap();
+    let thread = sender.space_info(life.space()).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for (text, brief) in [("burned", false), ("expired", true), ("kept", false)] {
+        let prepared = sender
+            .prepare_attachment(
+                life.space(),
+                std::io::Cursor::new(text.as_bytes().to_vec()),
+                format!("{text}.jpg"),
+                "image/jpeg".into(),
+                text.len() as u64,
+                client.as_ref(),
+            )
+            .await
+            .unwrap();
+        let blob = prepared.info().ciphertext_hash;
+        let mut compose = rtk_sdk::Compose::new(
+            life.space(),
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.attachments.push(prepared);
+        if brief {
+            compose.burn = Some(rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new([BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(5),
+                }]),
+                hide_until_floor: false,
+            });
+        }
+        let id = sender.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        sent.push((sender.sent_ref(id).await.unwrap(), blob));
+    }
+    // Anybody in the space can ask the host for the ciphertext.
+    let other = life.f.members[1].sequencer().await.unwrap();
+    let stored = async |blob| other.get(life.space(), blob, 0).await.is_ok();
+    assert!(stored(sent[0].1).await && stored(sent[2].1).await);
+    completed(
+        life.api[0]
+            .call::<ops::Burn>(&BurnRequest {
+                message: sent[0].0,
+                preserve_for_report: None,
+            })
+            .await,
+    );
+    until(async || !stored(sent[0].1).await).await;
+    until(async || !stored(sent[1].1).await).await;
+    assert!(stored(sent[2].1).await);
     life.close().await;
 }
