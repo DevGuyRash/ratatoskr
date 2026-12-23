@@ -1,7 +1,8 @@
-//! Three journeys a person finishes with the shipped `rtk` and `rtkd` (PRD §4.3, §7.7, §9.4): a
+//! Journeys a person finishes with the shipped `rtk` and `rtkd` (PRD §4.3, §4.6, §7.7, §9.4): a
 //! human confirms a growth of a `team` space and sends again; a member reports a message to the
-//! declared moderator, who reads it, also after it burned; and the members of a space go on in a
-//! new one without the member whose own signatures contradicted it.
+//! declared moderator, who reads it, also after it burned; the members of a space go on in a new
+//! one without the member whose own signatures contradicted it; and a person accepts what a
+//! restored broker lost.
 #![cfg(unix)]
 mod support;
 #[path = "../../rtkd-core/tests/support/governance.rs"]
