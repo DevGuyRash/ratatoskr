@@ -32,6 +32,37 @@ The optional `lan` feature uses mdns-sd with bounded channels and explicit shutd
 
 `CustodianPeer::http_creator` provides a distinct expiring creator credential and Unix HTTP socket in the custodian process. `POST /v1/imports` accepts the metadata-only `ingest_http::HttpImport` (creator context and canonical ingest request); `PUT /v1/imports/{request}` streams the exact declared bytes to that custodian. Plans are one-use and bounded, every request checks the creator token and kernel UID, and creator credentials grant no gate access. Imported values still need the custodian's separate activation ceremony. The end-to-end tests in [boundaries.rs](../rtk-e2e/tests/boundaries.rs) exercise ingestion and activation across real process boundaries.
 
+## Webhooks
+
+A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space.
+
+An egress webhook is the space's decision. The first `webhook.register` returns `ceremony-required` with a proposal. Another member runs `approval.propose` on the request that appears in the space and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>`, `kind:text` and `kind:secret`. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
+
+`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names. A dead letter can be redriven for 7 days. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again. Shared-secret signing (`compat-hmac`) and host-terminated ingest (I-2) are `capability-absent`.
+
+```toml
+[webhooks]
+# Sinks inside the operator's network. No registration can add one.
+internal = [{ origin = "https://hooks.example.internal", addresses = ["10.0.0.7"] }]
+
+[webhooks.ingest]
+# A name this member controls, reached without TLS ending on the way.
+origin = "https://events.example.org"
+
+[webhooks.ingest.listener]
+listen = "0.0.0.0:8443"
+certificate = "/etc/rtkd/events.pem"
+key = "/etc/rtkd/events.key"
+```
+
+The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. The provider must support TLS 1.3. Give it the `callback_url` that registration returns.
+
+## Bridge process
+
+`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs. Email, Slack and Discord take no such section.
+
+The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint.
+
 ## Authority service
 
 The authenticated local authority API transports the signed requests defined in [the authority protocol](src/roles/authority/protocol.rs). The service verifies device, controller, ceremony and operator signatures in the owning library. Handle lookups bind the exact name, organization and expiry to an active device. The authority derives the rate-limit principal from that device. Re-identification returns a public replacement ticket and a private single-use bearer in separate parts of the reply. A surviving device retains its objection right.
