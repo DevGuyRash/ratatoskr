@@ -280,6 +280,41 @@ async fn an_answer_put_together_from_two_requests_lets_nobody_in() {
     asking.close().await;
 }
 
+/// An approval is for the device that asked and for the KeyPackage it named. Another device of
+/// hers that holds the same invitation, and another KeyPackage of the same device, stay out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_is_for_the_device_and_the_key_package_that_asked() {
+    let mut asking = Asking::new(9851).await;
+    let tablet = asking.carol.link_device(&asking.world.pki, 9852).await;
+    let alice = asking.alice();
+    alice
+        .record_principal(asking.carol.facts.clone())
+        .await
+        .unwrap();
+    common::introduce(&asking.world.alice, &tablet).await;
+
+    let (first, invitation) = asking.approved(1).await;
+    let other_device = offer(&tablet, invitation.clone()).await;
+    asking.answer(first, JoinHandoff::Offer(other_device)).await;
+    asking.refused(first, "another device").await;
+
+    // Each request names a KeyPackage of its own. The consent to a plain invitation is over a third.
+    let (second, invitation) = asking.approved(2).await;
+    let plain = alice
+        .invite(asking.space, asking.carol.principal)
+        .await
+        .unwrap();
+    let other_package = JoinOffer {
+        invitation,
+        ..asking.offer(&plain).await
+    };
+    asking
+        .answer(second, JoinHandoff::Offer(other_package))
+        .await;
+    asking.refused(second, "another KeyPackage").await;
+    asking.close().await;
+}
+
 /// Two requests are approved, and two invitations sent. Whoever came in by one of them and was
 /// removed does not come back by the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -502,6 +537,100 @@ async fn a_member_without_the_right_ends_nobody_elses_invitation() {
         .wait_accepted(pending.commit, WAIT)
         .await
         .unwrap();
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The members go on in a new space without the one the evidence names, and everybody who
+/// answered is in it (§7.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_survivor_comes_into_the_space_a_recovery_makes() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let (bob, bob_client) = second_member(&world, space, 312).await;
+    let (carol, carol_client) = second_member(&world, space, 314).await;
+    common::introduce(&bob, &carol).await;
+    let head = alice.space_info(space).await.unwrap().cursor;
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().cursor >= head
+        })
+        .await;
+    }
+    // Bob claims two states of one epoch.
+    let signer = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY);
+    let signer = signer.unwrap().unwrap();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let first = bob
+        .endpoint
+        .chain_checkpoint(space)
+        .await
+        .unwrap()
+        .statement;
+    let mut second = first.clone();
+    second.epoch_authenticator[0] ^= 1;
+    for claim in [first, second] {
+        let claim = rtk_proto::Payload::Checkpoint(Signed::sign(claim, &signer).unwrap());
+        let sent = rtk_sdk::Compose::new(space, thread, claim);
+        let id = bob.endpoint.send(sent).await.unwrap();
+        bob_client.wait_accepted(id, WAIT).await.unwrap();
+    }
+    for member in [alice, &carol.endpoint] {
+        eventually(member, || async {
+            member.fork_response(space).await.is_ok()
+        })
+        .await;
+    }
+
+    let team = world.pki.template(SpaceTemplate::Team);
+    let proposed = alice
+        .propose_reinitialization(space, None, vec![], team)
+        .await
+        .unwrap();
+    let confirmation = common::confirmed(&world.alice, proposed.proposal).await;
+    alice
+        .confirm_recovery(proposed.proposal, confirmation)
+        .await
+        .unwrap();
+    let [(to, invited)] = proposed.invitations.as_slice() else {
+        panic!("one invitation");
+    };
+    assert_eq!(*to, carol.principal);
+    let asked = carol
+        .endpoint
+        .answer_reinitialization(invited.clone())
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = asked else {
+        panic!("Carol's human decides");
+    };
+    let confirmation = common::confirmed(&carol, proposal).await;
+    let endpoint = &carol.endpoint;
+    endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await
+        .unwrap();
+    let answer = endpoint
+        .answer_reinitialization(invited.clone())
+        .await
+        .unwrap();
+    let destination = proposed.plan.destination;
+    let mut welcomes = alice
+        .complete_reinitialization(&world.client, destination, vec![answer])
+        .await
+        .unwrap();
+    let (who, welcome) = welcomes.pop().unwrap();
+    assert_eq!((who, welcomes.len()), (carol.principal, 0));
+    endpoint.join_reinitialized(welcome).await.unwrap();
+    for member in [alice, endpoint] {
+        let info = member.space_info(destination).await.unwrap();
+        assert_eq!(
+            info.members,
+            [world.alice.principal, carol.principal].into()
+        );
+    }
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }

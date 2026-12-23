@@ -108,6 +108,15 @@ pub struct SentIntroduction {
     pub status: IntroductionStatus,
 }
 
+/// Where an invitation that was withdrawn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// At this device, which had sent it.
+    Here,
+    /// At the devices that sent it, once the space's sequencer has the word.
+    OnItsWay,
+}
+
 /// What this device sent one principal about one space.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sent {
@@ -703,7 +712,11 @@ impl Endpoint {
     /// admitted. `cas-conflict` once its admission is under way.
     /// Where this device sent nothing, it ends what this principal's other devices sent, and with
     /// `space:admin` what anybody did, as soon as that is sequenced.
-    pub async fn withdraw_invitation(&self, space: SpaceId, recipient: PrincipalId) -> Result<()> {
+    pub async fn withdraw_invitation(
+        &self,
+        space: SpaceId,
+        recipient: PrincipalId,
+    ) -> Result<Withdrawn> {
         self.run_changed(move |ctx| {
             let sent = ctx
                 .tx
@@ -714,7 +727,8 @@ impl Endpoint {
                 if !is_member(ctx, space)? {
                     return Err(Outcome::NotFound.into());
                 }
-                return permission::end_elsewhere(ctx, space, recipient);
+                permission::end_elsewhere(ctx, space, recipient)?;
+                return Ok(Withdrawn::OnItsWay);
             };
             if !matches!(
                 sent.phase,
@@ -724,7 +738,8 @@ impl Endpoint {
             }
             ctx.tx
                 .delete(crate::store::kind::DIRECT_PROPOSAL, space.as_bytes())?;
-            put_sent(ctx, &sent.at(Phase::Close(Next::Forget)))
+            put_sent(ctx, &sent.at(Phase::Close(Next::Forget)))?;
+            Ok(Withdrawn::Here)
         })
         .await
     }

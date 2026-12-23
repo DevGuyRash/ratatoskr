@@ -150,7 +150,8 @@ pub struct JoinRequestInfo {
     /// Somebody approved it, and nobody came in by it yet. A decline takes that back until
     /// the requester's answer is being carried out.
     pub approved: bool,
-    /// Whose device approved it, this one or another: only that device takes it back.
+    /// Whose device approved it, this one or another. That device takes it back at once; its owner's
+    /// other devices and a holder of `space:admin` do so through the space.
     pub approved_by: Option<(PrincipalId, DeviceId)>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
