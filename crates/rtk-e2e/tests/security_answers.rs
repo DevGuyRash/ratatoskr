@@ -206,7 +206,38 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let consent = asked
         .ask(&["security", "consent"], SecurityQuestion::Consent {})
         .await;
-    assert!(matches!(consent.answer(), TypedAnswer::Consent(_)));
+    let TypedAnswer::Consent(before) = consent.answer() else {
+        panic!("UX-9")
+    };
+    assert!(before.rules.iter().all(|rule| !rule.disclosed_to_host));
+    assert!(!consent.text().contains("disclosed to host"));
+    // Once a rule was given to the broker, the panel says that the host knows it.
+    let told = before
+        .rules
+        .iter()
+        .find(|rule| rule.what == "waking me" || rule.what == "requests to me")
+        .expect("the reference consent has a rule a broker can enforce")
+        .rule;
+    let filter = format!(r#"{{"rules":[{told}],"rate_limit":null}}"#);
+    let (status, reply) = asked
+        .daemon
+        .cli(&["consent", "broker-filter", "--args", &filter], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    let consent = asked
+        .ask(&["security", "consent"], SecurityQuestion::Consent {})
+        .await;
+    let TypedAnswer::Consent(after) = consent.answer() else {
+        panic!("UX-9")
+    };
+    let marked: Vec<_> = after
+        .rules
+        .iter()
+        .filter(|rule| rule.disclosed_to_host)
+        .map(|rule| rule.rule)
+        .collect();
+    assert_eq!(marked, [told]);
+    assert_eq!(consent.text().matches("disclosed to host").count(), 1);
 
     // A daemon on one machine cannot show that its agent is kept from the controller key.
     let loosening = asked

@@ -2245,6 +2245,21 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         .await,
     );
     assert_eq!(published.disclosed_to_host.len(), 1);
+    // §20: the consent panel marks what the host was told, and only that.
+    let panel = api::completed(
+        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Consent {})
+            .await,
+    );
+    let rtk_labels::TypedAnswer::Consent(panel) = panel.answer() else {
+        panic!("UX-9")
+    };
+    let told: Vec<_> = panel
+        .rules
+        .iter()
+        .filter(|rule| rule.disclosed_to_host)
+        .map(|rule| (rule.rule, rule.decision.as_str()))
+        .collect();
+    assert_eq!(told, [(0, "ask")]);
     let thread = f.members[1]
         .endpoint()
         .space_info(f.space)

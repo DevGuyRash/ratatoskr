@@ -413,6 +413,29 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         .map(|signed| signed.statement);
     let allowances = endpoint.standing_allowances().await.map_err(domain)?;
     let now = endpoint.now();
+    let told = endpoint.rules_told_to_broker().await.map_err(domain)?;
+    let mut unknown = Vec::new();
+    if let Some((version, told)) = &told {
+        let held = |rule| {
+            manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.rules.contains(rule))
+        };
+        let gone = told.iter().filter(|rule| !held(*rule)).count();
+        if gone > 0 {
+            unknown.push(format!(
+                "what {gone} rule{} said that the host was told and that you have changed since: the host still knows {}",
+                if gone == 1 { "" } else { "s" },
+                if gone == 1 { "it" } else { "them" },
+            ));
+        }
+        if *version > 1 {
+            unknown.push(
+                "which other rules the host was told earlier: this device keeps only the latest selection"
+                    .to_owned(),
+            );
+        }
+    }
     let mut opt_ins = Vec::new();
     let mut rules = Vec::new();
     for (index, rule) in manifest.iter().flat_map(|m| &m.rules).enumerate() {
@@ -472,8 +495,8 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
             },
             expiry: rule.expiry(),
             expired,
-            // This endpoint gives no broker a consent filter, the one way a rule is disclosed.
-            disclosed_to_host: false,
+            // A broker filter is the one way a rule leaves this endpoint for the host.
+            disclosed_to_host: told.as_ref().is_some_and(|(_, told)| told.contains(rule)),
             grows_with_membership: allowance.is_some_and(|held| held.grows_with_membership),
             older_than_30_days: allowance.and_then(|held| held.older_than_30_days),
         });
@@ -485,14 +508,13 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         bridge_opt_ins: opt_ins,
         controller_separation: separation,
     });
-    Ok(if separation.is_none() {
-        answer.without([
+    if separation.is_none() {
+        unknown.push(
             "where every controller key is held: nobody attested it, so assume your agent can reach one"
                 .to_owned(),
-        ])
-    } else {
-        answer
-    })
+        );
+    }
+    Ok(answer.without(unknown))
 }
 
 async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
