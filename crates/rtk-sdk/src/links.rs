@@ -33,6 +33,7 @@ mod dropbox;
 mod open;
 mod shortener;
 
+pub(crate) use dropbox::abandon as abandon_deposits;
 pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;

@@ -356,6 +356,28 @@ fn give_up(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<()> {
     }
 }
 
+/// This endpoint returns to `space` after it was removed: like what it had queued, no deposit that
+/// waits is for the members of now. One whose message was sequenced is with those of that time.
+pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for (key, taking) in ctx.tx.scan::<Taking>(TAKING, &[])? {
+        if taking.space != space || taking.stage == Stage::Abandoned {
+            continue;
+        }
+        if let Stage::Sending(outbox) = taking.stage
+            && let Some(entry) = crate::outbox::load(ctx.tx, outbox)?
+            && matches!(entry.state, crate::outbox::EntryState::Accepted { .. })
+        {
+            continue;
+        }
+        let id = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| crate::store::corrupt("deposit"))?;
+        give_up(ctx, id, &taking)?;
+    }
+    Ok(())
+}
+
 /// The link was redeemed: send the deposit's message like any other of this endpoint. While the
 /// space takes none, the content stays, however long ago the link ended.
 fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
@@ -676,7 +698,11 @@ impl BrokerClient {
         self.endpoint
             .run(move |ctx| {
                 let current = ctx.tx.get::<Taking>(TAKING, &id)?;
-                if ctx.now < retry || current.is_none_or(|now| now.stage != taking.stage) {
+                if current.is_none_or(|now| now.stage != taking.stage) {
+                    return Ok(None);
+                }
+                // A removal is acted on at once, whatever the message still had to wait for.
+                if ctx.now < retry && !departed(ctx, taking.space)? {
                     return Ok(None);
                 }
                 send(ctx, id, &taking)
@@ -796,7 +822,8 @@ impl BrokerClient {
     /// How many more deposits of `d` may be begun: its uses, without those the broker redeemed and
     /// those begun and not redeemed yet.
     async fn uses_left(&self, d: &Declaration) -> Result<u32> {
-        let info = self.link_info(d.space, d.link).await?;
+        // Counted before the broker is asked: a redemption in between is then counted twice, and
+        // never missed.
         let begun = self
             .taking()
             .await?
@@ -805,6 +832,7 @@ impl BrokerClient {
                 taking.link == d.link && matches!(taking.stage, Stage::Importing | Stage::Accepting)
             })
             .count();
+        let info = self.link_info(d.space, d.link).await?;
         let used = info
             .redemptions
             .saturating_add(u32::try_from(begun).unwrap_or(u32::MAX));

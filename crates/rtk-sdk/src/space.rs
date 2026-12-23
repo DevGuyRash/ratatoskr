@@ -3885,6 +3885,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         }
         if returns {
             outbox::abandon(ctx, statement.space)?;
+            crate::links::abandon_deposits(ctx, statement.space)?;
         }
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before

@@ -947,7 +947,7 @@ pub(crate) async fn plan_deposit(
 /// Keep the whole time to activate a deposited secret ahead of its creator, who is told of it only
 /// once its box was redeemed and its space takes the notice: a custodian that is away or a growth
 /// nobody confirmed can take longer than that time. The proposal keeps its ID, which names the
-/// policy it decides.
+/// policy it decides, and the time it was made: a confirmation signed since then stays good.
 pub(crate) async fn renew_deposit(
     handle: SecretHandleId,
     endpoint: &Arc<crate::endpoint::EndpointRuntime>,
@@ -960,11 +960,10 @@ pub(crate) async fn renew_deposit(
         Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let now = endpoint.endpoint().now();
     let expiry = record
         .policy
         .expires
-        .min(now.saturating_add(DEPOSIT_PROPOSAL));
+        .min(endpoint.endpoint().now().saturating_add(DEPOSIT_PROPOSAL));
     // Once a day is enough.
     if record
         .proposal
@@ -974,7 +973,6 @@ pub(crate) async fn renew_deposit(
     {
         return Ok(());
     }
-    record.proposal.created_at = now;
     record.proposal.expiry = expiry;
     crate::secret_state::save(&context.state_dir, &record)
 }
