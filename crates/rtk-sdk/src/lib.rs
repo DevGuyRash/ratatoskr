@@ -48,6 +48,7 @@
 pub mod calls;
 
 pub mod public_fetch;
+mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
 pub use rtk_retention::derivatives::excerpt_digest;
 
@@ -279,6 +280,7 @@ pub use ops::{
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
+pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
