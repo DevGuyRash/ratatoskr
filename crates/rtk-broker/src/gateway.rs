@@ -7,7 +7,7 @@ use rtk_crypto::{KeyClass, StatementClass};
 use rtk_links::{
     gateway::{PostAnswer, PostRequest, ReadRequest},
     machine::ActionFacts,
-    queue::Standing,
+    queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
 use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
@@ -244,7 +244,7 @@ where
                 // The frames of a session are answered in their order. Waiting here for the
                 // receiver would hold up everything else between this gateway and its broker, so
                 // the gateway asks how its post stands.
-                let (_, standing) = store
+                let posted = store
                     .post_through_gateway(
                         package.claim,
                         request.caller.certificate.statement.clone(),
@@ -255,6 +255,15 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 self.posters.note(space);
+                let standing = match posted {
+                    PostResult::Refused => return Err(BrokerError::not_found()),
+                    PostResult::InDoubt => {
+                        return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                            reason: None,
+                        }));
+                    }
+                    PostResult::Stands(_, standing) => standing,
+                };
                 rtk_codec::to_vec(&answer(&store, claim, standing, &signer).await?)?
             }
             STANDING => {
