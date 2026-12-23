@@ -310,6 +310,7 @@ pub struct Human {
     pub device: DeviceId,
     pub device_key: SigningKey,
     pub controllers: Vec<SigningKey>,
+    pub recovery_code: [u8; 16],
 }
 /// What a device sends to redeem a ticket; `bearer` is its private payload.
 pub struct Redemption {
@@ -380,7 +381,9 @@ impl Org {
             EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &device_key).unwrap();
         let working = SigningKey::generate(&mut self.rng, KeyClass::Controller);
         let offline = SigningKey::generate(&mut self.rng, KeyClass::Controller);
-        let recovery = RecoveryCode::generate(&mut self.rng);
+        let mut recovery_code = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut self.rng, &mut recovery_code);
+        let recovery = RecoveryCode::from_bytes(&recovery_code).unwrap();
         let enrollment = HumanEnrollment {
             ticket: ticket.id,
             certificate: Signed::sign(
@@ -426,6 +429,7 @@ impl Org {
                 device,
                 device_key,
                 controllers: vec![working, offline],
+                recovery_code,
             },
             Redemption { request, bearer },
         )

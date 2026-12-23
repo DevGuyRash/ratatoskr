@@ -77,7 +77,7 @@ An org's root key and the signers a change of it needs are made offline with `rt
 - **Give up a stolen root.** `rtkd org-root compromise` declares it. From then on nothing new is admitted in the org's name, and no rotation is followed.
 - **Pin another root.** `rtkd org-root replace` makes one without the old root's signature. Because nothing vouches for it, each member runs `rtkd org-root repin` with a fingerprint they got from the operator in person or by phone.
 
-A root made by `rtk up` for one person's own org has no signers, so it can only be replaced.
+These steps are for an org that runs the separate [authority service](#authority-service). An org founded by a daemon with `rtk up` keeps its root in that daemon's key store and names no signers: none of these steps changes its root.
 
 ## Rotating the custodian key
 

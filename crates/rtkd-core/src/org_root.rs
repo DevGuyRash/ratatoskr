@@ -277,20 +277,28 @@ pub async fn certify(directory: &Path) -> Result<()> {
     print(&serde_json::json!({ "org": org, "trust": text(&trust)? }))
 }
 
-/// `current` under another root: the same org, authority and history, each online key certified
-/// for exactly as long as before.
+/// `current` under another root: the same org, authority and history. A key the org no longer uses
+/// is certified for exactly as long as before; the one in use for a full term from now, because its
+/// certificate may have lapsed or been renewed since `current` was printed.
 fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Result<OrgTrust> {
     let anchor = &current.anchor;
     let generation = anchor
         .generation
         .checked_add(1)
         .ok_or_else(|| Error::malformed("root generation"))?;
+    let in_use = current.configuration.organization.statement.authority.key;
+    let term = now().saturating_add(AUTHORITY_LIFETIME);
     let again = |certificate: &IdentityAuthorityKeyCertificate| {
+        let expiry = if certificate.key == in_use {
+            certificate.expiry.max(term)
+        } else {
+            certificate.expiry
+        };
         IdentityAuthorityKeyCertificate::sign(
             certificate.org,
             certificate.key,
             certificate.issued_at,
-            certificate.expiry,
+            expiry,
             root,
         )
         .map_err(domain)

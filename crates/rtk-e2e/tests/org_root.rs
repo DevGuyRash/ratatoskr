@@ -110,7 +110,7 @@ impl Member {
         self.run(&["up", "--broker", &provision.endpoint])
     }
     /// Enroll here as human `n`, through the org's authority.
-    async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) {
+    async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
         use rtk_crypto::KeyStore;
         let open = || rtkd_core::endpoint::EndpointRuntime::open(self.state.path());
         let device = open().await.unwrap().device();
@@ -132,7 +132,7 @@ impl Member {
                 .await
                 .unwrap(),
         );
-        let (_, redemption) = org.redeem_device(plan, ticket, bearer, device, key);
+        let (human, redemption) = org.redeem_device(plan, ticket, bearer, device, key);
         let result = enrolled(
             host.call_with(redemption.request, Some(redemption.bearer.as_bytes()))
                 .await
@@ -149,7 +149,30 @@ impl Member {
             })
             .await
             .unwrap();
+        human
     }
+}
+
+/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of.
+fn recovered_with(code: &[u8; 16], request: &Value) -> String {
+    let mut child = Command::new(support::binary())
+        .args(["recovery", "use"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    writeln!(input, "{}", request["handover"].as_str().unwrap()).unwrap();
+    next();
+    writeln!(input, "{}", rtkd_core::recovery::written(code).as_str()).unwrap();
+    assert!(next()["code"].is_string(), "the next code comes first");
+    writeln!(input, "CONFIRM {}", next()["digest"].as_str().unwrap()).unwrap();
+    let proof = next();
+    assert!(child.wait().unwrap().success());
+    proof["handover"].as_str().unwrap().to_owned()
 }
 
 async fn host(org: &Org) -> Daemon {
@@ -355,6 +378,13 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     };
     let second = hex(trust_of(trust).anchor.root);
     assert_ne!(first, second);
+    let certified = |trust: &OrgTrust| trust.configuration.organization.statement.authority.clone();
+    let (before, after) = (
+        certified(&trust_of(&offline.trust)),
+        certified(&trust_of(trust)),
+    );
+    assert_eq!((before.key, before.issued_at), (after.key, after.issued_at));
+    assert!(before.expiry < after.expiry);
 
     // The org's host dies while the statement is on its way: applying it again finishes it.
     let mut interrupted = publisher
@@ -460,5 +490,58 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     }
     // One that was not pinned again still holds the org's admissions stale.
     assert!(compromised(&newcomer.root()));
+    running.stop().await;
+}
+
+/// §4.6: where the org runs its own authority, a member who lost every device comes back with one
+/// command on the new one. The authority is away when it is first asked; asked again it admits the
+/// device once, and the code is spent. The fixture enrolls the member and names its recovery
+/// signer, because no shipped client enrolls a human there yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
+    let mut org = Org::new();
+    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let running = host(&org).await;
+    let lost = Member::new(&provision, &kt);
+    let human = lost.enroll(&mut org, &running, 2).await;
+    let code = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code).unwrap();
+    let binding = rtk_proto::Signed::sign(
+        rtk_identity::RecoveryBinding {
+            principal: human.principal,
+            key: code.verifying_key(),
+            bound_at: SystemClock.now(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    running
+        .call(AuthorityRequest::BindRecoverySigner(binding))
+        .await
+        .unwrap();
+    drop(lost);
+
+    let principal = human.principal.to_string();
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", &principal]);
+    let forged = recovered_with(&[7; 16], &request);
+    let refused = new.run(&["enroll", "--recovery-proof", &forged]);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+
+    let genuine = recovered_with(&human.recovery_code, &request);
+    let present = ["enroll", "--recovery-proof", genuine.as_str()];
+    running.stop().await;
+    assert_ne!(new.run(&present)["status"], "completed");
+    let running = host(&org).await;
+    let admitted = new.done(&present);
+    assert!(admitted["credential"].is_string(), "{admitted}");
+    let up = new.up(&provision);
+    assert_eq!(up["status"], "completed", "{up}");
+    assert_eq!(up["result"]["principal"], principal.as_str());
+
+    let thief = Member::new(&provision, &kt);
+    let request = thief.done(&["enroll", "--recover", &principal]);
+    let spent = recovered_with(&human.recovery_code, &request);
+    let refused = thief.run(&["enroll", "--recovery-proof", &spent]);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
     running.stop().await;
 }
