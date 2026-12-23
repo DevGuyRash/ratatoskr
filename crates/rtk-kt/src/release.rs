@@ -59,7 +59,8 @@ impl ReleaseSignerSet {
         }
         Ok(())
     }
-    pub(crate) fn verify<T: Serialize + ?Sized>(
+    /// Whether at least the threshold of distinct keys signed `value` as a statement of `class`.
+    pub fn verify<T: Serialize + ?Sized>(
         &self,
         class: StatementClass,
         value: &T,

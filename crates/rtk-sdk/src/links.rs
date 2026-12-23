@@ -34,8 +34,7 @@ mod open;
 mod shortener;
 pub(crate) use open::certificate_of;
 
-pub use dropbox::MAX_CIPHERTEXT;
-pub(crate) use dropbox::holds_send as holds_deposit;
+pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -265,8 +264,15 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         ctx.tx.delete(SECRET, link.as_bytes())?;
         ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
     }
+    crate::link_enroll::ended(ctx, link)?;
     note_ended(ctx, space, link)?;
     crate::egress::end_link_path(ctx, space, link)
+}
+
+/// Whether this device knows that its link `link` was revoked or had to end.
+pub(crate) fn has_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
+    let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+    Ok(saved.is_none_or(|saved| saved.ended.is_some()))
 }
 
 /// The space's state says a join link was revoked.
@@ -361,6 +367,13 @@ struct Saved {
     /// The cause serving was ended for, once this endpoint did so, and when.
     ended: Option<EndedBy>,
     ended_at: Option<Timestamp>,
+}
+
+impl Saved {
+    /// Whether the link serves no more, as far as its creator knows.
+    fn over(&self, now: Timestamp) -> bool {
+        self.ended.is_some() || self.draft.expiry <= now
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1069,6 +1082,17 @@ impl Endpoint {
                 .tx
                 .get::<Declared>(DECLARED, link.as_bytes())?
                 .map(|declared| declared.space))
+        })
+        .await
+    }
+
+    /// Whether a link this endpoint created serves no more. False for one it does not know (yet).
+    pub async fn link_over(&self, link: LinkId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .get::<Saved>(RECORD, link.as_bytes())?
+                .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }

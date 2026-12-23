@@ -44,7 +44,7 @@ where
     Ok(lease)
 }
 
-fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
+pub(crate) fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
     match outcome {
         rtk_store::AppendOutcome::Committed(head) => AuthorityAck {
             position: head.position,
@@ -76,15 +76,12 @@ where
     if status.version == 0 || status.issued_at > now {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let anchor = shared
-        .anchor(status.org)
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-    let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-    let authorities = anchor.authorities.clone();
+    let trust = crate::org_root::trust(shared, status.org).await?;
     let checked = submit.status.clone();
     crate::space::run_compute(shared, move || {
+        let (root, authorities) = trust.current()?;
         if authorities.iter().any(|authority| {
-            authority.verify(&root, now).is_ok()
+            authority.verify(root, now).is_ok()
                 && authority.issued_at <= checked.statement.issued_at
                 && checked.verify(&authority.key).is_ok()
         }) {
@@ -408,11 +405,9 @@ where
                 break;
             };
             for entry in entries {
-                // Certified status records are a different journal payload, not revocations.
-                if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
-                }
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                };
                 if !matches!(event, AuthorityEvent::Revocation { .. }) {
                     continue;
                 }
@@ -531,6 +526,52 @@ where
     };
     consent.insert(caller.principal, Some(Arc::new(filter)));
     Ok(ack(&outcome))
+}
+
+/// Take the caller's choice of quiet hours: grants of its wakes are computed from it (§11.2).
+pub(crate) async fn quiet_hours<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    submit: crate::wire::QuietHoursSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if submit.hours.is_some_and(|hours| !hours.is_valid()) {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    let event = AuthorityEvent::QuietHoursChange {
+        principal: caller.principal,
+        at: submit.at,
+        hours: submit.hours,
+    };
+    let scope = event.scope();
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let current = shared.journals.quiet_hours(caller.principal).await?;
+    if current
+        .is_some_and(|(at, hours)| submit.at < at || (submit.at == at && submit.hours != hours))
+    {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    let committed = shared
+        .journals
+        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+        .await;
+    let mut cache = shared.quiet_hours.lock().unwrap_or_else(|e| e.into_inner());
+    match committed {
+        Ok(outcome) => {
+            cache.insert(caller.principal, submit.hours);
+            Ok(ack(&outcome))
+        }
+        Err(error) => {
+            // The journal decides what is in force; the next grant reads it again.
+            cache.remove(&caller.principal);
+            Err(error)
+        }
+    }
 }
 
 /// How often a principal's declared availability may change (§13.1).

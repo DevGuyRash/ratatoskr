@@ -56,6 +56,41 @@ impl ReleaseChannel {
         Ok(Self { connection, trust })
     }
 
+    /// The size of the release log at the head accepted last, from which the next one must be
+    /// shown to have grown.
+    pub fn log_size(&self) -> Result<Option<u64>, KtError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM release_state WHERE key='accepted'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .as_deref()
+            .map(rtk_codec::from_slice::<Accepted>)
+            .transpose()?
+            .map(|accepted| accepted.checkpoint.head().size))
+    }
+
+    /// The signers in force: the installer's, or those an accepted rotation put in their place.
+    pub fn signers(&self) -> Result<ReleaseSignerSet, KtError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM release_state WHERE key='signers'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .as_deref()
+            .map(rtk_codec::from_slice)
+            .transpose()?
+            .unwrap_or_else(|| self.trust.signers.clone()))
+    }
+
     pub fn accepted(&self) -> Result<Option<ReleaseArtifact>, KtError> {
         let bytes: Option<Vec<u8>> = self
             .connection

@@ -13,7 +13,7 @@
 //! Redeeming such a link makes a principal and no member: it joins no space by it (§13.3).
 use crate::ceremony::{Separation, TypedDecision};
 use crate::endpoint::Ctx;
-use crate::link_join::{self, TicketContent};
+use crate::link_join::{self, Decision, TicketContent};
 use crate::links::{mapped, private_get, private_put};
 use crate::{BrokerClient, Endpoint, LinkRedemption, Result, SdkError};
 use rtk_identity::{
@@ -29,6 +29,7 @@ use rtk_links::{LinkVerb, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 
 /// The enrollment this device opened a link for, by link.
@@ -36,14 +37,15 @@ const OPENED: &str = "enroll-link-opened";
 /// Its bearer credential and its ticket's token, sealed locally.
 const CREDENTIAL: &str = "enroll-link-credential";
 const TOKEN: &str = "enroll-link-token";
-/// The key an org's ticket is opened to this device under, by link, sealed locally.
-const HANDOVER_KEY: &str = "enroll-link-handover-key";
+/// The HPKE context of an org ticket's bearer secret sealed to the device it is handed to.
 const HANDOVER: &[u8] = b"ratatoskr.link.org-ticket";
 /// The org's tickets this endpoint may hand over, by ticket, and which link hands over which.
 const ORG_TICKET: &str = "enroll-link-org-ticket";
 const ORG_LINK: &str = "enroll-link-org";
 /// What opens the ticket a link hands over, sealed locally by link.
 const ORG_BEARER: &str = "enroll-link-org-bearer";
+/// The ticket in an enrollment link this device created, by link.
+const ISSUED: &str = "enroll-link-issued";
 /// Who redeemed an enrollment link this device created, by link.
 const WAITING: &str = "enroll-link-waiting";
 /// How long its creator has to compare codes.
@@ -66,8 +68,23 @@ pub struct EnrollSpec {
 enum Claim {
     /// It presents the creator's own ticket, for the creator to redeem.
     Ticket(Box<TicketClaim>),
-    /// It asks for the org's ticket, to be sealed to this key.
-    Handover(rtk_crypto::X25519Public),
+    /// It asks for the org's ticket.
+    Handover(Signed<HandoverRequest>),
+}
+/// Where the bearer secret of the org's ticket goes. The device signs it, because the host carries
+/// it: a key the host put there instead would open the ticket to the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HandoverRequest {
+    link: LinkId,
+    key: rtk_crypto::X25519Public,
+}
+impl rtk_proto::Statement for HandoverRequest {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.link.handover-request/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
 }
 /// What the creator leaves for that device at the link.
 #[derive(Serialize, Deserialize)]
@@ -117,7 +134,7 @@ struct Waiting {
     claim: Claim,
     proposal: Option<ProposalId>,
     approval: Option<crate::ceremony::AdmissionApproval>,
-    decision: Option<bool>,
+    decision: Option<Decision>,
 }
 
 /// A redeemer its creator decided on, for whoever holds the identity authority to enroll.
@@ -135,13 +152,14 @@ pub(crate) fn content(
     let (ticket, token, claim_key) = if let Some(id) = spec.org_ticket {
         let (ticket, bearer) = org_ticket(ctx, id)?;
         private_put(ctx, ORG_BEARER, declaration.link, &bearer)?;
-        ctx.tx
-            .put(ORG_LINK, declaration.link.as_bytes(), &ticket)?;
+        ctx.tx.put(ORG_LINK, declaration.link.as_bytes(), &ticket)?;
         (ticket, None, None)
     } else {
         let lifetime = declaration.expiry.saturating_since(ctx.now);
         let (ticket, token, claim_key) =
             crate::identity_ticket::issue_bearer(ctx, spec.kind, Some(lifetime))?;
+        ctx.tx
+            .put(ISSUED, declaration.link.as_bytes(), &ticket.id)?;
         let token = BoxedToken(token.expose().to_vec());
         (ticket, Some(token), Some(claim_key))
     };
@@ -167,8 +185,12 @@ fn org_ticket(
         return Err(Outcome::NotAdmitted.into());
     }
     let keystore = ctx.inner.keystore.as_ref();
-    let bearer =
-        crate::keys::open_local(keystore, &sealed, ORG_TICKET.as_bytes(), ticket.id.0.as_slice())?;
+    let bearer = crate::keys::open_local(
+        keystore,
+        &sealed,
+        ORG_TICKET.as_bytes(),
+        ticket.id.0.as_slice(),
+    )?;
     Ok((ticket, bearer))
 }
 
@@ -187,10 +209,7 @@ pub(crate) fn check_spec(ctx: &Ctx<'_>, spec: EnrollSpec, expiry: Timestamp) -> 
 
 impl Waiting {
     /// The creator's confirmation of this redeemer, if there was one.
-    fn ceremony(
-        &self,
-        ctx: &Ctx<'_>,
-    ) -> Result<Option<rtk_links::admission::VerifiedCeremony>> {
+    fn ceremony(&self, ctx: &Ctx<'_>) -> Result<Option<rtk_links::admission::VerifiedCeremony>> {
         self.approval
             .as_ref()
             .map(|approval| {
@@ -215,11 +234,12 @@ fn waiting(ctx: &Ctx<'_>, link: LinkId) -> Result<Waiting> {
         .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 fn view(
+    ctx: &Ctx<'_>,
     declaration: &Declaration,
     redemption: &Redemption,
     proposal: Option<ProposalId>,
 ) -> Result<LinkRedemption> {
-    link_join::redemption_view(declaration, redemption, proposal)
+    link_join::redemption_view(ctx, declaration, redemption, proposal, None)
 }
 
 impl Endpoint {
@@ -322,7 +342,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = opened(ctx, link)?;
             held.redemption
-                .map(|redeemed| view(&held.declaration, &redeemed.redemption.statement, None))
+                .map(|redeemed| view(ctx, &held.declaration, &redeemed.redemption.statement, None))
                 .transpose()
         })
         .await
@@ -338,7 +358,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut held = opened(ctx, link)?;
             if let Some(redeemed) = &held.redemption {
-                return view(&held.declaration, &redeemed.redemption.statement, None);
+                return view(ctx, &held.declaration, &redeemed.redemption.statement, None);
             }
             let principal = held.ticket.principal.ok_or(Outcome::Malformed)?;
             if presentation.proof.ticket != held.ticket.id
@@ -368,15 +388,15 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let held = opened(ctx, link)?;
             if let Some(redeemed) = &held.redemption {
-                return view(&held.declaration, &redeemed.redemption.statement, None);
+                return view(ctx, &held.declaration, &redeemed.redemption.statement, None);
             }
             if held.ticket.mode != EnrollmentMode::OrgManaged {
                 return Err(Outcome::TargetMismatch.into());
             }
             let principal = held.ticket.principal.ok_or(Outcome::Malformed)?;
-            let key = rtk_crypto::X25519Secret::generate(ctx.rng);
-            private_put(ctx, HANDOVER_KEY, link, &key.to_bytes()[..])?;
-            redeem(ctx, link, held, principal, &Claim::Handover(key.public_key()))
+            let key = crate::identity_ticket::claim_key(ctx)?.public_key();
+            let request = Signed::sign(HandoverRequest { link, key }, ctx.inner.keys().signing())?;
+            redeem(ctx, link, held, principal, &Claim::Handover(request))
         })
         .await
     }
@@ -422,17 +442,12 @@ impl Endpoint {
             TicketAnswer::Consumed { reply } => {
                 match rtk_codec::from_slice(&reply.ok_or(Outcome::Malformed)?)? {
                     Answer::Approval(approval) => Ok(Some(LinkAnswer::Approval(approval))),
-                    Answer::Handover(sealed) => self
-                        .run_changed(move |ctx| {
+                    Answer::Handover(sealed) => {
+                        self.run_changed(move |ctx| {
                             let held = opened(ctx, link)?;
                             let redeemed = held.redemption.ok_or(Outcome::NotAdmitted)?;
-                            let key =
-                                private_get(ctx, HANDOVER_KEY, link)?.ok_or(Outcome::NotAdmitted)?;
-                            let key = key[..].try_into().map_err(|_| {
-                                crate::store::corrupt("enrollment link handover key")
-                            })?;
                             let bearer = rtk_crypto::hpke_open(
-                                &rtk_crypto::X25519Secret::from_bytes(key),
+                                &crate::identity_ticket::claim_key(ctx)?,
                                 HANDOVER,
                                 &handover_aad(&redeemed.redemption.statement)?,
                                 &sealed,
@@ -440,7 +455,8 @@ impl Endpoint {
                             private_put(ctx, ORG_BEARER, link, &bearer)?;
                             Ok(Some(LinkAnswer::OrgTicket(Box::new(held.ticket), bearer)))
                         })
-                        .await,
+                        .await
+                    }
                 }
             }
         }
@@ -455,33 +471,42 @@ impl Endpoint {
             if held.decision.is_some() {
                 return Ok(None);
             }
-            view(&held.declaration, &held.redemption.statement, held.proposal).map(Some)
+            view(
+                ctx,
+                &held.declaration,
+                &held.redemption.statement,
+                held.proposal,
+            )
+            .map(Some)
         })
         .await
     }
+}
 
-    /// The redeemers this endpoint approved and has not enrolled yet. Whoever holds the org's
-    /// identity authority redeems each claim, and [`BrokerClient::answer_enrollment`] sends the
-    /// result.
-    pub async fn approved_enrollments(&self) -> Result<Vec<LinkEnrollment>> {
-        self.run(|ctx| {
-            Ok(ctx
-                .tx
-                .scan::<Waiting>(WAITING, &[])?
-                .into_iter()
-                .map(|(_, held)| held)
-                .filter(|held| held.decision == Some(true) && ctx.now < held.declaration.expiry)
-                .filter_map(|held| match held.claim {
-                    Claim::Ticket(claim) => Some(LinkEnrollment {
-                        link: held.declaration.link,
-                        claim: *claim,
-                    }),
-                    Claim::Handover(_) => None,
-                })
-                .collect())
-        })
-        .await
+/// This device's enrollment link `link` ended: its ticket is void, and nobody who waited for it
+/// is enrolled any more (§13.8).
+pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
+    if let Some(ticket) = ctx.tx.get::<EnrollmentTicketId>(ISSUED, link.as_bytes())? {
+        ctx.tx
+            .delete(crate::store::kind::ENROLLMENT_TICKET, &ticket.0)?;
+        ctx.tx.delete(ISSUED, link.as_bytes())?;
     }
+    // The org's own ticket stays good, for another link to hand over.
+    ctx.tx.delete(ORG_LINK, link.as_bytes())?;
+    ctx.tx.delete(ORG_BEARER, link.as_bytes())?;
+    match ctx.tx.get::<Waiting>(WAITING, link.as_bytes())? {
+        Some(held) => settle(ctx, held, Decision::Refuse),
+        None => Ok(()),
+    }
+}
+/// `held` is not enrolled: its ticket is to be freed.
+fn settle(ctx: &Ctx<'_>, mut held: Waiting, decision: Decision) -> Result<()> {
+    if let Some(proposal) = held.proposal.take() {
+        ctx.tx
+            .delete(crate::store::kind::PROPOSAL, proposal.as_bytes())?;
+    }
+    held.decision = Some(decision);
+    ctx.tx.put(WAITING, held.declaration.link.as_bytes(), &held)
 }
 
 /// This device's redemption of the link it opened, with what it tells the creator.
@@ -496,7 +521,7 @@ fn redeem(
     let keys = ctx.inner.keys();
     let redemption = Redemption::sign(link, principal, ctx.inner.device, None, keys.signing())
         .map_err(mapped)?;
-    let seen = view(&held.declaration, &redemption.statement, None)?;
+    let seen = view(ctx, &held.declaration, &redemption.statement, None)?;
     held.redemption = Some(Redeemed { redemption, claim });
     ctx.tx.put(OPENED, link.as_bytes(), &held)?;
     Ok(seen)
@@ -519,7 +544,10 @@ pub(crate) fn receive(
         .clone();
     let link = declaration.link;
     if let Some(held) = ctx.tx.get::<Waiting>(WAITING, link.as_bytes())? {
-        return Ok(held.redemption == task.redemption && held.decision != Some(false));
+        return Ok(held.redemption == task.redemption
+            && held
+                .decision
+                .is_none_or(|decision| decision == Decision::Admit));
     }
     let Ok(claim) = rtk_codec::from_slice::<Claim>(&task.claim) else {
         return Ok(false);
@@ -532,7 +560,12 @@ pub(crate) fn receive(
                 && proof.device_key == redemption.public_key
                 && claim.presentation.certificate.statement.principal == redemption.principal
         }
-        (Claim::Handover(_), Some(ticket)) => ticket.principal == Some(redemption.principal),
+        (Claim::Handover(request), Some(ticket)) => {
+            ticket.principal == Some(redemption.principal)
+                && request
+                    .verify(&redemption.public_key)
+                    .is_ok_and(|request| request.link == link)
+        }
         _ => false,
     };
     if redemption.link != link || !fits {
@@ -553,7 +586,7 @@ pub(crate) fn receive(
         crate::ceremony::keep(ctx.tx, &proposal)?;
         held.proposal = Some(proposal.id);
     } else {
-        held.decision = Some(true);
+        held.decision = Some(Decision::Admit);
     }
     ctx.tx.put(WAITING, link.as_bytes(), &held)?;
     Ok(true)
@@ -581,12 +614,12 @@ pub(crate) fn confirm(
         Separation::Required,
         ctx.now,
     ) {
-        Ok(_) => true,
-        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => false,
+        Ok(_) => Decision::Admit,
+        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => Decision::Refuse,
         Err(error) => return Err(error),
     };
     crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-    let seen = view(&held.declaration, &held.redemption.statement, None)?;
+    let seen = view(ctx, &held.declaration, &held.redemption.statement, None)?;
     ctx.tx
         .delete(crate::store::kind::PROPOSAL, pending.id.as_bytes())?;
     held.approval = Some(crate::ceremony::AdmissionApproval {
@@ -598,15 +631,15 @@ pub(crate) fn confirm(
     Ok(seen)
 }
 
-/// Refuse the redeemers whose ceremony lapsed without an answer.
+/// Let go the redeemers whose ceremony lapsed without an answer, or whose link expired.
 pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (key, mut held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
-        if let Some(proposal) = held.proposal
-            && held.decision.is_none()
-            && !link_join::answerable(ctx, proposal)?
-        {
-            held.decision = Some(false);
-            ctx.tx.put(WAITING, &key, &held)?;
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        let unanswered = match held.proposal {
+            Some(proposal) if held.decision.is_none() => !link_join::answerable(ctx, proposal)?,
+            _ => false,
+        };
+        if unanswered || ctx.now >= held.declaration.expiry {
+            settle(ctx, held, Decision::Lapsed)?;
         }
     }
     Ok(())
@@ -619,19 +652,60 @@ pub(crate) fn decide(ctx: &mut Ctx<'_>, request: RequestId, approve: bool) -> Re
             continue;
         }
         match (held.decision, held.proposal) {
-            (Some(decided), _) if decided != approve => return Err(Outcome::CasConflict.into()),
-            (None, Some(proposal)) if approve => return Err(SdkError::CeremonyRequired(proposal)),
-            _ => {}
+            // A yes can be taken back until the link has answered.
+            (_, _) if !approve => settle(ctx, held, Decision::Refuse)?,
+            (Some(Decision::Admit), _) => {}
+            (Some(_), _) => return Err(Outcome::CasConflict.into()),
+            (None, Some(proposal)) => return Err(SdkError::CeremonyRequired(proposal)),
+            (None, None) => {
+                held.decision = Some(Decision::Admit);
+                ctx.tx.put(WAITING, &key, &held)?;
+            }
         }
-        held.decision = Some(approve);
-        ctx.tx.put(WAITING, &key, &held)?;
         return Ok(true);
     }
     Ok(false)
 }
 
 impl BrokerClient {
-    /// Free the tickets of the redeemers this endpoint refused.
+    /// The redeemers this endpoint approved and has not enrolled yet. Whoever holds the org's
+    /// identity authority redeems each claim, and [`Self::answer_enrollment`] sends the result.
+    /// The broker still has to hold each one's reservation: it knows first when somebody else
+    /// revoked the link, and a principal once made is not unmade.
+    pub async fn approved_enrollments(&self) -> Result<Vec<LinkEnrollment>> {
+        let approved = self
+            .endpoint
+            .run(|ctx| {
+                let held = ctx.tx.scan::<Waiting>(WAITING, &[])?;
+                Ok(held
+                    .into_iter()
+                    .map(|(_, held)| held)
+                    .filter(|held| {
+                        held.decision == Some(Decision::Admit) && ctx.now < held.declaration.expiry
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let spaces: BTreeSet<_> = approved.iter().map(|held| held.declaration.space).collect();
+        let mut reserved = Vec::new();
+        for space in spaces {
+            let tasks = self.poll_tickets(space).await?;
+            reserved.extend(tasks.into_iter().map(|task| task.redemption));
+        }
+        Ok(approved
+            .into_iter()
+            .filter(|held| reserved.contains(&held.redemption))
+            .filter_map(|held| match held.claim {
+                Claim::Ticket(claim) => Some(LinkEnrollment {
+                    link: held.declaration.link,
+                    claim: *claim,
+                }),
+                Claim::Handover(_) => None,
+            })
+            .collect())
+    }
+
+    /// Free the tickets of the redeemers this endpoint let go.
     pub(crate) async fn refuse_enrollments(&self) -> Result<()> {
         let refused = self
             .endpoint
@@ -639,14 +713,18 @@ impl BrokerClient {
                 let held = ctx.tx.scan::<Waiting>(WAITING, &[])?;
                 Ok(held
                     .into_iter()
-                    .filter(|(_, held)| held.decision == Some(false))
+                    .filter(|(_, held)| {
+                        held.decision
+                            .is_some_and(|decision| decision != Decision::Admit)
+                    })
                     .collect::<Vec<_>>())
             })
             .await?;
         for (key, held) in refused {
             let d = held.declaration;
+            let bar = held.decision == Some(Decision::Refuse);
             match self
-                .refuse_ticket(d.space, d.level, held.redemption.statement)
+                .refuse_ticket(d.space, d.level, held.redemption.statement, bar)
                 .await
             {
                 Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
@@ -667,16 +745,21 @@ impl BrokerClient {
                 let mut ready = Vec::new();
                 for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
                     let link = held.declaration.link;
-                    let Claim::Handover(key) = &held.claim else {
+                    let Claim::Handover(request) = &held.claim else {
                         continue;
                     };
-                    if held.decision != Some(true) || ctx.now >= held.declaration.expiry {
+                    if held.decision != Some(Decision::Admit) || ctx.now >= held.declaration.expiry
+                    {
                         continue;
                     }
                     let redemption = &held.redemption.statement;
                     let bearer = private_get(ctx, ORG_BEARER, link)?.ok_or(Outcome::NotFound)?;
-                    let sealed =
-                        rtk_crypto::hpke_seal(key, HANDOVER, &handover_aad(redemption)?, &bearer)?;
+                    let sealed = rtk_crypto::hpke_seal(
+                        &request.statement.key,
+                        HANDOVER,
+                        &handover_aad(redemption)?,
+                        &bearer,
+                    )?;
                     let consume = rtk_links::ticket::approve_handover(
                         &held.declaration,
                         redemption,
@@ -728,7 +811,7 @@ impl BrokerClient {
                 let held = waiting(ctx, link)?;
                 let redemption = &held.redemption.statement;
                 let enrolled = &approval.certificate.statement;
-                if held.decision != Some(true)
+                if held.decision != Some(Decision::Admit)
                     || enrolled.device != redemption.device
                     || enrolled.device_key != redemption.public_key
                 {
@@ -778,7 +861,10 @@ impl BrokerClient {
             .await?;
         self.consume_ticket(consume, Some(reply)).await?;
         self.endpoint
-            .run_changed(move |ctx| ctx.tx.delete(WAITING, link.as_bytes()))
+            .run_changed(move |ctx| {
+                ctx.tx.delete(ISSUED, link.as_bytes())?;
+                ctx.tx.delete(WAITING, link.as_bytes())
+            })
             .await
     }
 }

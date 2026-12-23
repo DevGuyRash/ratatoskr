@@ -53,6 +53,7 @@ fn is_named(name: &str) -> bool {
         crate::capability::CONTROL,
         crate::join_link::CREATED_CONTROL,
         crate::join_link::ENDED_CONTROL,
+        crate::reporting::CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -174,6 +175,10 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
+    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let author = Author::of(&roster, header.statement.sender_device)?;
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
@@ -237,6 +242,9 @@ pub(crate) fn apply(
         }
         crate::join_link::ENDED_CONTROL => {
             crate::join_link::apply_ended(ctx, space, &author, bytes)?;
+        }
+        crate::reporting::CONTROL => {
+            crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

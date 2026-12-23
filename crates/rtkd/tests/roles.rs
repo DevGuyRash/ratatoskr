@@ -182,7 +182,7 @@ async fn real_custodian_has_private_state_distinct_creator_credentials_and_fails
     let peer = CustodianPeer::Local(handle.clone());
     let info = peer.describe().await.unwrap();
     assert_eq!(
-        info.conformance.statement.earned,
+        info.conformance.statement.earned_once_published,
         rtk_types::CustodianClass::Sc3
     );
     assert!(!info.conformance.statement.attested);
@@ -430,6 +430,9 @@ fn imported(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        authority: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();

@@ -15,8 +15,8 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match config.broker_endpoint() {
-                    Some(origin) => Some(origin.to_owned()),
+                let origin = match endpoint.remote_broker(&config)? {
+                    Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
                 origin
@@ -46,6 +46,14 @@ pub(super) async fn dispatch(
                     url,
                 },
             )
+        }
+        (OperationId::LocatorRotate, Request::LocatorRotate(input)) => {
+            super::message::queued(
+                operation,
+                endpoint.endpoint().rotate_locator_key(input.space).await,
+                &context,
+            )
+            .await
         }
         (OperationId::LocatorResolve, Request::LocatorResolve(input)) => {
             let locator = input
@@ -122,20 +130,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let mut view = link_view(summary, None);
-            if let Some(join) = &mut view.join {
-                join.redeemers = redeemers(&endpoint, input.link).await?;
-                join.guests = endpoint
-                    .endpoint()
-                    .link_guests(space, input.link)
-                    .await
-                    .map_err(domain)?;
-            }
-            view.enrolling = endpoint
-                .endpoint()
-                .enrollment_link_redeemer(input.link)
-                .await
-                .map_err(domain)?
-                .map(redeemer_view);
+            add_redeemers(&endpoint, space, &mut view).await?;
             crate::api::completed(operation, view)
         }
         (OperationId::LinkList, Request::LinkList(input)) => {
@@ -185,7 +180,9 @@ pub(super) async fn dispatch(
                 };
                 for row in rows {
                     next_cursor = Some(format!("{}/{}", space, row.declaration.link));
-                    items.push(link_view(row, None));
+                    let mut view = link_view(row, None);
+                    add_redeemers(&endpoint, space, &mut view).await?;
+                    items.push(view);
                 }
                 if items.len() == input.limit as usize {
                     break;
@@ -240,8 +237,8 @@ pub(super) async fn dispatch(
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match config.broker_endpoint() {
-        Some(origin) => origin.to_owned(),
+    let origin = match endpoint.remote_broker(&config)? {
+        Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
             .await?
@@ -324,17 +321,39 @@ fn link_view(
     }
 }
 
-/// Who redeemed a join link of this endpoint's and waits for its decision (§13.8).
-async fn redeemers(
+/// Who redeemed a link of this endpoint's and waits for its decision, and who came in by it
+/// (§13.8).
+async fn add_redeemers(
     endpoint: &EndpointRuntime,
-    link: rtk_types::LinkId,
-) -> Result<Vec<rtk_api::dto::LinkRedeemerView>> {
-    let waiting = endpoint
-        .endpoint()
-        .link_redeemers(link)
-        .await
-        .map_err(domain)?;
-    Ok(waiting.into_iter().map(redeemer_view).collect())
+    space: rtk_types::SpaceId,
+    view: &mut rtk_api::dto::LinkView,
+) -> Result<()> {
+    let endpoint = endpoint.endpoint();
+    if let Some(join) = &mut view.join {
+        let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
+        join.redeemers = waiting.into_iter().map(redeemer_view).collect();
+        join.guests = endpoint
+            .link_guests(space, view.link)
+            .await
+            .map_err(domain)?;
+    }
+    if view.verb == rtk_policy::LinkVerb::Enroll {
+        view.enrolling = endpoint
+            .enrollment_link_redeemer(view.link)
+            .await
+            .map_err(domain)?
+            .map(redeemer_view);
+    }
+    Ok(())
+}
+
+pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyView {
+    rtk_api::dto::LinkPartyView {
+        principal: party.principal,
+        handle: party.handle,
+        org: party.org,
+        kind: super::governance::requester_kind(party.kind),
+    }
 }
 
 fn redeemer_view(waiting: rtk_sdk::LinkRedemption) -> rtk_api::dto::LinkRedeemerView {
@@ -344,6 +363,7 @@ fn redeemer_view(waiting: rtk_sdk::LinkRedemption) -> rtk_api::dto::LinkRedeemer
         device: waiting.device,
         code: waiting.code,
         proposal: waiting.proposal,
+        who: waiting.party.map(party_view),
     }
 }
 
@@ -402,7 +422,7 @@ pub(super) async fn join(
 /// whatever the custody.
 fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
-    context: &DispatchContext,
+    classes: &rtk_api::dto::ClassReport,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
     let Some(shortener) = &input.shortener else {
         return Ok(None);
@@ -415,8 +435,8 @@ fn shortener_of(
         tags: shortener.tags.clone(),
     };
     spec.check(input.level, input.verb).map_err(domain)?;
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -438,7 +458,7 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
-    let shortener = shortener_of(&input, context)?;
+    let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
@@ -466,11 +486,18 @@ async fn create(
     let enroll = match &input.enroll {
         None => None,
         Some(enroll) => {
-            // Only who keeps the org's identity authority can enroll whoever redeems it.
-            crate::identity::org_authority(&endpoint).await?;
+            let org_ticket = match &enroll.org_ticket {
+                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                None => {
+                    // Only who keeps the org's identity authority can enroll whoever redeems it.
+                    crate::identity::org_authority(&endpoint).await?;
+                    None
+                }
+            };
             Some(rtk_sdk::EnrollSpec {
                 kind: crate::identity::kind_of(&enroll.principal),
                 approve_on_redeem: enroll.approve_on_redeem,
+                org_ticket,
             })
         }
     };
@@ -517,6 +544,29 @@ async fn create(
     .await
 }
 
+/// Keep the org's ticket that an enrollment link is to hand over, once its secret opens it.
+async fn hold_org_ticket(
+    input: &rtk_api::dto::OrgTicketInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<rtk_identity::EnrollmentTicketId> {
+    let ticket = input
+        .ticket
+        .decode()
+        .map_err(|_| Error::malformed("org enrollment ticket"))?;
+    let bearer = super::transfer::read_completed(context, input.bearer_transfer, 32).await?;
+    let token = crate::roles::enrollment::bearer_token(&bearer)?;
+    endpoint
+        .endpoint()
+        .enrollment_proof(&ticket, &token)
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .hold_org_ticket(ticket, bearer)
+        .await
+        .map_err(domain)
+}
+
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).
 fn gateway_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -545,6 +595,10 @@ fn gateway_of(
     }
 }
 
+/// The most deposits of one box whose secrets are declared as strong as a generated key: strangers
+/// make them, and each uses up a twentieth of what this custodian imports in one epoch.
+const STRONG_USES: u32 = 5;
+
 /// A secret box's intake and the age recipient its custodian derives for it.
 async fn intake_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -560,6 +614,19 @@ async fn intake_of(
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     custodian.ingests_locally()?;
+    // Every import of a value as strong as a generated key counts against an allowance of the
+    // whole custodian (§7.11 T-IMPORT-ORACLE), which its creator's own imports need too.
+    if metadata.declared_entropy_bits.unwrap_or(0)
+        >= rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS
+        && input.uses.is_some_and(|uses| uses > STRONG_USES)
+    {
+        return Err(Error::refused(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::NImport,
+            },
+            "a box for strong secrets takes at most five deposits",
+        ));
+    }
     crate::ops::secret::check_intake(metadata, endpoint, context).await?;
     // The same request names the same box, so a retried creation finds the same link.
     let drop_box = rtk_proto::tagged_digest(
@@ -913,7 +980,7 @@ async fn open(
     let items = snapshot
         .messages
         .into_iter()
-        .map(snapshot_view)
+        .map(|message| endpoint.endpoint().snapshot_view(message).map_err(domain))
         .collect::<Result<Vec<_>>>()?;
     crate::api::completed(
         operation,
@@ -922,59 +989,6 @@ async fn open(
             next_cursor: None,
         },
     )
-}
-
-fn snapshot_view(
-    message: rtk_links::snapshot::SnapshotMessage,
-) -> Result<rtk_api::dto::MessageView> {
-    let kind = message.payload.kind();
-    let mut provenance = None;
-    let text = match message.payload {
-        rtk_proto::Payload::Text(payload) => Some(payload.text),
-        rtk_proto::Payload::External(payload) => {
-            super::message::outside(&payload).and_then(|(content, statement)| {
-                provenance = Some(statement);
-                String::from_utf8(content).ok()
-            })
-        }
-        // A secret is never a snapshot's content (§13.5).
-        rtk_proto::Payload::Secret(_) => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "a snapshot holds no secret",
-            ));
-        }
-        _ => None,
-    };
-    Ok(rtk_api::dto::MessageView {
-        message: message.message,
-        author: message.author,
-        thread: message.thread,
-        kind,
-        text,
-        provenance,
-        secret: None,
-        reply_to: message.reply_to,
-        refs: message
-            .refs
-            .iter()
-            .map(|locator| {
-                rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        attachments: message
-            .attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
-        at: message.at,
-    })
 }
 
 /// `link.post` (§13.5): deposit the caller's age ciphertext, sealed to the box's receiver,
@@ -1010,12 +1024,7 @@ async fn post(
     let network = endpoint.link_network(&origin).await?;
     let annotation = endpoint
         .endpoint()
-        .post_deposit(
-            input.link,
-            input.ciphertext,
-            input.idempotency_key,
-            &network,
-        )
+        .post_deposit(input.link, input.ciphertext, &network)
         .await
         .map_err(domain)?;
     context

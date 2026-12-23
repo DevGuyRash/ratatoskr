@@ -37,7 +37,7 @@ pub const REDEEM: &str = "link.ticket-redeem";
 pub const POLL: &str = "link.ticket-poll";
 /// The creating device consumes a reserved ticket: `Signed<TicketConsume>`; the reply is empty.
 pub const CONSUME: &str = "link.ticket-consume";
-/// The creating device refuses a redeemer and frees the ticket: `Signed<TicketRefuse>`; the reply
+/// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply
 /// is empty.
 pub const REFUSE: &str = "link.ticket-refuse";
 
@@ -149,6 +149,9 @@ statement!(TicketConsume, "ratatoskr.link.ticket-consume/1");
 pub struct TicketRefuse {
     pub space: SpaceId,
     pub redemption: Redemption,
+    /// Whether the device is kept out of the link from now on. Nobody decided about one whose
+    /// creator never answered, so it may redeem again.
+    pub bar: bool,
 }
 statement!(TicketRefuse, "ratatoskr.link.ticket-refuse/1");
 
@@ -225,14 +228,30 @@ pub struct PackageUse {
     consumed: bool,
 }
 impl PackageUse {
+    /// Where the space keeps the link this redeemed: a [`LinkRecord`].
+    pub fn link_row(&self) -> DedupKey {
+        row_key(self.guest.link)
+    }
+
     /// The guest an Add of `device` makes, when its KeyPackage redeemed a ticket for this device.
-    /// Such an Add is valid only once the creator consumed the ticket. A redemption somebody else
-    /// made naming this KeyPackage says nothing about it.
-    pub fn admits(&self, principal: PrincipalId, device: DeviceId) -> Result<Option<&TicketGuest>> {
+    /// Such an Add is valid only once the creator consumed the ticket, and only while the link has
+    /// neither expired nor been revoked: the Add may have waited for long, and the members void
+    /// one that comes after the link's end (§13.8). A redemption somebody else made naming this
+    /// KeyPackage says nothing about it.
+    pub fn admits(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        link: &LinkRecord,
+        now: Timestamp,
+    ) -> Result<Option<&TicketGuest>> {
         if (self.principal, self.device) != (principal, device) {
             return Ok(None);
         }
-        if !self.consumed {
+        if !self.consumed
+            || now >= link.declaration.expiry
+            || !matches!(link.state(now), State::Live | State::Consumed)
+        {
             return Err(crate::admission::not_admitted());
         }
         Ok(Some(&self.guest))
@@ -515,8 +534,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         Ok(())
     }
 
-    /// Refuse a redeemer the ticket is reserved for: that use is free again, for any device but
-    /// that one. A creator that suspects the URL leaked revokes the link instead (§13.8).
+    /// Let go a redeemer the ticket is reserved for: that use is free again, for any device, or any
+    /// but that one if it was refused. A creator that suspects the URL leaked revokes the link instead (§13.8).
     pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<()> {
         let mut tx = self.current().await?;
         let id = refuse.redemption.link;
@@ -536,11 +555,13 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             None if state.refused.contains(&refused) => return Ok(()),
             _ => return Err(Error::hidden()),
         }
-        if state.refused.len() >= MAX_REFUSED {
-            return Err(Error::new(Outcome::Overloaded, "refused redeemers"));
+        if refuse.bar {
+            if state.refused.len() >= MAX_REFUSED {
+                return Err(Error::new(Outcome::Overloaded, "refused redeemers"));
+            }
+            state.refused.insert(refused);
         }
         state.holders.remove(&exchange);
-        state.refused.insert(refused);
         write(&mut tx, state_key(id), &state).await?;
         settle(&mut tx, self.space, exchange).await?;
         tx.commit().await?;

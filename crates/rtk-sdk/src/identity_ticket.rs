@@ -68,7 +68,7 @@ fn not_usable() -> SdkError {
     SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable)
 }
 
-fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
+pub(crate) fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
     Ok(match ctx.inner.keystore.agreement_key(CLAIM_KEY)? {
         Some(key) => key,
         None => {

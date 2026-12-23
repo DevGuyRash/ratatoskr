@@ -525,6 +525,7 @@ pub(super) fn pass_through(
             custody: path.custody,
             enforcement: path.enforcement,
             custodian: slice.custodian,
+            ledger_owner: slice.custodian,
             destination: &clause.destination,
             network_policy_allowed: true,
             adapter: None,

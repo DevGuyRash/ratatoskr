@@ -1045,20 +1045,6 @@ fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> b
     matched.iter().all(Option::is_some)
 }
 
-/// Compare-and-set a controller-signed loosening against the manifest version it replaces.
-pub fn compare_and_set_loosen(
-    current: &ConsentManifest,
-    replacement: ConsentManifest,
-) -> Result<ConsentManifest, PolicyError> {
-    if replacement.principal != current.principal
-        || replacement.base_version != Some(current.version)
-        || replacement.version <= current.version
-    {
-        return Err(PolicyError::CasConflict);
-    }
-    Ok(replacement)
-}
-
 /// The manifest in force after a backup's one is restored over `held` (§7.9, §12.9): `held`, and
 /// what the backup restricts beyond it. A backup proves neither who wrote it nor that nothing was
 /// changed since, and only a controller's signature loosens. So the result allows nothing that

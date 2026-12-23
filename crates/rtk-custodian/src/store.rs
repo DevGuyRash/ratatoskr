@@ -283,7 +283,8 @@ fn commit_sqlite(conn: &mut rusqlite::Connection, write: Write) -> Result<()> {
     .map_err(store_error("write verifier state"))?;
     if let Some(seeds) = &write.seeds {
         tx.execute(
-            "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, ?1)",
+            "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET wrapped = excluded.wrapped",
             [seeds],
         )
         .map_err(store_error("write custodian seeds"))?;

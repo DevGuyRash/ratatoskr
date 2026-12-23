@@ -221,7 +221,10 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
     }
     let burned = api::completed(
         owner
-            .call::<ops::Burn>(&BurnRequest { message: target })
+            .call::<ops::Burn>(&BurnRequest {
+                message: target,
+                preserve_for_report: None,
+            })
             .await,
     );
     assert!(burned.seq > target.seq);
@@ -265,8 +268,10 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
             text: later.into(),
             idempotency_key: RequestId::from_bytes([187; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,
@@ -313,8 +318,10 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
             text: barrier.into(),
             idempotency_key: RequestId::from_bytes([188; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,

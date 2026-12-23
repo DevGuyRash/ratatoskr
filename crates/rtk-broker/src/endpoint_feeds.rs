@@ -232,7 +232,10 @@ where
                     position: entry.position(),
                     hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
-                match crate::journal::authority_record(entry.body())?.0 {
+                let Some((event, _)) = crate::journal::recorded_event(entry.body())? else {
+                    continue;
+                };
+                match event {
                     AuthorityEvent::Revocation {
                         target: rtk_proto::RevocationTarget::Secret { handle, .. },
                         ..

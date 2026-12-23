@@ -226,6 +226,24 @@ impl Endpoint {
                     break;
                 }
             }
+            // The broker's record of this device is older than its own state. Its human may have
+            // taken that loss already.
+            if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed {
+                let of = crate::Regression {
+                    space: None,
+                    held: local.generation,
+                    broker: value.generation,
+                };
+                if !crate::contradiction::regressed(ctx, of)? {
+                    decision = rtk_identity::SafeRejoinDecision::Normal;
+                }
+            } else if decision == rtk_identity::SafeRejoinDecision::Normal {
+                crate::contradiction::caught_up(ctx, None)?;
+            }
+            ctx.inner.regressed.store(
+                crate::contradiction::held(ctx.tx)?,
+                std::sync::atomic::Ordering::Release,
+            );
             let state = match decision {
                 rtk_identity::SafeRejoinDecision::Normal => {
                     if crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some() {
@@ -234,12 +252,7 @@ impl Endpoint {
                         StartupState::Normal
                     }
                 }
-                rtk_identity::SafeRejoinDecision::BrokerRegressed => {
-                    ctx.inner
-                        .regressed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    StartupState::Synchronizing
-                }
+                rtk_identity::SafeRejoinDecision::BrokerRegressed => StartupState::Synchronizing,
                 rtk_identity::SafeRejoinDecision::Restored
                 | rtk_identity::SafeRejoinDecision::ReadmissionRequired => {
                     crate::rejoin::restored_by_evidence(ctx)?;

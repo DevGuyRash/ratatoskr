@@ -58,6 +58,22 @@ pub struct LinkEnrollInput {
     pub principal: super::TicketPrincipal,
     /// Compare a short code with the enrolling device first. A human's link always asks for it.
     pub approve_on_redeem: bool,
+    /// For an agent the org manages: the ticket its enrollment service issued to an operator
+    /// (§4.2). The link hands it over, and the agent redeems it at that service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ticket: Option<OrgTicketInput>,
+}
+
+/// The org's own enrollment ticket. The link lasts no longer than the ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgTicketInput {
+    #[schemars(
+        description = "Canonical RCE artifact: EnrollmentTicket, as the service issued it."
+    )]
+    pub ticket: super::Rce<rtk_identity::EnrollmentTicket>,
+    /// The bearer secret that opens it, which never travels in a request body.
+    pub bearer_transfer: TransferId,
 }
 
 /// How a join link admits, and what its guests may do (§13.5). A guest reads every thread of the
@@ -241,6 +257,20 @@ pub struct LinkRedeemerView {
     /// The proposal whose confirmation admits it, where codes are compared.
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
+    /// Who asks, by the credential its org signed. A device that enrolls is nobody yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<LinkPartyView>,
+}
+
+/// Who made a join link, or who redeemed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkPartyView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    #[schemars(with = "Via<rtk_types::OrgId>")]
+    pub org: rtk_types::OrgId,
+    pub kind: super::RequesterKind,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.
@@ -552,6 +582,13 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
+    /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// On whose infrastructure an egress webhook's sink runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure: Option<String>,
     /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
     /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -721,7 +758,9 @@ pub struct BridgeAttachRequest {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
     /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
-    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It
+    /// needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
+    /// only NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 1048576))]
     pub relay_certificate: Option<String>,
@@ -763,6 +802,39 @@ pub struct BridgeLinkRequest {
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
     )]
     pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+}
+
+/// A typed operation a platform user sent through a bridge, waiting for the caller to confirm it:
+/// their own account's, or one the space's policy routes to them as an approver.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeProposalView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// What a ceremony shows, and what an enrolled device signs the digest of.
+    pub rendered: String,
+    #[schemars(description = "Canonical RCE artifact: Proposal.")]
+    pub proposal: Rce<rtk_proto::Proposal>,
+}
+
+/// Name a principal in the caller's own contact list, or forget the name. It stays on this
+/// endpoint; only a notify registration that opted in to `sender_alias` sends it to its platform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContactRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(length(min = 1, max = 32))]
+    pub alias: Option<String>,
+}
+
+/// One entry of the caller's own contact list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContactView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub alias: Option<String>,
 }
 
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
