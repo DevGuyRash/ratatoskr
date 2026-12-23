@@ -647,6 +647,11 @@ impl Endpoint {
         self.inner.keys().verifying_key()
     }
 
+    /// The transparency log this endpoint pins.
+    pub fn kt_trust(&self) -> &crate::KtTrust {
+        &self.inner.trust.kt
+    }
+
     /// The decision time now.
     pub fn now(&self) -> Timestamp {
         self.inner.clock.now()
