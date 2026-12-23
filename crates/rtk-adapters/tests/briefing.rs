@@ -159,10 +159,11 @@ proptest! {
         wakes in 1..9_usize,
         others in 0..40_usize,
         length in 0..20_000_usize,
+        unit in prop::sample::select(vec!["x", "\n", "é\n", "a line\n"]),
         hook in any::<bool>(),
     ) {
         let limit = if hook { HOOK_LIMIT } else { RUN_LIMIT };
-        let long = "x".repeat(length);
+        let long = unit.repeat(length / unit.len());
         let mut input = briefing(&long);
         input.inherited_constraints = (0..constraints)
             .map(|_| Item::new(Own::new("stay in ").fact(&SpaceId::from_bytes([1; 16]))).quote(long.as_str()))

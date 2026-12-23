@@ -901,6 +901,16 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
         .unwrap();
     let read: Value = serde_json::from_slice(&read.stdout).unwrap();
     assert_eq!(read["reply"]["result"]["text"], json!(long));
+
+    // However many lines a text has, the agent is shown its beginning and goes on once for it.
+    let lines = w.send(&"x\n".repeat(3_000), WakeLevel::Normal).await;
+    until(async || !w.not_arrived(lines).await).await;
+    let (_, output) = agent.fire("Stop", json!({}));
+    let answer: Value = serde_json::from_str(&output).unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("  | x\n  | x\n"), "{reason}");
+    assert!(reason.contains(" of 6000 bytes)"), "{reason}");
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
 }
 
 /// A command that never looks at its briefing did not take it: the wake is tried again and its

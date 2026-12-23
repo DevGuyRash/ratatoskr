@@ -22,6 +22,8 @@ pub const RUN_LIMIT: usize = 64 * 1024;
 pub const HOOK_LIMIT: usize = 8 * 1024;
 /// Room kept for the titles of the parts and for the counts of what is left out.
 const FRAME: usize = 768;
+/// What every line of somebody else's text begins with.
+const QUOTE: &str = "  | ";
 
 mod sealed {
     pub trait Sealed {}
@@ -194,7 +196,7 @@ impl Item {
         self
     }
 
-    /// The entry with at most `share` bytes of each quotation.
+    /// The entry with each quotation cut where its lines, as they are shown, take `share` bytes.
     fn render(&self, share: usize) -> String {
         let mut text = format!("- {}\n", self.own.0);
         for (own, theirs) in &self.quotes {
@@ -207,12 +209,26 @@ impl Item {
                     .0
                     .replace(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], "\n"),
             );
-            let cut = clean.floor_char_boundary(share);
-            for line in clean[..cut].split('\n') {
-                let _ = writeln!(text, "  | {line}");
+            let (mut room, mut taken) = (share, 0);
+            for line in clean.split_inclusive('\n') {
+                let content = line.trim_end_matches('\n');
+                let Some(fits) = room.checked_sub(QUOTE.len() + 1) else {
+                    break;
+                };
+                let fits = content.floor_char_boundary(fits);
+                let _ = writeln!(text, "{QUOTE}{}", &content[..fits]);
+                room -= QUOTE.len() + 1 + fits;
+                if fits < content.len() {
+                    taken += fits;
+                    break;
+                }
+                taken += line.len();
             }
-            if cut < clean.len() {
-                let _ = writeln!(text, "  (cut after {cut} of {} bytes)", clean.len());
+            if clean.is_empty() {
+                let _ = writeln!(text, "{QUOTE}");
+            }
+            if taken < clean.len() {
+                let _ = writeln!(text, "  (cut after {taken} of {} bytes)", clean.len());
             }
         }
         text
