@@ -305,6 +305,18 @@ impl Endpoint {
             if !crate::space::all(ctx.tx)?.is_empty() {
                 return Err(Outcome::PolicyDenied.into());
             }
+            // The issuer's answer to an earlier presentation may have been lost on its way back.
+            // It redeems the ticket for exactly that one, so a repeated attempt presents it again.
+            if let Some((_, earlier)) = ctx
+                .tx
+                .scan::<TicketPresentation>(kind::TICKET_PRESENTED, &[])?
+                .into_iter()
+                .find(|(_, earlier)| {
+                    earlier.proof.ticket == ticket.id && earlier.controllers == controllers
+                })
+            {
+                return Ok(TicketPresented::Presentation(Box::new(earlier)));
+            }
             // The enrolling device generates the principal's recovery signer (§4.2, §4.6); its
             // code is handed to the human through a ceremony.
             let (recovery_key, _) = crate::recovery_handoff::generate(ctx, principal)?;
@@ -388,8 +400,9 @@ impl Endpoint {
     /// device, the ticket's expiry and single use, and the proof of possession are checked by
     /// `rtk_identity`; then `authority`, the org's identity-authority key this endpoint's own
     /// credential was certified with, certifies the new principal with the controller set the
-    /// enrolling device brought, and the principal's facts are recorded here. Repeating the
-    /// same claim returns the same approval; any other claim on a redeemed ticket is refused.
+    /// enrolling device brought, and the principal's facts are recorded here. A repeated claim of
+    /// the same presentation returns the same approval; any other claim on a redeemed ticket is
+    /// refused.
     pub async fn redeem_enrollment_ticket(
         &self,
         claim: TicketClaim,
@@ -402,7 +415,8 @@ impl Endpoint {
             }
             let presentation = &claim.presentation;
             let id = presentation.proof.ticket;
-            let digest = rtk_proto::tagged_digest("ratatoskr.sdk.ticket-claim", &claim)?;
+            // The token is sealed anew each time a claim is made; what it is bound to decides.
+            let digest = presentation.digest()?;
             if let Some((redeemed, approval)) = ctx
                 .tx
                 .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?

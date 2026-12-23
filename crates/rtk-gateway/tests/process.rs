@@ -11,10 +11,11 @@ mod link_fixture;
 mod tls_renewal;
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_gateway::{
-    BrokerProvision, DelegateRegistration,
+    DelegateRegistration,
     launch::{DelegateFile, GatewayConfig},
 };
 use rtk_proto::{DerivativeValue, Payload, PrincipalKind, Signed, TextPayload};
+use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{DurationMs, KeyCustody};
@@ -636,10 +637,8 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let path = |name: &str| state.path().join(name);
-    let provisioned = |name: &str, bytes: Vec<u8>| std::fs::write(path(name), bytes).unwrap();
-    provisioned(
-        "remote-broker.rce",
-        rtk_codec::to_vec(&BrokerProvision {
+    let connection = Connection {
+        broker: RemoteBrokerProvision {
             endpoint: format!("wss://{}/v1/ws", broker.addr),
             ca: env.ca.cert_der().to_vec(),
             broker: pki.broker.verifying_key(),
@@ -651,10 +650,11 @@ async fn scenario(mut env: Env) {
                 probationary: false,
             },
             addresses: vec![broker.addr.ip()],
-        })
-        .unwrap(),
-    );
-    provisioned("kt-trust.rce", rtk_codec::to_vec(&pki.trust().kt).unwrap());
+        },
+        kt: pki.trust().kt,
+        witness_routes: Default::default(),
+    };
+    std::fs::write(path("connection.toml"), connection.to_toml().unwrap()).unwrap();
     let cert = env.ca.issue_localhost();
     std::fs::write(path("server.crt"), cert.cert_pem()).unwrap();
     private(&path("server.key"), cert.key_pem().as_bytes());
@@ -666,8 +666,7 @@ async fn scenario(mut env: Env) {
         origin: origin.clone(),
         tls_certificate: path("server.crt"),
         tls_key: path("server.key"),
-        broker: path("remote-broker.rce"),
-        kt_trust: path("kt-trust.rce"),
+        connection: path("connection.toml"),
         links: Vec::new(),
         delegates: vec![DelegateFile {
             registration: DelegateRegistration {

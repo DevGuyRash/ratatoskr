@@ -18,7 +18,6 @@ pub use server::{Gateway, parse_rpc};
 
 pub mod control;
 mod session;
-pub use session::BrokerProvision;
 pub mod setup;
 
 mod custodian;

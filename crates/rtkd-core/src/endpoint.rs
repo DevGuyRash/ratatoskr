@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const ROOT_KEY: &str = "daemon-org-root";
+pub(crate) const ROOT_KEY: &str = "daemon-org-root";
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const CONTROLLER_KEY: &str = "daemon-working-controller";
@@ -81,20 +81,7 @@ pub struct PublicBootstrap {
     pub anchor: rtk_sdk::local_broker::TrustAnchor,
 }
 
-/// Operator-provisioned remote broker trust. It contains no private key or credential value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteBrokerProvision {
-    /// Exact WSS endpoint, including `/v1/ws`.
-    pub endpoint: String,
-    /// DER-encoded private-CA certificate for the broker listener.
-    pub ca: Vec<u8>,
-    /// Pinned broker signing key.
-    pub broker: rtk_crypto::VerifyingKey,
-    /// The org anchor that authenticates this endpoint.
-    pub anchor: rtk_sdk::local_broker::TrustAnchor,
-    /// Operator-approved addresses for the exact origin.
-    pub addresses: Vec<IpAddr>,
-}
+pub use rtk_sdk::provision::RemoteBrokerProvision;
 
 /// The attached standalone broker, and how this session reaches it.
 #[derive(Clone)]
@@ -1008,9 +995,73 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    /// Keep reading the log that `installation`, this machine's state directory, was given with its
+    /// remote broker, and its witnesses directly (§7.6): without that nothing the log says is ever
+    /// fresh here, and nobody would notice an entry about this principal that it did not make.
+    async fn observe_remote_log(&self, installation: &Path) -> Result<()> {
+        if self.state_dir.join("monitoring.rce").try_exists()? {
+            return Ok(());
+        }
+        let Some(connection) = crate::connection::pinned(installation)? else {
+            return Ok(());
+        };
+        let mut monitor = self.monitor.lock().await;
+        if monitor.is_some() {
+            return Ok(());
+        }
+        let mut private: Vec<Vec<u8>> = Vec::new();
+        let mut public = connection.broker.ca.is_empty();
+        private.extend((!public).then(|| connection.broker.ca.clone()));
+        let mut internal_destinations = vec![crate::monitoring::MonitoringDestination {
+            origin: connection.broker.origin(),
+            addresses: connection.broker.addresses.clone(),
+        }];
+        if !connection.kt.witnesses.is_member_operated() {
+            for witness in &connection.kt.witnesses.witnesses {
+                let origin = rtk_sdk::provision::witness_origin(witness).map_err(domain)?;
+                let route = connection.witness_routes.get(&origin).cloned();
+                let route = route.unwrap_or_default();
+                if route.ca.is_empty() {
+                    public = true;
+                } else if !private.contains(&route.ca) {
+                    private.push(route.ca);
+                }
+                internal_destinations.push(crate::monitoring::MonitoringDestination {
+                    origin,
+                    addresses: route.addresses,
+                });
+            }
+        }
+        let roots = private.into_iter().map(Into::into).collect::<Vec<_>>();
+        let roots = match (public, roots.is_empty()) {
+            (true, true) => rtk_net::tls::TrustRoots::Public,
+            (true, false) => rtk_net::tls::TrustRoots::PublicAnd(roots),
+            (false, _) => rtk_net::tls::TrustRoots::Private(roots),
+        };
+        let started = crate::monitoring::Monitor::start_with(
+            self.endpoint.clone(),
+            crate::monitoring::MonitoringConfiguration {
+                broker: connection.broker.origin(),
+                kt: connection.kt,
+                release: None,
+                ca: Vec::new(),
+                internal_destinations,
+            },
+            roots,
+        )?;
+        // An unreachable witness must not keep the session from opening.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), started.observed()).await;
+        *monitor = Some(started);
+        Ok(())
+    }
+
     /// Open or create another agent of `owner`'s installation in `state_dir` (§4.9): its own
     /// device, controllers and spaces, enrolled in the org the installation founded.
-    pub async fn open_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
+    pub async fn open_agent(
+        state_dir: &Path,
+        owner: &Self,
+        ticket: Option<rtk_sdk::TicketHandoff>,
+    ) -> Result<Self> {
         let trust = owner.trust.clone().ok_or_else(|| {
             Error::refused(Outcome::TargetUnavailable, "installation trust anchors")
         })?;
@@ -1031,7 +1082,7 @@ impl EndpointRuntime {
         )
         .await?;
         if endpoint.identity().await.is_err() {
-            crate::identity::enroll_agent(owner, &endpoint, &keystore).await?;
+            crate::identity::enroll_agent(owner, &endpoint, &keystore, ticket).await?;
         }
         let mut runtime = Self::from_endpoint(
             endpoint,
@@ -1103,7 +1154,10 @@ impl EndpointRuntime {
             .record_member_embedded_sequencer(local.is_some())
             .await
             .map_err(domain)?;
-        self.observe_local_log(local.as_ref()).await?;
+        match &local {
+            Some(local) => self.observe_local_log(Some(local)).await?,
+            None => self.observe_remote_log(&owner.state_dir).await?,
+        }
         self.prepare_broker_spaces(&client).await?;
         client.flush();
         *slot = Some(BrokerSession::new(
@@ -1186,6 +1240,7 @@ impl EndpointRuntime {
             .record_member_embedded_sequencer(false)
             .await
             .map_err(domain)?;
+        self.observe_remote_log(&self.state_dir).await?;
         self.prepare_broker_spaces(&client).await?;
         refresh_listing(&client).await;
         client.flush();
@@ -1362,11 +1417,7 @@ pub fn remote_connector(
 }
 
 fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
-    if route.ca.is_empty()
-        || route.ca.len() > 64 * 1024
-        || route.addresses.is_empty()
-        || route.addresses.len() > 16
-    {
+    if route.ca.len() > 64 * 1024 || route.addresses.len() > 16 {
         return Err(Error::malformed("remote broker provisioning"));
     }
     let destination = rtk_net::Destination::parse(&route.endpoint).map_err(domain)?;
@@ -1394,39 +1445,57 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
     ))
 }
 
+/// The network for one operator-provisioned origin.
 pub(crate) fn pinned_network(
     destination: &rtk_net::Destination,
     ca: Vec<u8>,
     addresses: Vec<IpAddr>,
     identity: Option<&rtk_net::tls::TlsIdentity>,
 ) -> Result<rtk_net::Network> {
+    let roots = if ca.is_empty() {
+        rtk_net::tls::TrustRoots::Public
+    } else {
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()])
+    };
+    provisioned_network(&[(destination.clone(), addresses)], roots, identity)
+}
+
+/// A network that reaches exactly these destinations: one with addresses at those alone, wherever
+/// they are, and one without at the public addresses its name resolves to.
+pub(crate) fn provisioned_network(
+    destinations: &[(rtk_net::Destination, Vec<IpAddr>)],
+    roots: rtk_net::tls::TrustRoots,
+    identity: Option<&rtk_net::tls::TlsIdentity>,
+) -> Result<rtk_net::Network> {
     let mut policy = rtk_net::NetworkPolicy::default();
     policy.allowed_ports.clear();
-    policy
-        .allowed_ports
-        .insert((destination.protocol(), destination.port()));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: addresses.iter().copied().collect::<BTreeSet<_>>(),
-        });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        identity,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .map_err(domain)?;
-    let network = rtk_net::Network::new(
+    let mut pinned = std::collections::BTreeMap::new();
+    for (destination, addresses) in destinations {
+        if addresses.len() > 16 {
+            return Err(Error::malformed("provisioned addresses"));
+        }
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
+        if addresses.is_empty() {
+            continue;
+        }
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: destination.origin().clone(),
+                addresses: addresses.iter().copied().collect::<BTreeSet<_>>(),
+            });
+        pinned.insert(destination.host().to_owned(), addresses.clone());
+    }
+    let tls = rtk_net::tls::ClientTls::new(roots, None, identity, Arc::new(rtk_env::SystemClock))
+        .map_err(domain)?;
+    let system = rtk_net::SystemDns::new().map_err(domain)?;
+    Ok(rtk_net::Network::new(
         policy,
-        Arc::new(PinnedDns {
-            host: destination.host().to_owned(),
-            addresses,
-        }),
+        Arc::new(PinnedDns { pinned, system }),
         tls,
-    );
-    Ok(network)
+    ))
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
@@ -1438,20 +1507,7 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
     };
     let provision: RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
         .map_err(|_| Error::malformed("remote broker provisioning"))?;
-    if provision.endpoint.len() > 2048
-        || provision.ca.is_empty()
-        || provision.ca.len() > 64 * 1024
-        || provision.addresses.is_empty()
-        || provision.addresses.len() > 16
-    {
-        return Err(Error::malformed("remote broker provisioning"));
-    }
-    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
-    let path = url::Url::parse(&provision.endpoint)
-        .map_err(|_| Error::malformed("remote broker endpoint"))?;
-    if destination.protocol() != rtk_net::Protocol::Wss || path.path() != "/v1/ws" {
-        return Err(Error::malformed("remote broker endpoint"));
-    }
+    provision.validate().map_err(domain)?;
     Ok(Some(provision))
 }
 
@@ -1490,9 +1546,11 @@ pub(crate) fn assembly(error: impl rtk_types::HasOutcome, context: &'static str)
     Error::refused(error.outcome(), context)
 }
 
+/// Provisioned names lead to their provisioned addresses, and every other name to what the
+/// system resolves.
 struct PinnedDns {
-    host: String,
-    addresses: Vec<IpAddr>,
+    pinned: std::collections::BTreeMap<String, Vec<IpAddr>>,
+    system: rtk_net::SystemDns,
 }
 
 impl rtk_net::Dns for PinnedDns {
@@ -1501,12 +1559,10 @@ impl rtk_net::Dns for PinnedDns {
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
     {
-        let result = if host == self.host {
-            Ok(self.addresses.clone())
-        } else {
-            Err(rtk_net::Error::new(rtk_net::ErrorKind::Dns))
-        };
-        Box::pin(std::future::ready(result))
+        match self.pinned.get(host) {
+            Some(addresses) => Box::pin(std::future::ready(Ok(addresses.clone()))),
+            None => self.system.resolve(host),
+        }
     }
 }
 

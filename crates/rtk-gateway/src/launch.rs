@@ -51,11 +51,9 @@ pub struct GatewayConfig {
     #[cfg(not(feature = "acme"))]
     #[serde(default)]
     pub acme: Option<serde_json::Value>,
-    /// The organization's broker provisioning, as a member's daemon reads it
-    /// (`remote-broker.rce`).
-    pub broker: PathBuf,
-    /// The key-transparency log and witnesses this gateway trusts (`kt-trust.rce`).
-    pub kt_trust: PathBuf,
+    /// The organization's connection file: its root, broker, transparency log and witnesses
+    /// (`connection.toml`).
+    pub connection: PathBuf,
     /// Delegates that sign their requests, provisioned with a capability of their own.
     #[serde(default)]
     pub delegates: Vec<DelegateFile>,

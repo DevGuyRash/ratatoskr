@@ -3,181 +3,61 @@
 //! §8.5), owned by the gateway's own process.
 use crate::{Error, Result};
 use rtk_sdk::services::{
-    codec,
     crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey, VerifyingKey},
     env::Clock,
     identity::OrgRoot,
-    mls, net, policy,
+    mls, policy,
     proto::Signed,
     store::EndpointStore,
     types::{Generation, HasOutcome, Outcome},
 };
 use rtk_sdk::{
-    BrokerClient, Endpoint, EndpointConfig, KtTrust, StartupState, TrustAnchors, WssConnector,
-    local_broker::TrustAnchor,
+    BrokerClient, Endpoint, EndpointConfig, StartupState, TrustAnchors, WssConnector,
+    provision::Connection,
 };
-use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 const RELEASE_KEY: &str = "gateway-release-signer";
 /// How long the first session may take to come up.
 const CONNECT: Duration = Duration::from_secs(30);
 
-/// What a new machine is given to reach and trust its organization's broker (PRD §17.5): the
-/// file a member's daemon reads as `remote-broker.rce`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrokerProvision {
-    /// Exact WSS endpoint, including `/v1/ws`.
-    pub endpoint: String,
-    /// DER of the listener's private CA; empty means the public web roots.
-    pub ca: Vec<u8>,
-    pub broker: VerifyingKey,
-    pub anchor: TrustAnchor,
-    /// Addresses the operator approved for exactly this origin; empty means public DNS.
-    pub addresses: Vec<IpAddr>,
-}
-
-/// Everything this gateway trusts, read from the operator's provisioning.
-pub(crate) struct Trust {
-    provision: BrokerProvision,
-    kt: KtTrust,
-}
-
-fn artifact<T: serde::de::DeserializeOwned>(path: &Path, what: &'static str) -> Result<T> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Error::new(Outcome::NotFound, what)
-        } else {
-            Error::new(Outcome::PolicyDenied, what)
-        }
-    })?;
-    codec::from_slice_with_limits(
-        &bytes,
-        codec::Limits {
-            max_size: 256 * 1024,
-            max_depth: 32,
-            max_seq_len: 65536,
-        },
-    )
-    .map_err(|_| Error::new(Outcome::Malformed, what))
-}
+/// What this gateway trusts: its organization's connection file, as the operator put it here.
+pub(crate) struct Trust(Connection);
 
 impl Trust {
-    pub fn load(broker: &Path, kt: &Path) -> Result<Self> {
-        let provision: BrokerProvision = artifact(broker, "broker provisioning file")?;
-        let url = url::Url::parse(&provision.endpoint)
-            .map_err(|_| Error::new(Outcome::Malformed, "broker endpoint"))?;
-        if url.scheme() != "wss"
-            || url.path() != "/v1/ws"
-            || url.query().is_some()
-            || provision.endpoint.len() > 2048
-            || provision.addresses.len() > 16
-        {
-            return Err(Error::new(Outcome::Malformed, "broker endpoint"));
-        }
-        Ok(Self {
-            provision,
-            kt: artifact(kt, "key-transparency trust file")?,
-        })
+    pub fn load(path: &Path) -> Result<Self> {
+        let refused = |outcome| Error::new(outcome, "connection file");
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            refused(if error.kind() == std::io::ErrorKind::NotFound {
+                Outcome::NotFound
+            } else {
+                Outcome::PolicyDenied
+            })
+        })?;
+        Connection::from_toml(&text)
+            .map(Self)
+            .map_err(|e| refused(e.outcome()))
+    }
+
+    /// What the operator compares with whoever runs the organization's server.
+    pub fn fingerprint(&self) -> Result<String> {
+        Ok(self.0.fingerprint()?)
     }
 
     pub fn broker_key(&self) -> VerifyingKey {
-        self.provision.broker
-    }
-
-    fn roots(&self) -> net::tls::TrustRoots {
-        if self.provision.ca.is_empty() {
-            net::tls::TrustRoots::Public
-        } else {
-            net::tls::TrustRoots::Private(vec![self.provision.ca.clone().into()])
-        }
-    }
-
-    /// A network that reaches these exact origins and nothing else.
-    fn network(
-        &self,
-        destinations: &[net::Destination],
-        clock: Arc<dyn Clock>,
-    ) -> Result<net::Network> {
-        let own = net::Destination::parse(&self.provision.endpoint)
-            .map_err(|e| Error::new(e.outcome(), "broker endpoint"))?;
-        let mut policy = net::NetworkPolicy::default();
-        policy.allowed_ports.clear();
-        for destination in destinations {
-            policy
-                .allowed_ports
-                .insert((destination.protocol(), destination.port()));
-            policy.allowed_origins.insert(destination.origin().clone());
-            if destination.host() == own.host()
-                && destination.port() == own.port()
-                && !self.provision.addresses.is_empty()
-            {
-                policy.internal_destinations.push(net::InternalDestination {
-                    origin: destination.origin().clone(),
-                    addresses: self.provision.addresses.iter().copied().collect(),
-                });
-            }
-        }
-        let tls = net::tls::ClientTls::new(self.roots(), None, None, clock)
-            .map_err(|e| Error::new(e.outcome(), "broker TLS trust"))?;
-        let system = net::SystemDns::new()
-            .map_err(|e| Error::new(e.outcome(), "system resolver unavailable"))?;
-        let dns: Arc<dyn net::Dns> = if self.provision.addresses.is_empty() {
-            Arc::new(system)
-        } else {
-            Arc::new(PinnedDns {
-                host: own.host().to_owned(),
-                addresses: self.provision.addresses.clone(),
-                others: system,
-            })
-        };
-        Ok(net::Network::new(policy, dns, tls))
+        self.0.broker.broker
     }
 
     pub fn connector(&self, clock: Arc<dyn Clock>) -> Result<WssConnector> {
-        let destination = net::Destination::parse(&self.provision.endpoint)
-            .map_err(|e| Error::new(e.outcome(), "broker endpoint"))?;
-        let network = self.network(std::slice::from_ref(&destination), clock)?;
-        Ok(WssConnector::new(
-            network,
-            destination,
-            net::Limits {
-                request_bytes: rtk_sdk::services::proto::MAX_FRAME_LEN,
-                response_bytes: rtk_sdk::services::proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-        ))
+        self.0
+            .connector(clock)
+            .map_err(|e| Error::new(e.outcome(), "broker endpoint"))
     }
 
-    /// Where the gateway reads the broker's public log and operator statement, and asks the
-    /// log's witnesses directly.
     pub fn observer(&self, clock: Arc<dyn Clock>) -> Result<rtk_sdk::KtSource> {
-        let broker = self
-            .provision
-            .endpoint
-            .strip_suffix("/v1/ws")
-            .and_then(|base| base.strip_prefix("wss://"))
-            .map(|host| format!("https://{host}"))
-            .ok_or_else(|| Error::new(Outcome::Malformed, "broker endpoint"))?;
-        let mut destinations = vec![
-            net::Destination::parse(&broker)
-                .map_err(|e| Error::new(e.outcome(), "broker endpoint"))?,
-        ];
-        // A log that only its own broker watches has no witness to ask (§7.6).
-        let witnesses = match self.kt.witnesses.is_member_operated() {
-            true => &[],
-            false => self.kt.witnesses.witnesses.as_slice(),
-        };
-        for witness in witnesses {
-            destinations.push(
-                net::Destination::parse(&witness.cosigning_endpoint)
-                    .map_err(|e| Error::new(e.outcome(), "witness endpoint"))?,
-            );
-        }
-        Ok(rtk_sdk::KtSource {
-            network: self.network(&destinations, clock)?,
-            broker,
-        })
+        self.0
+            .kt_source(clock)
+            .map_err(|e| Error::new(e.outcome(), "key-transparency log or witness endpoint"))
     }
 
     /// Open this gateway's endpoint, creating its device keys on first use.
@@ -200,12 +80,12 @@ impl Trust {
                 pool,
                 profiles: approved_profiles(&release)?,
                 trust: TrustAnchors {
-                    kt: self.kt.clone(),
+                    kt: self.0.kt.clone(),
                     org_roots: vec![OrgRoot::new(
-                        self.provision.anchor.org,
-                        self.provision.anchor.root,
+                        self.0.broker.anchor.org,
+                        self.0.broker.anchor.root,
                     )],
-                    broker: self.provision.broker,
+                    broker: self.0.broker.broker,
                     release_signers: vec![release.verifying_key()],
                 },
                 operations: policy::OperationRegistry::core(),
@@ -213,27 +93,6 @@ impl Trust {
             },
         )
         .await?)
-    }
-}
-
-/// The operator's addresses for the broker's name; every other name resolves as usual.
-struct PinnedDns {
-    host: String,
-    addresses: Vec<IpAddr>,
-    others: net::SystemDns,
-}
-impl net::Dns for PinnedDns {
-    fn resolve<'a>(
-        &'a self,
-        host: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, net::Error>> + Send + 'a>,
-    > {
-        if host == self.host {
-            Box::pin(std::future::ready(Ok(self.addresses.clone())))
-        } else {
-            self.others.resolve(host)
-        }
     }
 }
 

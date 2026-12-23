@@ -45,7 +45,7 @@ impl Installation {
             .map_err(|_| Error::new(Outcome::Failed, "gateway state directory"))?;
         lock.try_lock()
             .map_err(|_| Error::new(Outcome::CasConflict, "this gateway is already running"))?;
-        let trust = Trust::load(&config.broker, &config.kt_trust)?;
+        let trust = Trust::load(&config.connection)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let pool = Arc::new(ComputePool::new(
             2.try_into().map_err(|_| Error::from(Outcome::Malformed))?,
@@ -151,6 +151,7 @@ pub async fn declare(
         "device": declaration.device,
         "operator": declaration.operator,
         "infrastructure": declaration.infrastructure,
+        "connection_fingerprint": installation.trust.fingerprint()?,
     }))
 }
 

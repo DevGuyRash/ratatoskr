@@ -105,7 +105,7 @@ where
 /// Check an identity authority's access to `principal`'s journal: signed, within the replay
 /// window, for exactly this principal, by an identity-authority key that the pinned root of the
 /// org certifies now, where the KT entry the org's authority published names the principal.
-async fn authority_access<P, J>(
+pub(crate) async fn authority_access<P, J>(
     shared: &Arc<Shared<P, J>>,
     access: &AuthorityAccess,
     principal: rtk_types::PrincipalId,

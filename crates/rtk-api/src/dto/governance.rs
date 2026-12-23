@@ -259,6 +259,16 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
+    /// On the enrolling device: send the ticket's claim to the org's identity authority through
+    /// the broker this device is provisioned for, and take on the identity it approves. When the
+    /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
+    /// claim can be carried by hand instead.
+    SubmitClaim {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
+    },
     /// On the new device: take on the identity the approval admits this device to, from a
     /// linking device or from a redeemed enrollment ticket.
     Install {
