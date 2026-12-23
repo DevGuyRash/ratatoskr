@@ -136,7 +136,7 @@ async fn shares(env: Env) {
         .start(Start {
             trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
             rates: RateLimits {
-                introductions: Rate {
+                introductions_in_org: Rate {
                     count: 1_000,
                     per_ms: 3_600_000,
                 },
@@ -196,7 +196,7 @@ async fn refusals(env: Env) {
         .start(Start {
             trust: Some(vec![env.org.anchor.clone(), probation.anchor.clone()]),
             rates: RateLimits {
-                introductions: Rate {
+                introductions_in_org: Rate {
                     count: 2,
                     per_ms: 3_600_000,
                 },

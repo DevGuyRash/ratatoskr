@@ -82,6 +82,9 @@ impl<K: MlsKv> KvStorage<K> {
             })
             .transpose()
     }
+    pub(crate) fn remove(&self, label: &str, key: &impl Serialize) -> Result<(), KvError> {
+        self.0.delete(&Self::key(label, key)?)
+    }
     pub(crate) fn write<T: Serialize + ?Sized>(
         &self,
         label: &str,

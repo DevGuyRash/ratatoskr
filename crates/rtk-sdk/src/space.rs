@@ -404,6 +404,11 @@ impl SpacePolicy {
         self.issuers.clear();
     }
 
+    /// An agents-only space (`swarm`) admits no human principal (§6.15).
+    fn takes(&self, kind: rtk_proto::PrincipalKind) -> bool {
+        !self.policy.agents_only || kind == rtk_proto::PrincipalKind::Agent
+    }
+
     // §6.15 narrows §13.2 for Community requests. A direct invitation still needs invite.
     fn invitation_right(
         &self,
@@ -2483,6 +2488,14 @@ pub(crate) fn invite(
 ) -> Result<Signed<Invitation>> {
     invite_with_intent(ctx, space, invitee, note, None, false)
 }
+/// Whether `space`, where this device has it, takes a principal of the kind `principal` is.
+pub(crate) fn takes(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+    let (Some(record), Some(facts)) = (find(ctx.tx, space)?, facts::load(ctx.tx, principal)?)
+    else {
+        return Ok(true);
+    };
+    Ok(record.policy.takes(facts.credential.statement.kind))
+}
 /// Whether `space` still is what `invitation` asked its invitee to join. Who else is a member, and
 /// with which rights, may have changed since: the consent was to the space's terms (§4.3).
 pub(crate) fn invitation_stands(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
@@ -3274,9 +3287,9 @@ pub(crate) fn check_admission(
     }
     let candidate_facts = facts::load(tx, candidate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    // An agents-only space (`swarm`) admits no human principal (§6.15).
-    if record.policy.policy.agents_only
-        && candidate_facts.credential.statement.kind != rtk_proto::PrincipalKind::Agent
+    if !record
+        .policy
+        .takes(candidate_facts.credential.statement.kind)
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -3767,11 +3780,16 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     let commit_seq = commit.seq;
     let previous = find(ctx.tx, statement.space)?;
-    if previous
-        .as_ref()
-        .is_some_and(|r| r.state != SpaceState::Rejoining)
-    {
-        return Err(SdkError::Outcome(Outcome::CasConflict));
+    match previous.as_ref().map(|record| record.state) {
+        None | Some(SpaceState::Rejoining) => {}
+        // It left, or was removed, and was invited again: it returns with a fresh leaf.
+        Some(SpaceState::Removed) => {
+            with_mls(
+                ctx,
+                |p, _| Ok(Group::from_space(statement.space).forget(p)?),
+            )?;
+        }
+        Some(_) => return Err(SdkError::Outcome(Outcome::CasConflict)),
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).

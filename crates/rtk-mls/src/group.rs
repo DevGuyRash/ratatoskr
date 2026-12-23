@@ -865,6 +865,31 @@ impl Group {
     /// Retire after a visible replacement-group link is sequenced. Removes persisted MLS
     /// secrets; history remains the SDK's responsibility and keeps its original profile.
     pub fn retire<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
+        let retired = Some(self.erase(p)?);
+        p.storage().write(
+            "local-state",
+            &self.space,
+            &LocalState {
+                blocked: false,
+                retired,
+            },
+        )?;
+        Ok(())
+    }
+    /// Erase the group this device was removed from, so that a later Welcome can bring it in again
+    /// with a fresh leaf. A no-op when nothing of it is left; an active group is not erased.
+    pub fn forget<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
+        let Some(group) = MlsGroup::load(p.storage(), &self.id())? else {
+            return Ok(());
+        };
+        if group.is_active() {
+            return Err(Error::GroupExists);
+        }
+        self.erase(p)?;
+        Ok(p.storage().remove("local-state", &self.space)?)
+    }
+    /// Erase the group's persisted secrets; returns the epoch and policy it ended with.
+    fn erase<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(u64, GroupPolicy), Error> {
         let mut group = self.load(p)?;
         // OpenMLS advances only public state on self-removal. Its delete() addresses
         // the new epoch, while the removed endpoint still has the preceding HPKE keys.
@@ -877,20 +902,12 @@ impl Group {
                 group.own_leaf_index().u32(),
             )?;
         }
-        let retired = Some((
+        let ended = (
             group.epoch().as_u64(),
             GroupPolicy::from_extensions(group.extensions())?,
-        ));
+        );
         group.delete(p.storage())?;
-        p.storage().write(
-            "local-state",
-            &self.space,
-            &LocalState {
-                blocked: false,
-                retired,
-            },
-        )?;
-        Ok(())
+        Ok(ended)
     }
     pub fn export_secret<K: MlsKv>(
         &self,

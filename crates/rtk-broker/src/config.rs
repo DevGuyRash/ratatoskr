@@ -424,6 +424,9 @@ pub struct RateLimits {
     pub join_requests: Rate,
     /// Introductions to a principal, per identity and per org.
     pub introductions: Rate,
+    /// As [`introductions`](Self::introductions), to principals of the sender's own org: one
+    /// member fills a space with the org's agents (§25 F3), which is no contact with strangers.
+    pub introductions_in_org: Rate,
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
     /// they do not count as a stranger's join requests.
     pub readmissions: Rate,
@@ -454,6 +457,7 @@ impl Default for RateLimits {
             card_creation: Rate::new(5, 3_600_000),
             join_requests: Rate::new(10, 3_600_000),
             introductions: Rate::new(20, 3_600_000),
+            introductions_in_org: Rate::new(600, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),

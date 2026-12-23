@@ -35,6 +35,8 @@ const MAX_CARDS: usize = 64;
 #[derive(Clone, Serialize, Deserialize)]
 struct Introduction {
     sender: PrincipalId,
+    /// Tells the two sides apart where a principal brings in another device of its own.
+    sender_device: DeviceId,
     expires: Timestamp,
     introduction: Option<ByteBuf>,
     answer: Option<ByteBuf>,
@@ -67,6 +69,10 @@ fn introduction_key(id: IntroductionId) -> DedupKey {
 }
 fn cards_key() -> DedupKey {
     state_key("introduction-cards", &[])
+}
+/// The org of the principal whose cards these are.
+fn org_key() -> DedupKey {
+    state_key("introduction-org", &[])
 }
 fn card_key(device: DeviceId) -> DedupKey {
     state_key("introduction-card", device.as_bytes())
@@ -155,6 +161,7 @@ where
         txn.put(cards_key(), rtk_codec::to_vec(&devices)?).await?;
     }
     txn.put(card_key(caller.device), request.card).await?;
+    txn.put(org_key(), rtk_codec::to_vec(&caller.org)?).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -226,7 +233,7 @@ where
     }
     if matches!(request.step, IntroductionStep::Introduce(_)) {
         // A probationary identity introduces itself to nobody (§13.3).
-        if caller.probationary || request.recipient == caller.principal {
+        if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if shared
@@ -280,15 +287,18 @@ where
             {
                 return Err(BrokerError::not_found());
             }
-            if !shared.limiter.allow_identity(
-                "introduction",
-                caller,
-                shared.rates.introductions,
-                &shared.rates,
-                now,
-            ) {
+            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
+            let (category, rate) = if org == Some(caller.org) {
+                ("introduction-in-org", shared.rates.introductions_in_org)
+            } else {
+                ("introduction", shared.rates.introductions)
+            };
+            if !shared
+                .limiter
+                .allow_identity(category, caller, rate, &shared.rates, now)
+            {
                 return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(shared.rates.introductions.per_ms),
+                    retry_after: DurationMs::from_millis(rate.per_ms),
                 });
             }
             let full = |share: (usize, usize), of: &dyn Fn(&IntroductionEntry) -> bool| {
@@ -305,6 +315,7 @@ where
             }
             Introduction {
                 sender: caller.principal,
+                sender_device: caller.device,
                 expires: now.saturating_add(WINDOW),
                 introduction: Some(bytes),
                 answer: None,
@@ -315,7 +326,7 @@ where
         }
         (None, _) => return Err(BrokerError::not_found()),
         (Some(mut held), step) => {
-            let recipient = caller.principal == request.recipient;
+            let recipient = is_recipient(caller, request.recipient, &held);
             if !recipient && caller.principal != held.sender {
                 return Err(BrokerError::not_found());
             }
@@ -378,6 +389,11 @@ where
     Ok(())
 }
 
+/// Whether the caller is on the receiving side of `held`.
+fn is_recipient(caller: &Caller, recipient: PrincipalId, held: &Introduction) -> bool {
+    caller.principal == recipient && caller.device != held.sender_device
+}
+
 async fn list<P, J>(shared: &Shared<P, J>, caller: &Caller) -> BrokerResult<Introductions>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -419,7 +435,7 @@ where
         .map(|bytes| decode(&bytes))
         .transpose()?
         .ok_or_else(BrokerError::not_found)?;
-    let recipient = caller.principal == request.recipient;
+    let recipient = is_recipient(caller, request.recipient, &held);
     if held.expires <= shared.now() || (!recipient && caller.principal != held.sender) {
         return Err(BrokerError::not_found());
     }

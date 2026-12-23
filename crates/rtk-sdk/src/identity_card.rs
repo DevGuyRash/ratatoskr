@@ -187,7 +187,7 @@ pub(crate) fn welcome_size(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Resu
     Ok(crate::newcomer::state_size(ctx, space)?.saturating_add(tree))
 }
 
-/// Whom an invitation introduces: whoever signed it or its policy, and, in a space whose Welcome
+/// Whom an invitation introduces: whoever signed it or its policy, or created the space, and, in a space whose Welcome
 /// has no room for everybody, as many of the others as fit here. `room` is what the transport
 /// carries in each of the two.
 pub(crate) fn for_invitation(
@@ -196,8 +196,12 @@ pub(crate) fn for_invitation(
     room: usize,
 ) -> Result<Vec<IdentityCard>> {
     let mut first = vec![invitation.inviter];
-    if invitation.policy.creator != invitation.inviter {
-        first.push(invitation.policy.creator);
+    let author = invitation.policy_statement.statement.creator_device;
+    let author = facts::principal_of(ctx.tx, author)?;
+    for signer in author.into_iter().chain([invitation.policy.creator]) {
+        if !first.contains(&signer) {
+            first.push(signer);
+        }
     }
     let met = first.iter().copied().collect();
     let space = invitation.space;

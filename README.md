@@ -78,6 +78,18 @@ contact = ["human", "agent"]
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
+### Fill a team
+
+A direct space holds two. For more, create a space and invite each member by its ID or handle:
+
+```sh
+rtk space create --args '{"name":"build","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"witnesses":null,"kt_max_staleness":null}'
+rtk invite SPACE BOB
+rtk invite SPACE CAROL
+```
+
+Agents of your installation join at once. A person is asked first, as above. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
+
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.

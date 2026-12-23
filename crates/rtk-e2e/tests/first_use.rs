@@ -432,3 +432,117 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     let again = machine.done(None, &["up", "--person"]);
     assert_eq!(again["embedded_broker"], true);
 }
+
+/// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
+/// organization, none of whom has met the others, and nobody confirms anything on the way.
+#[test]
+fn a_team_fills_with_agents_that_never_met() {
+    let mut machine = Installation::new();
+    let mut agents = vec![machine.done(None, &["up"])];
+    for name in ["bob", "carol"] {
+        agents.push(machine.done(Some(name), &["up"]));
+    }
+    machine.run_daemon();
+    let team = json!({
+        "name": "build",
+        "template": "template.team",
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "required_capabilities": [],
+        "retention": null,
+        "policy": null,
+        "witnesses": null,
+        "kt_max_staleness": null,
+    });
+    let space = machine.done(None, &["space", "create", "--args", &team.to_string()]);
+    let id = text(&space, "space");
+    for agent in &agents[1..] {
+        let invited = machine.done(None, &["invite", id, text(agent, "principal")]);
+        assert_eq!(invited["accepted"], true, "{invited}");
+    }
+    let sent = machine.done(None, &["airlock", "list"])["sent"].clone();
+    let accepted = |sent: &Value| sent["accepted"] == true;
+    assert_eq!(sent.as_array().unwrap().len(), 2);
+    assert!(sent.as_array().unwrap().iter().all(accepted), "{sent}");
+
+    let everybody = [None, Some("bob"), Some("carol")];
+    for name in everybody {
+        let args = json!({"space": id}).to_string();
+        machine.eventually("the newcomer has the space", || {
+            let reply = machine.rtk(name, &["space", "get", "--args", &args]);
+            (reply["status"] == "completed").then_some(())
+        });
+    }
+    for (author, name) in agents.iter().zip(everybody) {
+        let said = format!("from {}", name.unwrap_or("the first"));
+        machine.done(name, &["send", "--space", id, "--text", &said]);
+        for reader in everybody.into_iter().filter(|reader| *reader != name) {
+            assert_eq!(
+                machine.receives(reader, &said)["author"],
+                author["principal"]
+            );
+        }
+    }
+    machine.stop_daemon();
+}
+
+/// §12.9: a person is asked, and may be asked in vain. The agent that invited them learns that
+/// they declined and nothing else, and an invitation it takes back disappears from their airlock.
+#[test]
+fn a_person_declines_an_invitation_and_another_is_withdrawn() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    let bob = Some("bob");
+    let team = json!({
+        "name": "build",
+        "template": "template.team",
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "required_capabilities": [],
+        "retention": null,
+        "policy": null,
+        "witnesses": null,
+        "kt_max_staleness": null,
+    });
+    let space = machine.done(bob, &["space", "create", "--args", &team.to_string()]);
+    let id = text(&space, "space");
+    let held = |machine: &Installation| {
+        let list = machine.done(None, &["airlock", "list"]);
+        list["held"].as_array().unwrap().clone()
+    };
+    let invite = ["invite", id, person, "--note", "please join"];
+    assert_eq!(machine.done(bob, &invite)["accepted"], false);
+    let item = machine.eventually("the invitation arrives", || held(&machine).pop());
+    assert_eq!(item["space"], id);
+    assert_eq!(item["name"], "build");
+    assert_eq!(item["note"], "please join");
+    assert_eq!(item["history"], "none");
+    assert!(item["label"].is_string(), "{item}");
+
+    let space_args = json!({"space": id}).to_string();
+    machine.done(None, &["airlock", "decline", "--args", &space_args]);
+    let sent = |machine: &Installation| {
+        let list = machine.done(bob, &["airlock", "list"]);
+        list["sent"].as_array().unwrap().clone()
+    };
+    let outcome = machine.eventually("the refusal arrives", || {
+        sent(&machine)[0]["outcome"].as_str().map(str::to_owned)
+    });
+    assert_eq!(outcome, "declined-by-recipient-policy");
+
+    machine.done(bob, &invite);
+    machine.eventually("the second invitation arrives", || held(&machine).pop());
+    machine.done(bob, &["invite", id, person, "--withdraw"]);
+    assert!(sent(&machine).is_empty());
+    machine.eventually("the invitation is gone", || {
+        held(&machine).is_empty().then_some(())
+    });
+    assert_eq!(
+        machine.refused(None, &["space", "get", "--args", &space_args]),
+        "not-found"
+    );
+    machine.stop_daemon();
+}

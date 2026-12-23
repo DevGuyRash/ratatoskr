@@ -478,7 +478,8 @@ impl Endpoint {
     /// Invite `invitee` to the group `space` (§4.3). From here
     /// [`drive_introductions`](Self::drive_introductions) carries the invitation to its devices,
     /// waits for its consent, and admits what it answers. An invitation that is still open is not
-    /// sent twice, and inviting a member brings in its devices that are not in the space yet.
+    /// sent twice, and inviting a member brings in its devices that are not in the space yet: this
+    /// principal's own as well.
     pub async fn invite_member(
         &self,
         space: SpaceId,
@@ -486,9 +487,6 @@ impl Endpoint {
         note: Option<String>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            if invitee == ctx.principal()? {
-                return Err(Outcome::PolicyDenied.into());
-            }
             let invitation = space::invite(ctx, space, invitee, note.clone())?;
             if let Some(mut sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, invitee))?
                 && sent.open()
@@ -946,9 +944,10 @@ impl Endpoint {
                 }
                 match self.outbox_status(pending.commit).await? {
                     // Another commit was sequenced first. The answer still stands, for the epoch
-                    // that commit made.
+                    // that commit made, once this device has it.
                     crate::OutboxStatus::Failed(Outcome::EpochStale | Outcome::CasConflict) => {
-                        Phase::Answer
+                        self.settle_introduction(sent.at(Phase::Answer)).await?;
+                        return Ok(None);
                     }
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
                     _ => {
@@ -974,11 +973,12 @@ impl Endpoint {
                 answer,
                 sealed,
             } => match submit(IntroductionStep::Welcome(sealed.clone())).await {
-                // The recipient ended it, or it lapsed, without ever having had this Welcome.
-                Err(error)
-                    if matches!(error.outcome(), Outcome::PolicyDenied | Outcome::NotFound) =>
-                {
-                    Phase::Remove(*device)
+                // The recipient ended it without ever having had this Welcome.
+                Err(error) if error.outcome() == Outcome::PolicyDenied => Phase::Remove(*device),
+                // It lapsed. Whether the recipient had the Welcome before is not known any more,
+                // and a member is not removed on a guess.
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    Phase::Done(IntroductionStatus::Accepted)
                 }
                 submitted => {
                     submitted?;
@@ -1094,6 +1094,7 @@ impl Endpoint {
         };
         if space::invitation_digest(&offer.invitation)? != sent.invitation
             || offer.certificate.statement.device != device
+            || offer.certificate.statement.principal != recipient
         {
             return Err(Outcome::Malformed.into());
         }
@@ -1237,6 +1238,10 @@ impl Endpoint {
                         }
                         _ => tracing::debug!(%device, "introduction card refused"),
                     }
+                }
+                // Nobody is asked about a space that would not take them.
+                if !keys.is_empty() && !space::takes(ctx, space, recipient)? {
+                    return Err(Outcome::PolicyDenied.into());
                 }
                 Ok(keys)
             })

@@ -128,7 +128,7 @@ impl Team {
     }
     async fn size(&self, seen_by: usize) -> usize {
         let info = self.members[seen_by].endpoint.space_info(self.space).await;
-        info.unwrap().members.len()
+        info.unwrap().devices.len()
     }
     /// `who`'s manifest answers `action` with `decision`.
     async fn answer(&self, who: usize, action: ConsentAction, decision: ConsentDecision) {
@@ -164,7 +164,8 @@ impl Team {
     /// `from` writes, and everybody in `to` reads it.
     async fn say(&self, from: usize, to: &[usize]) {
         let sender = &self.members[from].endpoint;
-        let _ = sender.acknowledge_membership(self.space, None).await;
+        // Who joined since is shown to its human first.
+        sdk::confirm_growth(&self.members[from], self.space).await;
         let thread = sender.space_info(self.space).await.unwrap().main_thread;
         let text = format!("hello from {from}");
         let id = sender.send_text(self.space, thread, text).await.unwrap();
@@ -175,6 +176,37 @@ impl Team {
             let endpoint = &self.members[*reader].endpoint;
             sdk::eventually(endpoint, || async { endpoint.body(message).await.is_ok() }).await;
         }
+    }
+    /// Give `who` another device, which takes the next place in the team's members.
+    async fn link(&mut self, who: usize, seed: u64) -> usize {
+        let device = self.members[who].link_device(&self.world.pki, seed).await;
+        let identity = |member: &Member| member.endpoint.clone();
+        let mut devices = Vec::new();
+        for endpoint in [identity(&self.members[who]), identity(&device)] {
+            devices.push(endpoint.identity().await.unwrap().certificate.statement);
+        }
+        let credential = &device.facts.credential.statement;
+        self.world
+            .broker
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(device.principal),
+                rtk_kt::KtEntry {
+                    principal: device.principal,
+                    devices,
+                    custodian_keys: Vec::new(),
+                    credentials: vec![credential.clone()],
+                    controller_set: credential.controller_set.clone(),
+                    attributes: Vec::new(),
+                },
+                self.world.pki.now(),
+            )
+            .unwrap();
+        let client = self.world.client(&device).await;
+        let first = device.endpoint.drive_introductions(&client, None).await;
+        first.unwrap();
+        self.members.push(device);
+        self.clients.push(client);
+        self.members.len() - 1
     }
     /// End the process of `who` and start it again.
     async fn restart(&mut self, who: usize) {
@@ -455,5 +487,175 @@ async fn a_refused_welcome_takes_the_device_out_again() {
             ))
     })
     .await;
+    team.close().await;
+}
+
+/// Two members invite the same person at the same moment, and it accepts both: it is added once,
+/// and both read that it joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_may_invite_the_same_person_at_once() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7381, 4).await;
+    const DAVE: usize = 3;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    // Bob may invite too.
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(
+            ["read", "send", "invite"]
+                .map(|right| rtk_policy::Right::new(right).unwrap())
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let bob = team.members[BOB].principal;
+    let alice = &team.members[ALICE].endpoint;
+    let edit = alice.publish_authority(team.space, bob, rules).await;
+    let accepted = team.clients[ALICE].wait_accepted(edit.unwrap(), sdk::WAIT);
+    accepted.await.unwrap();
+    let endpoint = &team.members[BOB].endpoint;
+    sdk::eventually(endpoint, || async {
+        endpoint
+            .invite(team.space, team.members[DAVE].principal)
+            .await
+            .is_ok()
+    })
+    .await;
+
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    for by in [ALICE, BOB] {
+        team.invite(by, CAROL).await;
+        team.invite(by, DAVE).await;
+    }
+    let carol = &team.members[CAROL].endpoint;
+    team.until("both invitations", async || {
+        carol.airlock().await.unwrap().len() == 2
+    })
+    .await;
+    let inviters: Vec<_> = carol.airlock().await.unwrap();
+    assert_ne!(inviters[0].inviter, inviters[1].inviter);
+    sdk::accept_from_airlock(&team.members[CAROL], team.space).await;
+    for by in [ALICE, BOB] {
+        for whom in [CAROL, DAVE] {
+            assert_eq!(team.settled(by, whom).await, IntroductionStatus::Accepted);
+        }
+    }
+    for who in [ALICE, BOB, CAROL, DAVE] {
+        team.until("four members", async || {
+            team.is_in(who).await && team.size(who).await == 4
+        })
+        .await;
+    }
+    assert!(carol.airlock().await.unwrap().is_empty());
+    team.say(CAROL, &[ALICE, BOB, DAVE]).await;
+    team.close().await;
+}
+
+/// The space's terms change after Bob consented: he is asked again, about what it is now, and
+/// nobody is added on the old answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_terms_are_asked_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7391, 2).await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    team.pass(BOB).await.unwrap();
+
+    let alice = &team.members[ALICE].endpoint;
+    let policy = alice.managed_policy(team.space).await.unwrap();
+    let (id, _) = alice
+        .change_space_policy(
+            team.space,
+            policy.generation,
+            rtk_sdk::space_management::PolicyChange {
+                kt_max_staleness: Some(DurationMs::from_mins(30)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.clients[ALICE].flush();
+    team.clients[ALICE]
+        .wait_accepted(id, sdk::WAIT)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 1, "his answer was to other terms");
+    let bob = &team.members[BOB].endpoint;
+    team.until("the new question", async || {
+        !bob.airlock().await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    let joined = bob.managed_policy(team.space).await.unwrap();
+    assert_eq!(joined.kt_max_staleness, DurationMs::from_mins(30));
+    team.close().await;
+}
+
+/// Both of Bob's devices come in after one invitation, and Alice brings in her own second device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_device_of_both_sides_comes_in() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7401, 2).await;
+    let bobs_phone = team.link(BOB, 7408).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's devices", async || {
+        team.is_in(BOB).await && team.is_in(bobs_phone).await
+    })
+    .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    let alices_phone = team.link(ALICE, 7409).await;
+    team.invite(ALICE, ALICE).await;
+    team.until("Alice's phone", async || team.is_in(alices_phone).await)
+        .await;
+    for who in [ALICE, BOB, bobs_phone, alices_phone] {
+        team.until("four devices", async || team.size(who).await == 4)
+            .await;
+    }
+    team.say(alices_phone, &[ALICE, BOB, bobs_phone]).await;
+    team.close().await;
+}
+
+/// Who was removed can be invited again, on the same device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_can_return() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7411, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.clients[ALICE].flush();
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    let bob = &team.members[BOB].endpoint;
+    sdk::eventually(bob, || async { !team.is_in(BOB).await }).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's return", async || team.is_in(BOB).await)
+        .await;
+    team.say(BOB, &[ALICE]).await;
+    team.say(ALICE, &[BOB]).await;
     team.close().await;
 }
