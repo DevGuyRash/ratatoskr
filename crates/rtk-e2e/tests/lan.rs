@@ -49,6 +49,18 @@ async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
         .verifying_key();
     let port = rtk_testkit::free_port();
     let config = write_config_for(&env, &state, &Stores::main(&env), &[&bootstrap.anchor], "");
+    // Without client certificates it would announce a sequencer that anybody may talk to (§5.1).
+    let open = tokio::process::Command::new(daemon.executable())
+        .args(["broker", "--announce-lan", "--config"])
+        .arg(&config)
+        .kill_on_drop(true)
+        .output();
+    let open = tokio::time::timeout(Duration::from_secs(60), open)
+        .await
+        .expect("it does not start")
+        .unwrap();
+    assert!(!open.status.success());
+    assert!(String::from_utf8_lossy(&open.stderr).contains("server.client_ca"));
     let text = std::fs::read_to_string(&config).unwrap().replace(
         "listen = \"127.0.0.1:0\"\n",
         &format!("listen = \"0.0.0.0:{port}\"\nclient_ca = \"ca.pem\"\n"),
