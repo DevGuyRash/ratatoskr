@@ -133,7 +133,11 @@ fn image() {
     let image = Path::new("/image");
     let at = |path: &str| image.join(path);
     std::fs::create_dir(at("etc")).unwrap();
-    std::fs::write(at("etc/passwd"), "owner:x:1000:1000::/:/usr/bin/bash\n").unwrap();
+    std::fs::write(
+        at("etc/passwd"),
+        "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\n",
+    )
+    .unwrap();
     std::fs::write(at("etc/group"), "owner:x:1000:\n").unwrap();
     let refused = |result: rtkd_core::Result<()>, outcome: Outcome| {
         assert_eq!(result.unwrap_err().outcome(), outcome);
@@ -143,7 +147,7 @@ fn image() {
     let first = signed(&key, "first");
 
     // Refused with nothing changed: an unpinned signer, records of other bytes, no pins, no
-    // operator, an unknown operator, and a service identity as the operator.
+    // operator, an unknown one, and a service identity or root as the operator.
     let mut unpinned = first.clone();
     unpinned.release_signers = vec![other.verifying_key()];
     refused(unpinned.apply(), Outcome::SignatureInvalid);
@@ -157,6 +161,7 @@ fn image() {
         (None, Outcome::Malformed),
         (Some("nobody-here"), Outcome::NotFound),
         (Some("rtk-custodian"), Outcome::PolicyDenied),
+        (Some("root"), Outcome::PolicyDenied),
     ] {
         let mut installer = first.clone();
         installer.operator = operator.map(str::to_owned);

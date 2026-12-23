@@ -180,6 +180,24 @@ fn account(root: &Path, file: &str, name: &str, field: usize) -> Result<Option<S
     }
 }
 
+/// The operator's UID. A live installation finds the account as the services will, in whatever
+/// directory this host's name service reads; an image has only its own file.
+fn operator_account(root: &Path, name: &str) -> Result<u32> {
+    let uid = if root == Path::new("/") {
+        nix::unistd::User::from_name(name)
+            .map_err(|error| Error::Io(error.into()))?
+            .map(|user| user.uid.as_raw())
+    } else {
+        account(root, "passwd", name, 2)?.and_then(|uid| uid.parse().ok())
+    };
+    match uid {
+        None => Err(Error::refused(Outcome::NotFound, "operator account")),
+        // Nothing separates a custodian from root, which the operator's agents would run as.
+        Some(0) => Err(Error::denied("root cannot operate the services")),
+        Some(uid) => Ok(uid),
+    }
+}
+
 /// Bytes the administrator named, from a source only read, never trusted for its location.
 fn source(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
@@ -315,9 +333,7 @@ impl SystemInstaller {
                 "a service identity cannot operate the services",
             ));
         }
-        let operator_uid: u32 = account(root, "passwd", &operator, 2)?
-            .and_then(|uid| uid.parse().ok())
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "operator account"))?;
+        let operator_uid = operator_account(root, &operator)?;
         let known = match &old {
             Some(old) => old.services()?,
             None => BTreeSet::new(),
