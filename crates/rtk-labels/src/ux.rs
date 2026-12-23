@@ -362,6 +362,28 @@ impl DisclosureLine {
         !matches!(self.state.as_str(), "rejected" | "not-occurred")
     }
 }
+/// A time as a person reads it, to the minute, in UTC.
+fn when(at: Timestamp) -> String {
+    let minutes = at.as_millis() / 60_000;
+    // Civil date from days since 1970-01-01, counted in years that begin in March.
+    let days = minutes / 1440 + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    format!(
+        "{:04}-{month:02}-{:02} {:02}:{:02} UTC",
+        era * 400 + year + u64::from(month <= 2),
+        of_year - (153 * shifted + 2) / 5 + 1,
+        minutes % 1440 / 60,
+        minutes % 60,
+    )
+}
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -638,6 +660,9 @@ pub struct UnknownAnswer {
     pub effects: Vec<UnknownEffect>,
     /// Attempts whose executor still holds its claim: they may yet report an outcome.
     pub in_progress: u64,
+    /// Requests with an attempt on record whose request is not held here, so that nothing here
+    /// says what they were for or whether they were settled.
+    pub unplaced: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -817,13 +842,39 @@ impl SecurityAnswer {
             exported_objects: objects.render(),
             operator_statement,
         };
-        let text = [
+        let mut text = [
             answer.label_text.as_str(),
             answer.history.as_str(),
             answer.declared_destinations.as_str(),
             answer.exported_objects.as_str(),
         ]
         .join("\n");
+        text.push_str(&format!(
+            "\n{} device{} can read what is sent now (epoch {}):",
+            answer.roster.len(),
+            if answer.roster.len() == 1 { "" } else { "s" },
+            answer.epoch
+        ));
+        for member in &answer.roster {
+            text.push_str(&format!(
+                "\n- {} on {}: admitted by {}{}; key {}",
+                member.principal,
+                member.device,
+                member.admission,
+                if member.admission_host_satisfiable {
+                    ", which the host could satisfy alone"
+                } else {
+                    ""
+                },
+                member.key_custody,
+            ));
+        }
+        text.push_str("\nOperator statement: ");
+        text.push_str(&if answer.operator_statement.is_empty() {
+            "none is held here.".to_owned()
+        } else {
+            answer.operator_statement.join("; ")
+        });
         Self::new(QuestionId::Ux3, TypedAnswer::Confidentiality(answer), text)
     }
     pub fn conversation(answer: ConversationAnswer) -> Self {
@@ -857,14 +908,21 @@ impl SecurityAnswer {
     }
     pub fn link(answer: LinkAnswer) -> Self {
         let text = format!(
-            "{} {} link, {}. Read by: {}. Host-proof on: {}.{}",
+            "{} {} link ({}), {}, until {}. Used {}{}. Read by: {}. Host-proof on: {}.{}",
             answer.level,
             answer.verb,
+            answer.retrieval_mode,
             if answer.live {
                 "live"
             } else {
                 "no longer served"
             },
+            when(answer.expiry),
+            answer.redemptions,
+            answer
+                .uses_allowed
+                .map(|allowed| format!(" of {allowed} times"))
+                .unwrap_or_else(|| " times, without a limit".into()),
             answer.readers,
             if answer.host_proof_paths.is_empty() {
                 "no opening path".into()
@@ -880,11 +938,16 @@ impl SecurityAnswer {
         Self::new(QuestionId::Ux7, TypedAnswer::Link(answer), text)
     }
     pub fn secret(answer: SecretAnswer) -> Self {
-        let text = answer.statements.join("\n");
+        let mut text = if answer.revoked {
+            "Revoked: no new use of it is allowed.\n".to_owned()
+        } else {
+            String::new()
+        };
+        text.push_str(&answer.statements.join("\n"));
         Self::new(QuestionId::Ux8, TypedAnswer::Secret(answer), text)
     }
     pub fn consent(answer: ConsentAnswer) -> Self {
-        let text = if answer.rules.is_empty() {
+        let mut text = if answer.rules.is_empty() {
             "No rule of yours is in force: the built-in defaults decide who may reach you."
                 .to_owned()
         } else {
@@ -898,7 +961,11 @@ impl SecurityAnswer {
                         rule.what,
                         rule.who,
                         rule.scope,
-                        if rule.expired { " (expired)" } else { "" },
+                        match rule.expiry {
+                            Some(expiry) if rule.expired => format!(" (expired {})", when(expiry)),
+                            Some(expiry) => format!(" (until {})", when(expiry)),
+                            None => " (no expiry)".into(),
+                        },
                         if rule.grows_with_membership {
                             " (grows with membership)"
                         } else {
@@ -914,6 +981,12 @@ impl SecurityAnswer {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        text.push_str("\nYour messages may cross: ");
+        text.push_str(&if answer.bridge_opt_ins.is_empty() {
+            "no bridge.".to_owned()
+        } else {
+            answer.bridge_opt_ins.join(", ")
+        });
         Self::new(QuestionId::Ux9, TypedAnswer::Consent(answer), text)
     }
     /// `None` when the endpoint does not know where its controller keys are held.
@@ -943,8 +1016,9 @@ impl SecurityAnswer {
         };
         for change in &answer.pending {
             text.push_str(&format!(
-                "\nA change is pending ({}): object before its window closes, or it takes effect.",
-                change.proposal
+                "\nA change is pending ({}): object before {}, or it takes effect.",
+                change.proposal,
+                when(change.objection_until)
             ));
         }
         Self::new(QuestionId::Ux11, TypedAnswer::Controller(answer), text)
@@ -963,17 +1037,39 @@ impl SecurityAnswer {
                     } else {
                         key.roles
                             .iter()
-                            .map(|role| match role.role {
-                                KeyRole::Device => "device",
-                                KeyRole::Controller => "controller",
-                                KeyRole::RecoverySigner => "recovery signer",
-                                KeyRole::MailEncryption => "mail encryption",
-                                KeyRole::MailSigning => "mail signing",
+                            .map(|role| {
+                                let name = match role.role {
+                                    KeyRole::Device => "device",
+                                    KeyRole::Controller => "controller",
+                                    KeyRole::RecoverySigner => "recovery signer",
+                                    KeyRole::MailEncryption => "mail encryption",
+                                    KeyRole::MailSigning => "mail signing",
+                                };
+                                match role.binding_expiry {
+                                    Some(expiry) => format!("{name} until {}", when(expiry)),
+                                    None => name.to_owned(),
+                                }
                             })
                             .collect::<Vec<_>>()
                             .join(", ")
                     },
-                    if key.revoked { " (revoked)" } else { "" }
+                    [
+                        key.revoked.then(|| " (revoked)".to_owned()),
+                        match key.external_status {
+                            ExternalKeyStatus::NotApplicable => None,
+                            ExternalKeyStatus::Missing => {
+                                Some(" (its issuer's status was never read)".into())
+                            }
+                            ExternalKeyStatus::CheckedAt(at) => {
+                                Some(format!(" (its issuer's status read {})", when(at)))
+                            }
+                        },
+                        (key.two_way_attested == Some(false))
+                            .then(|| " (not attested in both directions)".to_owned()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<String>()
                 )
             })
             .collect::<Vec<_>>()
@@ -1026,16 +1122,23 @@ impl SecurityAnswer {
         let text = format!(
             "Stopped now: {}. {} Already escaped: {}.{}",
             list(&answer.stopped_now),
-            if answer.stops_at.is_some() {
-                "Tokens issued before it stop at the time given."
-            } else {
-                "When tokens issued before it stop is not known here."
-            },
+            answer.stops_at.map_or_else(
+                || "When tokens issued before it stop is not known here.".to_owned(),
+                |at| format!("Tokens issued before it stop by {}.", when(at)),
+            ),
             list(&answer.already_escaped),
             if answer.rotate_at_source.is_empty() {
-                ""
+                String::new()
             } else {
-                " Rotate the listed secrets at their source."
+                format!(
+                    " Rotate at their source: {}.",
+                    answer
+                        .rotate_at_source
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
         );
         Self::new(QuestionId::Ux15, TypedAnswer::Revocation(answer), text)
@@ -1059,9 +1162,26 @@ impl SecurityAnswer {
             1 => "1 effect may or may not have happened.".to_owned(),
             n => format!("{n} effects may or may not have happened."),
         };
+        for effect in &answer.effects {
+            text.push_str(&format!(
+                "\n- {} for {} in {}{}{}",
+                effect.operation,
+                effect.request,
+                effect.space,
+                effect
+                    .attempted_at
+                    .map(|at| format!(", attempted {}", when(at)))
+                    .unwrap_or_default(),
+                if effect.evidence_gap {
+                    ", evidence-gap: the record of its attempts is incomplete"
+                } else {
+                    ""
+                },
+            ));
+        }
         if answer.in_progress > 0 {
             text.push_str(&format!(
-                " {} {} still running and may yet report an outcome.",
+                "\n{} {} still running and may yet report an outcome.",
                 answer.in_progress,
                 if answer.in_progress == 1 { "is" } else { "are" }
             ));

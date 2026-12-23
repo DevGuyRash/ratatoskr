@@ -125,12 +125,21 @@ byte_id!(
     LinkId, 16, "link"
 );
 byte_id!(
+    /// One introduction of a principal to another (§12.9). 128-bit random, so that the host that
+    /// carries it learns nothing of the space it proposes.
+    IntroductionId, 16, "introduction"
+);
+byte_id!(
     /// A webhook, notify, or ingest registration (§17.3, §17.6).
     RegistrationId, 16, "registration"
 );
 byte_id!(
     /// One execution attempt of an effect (§10.3).
     AttemptId, 16, "attempt"
+);
+byte_id!(
+    /// One run of an agent, launched for the wakes that reached it (§11.7).
+    ActivationId, 16, "activation"
 );
 byte_id!(
     /// A ceremony proposal awaiting a human decision (§20.1).

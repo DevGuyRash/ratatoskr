@@ -43,6 +43,7 @@ pub fn exchange(
         Request::ExtInstall(args) => Box::pin(unary::<ops::ExtInstall>(client, args)),
         Request::ExtGrant(args) => Box::pin(unary::<ops::ExtGrant>(client, args)),
         Request::ExtInvoke(args) => Box::pin(unary::<ops::ExtInvoke>(client, args)),
+        Request::ExtRemove(args) => Box::pin(unary::<ops::ExtRemove>(client, args)),
         Request::ExtSwap(args) => Box::pin(unary::<ops::ExtSwap>(client, args)),
         Request::SpaceInventory(args) => Box::pin(unary::<ops::SpaceInventory>(client, args)),
         Request::SpaceLabelsSet(args) => Box::pin(unary::<ops::SpaceLabelsSet>(client, args)),
@@ -96,6 +97,9 @@ pub fn exchange(
         Request::SpaceUpdate(args) => Box::pin(unary::<ops::SpaceUpdate>(client, args)),
         Request::SpaceLeave(args) => Box::pin(unary::<ops::SpaceLeave>(client, args)),
         Request::SpaceInvite(args) => Box::pin(unary::<ops::SpaceInvite>(client, args)),
+        Request::SpaceInviteWithdraw(args) => {
+            Box::pin(unary::<ops::SpaceInviteWithdraw>(client, args))
+        }
         Request::SpaceRemove(args) => Box::pin(unary::<ops::SpaceRemove>(client, args)),
         Request::SpaceFork(args) => Box::pin(unary::<ops::SpaceFork>(client, args)),
         Request::SpaceRecovery(args) => Box::pin(unary::<ops::SpaceRecovery>(client, args)),
@@ -113,6 +117,10 @@ pub fn exchange(
         Request::TemplateList(args) => Box::pin(unary::<ops::TemplateList>(client, args)),
         Request::TemplateGet(args) => Box::pin(unary::<ops::TemplateGet>(client, args)),
         Request::TemplateApply(args) => Box::pin(unary::<ops::TemplateApply>(client, args)),
+        Request::AdapterStatus(args) => Box::pin(unary::<ops::AdapterStatus>(client, args)),
+        Request::AdapterHooks(args) => Box::pin(unary::<ops::AdapterHooks>(client, args)),
+        Request::InboxHook(args) => Box::pin(unary::<ops::InboxHook>(client, args)),
+        Request::InboxPresented(args) => Box::pin(unary::<ops::InboxPresented>(client, args)),
         Request::Dm(args) => Box::pin(unary::<ops::Dm>(client, args)),
         Request::Pair(args) => Box::pin(unary::<ops::Pair>(client, args)),
         Request::Join(args) => Box::pin(unary::<ops::Join>(client, args)),

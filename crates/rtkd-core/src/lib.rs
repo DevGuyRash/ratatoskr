@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(unix, windows))]
+pub mod agent;
+#[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(any(unix, windows))]
 pub(crate) mod bound_use;

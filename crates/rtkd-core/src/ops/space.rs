@@ -236,23 +236,23 @@ pub(super) async fn dispatch(
             .await
         }
         (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
-            let invitation = endpoint
+            let principal = super::handle::target(&context, &endpoint, input.target).await?;
+            endpoint
                 .endpoint()
-                .invite(input.space, input.principal)
+                .invite_member(input.space, principal, input.note)
                 .await
                 .map_err(domain)?;
-            let proposal = endpoint
+            let sent = context.decided(&endpoint, principal, input.space).await?;
+            crate::api::completed(operation, super::airlock::sent_view(sent))
+        }
+        (OperationId::SpaceInviteWithdraw, Request::SpaceInviteWithdraw(input)) => {
+            endpoint
                 .endpoint()
-                .prepare_outgoing_invitation(invitation)
+                .withdraw_invitation(input.space, input.principal)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::ProposalView {
-                    proposal: rtk_api::dto::Rce::new(&proposal)
-                        .map_err(|_| Error::malformed("invitation proposal"))?,
-                },
-            )
+            context.lifecycle.introductions.notify_one();
+            crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
             search(operation, input, &endpoint).await
@@ -264,7 +264,7 @@ pub(super) async fn dispatch(
             remove(operation, input.space, endpoint.principal(), &endpoint).await
         }
         (OperationId::Dm, Request::Dm(input)) => {
-            use rtk_api::dto::{DmRequest, PrincipalTarget};
+            use rtk_api::dto::DmRequest;
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
@@ -274,16 +274,7 @@ pub(super) async fn dispatch(
                         .await
                 }
                 DmRequest::Direct { target, new, note } => {
-                    let peer = match target {
-                        PrincipalTarget::Id { principal } => principal,
-                        PrincipalTarget::Handle { handle } => {
-                            let canonical = rtk_identity::normalize_handle(&handle)
-                                .map_err(domain)?
-                                .as_str();
-                            super::handle::resolve(&endpoint, &context.state_dir, &canonical)
-                                .await?
-                        }
-                    };
+                    let peer = super::handle::target(&context, &endpoint, target).await?;
                     endpoint
                         .endpoint()
                         .open_direct(template, peer, new, note)
@@ -312,8 +303,13 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(domain)?;
                     let peer = invitation.statement.invitee;
-                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
-                        return crate::api::completed(operation, space_view(&info));
+                    let sent = context.decided(&endpoint, peer, space).await?;
+                    if sent.status == rtk_sdk::IntroductionStatus::Accepted {
+                        let info = endpoint.endpoint().space_info(space).await;
+                        return crate::api::completed(
+                            operation,
+                            space_view(&info.map_err(domain)?),
+                        );
                     }
                     let proposal = endpoint
                         .endpoint()
@@ -429,6 +425,11 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
     })
 }
 
+/// What a creator without controller separation is told: both ways to a group space (§25 F1).
+const SEPARATE_OR_ACCEPT: &str = "whoever administers this space needs a controller its agents \
+    cannot reach: link a second device of yours, or create the space with `rtk space create --name \
+    NAME --without-separation`, which every member reads before joining";
+
 /// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
 async fn search(
     operation: OperationId,
@@ -503,26 +504,30 @@ async fn create(
         SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
         _ => SpaceKind::Group,
     };
-    let space = if let Ok(client) = endpoint.sequencer().await {
-        let space = endpoint
-            .endpoint()
-            .create_pending_named_space(template, kind, options)
-            .await
-            .map_err(domain)?;
-        endpoint
-            .endpoint()
-            .publish_space(&client, space)
-            .await
-            .map_err(domain)?;
-        client.flush();
-        space
-    } else {
-        endpoint
-            .endpoint()
-            .create_named_space(template, kind, options)
-            .await
-            .map_err(domain)?
+    let sdk = endpoint.endpoint();
+    let client = endpoint.sequencer().await.ok();
+    let created = match &client {
+        Some(_) => {
+            sdk.create_pending_named_space(template, kind, options)
+                .await
+        }
+        None => sdk.create_named_space(template, kind, options).await,
     };
+    let space = match created {
+        Err(error) if error.outcome() == Outcome::SeparationRequired => {
+            return crate::api::reported(
+                operation,
+                Outcome::SeparationRequired,
+                None,
+                Some(SEPARATE_OR_ACCEPT),
+            );
+        }
+        created => created.map_err(domain)?,
+    };
+    if let Some(client) = client {
+        sdk.publish_space(&client, space).await.map_err(domain)?;
+        client.flush();
+    }
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));
@@ -571,6 +576,13 @@ fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
     match profile {
         rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
         rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
+    }
+}
+pub(super) fn history_choice(history: &rtk_mls::HistoryPolicy) -> rtk_api::dto::HistoryPolicy {
+    match history {
+        rtk_mls::HistoryPolicy::None => rtk_api::dto::HistoryPolicy::None,
+        rtk_mls::HistoryPolicy::ReShare => rtk_api::dto::HistoryPolicy::ReShare,
+        rtk_mls::HistoryPolicy::Archive { .. } => rtk_api::dto::HistoryPolicy::Archive,
     }
 }
 fn history_for(

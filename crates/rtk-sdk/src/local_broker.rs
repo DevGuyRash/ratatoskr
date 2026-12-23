@@ -193,9 +193,8 @@ async fn provision(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io(error)),
     }
-    let entry = entry(identity, attributes);
     let bootstrap = directory.join("enrollment-kt.rce");
-    std::fs::write(&bootstrap, rtk_codec::to_vec(&entry)?).map_err(io)?;
+    std::fs::write(&bootstrap, rtk_codec::to_vec(&entry(identity, attributes))?).map_err(io)?;
     let mut config =
         rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).map_err(refused)?;
     config.server.listen = (std::net::Ipv4Addr::LOCALHOST, 0).into();

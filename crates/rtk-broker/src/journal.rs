@@ -1431,6 +1431,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 }
                 tx.delete_sequenced(StateTable::Registers, candidates_key)
                     .await?;
+                tx.delete_sequenced(
+                    StateTable::Registers,
+                    crate::quorum::message_key(delivery.target.seq),
+                )
+                .await?;
             }
         }
         match &event {

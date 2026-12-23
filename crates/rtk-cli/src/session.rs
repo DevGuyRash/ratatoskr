@@ -3,7 +3,12 @@
 
 use crate::{DaemonLease, SurfaceClient, SurfaceError};
 use rtk_types::{HasOutcome as _, Outcome};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+
+/// How often a shared daemon is started before its failure stands, and how long the daemon that
+/// may hold the installation is waited for in between.
+const STARTS: usize = 3;
+const HANDOVER: Duration = Duration::from_secs(3);
 
 /// The agent of the installation a caller acts as.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +52,7 @@ pub async fn connect(
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let (client, lease) = match (running(state).await, start) {
         (Some(client), _) => (client, None),
+        (None, Some(start)) if start.share => start_shared(state, start).await?,
         (None, Some(start)) => {
             let lease = DaemonLease::start_owned(state, start).await?;
             (lease.client().clone(), Some(lease))
@@ -63,6 +69,36 @@ pub async fn connect(
                 lease.shutdown().await;
             }
             Err(error)
+        }
+    }
+}
+
+/// Start a daemon for the whole installation, or join the one another program starts meanwhile.
+/// A daemon also fails to start while the one before it is still stopping.
+async fn start_shared(
+    state: &Path,
+    start: Start,
+) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+    let mut starts = 0;
+    loop {
+        match DaemonLease::start_owned(state, start).await {
+            Ok(lease) => return Ok((lease.client().clone(), Some(lease))),
+            Err(SurfaceError::DaemonEnded) => starts += 1,
+            Err(error) => return Err(error),
+        }
+        let joined = tokio::time::timeout(HANDOVER, async {
+            loop {
+                if let Some(client) = running(state).await {
+                    return client;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        match joined {
+            Ok(client) => return Ok((client, None)),
+            Err(_) if starts < STARTS => {}
+            Err(_) => return Err(SurfaceError::DaemonEnded),
         }
     }
 }

@@ -353,6 +353,22 @@ where
         alice.endpoint.preserved_report(source).await.unwrap(),
         packet
     );
+    // It is good only while Bob is the moderator: nobody else can open it.
+    let off = alice.endpoint.declare_moderator(space, None).await.unwrap();
+    let off = a.wait_accepted(off, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= off
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .preserved_report(source)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
     // Each attempt that was not sent left its intent on the ledger with no outcome; the attempt
     // that was made left its outcome.
     let evidence = alice.endpoint.disclosures(space, None, 10).await.unwrap();

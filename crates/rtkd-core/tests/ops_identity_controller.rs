@@ -700,10 +700,13 @@ async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identi
         .unwrap()
 }
 
-fn invite(f: &Fixture) -> MemberRequest {
-    MemberRequest {
+fn invite(f: &Fixture) -> InviteRequest {
+    InviteRequest {
         space: f.space,
-        principal: f.members[2].principal(),
+        target: PrincipalTarget::Id {
+            principal: f.members[2].principal(),
+        },
+        note: None,
     }
 }
 
@@ -5684,6 +5687,68 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
     assert!(after.alerts.is_empty());
     // What was accepted is expected from now on.
     assert_eq!(observe().await.state, rtk_sdk::MonitorState::Fresh);
+    a.close().await;
+    f.close().await;
+}
+
+/// §20.1: "acknowledging … evidence-gap decisions" needs a person. Whoever holds an API token gets
+/// a proposal; the resolution is recorded when a separated device confirms it, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
+    let f = Fixture::new().await;
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let request = rtk_types::RequestId::from_bytes([171; 16]);
+    api::completed(
+        a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: f.space,
+            thread: endpoint.space_info(f.space).await.unwrap().main_thread,
+            request,
+            operation: "send".into(),
+            args: serde_json::json!({"text": "work"}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: endpoint
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_mins(10)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![],
+            idempotency_key: rtk_types::RequestId::from_bytes([172; 16]),
+        })
+        .await,
+    );
+    let reconcile = async || {
+        a.call::<ops::Reconcile>(&ReconcileRequest {
+            request,
+            attempt: None,
+            resolution: rtk_proto::Resolution::Abandoned,
+            note: String::new(),
+        })
+        .await
+    };
+    let proposal = proposed(reconcile().await, Outcome::CeremonyRequired);
+    assert_eq!(
+        proposed(reconcile().await, Outcome::CeremonyRequired),
+        proposal,
+        "asking again records nothing and asks for the same decision"
+    );
+    let text = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(text.contains(&request.to_string()) && text.contains("evidence-gap"));
+    assert!(text.contains("Abandon it?"), "{text}");
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        endpoint.proposal(proposal).await.is_err(),
+        "the decision is spent"
+    );
     a.close().await;
     f.close().await;
 }

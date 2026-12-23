@@ -332,7 +332,9 @@ impl Default for TemplatePolicy {
     }
 }
 
-/// F1's controller/separation floor for built-in multi-party templates.
+/// F1's controller/separation floor for built-in multi-party templates. A template never sets less;
+/// a space may, by its own signed policy ([`check`](Self::check)). The product floor, which nobody
+/// can lower, is another rule: an approval that needs a human always needs a separated one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateFloor {
     /// Rights covered by the floor.
@@ -341,6 +343,34 @@ pub struct TemplateFloor {
     pub min_controller_keys: u8,
     /// Maximum enum value (CC-1 or CC-2) accepted.
     pub max_separation: ControllerSeparation,
+}
+
+impl TemplateFloor {
+    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for a
+    /// controller.
+    pub fn check(&self) -> Result<(), PolicyError> {
+        if self.min_controller_keys == 0 || !self.covers_every_right() {
+            return Err(PolicyError::InvalidTemplate);
+        }
+        Ok(())
+    }
+
+    fn covers_every_right(&self) -> bool {
+        normative_floor_rights()
+            .iter()
+            .all(|required| self.rights.iter().any(|granted| granted.covers(required)))
+    }
+
+    /// Whether a member may hold these rights although nothing separates its controller from it.
+    pub fn without_separation(&self) -> bool {
+        self.max_separation == ControllerSeparation::Cc3
+    }
+
+    /// Whether this asks for at least as much as `other`.
+    pub fn is_at_least(&self, other: &Self) -> bool {
+        self.min_controller_keys >= other.min_controller_keys
+            && self.max_separation <= other.max_separation
+    }
 }
 
 impl Default for TemplateFloor {
@@ -438,13 +468,7 @@ impl TemplateDocument {
         }
         if self.policy.floor.min_controller_keys < 2
             || self.policy.floor.max_separation > ControllerSeparation::Cc2
-            || !normative_floor_rights().iter().all(|required| {
-                self.policy
-                    .floor
-                    .rights
-                    .iter()
-                    .any(|granted| granted.covers(required))
-            })
+            || !self.policy.floor.covers_every_right()
         {
             return Err(PolicyError::InvalidTemplate);
         }

@@ -100,7 +100,7 @@ pub(crate) fn content(
     let (ticket, token, claim_key) = crate::identity_ticket::issue_bearer(
         ctx,
         spec.kind,
-        rtk_types::KeyCustody::PrincipalHeld,
+        KeyCustody::PrincipalHeld,
         Some(lifetime),
     )?;
     ctx.tx

@@ -1933,6 +1933,7 @@ fn foreign_delivery(
     // read of it. A commit is a control, which never is.
     let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
+    let mut oversteps = false;
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
@@ -1972,6 +1973,7 @@ fn foreign_delivery(
                     }
                     let summary = staged.summary().clone();
                     let at = annotation.statement.delivered_at;
+                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -2040,8 +2042,13 @@ fn foreign_delivery(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    is_commit == Some(true),
-                    &error,
+                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
+                        crate::contradiction::Breaks::Lock
+                    } else if oversteps {
+                        crate::contradiction::Breaks::Authority
+                    } else {
+                        crate::contradiction::Breaks::Nothing
+                    },
                 )?;
             }
             if !commit {

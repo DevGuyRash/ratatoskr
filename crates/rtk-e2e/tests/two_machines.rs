@@ -479,13 +479,13 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let give = name(carol, "Carol@example.org");
     let given = server.machine.done(&["handle", "issue", "--args", &give]);
     assert_eq!(given["canonical_handle"], "carol@example.org");
-    let resolve = |handle: &str| {
+    let resolve = |machine: &Machine, handle: &str| {
         let asked = json!({ "handle": handle }).to_string();
-        bob.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
+        machine.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
     };
-    let found = resolve("carol@example.org");
+    let found = resolve(&bob, "carol@example.org");
     assert_eq!(found["result"]["principal"], carol, "{found}");
-    assert_eq!(resolve("nobody@example.org")["status"], "reported");
+    assert_eq!(resolve(&bob, "nobody@example.org")["status"], "reported");
     // A name that looks like one that is taken is refused, and so is anybody but the operator.
     let taken = server.machine.rtk(&[
         "handle",
@@ -508,8 +508,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     server
         .machine
         .done(&["handle", "rename", "--args", &rename.to_string()]);
-    assert_eq!(resolve("carolyn@example.org")["result"]["principal"], carol);
-    assert_eq!(resolve("carol@example.org")["outcome"], "handle-retired");
+    assert_eq!(resolve(&bob, "carolyn@example.org")["result"]["principal"], carol);
+    // Asked by somebody who did not look it up before: a lookup stays good for a while.
+    assert_eq!(
+        resolve(&ada, "carol@example.org")["outcome"],
+        "handle-retired"
+    );
     // It works once.
     let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
     assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");

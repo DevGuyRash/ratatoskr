@@ -340,12 +340,21 @@ where
             supersedes: None,
         })
     };
-    let report = rtk_codec::to_vec(&rtk_sdk::ReportBundle {
-        reason: "reason".into(),
+    // As it travels: only its author can build one, for a moderator the space has.
+    #[derive(serde::Serialize)]
+    struct Bundle {
+        reason: rtk_crypto::HpkeEnvelope,
+        reported: Vec<rtk_sdk::EncryptedReport>,
+        context: Vec<rtk_sdk::EncryptedReport>,
+    }
+    let moderator = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7341));
+    let report = rtk_codec::to_vec(&Bundle {
+        reason: rtk_crypto::hpke_seal(&moderator.public_key(), b"reason", b"", b"reason").unwrap(),
         reported: Vec::new(),
         context: Vec::new(),
     })
     .unwrap();
+    assert!(rtk_codec::from_slice::<rtk_sdk::ReportBundle>(&report).is_ok());
     let report = post(Payload::Report(report), None).await;
     assert_eq!(
         delegate
