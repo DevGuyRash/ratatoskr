@@ -45,6 +45,8 @@ pub mod release;
 pub mod roles;
 pub mod sandbox;
 #[cfg(any(unix, windows))]
+pub mod second_device;
+#[cfg(any(unix, windows))]
 pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;

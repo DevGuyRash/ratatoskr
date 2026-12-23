@@ -354,6 +354,17 @@ pub struct EnrollArgs {
     /// Check approval and install this device using the public ticket from --device-code.
     #[arg(long, value_name="TICKET", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub poll_device_code: Option<String>,
+    /// Print the text to carry to a second device (`rtkd device join` there), which will hold this
+    /// principal's controller keys away from its agents (§12.9).
+    #[arg(long, conflicts_with_all = ["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub add_device: bool,
+    /// Link the second device that answered with this text (`@FILE` reads it) and move the
+    /// controllers to the keys it made. Needs the code it shows.
+    #[arg(long, value_name = "ANSWER", requires = "code", conflicts_with_all = ["add_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub admit_device: Option<String>,
+    /// With `--admit-device`: the code the second device shows.
+    #[arg(long, requires = "admit_device")]
+    pub code: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -380,8 +391,9 @@ pub struct InstallArgs {
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
     /// Install, upgrade or remove the Linux system install, as root. The options after it are
-    /// those of `rtkd install --system`: `--operator`, `--distribution`, `--release-signer`,
-    /// `--conformance`, `--bridge`, `--network`, `--broker`, `--uninstall`.
+    /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
+    /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--uninstall`.
     #[arg(long)]
     pub system: bool,
     #[arg(long = "args")]
@@ -743,11 +755,21 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
-        let link = match &args.poll_device_code {
-            Some(ticket) => EnrollLink::PollDeviceCode {
+        let link = match (&args.poll_device_code, &args.admit_device) {
+            (Some(ticket), _) => EnrollLink::PollDeviceCode {
                 ticket: ticket.clone(),
             },
-            None => EnrollLink::DeviceCode,
+            (None, Some(answer)) => EnrollLink::AdmitDevice {
+                answer: match answer.strip_prefix('@') {
+                    Some(path) => {
+                        std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?
+                    }
+                    None => answer.clone(),
+                },
+                code: args.code.clone().ok_or(SurfaceError::Malformed)?,
+            },
+            (None, None) if args.add_device => EnrollLink::InviteDevice,
+            (None, None) => EnrollLink::DeviceCode,
         };
         let request = EnrollRequest {
             new_device: false,

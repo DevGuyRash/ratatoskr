@@ -24,6 +24,8 @@ mod installation;
 pub use install::{SystemInstaller, uninstall};
 #[cfg(target_os = "linux")]
 pub use installation::{Access, Installation, adopt, credential, notify_ready};
+#[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
+pub(crate) use installation::{cell_init, veiled_programs};
 
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
@@ -116,6 +118,8 @@ pub struct SystemInstallRequest {
     pub executable: PathBuf,
     /// The installed services; the endpoint is always one.
     pub services: BTreeSet<Service>,
+    /// Whether T-CELL's init is installed, whose machines the custodians then start (§7.11).
+    pub cells: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallFile {
@@ -133,7 +137,12 @@ pub struct SystemInstall {
 /// both while parts of the service's own are masked, so only the custodian also takes the
 /// directives that mask them.
 const HARDENING: &str = "UMask=0077\nRestartSec=2s\nKillMode=control-group\nTimeoutStartSec=120s\nTimeoutStopSec=20s\nLimitCORE=0\nNoNewPrivileges=true\nCapabilityBoundingSet=\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n";
-const CUSTODIAN_HARDENING: &str = "ProtectKernelModules=true\nProtectKernelTunables=true\nProtectKernelLogs=true\nProtectControlGroups=true\nProtectProc=invisible\nRestrictNamespaces=true\n";
+const CUSTODIAN_HARDENING: &str = "ProtectKernelTunables=true\nProtectKernelLogs=true\nProtectControlGroups=true\nProtectProc=invisible\nRestrictNamespaces=true\n";
+
+/// A custodian that starts no veiled cell needs neither the kernel's files nor KVM.
+const NO_CELLS: &str = "ProtectKernelModules=true\n";
+/// T-CELL boots the running kernel's own image, which is among its modules, under KVM.
+const CELLS: &str = "SupplementaryGroups=kvm\n";
 
 struct Unit<'a> {
     description: String,
@@ -200,6 +209,11 @@ impl SystemInstall {
             return Err(Error::absent("voice bridge needs call media"));
         }
         let mut files = Vec::new();
+        let custodian_hardening = [
+            CUSTODIAN_HARDENING,
+            if request.cells { CELLS } else { NO_CELLS },
+        ]
+        .concat();
         let mut users =
             format!("u {CUSTODIAN_USER} - \"Ratatoskr custodian\" /var/lib/{CUSTODIAN_USER}\n");
         for service in &request.services {
@@ -219,7 +233,7 @@ impl SystemInstall {
                     // A custody restore ends the process cleanly to adopt the restored store.
                     restart: "always",
                     credentials: credential_line("link", *service),
-                    hardening: CUSTODIAN_HARDENING,
+                    hardening: &custodian_hardening,
                 }
                 .text(),
             });

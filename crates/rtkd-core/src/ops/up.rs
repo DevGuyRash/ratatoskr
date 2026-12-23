@@ -38,17 +38,17 @@ pub(super) async fn dispatch(
         }
         true
     };
-    // Publish what the installed custodian earns now rather than at the next maintenance round:
-    // S2 waits for it (§25 F2).
-    #[cfg(target_os = "linux")]
-    if matches!(
-        &context.custodian,
-        Some(crate::custody::CustodianPeer::Service(_))
-    ) && let Err(error) = crate::identity::maintain(&endpoint).await
-    {
-        tracing::warn!(target: "rtk_service", %error, "custodian publication waits for the next maintenance round");
+    // Publish what the installed custodian earns and obtain this device's declaration now rather
+    // than at the next maintenance round: S2 waits for the one (§25 F2) and a multi-party space
+    // for the other (§12.1).
+    if let Err(error) = crate::identity::maintain(&endpoint).await {
+        tracing::warn!(target: "rtk_service", %error, "publication waits for the next maintenance round");
     }
-    let (_space, info) = endpoint.own_space().await?;
+    // A bridge's own space is a general one, which its controllers' place can refuse (§25 F1).
+    let (_space, info) = match endpoint.own_space().await {
+        Ok(own) => own,
+        Err(error) => return super::space::guided(operation, Err(error), &endpoint).await,
+    };
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,
         Err(error) => {

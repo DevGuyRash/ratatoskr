@@ -2,15 +2,28 @@
 //! unprivileged user namespace that has a range of subordinate users, so that the service
 //! accounts are distinct users of it. Services do not run here: `rtk-e2e`'s `system_install`
 //! proves them in a guest.
-use rtk_crypto::{KeyClass, SigningKey};
+#[path = "../../../rtk-e2e/examples/release-records.rs"]
+#[allow(dead_code)]
+mod release_records;
+use release_records::Desk;
 use rtk_env::Clock;
-use rtk_proto::Signed;
-use rtk_sdk::installation::{BuildConformance, DistributionArtifact};
-use rtk_types::{DurationMs, HasOutcome, Outcome};
+use rtk_sdk::installation::BuildConformance;
+use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::service::{CONSTRUCTION, SystemInstaller, uninstall};
-use std::{os::unix::fs::MetadataExt, path::Path, process::Command};
+use std::{
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::Path,
+    process::Command,
+};
 
 pub fn dispatch(args: &[String]) -> bool {
+    if args.first().is_some_and(|arg| arg == "installation-apply") {
+        named(&args[1]).apply().unwrap();
+        return true;
+    }
     if args
         .first()
         .is_none_or(|arg| arg != "installation-namespace")
@@ -66,67 +79,55 @@ pub fn dispatch(args: &[String]) -> bool {
     }
     // The tools' discarded output opens /dev/null; a regular namespace-local sink is sufficient.
     std::fs::File::create(root.join("dev/null")).unwrap();
+    std::fs::set_permissions(
+        root.join("dev/null"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
     nix::unistd::chroot(root).unwrap();
     std::env::set_current_dir("/").unwrap();
     image();
     true
 }
 
-/// `name` in `/release`, with a release signer's records for its exact bytes.
-fn signed(key: &SigningKey, name: &str) -> SystemInstaller {
-    let directory = Path::new("/release");
-    std::fs::create_dir_all(directory).unwrap();
-    let executable = directory.join(name);
-    std::fs::write(&executable, name).unwrap();
-    let digest = rtk_crypto::sha256(name.as_bytes());
-    let now = rtk_env::SystemClock.now();
-    let distribution = directory.join(format!("{name}.distribution"));
-    let conformance = directory.join(format!("{name}.conformance"));
-    std::fs::write(
-        &distribution,
-        rtk_codec::to_vec(
-            &Signed::sign(
-                DistributionArtifact {
-                    executable: "rtkd".into(),
-                    sha256: digest,
-                    not_before: now,
-                    expires: now.saturating_add(DurationMs::from_hours(1)),
-                },
-                key,
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        &conformance,
-        rtk_codec::to_vec(
-            &Signed::sign(
-                BuildConformance {
-                    sha256: digest,
-                    constructions: [CONSTRUCTION.to_owned()].into(),
-                    proof: [1; 32],
-                    issued_at: now,
-                },
-                key,
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+const RELEASE: &str = "/release";
+
+/// The installer's input for the release `name`, whose files are in `/release`.
+fn named(name: &str) -> SystemInstaller {
+    let at = |suffix: &str| Path::new(RELEASE).join(format!("{name}{suffix}"));
     SystemInstaller {
         root: "/image".into(),
         operator: Some("owner".into()),
-        executable,
-        distribution,
-        conformance: Some(conformance),
-        release_signers: vec![key.verifying_key()],
+        executable: Some(at("")),
+        release: Some(at(".release")),
+        conformance: Some(at(".conformance")),
+        cell_init: None,
+        release_trust: Some(Path::new(RELEASE).join("release-trust.rce")),
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
     }
+}
+
+/// Release `name` as `version`: its bytes are its name.
+fn released(desk: &Desk, name: &str, version: u64, from: Option<u64>) -> SystemInstaller {
+    let put = |suffix: &str, bytes: Vec<u8>| {
+        std::fs::write(Path::new(RELEASE).join(format!("{name}{suffix}")), bytes).unwrap();
+    };
+    put("", name.into());
+    let record = desk.release(version, name.as_bytes(), from, None).unwrap();
+    put(".release", rtk_codec::to_vec(&record).unwrap());
+    let conformance = desk
+        .conformance(BuildConformance {
+            sha256: rtk_crypto::sha256(name.as_bytes()),
+            constructions: [CONSTRUCTION.to_owned()].into(),
+            cell_init: None,
+            proof: [1; 32],
+            issued_at: rtk_env::SystemClock.now(),
+        })
+        .unwrap();
+    put(".conformance", rtk_codec::to_vec(&conformance).unwrap());
+    named(name)
 }
 
 fn image() {
@@ -135,28 +136,45 @@ fn image() {
     std::fs::create_dir(at("etc")).unwrap();
     std::fs::write(
         at("etc/passwd"),
-        "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\n",
+        "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\nsuccessor:x:1001:1000::/:/usr/bin/bash\n",
     )
     .unwrap();
     std::fs::write(at("etc/group"), "owner:x:1000:\n").unwrap();
     let refused = |result: rtkd_core::Result<()>, outcome: Outcome| {
         assert_eq!(result.unwrap_err().outcome(), outcome);
     };
-    let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::ReleaseSigner);
-    let other = SigningKey::generate(&mut rand_core::OsRng, KeyClass::ReleaseSigner);
-    let first = signed(&key, "first");
+    std::fs::create_dir(RELEASE).unwrap();
+    let desk = Desk::open(Path::new("/desk")).unwrap();
+    std::fs::write(
+        Path::new(RELEASE).join("release-trust.rce"),
+        rtk_codec::to_vec(&desk.trust().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let first = released(&desk, "first", 2, None);
 
-    // Refused with nothing changed: an unpinned signer, records of other bytes, no pins, no
-    // operator, an unknown one, and a service identity or root as the operator.
-    let mut unpinned = first.clone();
-    unpinned.release_signers = vec![other.verifying_key()];
-    refused(unpinned.apply(), Outcome::SignatureInvalid);
+    // Refused before the installation begins: records of other bytes, one signer of the two, no
+    // trust, no operator, an unknown one, and a service identity or root as the operator.
     let mut mismatched = first.clone();
-    mismatched.conformance = signed(&key, "second").conformance;
+    mismatched.conformance = released(&desk, "second", 3, None).conformance;
     refused(mismatched.apply(), Outcome::SignatureInvalid);
-    let mut unsigned = first.clone();
-    unsigned.release_signers.clear();
-    refused(unsigned.apply(), Outcome::Malformed);
+    let one_signer = Path::new(RELEASE).join("one-signer");
+    let signers = desk.signers().unwrap();
+    std::fs::write(
+        &one_signer,
+        rtk_codec::to_vec(
+            &desk
+                .release(2, b"first", None, Some(&signers[..1]))
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut alone = first.clone();
+    alone.release = Some(one_signer.clone());
+    assert!(alone.apply().is_err(), "one signer of two is not a release");
+    let mut unpinned = first.clone();
+    unpinned.release_trust = None;
+    refused(unpinned.apply(), Outcome::Malformed);
     for (operator, outcome) in [
         (None, Outcome::Malformed),
         (Some("nobody-here"), Outcome::NotFound),
@@ -167,7 +185,7 @@ fn image() {
         installer.operator = operator.map(str::to_owned);
         refused(installer.apply(), outcome);
     }
-    assert_eq!(std::fs::read_dir(image).unwrap().count(), 1);
+    assert!(!at("etc/ratatoskr").exists() && !at("opt").exists());
     // An account of that name that the installer did not make is never adopted.
     let accounts = std::fs::read(at("etc/passwd")).unwrap();
     std::fs::write(
@@ -193,6 +211,7 @@ fn image() {
         owner("var/lib/rtk-custodian"),
         (uid("rtk-custodian:"), 0o700)
     );
+    assert_eq!(owner("var/lib/rtk-installer"), (0, 0o700));
     assert_eq!(owner("opt/ratatoskr/rtkd"), (0, 0o755));
     assert_eq!(owner("etc/ratatoskr/install.json"), (0, 0o644));
     assert_eq!(owner("etc/ratatoskr/credentials"), (0, 0o700));
@@ -207,11 +226,33 @@ fn image() {
             .is_ok()
     );
 
-    // An upgrade replaces the executable and keeps the seeds, needs the pinned signer, keeps
-    // the pins, and never overwrites an edit.
+    // Another account can hold a lock on whatever it can open, and that is nothing of the
+    // installer's (finding 5).
+    let mut holder = Command::new("/usr/bin/sh");
+    holder
+        .args([
+            "-c",
+            "for path in /image/etc /image/etc/ratatoskr /image/var/lib/rtk-installer; do (exec 9<\"$path\" && flock -x 9 && sleep 600) 2>/dev/null & done; echo held; wait",
+        ])
+        .uid(1000)
+        .gid(1000)
+        .process_group(0)
+        .stdout(std::process::Stdio::piped());
+    let mut holder = holder.spawn().unwrap();
+    std::io::Read::read_exact(holder.stdout.as_mut().unwrap(), &mut [0; 5]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    first.apply().unwrap();
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(holder.id() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    holder.wait().unwrap();
+
+    // An upgrade replaces the executable and keeps the seeds, the trust and the operator.
     let seed = std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap();
-    let mut second = signed(&key, "second");
-    second.release_signers.clear();
+    let mut second = released(&desk, "second", 3, None);
+    second.release_trust = None;
     second.operator = None;
     second.apply().unwrap();
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"second");
@@ -220,28 +261,87 @@ fn image() {
         std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap(),
         seed
     );
-    let mut foreign = signed(&other, "third");
-    foreign.release_signers.clear();
-    refused(foreign.apply(), Outcome::SignatureInvalid);
-    foreign.release_signers = vec![other.verifying_key()];
+    let stranger = Desk::open(Path::new("/stranger")).unwrap();
+    let mut foreign = released(&stranger, "third", 4, None);
+    foreign.release_trust = None;
+    assert!(foreign.apply().is_err(), "another shipper's release");
+    let other_trust = Path::new(RELEASE).join("other-trust");
+    std::fs::write(
+        &other_trust,
+        rtk_codec::to_vec(&stranger.trust().unwrap()).unwrap(),
+    )
+    .unwrap();
+    foreign.release_trust = Some(other_trust);
     refused(foreign.apply(), Outcome::PolicyDenied);
+    // An older release needs the signers' word that this installation may go back to it.
+    let mut older = named("first");
+    older.release_trust = None;
+    assert!(older.apply().is_err(), "a downgrade nobody signed");
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"second");
+    let mut back = released(&desk, "first", 2, Some(3));
+    back.release_trust = None;
+    back.apply().unwrap();
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"first");
+    let mut second = released(&desk, "second", 3, None);
+    second.release_trust = None;
+    second.apply().unwrap();
+
+    // What is left out stays: the build, and with it the record of what it earns.
+    let mut kept = second.clone();
+    (kept.executable, kept.release, kept.conformance) = (None, None, None);
+    kept.operator = Some("successor".into());
+    kept.apply().unwrap();
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"second");
+    assert!(at("etc/ratatoskr/conformance.rce").exists());
+    assert_eq!(
+        owner("etc/ratatoskr/operator/endpoint.authorization"),
+        (1001, 0o600)
+    );
+    // A record this build is not covered by goes with the build it covered.
+    let mut third = released(&desk, "third", 4, None);
+    third.conformance = None;
+    third.apply().unwrap();
+    assert!(!at("etc/ratatoskr/conformance.rce").exists());
+
+    // An installed file that is missing is put back; one that was changed is the
+    // administrator's, and nothing overwrites it.
     let unit = at("etc/systemd/system/rtkd-run.service");
     let text = std::fs::read(&unit).unwrap();
+    std::fs::remove_file(&unit).unwrap();
+    kept.apply().unwrap();
+    assert_eq!(std::fs::read(&unit).unwrap(), text);
     std::fs::write(&unit, "edited").unwrap();
-    refused(second.apply(), Outcome::PolicyDenied);
+    refused(kept.apply(), Outcome::PolicyDenied);
     refused(uninstall(image), Outcome::PolicyDenied);
     assert_eq!(std::fs::read(&unit).unwrap(), b"edited");
     std::fs::write(&unit, text).unwrap();
-    // A record this build is not covered by goes with the build it covered.
-    second.conformance = None;
-    second.apply().unwrap();
-    assert!(!at("etc/ratatoskr/conformance.rce").exists());
+
+    // Two runs of an upgrade cut off before they replaced anything, then the same upgrade: what
+    // is on disk is still the version before both.
+    let fourth = released(&desk, "fourth", 5, None);
+    let cut_off = || {
+        let status = Command::new("/proc/self/exe")
+            .args(["installation-apply", "fourth"])
+            .env("RTK_FAILPOINTS", "install.receipt_written=crash")
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"third");
+    };
+    cut_off();
+    cut_off();
+    fourth.apply().unwrap();
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
+
+    swapped_configuration(&kept, &at("etc/ratatoskr/bridge-bridge-slack.toml"));
 
     uninstall(image).unwrap();
     for path in [
         "opt/ratatoskr",
         "etc/ratatoskr",
         "var/lib/rtk-custodian",
+        "var/lib/rtk-installer",
         "etc/systemd/system/rtkd-run.service",
         "etc/systemd/system/multi-user.target.wants/rtkd-run.service",
     ] {
@@ -254,6 +354,50 @@ fn image() {
     );
     refused(uninstall(image), Outcome::NotFound);
 }
+
+/// Another account swaps what a named configuration path leads to while the installer runs:
+/// the world-readable installed file is only ever bytes that were checked.
+#[cfg(feature = "notify")]
+fn swapped_configuration(installer: &SystemInstaller, installed: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let directory = Path::new("/swapped").to_owned();
+    std::fs::create_dir(&directory).unwrap();
+    let valid = "operator = \"Acme\"\nspaces = []\nworkspace = \"team\"\ntarget = \"C\"\n";
+    std::fs::write(directory.join("valid"), valid).unwrap();
+    std::fs::write(directory.join("private"), "root:only").unwrap();
+    let named = directory.join("bridge.toml");
+    std::os::unix::fs::symlink("valid", &named).unwrap();
+    let mut installer = installer.clone();
+    installer.operator = None;
+    installer
+        .bridges
+        .insert(rtkd_core::process::BridgePlatform::Slack, named.clone());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let next = directory.join("next");
+            while !stop.load(Ordering::Relaxed) {
+                for target in ["private", "valid"] {
+                    std::os::unix::fs::symlink(target, &next).unwrap();
+                    std::fs::rename(&next, &named).unwrap();
+                }
+            }
+        });
+        for _ in 0..25 {
+            let _ = installer.apply();
+            if let Ok(text) = std::fs::read_to_string(installed) {
+                assert_eq!(text, valid);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    std::fs::remove_file(&named).unwrap();
+    std::os::unix::fs::symlink("valid", &named).unwrap();
+    installer.apply().unwrap();
+    assert_eq!(std::fs::read_to_string(installed).unwrap(), valid);
+}
+#[cfg(not(feature = "notify"))]
+fn swapped_configuration(_: &SystemInstaller, _: &Path) {}
 
 /// `program` as root of a user namespace that has a range of subordinate users, or `None` where
 /// this user has no such range.

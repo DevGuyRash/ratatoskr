@@ -299,6 +299,7 @@ impl Fixture {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &root,
                 )

@@ -447,6 +447,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     let install = SystemInstall::generate(&SystemInstallRequest {
         executable: "/usr/bin/true".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
+        cells: false,
     })
     .unwrap();
     let files = install.write(&target).unwrap();
@@ -530,6 +531,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
             SystemInstall::generate(&SystemInstallRequest {
                 executable: invalid.into(),
                 services: [Service::Endpoint].into(),
+                cells: false,
             })
             .is_err()
         );
@@ -538,6 +540,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         SystemInstall::generate(&SystemInstallRequest {
             executable: "/usr/bin/true".into(),
             services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
+            cells: false,
         })
         .unwrap_err()
         .outcome(),
@@ -553,10 +556,11 @@ fn a_system_installation_requires_root_before_mutation() {
     let installer = rtkd_core::service::SystemInstaller {
         root: root.path().to_owned(),
         operator: Some("nobody".into()),
-        executable: "/usr/bin/true".into(),
-        distribution: "/dev/null".into(),
+        executable: Some("/usr/bin/true".into()),
+        release: Some("/dev/null".into()),
         conformance: None,
-        release_signers: Vec::new(),
+        cell_init: None,
+        release_trust: None,
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),

@@ -2,9 +2,8 @@
 //! (PRD §17.5, §20.1): the root-owned receipt, and whether what it records is still in place.
 use super::{CONSTRUCTION, CUSTODIAN_USER, PREFIX, Service};
 use crate::{Error, Result, process::file_digest};
-use rtk_crypto::VerifyingKey;
-use rtk_proto::Signed;
-use rtk_sdk::installation::BuildConformance;
+use rtk_kt::ReleaseSignerSet;
+use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,14 +17,25 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) const RECEIPT: &str = "/etc/ratatoskr/install.json";
-pub(super) const DISTRIBUTION: &str = "/etc/ratatoskr/distribution.rce";
+pub(super) const RELEASE: &str = "/etc/ratatoskr/release.rce";
 pub(super) const CONFORMANCE: &str = "/etc/ratatoskr/conformance.rce";
 pub(super) const OPERATOR: &str = "/etc/ratatoskr/operator";
 pub(super) const CREDENTIALS: &str = "/etc/ratatoskr/credentials";
-const RECEIPT_VERSION: u32 = 1;
+const RECEIPT_VERSION: u32 = 2;
 
 pub(super) fn executable() -> PathBuf {
     Path::new(PREFIX).join("rtkd")
+}
+
+/// T-CELL's init, beside the executable that starts it (§7.11).
+#[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
+pub(crate) fn cell_init() -> PathBuf {
+    Path::new(PREFIX).join(crate::ops::daemon::CELL_INIT)
+}
+/// The veiled programs an administrator put there, one directory per SHA-256 (§7.11).
+#[cfg(feature = "cell-hypervisor")]
+pub(crate) fn veiled_programs() -> PathBuf {
+    Path::new(PREFIX).join("veiled")
 }
 
 /// How far an installer got. Only a complete installation can earn a class.
@@ -48,15 +58,17 @@ pub(super) struct Receipt {
     pub services: BTreeSet<String>,
     /// The account whose processes may use the services' local APIs (§4.9).
     pub operator: String,
-    /// The release signers the first installation pinned. An upgrade never changes them.
-    pub release_signers: Vec<VerifyingKey>,
+    /// The release signers in force (§7.8): those the first installation pinned, or the ones they
+    /// rotated to since.
+    pub release_signers: ReleaseSignerSet,
     /// SHA-256 of every file this installation put in place, by absolute path.
     pub files: BTreeMap<PathBuf, String>,
-    /// While installing over an earlier version: that version's files.
-    pub previous: BTreeMap<PathBuf, String>,
+    /// While installing: every digest an earlier version, or an attempt that was cut off, may have
+    /// left at a path.
+    pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 impl Receipt {
-    pub fn new(operator: String, release_signers: Vec<VerifyingKey>) -> Self {
+    pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
         Self {
             version: RECEIPT_VERSION,
             progress: Progress::Installing,
@@ -66,6 +78,14 @@ impl Receipt {
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
         }
+    }
+    /// Whether this installation, or one it replaces, put `digest` at `path`.
+    pub fn recorded(&self, path: &Path, digest: &String) -> bool {
+        self.files.get(path) == Some(digest)
+            || self
+                .previous
+                .get(path)
+                .is_some_and(|digests| digests.contains(digest))
     }
     pub fn services(&self) -> Result<BTreeSet<Service>> {
         self.services
@@ -277,17 +297,15 @@ impl Installation {
 
     /// The release signers' record that the harness proved this construction with exactly the
     /// installed build (§25 F2).
-    pub fn conformance(&self) -> Result<Signed<BuildConformance>> {
-        let record: Signed<BuildConformance> = record(CONFORMANCE).map_err(|_| {
+    pub fn conformance(&self) -> Result<ConformanceRecord> {
+        let record: ConformanceRecord = record(CONFORMANCE).map_err(|_| {
             Error::absent("no release-signed conformance record for this build is installed")
         })?;
-        BuildConformance::check(
-            &record,
-            CONSTRUCTION,
-            self.build,
-            &self.receipt.release_signers,
-        )
-        .map_err(|_| Error::absent("the installed conformance record does not cover this build"))?;
+        record
+            .check(CONSTRUCTION, self.build, &self.receipt.release_signers)
+            .map_err(|_| {
+                Error::absent("the installed conformance record does not cover this build")
+            })?;
         Ok(record)
     }
 }

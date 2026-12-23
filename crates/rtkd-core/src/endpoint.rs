@@ -42,8 +42,6 @@ use tokio::sync::Mutex;
 const ROOT_KEY: &str = "daemon-org-root";
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
-const CONTROLLER_KEY: &str = "daemon-working-controller";
-const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const ORG_FILE: &str = "daemon.org";
 
 /// One persistent SDK endpoint owned by the `run` process.
@@ -64,8 +62,6 @@ pub struct EndpointRuntime {
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     /// Held while a bridge's own space is made or read ([`Self::own_space`]).
     own_space: Arc<Mutex<()>>,
-    /// The operator's declaration ([`Self::with_controllers_off_host`]).
-    controllers_off_host: bool,
     /// The custodian a system install runs beside this endpoint, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
     #[cfg(target_os = "linux")]
@@ -73,7 +69,7 @@ pub struct EndpointRuntime {
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
-            Arc<SigningKey>,
+            Option<Arc<SigningKey>>,
         )>,
     >,
 }
@@ -209,13 +205,6 @@ impl EndpointRuntime {
             KeyClass::IdentityAuthority,
         )?;
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
-        let working_controller =
-            signing_key(keystore.as_ref(), CONTROLLER_KEY, KeyClass::Controller)?;
-        let recovery_controller = signing_key(
-            keystore.as_ref(),
-            RECOVERY_CONTROLLER_KEY,
-            KeyClass::Controller,
-        )?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
         let now = rtk_env::SystemClock.now();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
@@ -306,6 +295,13 @@ impl EndpointRuntime {
         )
         .await
         .map_err(domain)?;
+        // A device brings controller keys to its first enrollment. Afterwards it makes none: those
+        // its principal's set names may be on another device (§12.9).
+        if endpoint.identity().await.is_err() {
+            for name in crate::second_device::CONTROLLER_KEYS {
+                signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
+            }
+        }
         // A device provisioned for a remote org holds that org's public trust, not its keys: it
         // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
         let own_org = remote
@@ -342,6 +338,13 @@ impl EndpointRuntime {
                 )
                 .map_err(domain)?;
             let certificate = endpoint.certify_device(certificate).await.map_err(domain)?;
+            let controllers = crate::second_device::CONTROLLER_KEYS
+                .iter()
+                .map(|name| {
+                    signing_key(keystore.as_ref(), name, KeyClass::Controller)
+                        .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
@@ -352,18 +355,7 @@ impl EndpointRuntime {
                     org,
                     handle: None,
                     controller_set: Some(
-                        rtk_proto::ControllerSet::new(
-                            1,
-                            vec![
-                                rtk_proto::KeyMaterial::Ed25519(working_controller.verifying_key()),
-                                rtk_proto::KeyMaterial::Ed25519(
-                                    recovery_controller.verifying_key(),
-                                ),
-                            ],
-                            1,
-                            2,
-                        )
-                        .map_err(domain)?,
+                        rtk_proto::ControllerSet::new(1, controllers, 1, 2).map_err(domain)?,
                     ),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
@@ -460,7 +452,6 @@ impl EndpointRuntime {
             extensions: None,
             policy_keys: Default::default(),
             own_space: Default::default(),
-            controllers_off_host: false,
             #[cfg(target_os = "linux")]
             custodian: Default::default(),
             monitor: Default::default(),
@@ -468,22 +459,21 @@ impl EndpointRuntime {
         })
     }
 
-    /// Declare this device under the operator's statement that every controller key of its
-    /// principal is held off this host (CC-2, PRD §12.9 F1), and keep the declaration current.
-    pub fn with_controllers_off_host(mut self) -> Self {
-        self.controllers_off_host = true;
-        self
-    }
-    pub(crate) fn controllers_off_host(&self) -> bool {
-        self.controllers_off_host
-    }
-    /// The root key of the principal's org, when that is the org this daemon made for itself.
-    pub(crate) fn org_root(&self) -> Result<Option<SigningKey>> {
-        let key = self
-            .identity_keys()?
-            .signing_key(ROOT_KEY)
-            .map_err(domain)?;
-        Ok(key.filter(|key| key.verifying_key() == self.root))
+    /// What a device needs to belong to this principal beside its keys: the attached broker's
+    /// public address and trust, and the org's anchor. A second device that only confirms
+    /// decisions keeps it as its trust and connects to nothing.
+    pub(crate) async fn broker_provision(&self) -> Result<RemoteBrokerProvision> {
+        if let Some(provision) = load_remote_provision(&self.state_dir)? {
+            return Ok(provision);
+        }
+        let (origin, ca, addresses) = self.broker_http_parameters().await?;
+        Ok(RemoteBrokerProvision {
+            endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
+            ca,
+            broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
+            anchor: self.broker_anchor().await?,
+            addresses,
+        })
     }
 
     /// Publish `custodian` as this device's from now on.
@@ -642,6 +632,9 @@ impl EndpointRuntime {
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal
+    }
+    pub(crate) fn state_directory(&self) -> &Path {
+        &self.state_dir
     }
     pub fn device(&self) -> DeviceId {
         self.device

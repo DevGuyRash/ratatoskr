@@ -44,7 +44,8 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     Ok(())
 }
 
-/// Only the two signed human operations and three headless steps have wire forms.
+/// Only the two signed human operations, three headless steps and an enrolled device's request for
+/// its declaration have wire forms.
 #[derive(Serialize, Deserialize)]
 enum Step {
     Begin(PrincipalId),
@@ -55,6 +56,12 @@ enum Step {
         EnrollmentTicketId,
         Box<Signed<rtk_proto::CeremonyConfirmation>>,
         Box<Signed<rtk_proto::DeviceCertificate>>,
+    ),
+    /// What an enrolled device states of itself, for the org's declaration of it (§12.1, §12.9),
+    /// and its custodian, for KT (§25 F2).
+    Declare(
+        Box<Signed<rtk_identity::DeviceStanding>>,
+        Option<Box<Signed<rtk_identity::DeviceCustodian>>>,
     ),
 }
 impl FrameBody for Step {
@@ -75,6 +82,11 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         return Err(AuthorityFailure::of(Outcome::TargetUnavailable));
     }
     let request = match step {
+        Step::Declare(standing, custodian) => {
+            return declare(service, *standing, custodian.map(|custodian| *custodian))
+                .await
+                .map(|response| (response, None));
+        }
         Step::Begin(principal) => AuthorityRequest::BeginDeviceCode(principal),
         Step::Prove(ticket, proof) => AuthorityRequest::ProveDeviceCode {
             ticket,
@@ -138,6 +150,76 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         },
         None,
     ))
+}
+
+/// The org's declaration of a device it certified: where the keys of an org-managed set are, as
+/// this deployment set them up, and otherwise what the device itself states. Its custodian is
+/// published first, so that the declaration names the class KT carries.
+async fn declare<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    standing: Signed<rtk_identity::DeviceStanding>,
+    custodian: Option<Signed<rtk_identity::DeviceCustodian>>,
+) -> Result<AuthorityResponse, AuthorityFailure> {
+    let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
+    let (principal, device) = (standing.statement.principal, standing.statement.device);
+    let record = service.principal(principal).await?;
+    let certificate = record
+        .devices
+        .iter()
+        .map(|certificate| &certificate.statement)
+        .find(|certificate| certificate.device == device)
+        .filter(|_| !record.revoked && !record.revoked_devices.contains(&device))
+        .ok_or_else(denied)?;
+    let standing =
+        rtk_identity::DeviceStanding::verify(&standing, principal, &certificate.device_key)
+            .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?
+            .clone();
+    let mut records = rtk_identity::CustodyRecords::default();
+    records.standings.insert(device, vec![standing]);
+    if let Some(custodian) = custodian {
+        if custodian.statement.certificate.statement.device != device {
+            return Err(denied());
+        }
+        service.publish_stated_custodian(custodian.clone()).await?;
+        records.custodians.insert(device, custodian.statement);
+    }
+    let set = match service.org_managed_controllers(principal).await {
+        Ok(set) => {
+            let custody = service.org_controller_custody(principal).await?;
+            records.org = Some(custody.custody.statement);
+            set
+        }
+        Err(error) if error.outcome() == Outcome::NotFound => record
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .clone()
+            .ok_or_else(|| AuthorityFailure::of(Outcome::SeparationRequired))?,
+        Err(error) => return Err(error.into()),
+    };
+    let posture = rtk_sdk::MemberPosture::issue(
+        principal,
+        device,
+        &service.configuration().authority,
+        &set,
+        &[device].into(),
+        &records,
+        None,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+    )
+    .ok_or_else(denied)?;
+    let posture = service.sign_declaration(principal, posture).await?;
+    let rtk_kt::LookupResult::Found(lookup) = service
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await?
+    else {
+        return Err(denied());
+    };
+    Ok(AuthorityResponse::MemberDeclared {
+        posture: Box::new(posture),
+        entry: Box::new(lookup.entry),
+    })
 }
 
 struct Client {
@@ -331,6 +413,53 @@ pub(crate) async fn enroll(
         principal,
         ticket: HEXLOWER.encode(&id.0),
     });
+    Ok(())
+}
+
+/// As a device the org's authority enrolled: ask it for the declaration it owes this device, and
+/// journal it, where every device of the principal and every member of its spaces reads it.
+pub(crate) async fn declaration(
+    runtime: &EndpointRuntime,
+    client: &rtk_sdk::BrokerClient,
+    custodian_published: bool,
+) -> DaemonResult<()> {
+    let Some((standing, custodian)) = runtime
+        .endpoint()
+        .standing_owed(custodian_published)
+        .await
+        .map_err(super::domain)?
+    else {
+        return Ok(());
+    };
+    let answer = Client::new(runtime.enrollment()?)?
+        .call(
+            Step::Declare(Box::new(standing), custodian.map(Box::new)),
+            None,
+        )
+        .await
+        .map_err(|failure| Error::refused(failure.outcome, "the organization's declaration"))?;
+    let (AuthorityResponse::MemberDeclared { posture, .. }, None) = answer else {
+        return Err(Error::malformed("the organization's declaration"));
+    };
+    if posture.statement.principal != runtime.principal()
+        || posture.statement.device != runtime.device()
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the organization's declaration",
+        ));
+    }
+    runtime
+        .endpoint()
+        .submit_identity_record(
+            client,
+            rtk_identity::IdentityRecord::Posture {
+                principal: posture.statement.principal,
+                declaration: rtk_codec::to_vec(&*posture).map_err(super::domain)?,
+            },
+        )
+        .await
+        .map_err(super::domain)?;
     Ok(())
 }
 

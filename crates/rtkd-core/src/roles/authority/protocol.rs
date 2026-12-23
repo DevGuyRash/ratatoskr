@@ -153,6 +153,11 @@ pub enum AuthorityResponse {
         authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
         proof: Box<rtk_sdk::KtProof>,
     },
+    /// The org's declaration of an enrolled device, and its principal's KT entry.
+    MemberDeclared {
+        posture: Box<Signed<rtk_sdk::MemberPosture>>,
+        entry: Box<rtk_kt::KtEntry>,
+    },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
     Feed(Box<AuthorityFeed>),

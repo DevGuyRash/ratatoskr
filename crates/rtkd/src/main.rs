@@ -12,9 +12,43 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+/// Each step reads what the other machine printed on its input, and prints what to carry back.
+#[cfg(any(unix, windows))]
+#[derive(Subcommand)]
+enum DeviceStep {
+    /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
+    Join {
+        /// A directory of its own for this device's keys.
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Take on the identity `rtk enroll --admit-device` approved.
+    Finish {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Show the proposal `rtk proposal get` printed, and sign it once its code is typed back.
+    Confirm {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Show a controller statement given as JSON, and sign it with this device's controller keys
+    /// once its code is typed back.
+    Sign {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+}
 #[derive(Subcommand)]
 enum Command {
-    /// Render and explicitly confirm an import, or a reveal, on an independently enrolled device.
+    /// A person's second device (§12.9, §20.1): it holds the controller keys, confirms decisions
+    /// and serves no agent. Run it on a machine or phone the agent cannot reach.
+    #[cfg(any(unix, windows))]
+    Device {
+        #[command(subcommand)]
+        step: DeviceStep,
+    },
+    /// Render and explicitly confirm a decision, or a reveal, on an independently enrolled device.
     #[cfg(any(unix, windows))]
     SecretConfirm {
         #[arg(long)]
@@ -204,19 +238,25 @@ struct InstallArgs {
     /// The existing account that operates the services; required for a first installation.
     #[arg(long)]
     operator: Option<String>,
-    /// The rtkd to install; this one unless named.
-    #[arg(long)]
+    /// The rtkd to install, with its release record.
+    #[arg(long, requires = "release")]
     executable: Option<PathBuf>,
-    /// The release signer's distribution artifact for exactly those bytes.
-    #[arg(long, required_unless_present_any = ["stage", "uninstall"])]
-    distribution: Option<PathBuf>,
-    /// The release signer's record that the harness proved SC-2 with exactly those bytes.
-    /// Without it the custodians report SC-3 and refuse S2 uses.
+    /// The release record of exactly those bytes: the threshold of release signatures, the
+    /// witnessed log's proof of it, and a downgrade statement where it is an older version
+    /// (§7.8).
+    #[arg(long, requires = "executable")]
+    release: Option<PathBuf>,
+    /// The release signers' record that the harness proved SC-2 with exactly those bytes.
+    /// Without one for the installed build the custodians report SC-3 and refuse S2 uses.
     #[arg(long)]
     conformance: Option<PathBuf>,
-    /// A release signer's Ed25519 key (hex) to pin; required for a first installation.
-    #[arg(long = "release-signer", value_name = "HEX", value_parser = verifying_key)]
-    release_signers: Vec<rtk_crypto::VerifyingKey>,
+    /// The rtk-cell-init that record names, for veiled uses.
+    #[arg(long)]
+    cell_init: Option<PathBuf>,
+    /// The release trust to pin: signers and threshold, log and witnesses. Required for a first
+    /// installation; only the signers themselves can rotate it afterwards.
+    #[arg(long)]
+    release_trust: Option<PathBuf>,
     /// Run a bridge with this operator configuration.
     #[arg(long = "bridge", value_name = "PLATFORM=FILE")]
     bridges: Vec<String>,
@@ -226,14 +266,6 @@ struct InstallArgs {
     /// A service's remote broker and its pinned trust.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
-}
-fn verifying_key(hex: &str) -> std::result::Result<rtk_crypto::VerifyingKey, String> {
-    let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
-        .decode(hex.as_bytes())
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or("an Ed25519 public key is 64 hexadecimal digits")?;
-    rtk_crypto::VerifyingKey::from_bytes(&bytes).map_err(|_| "not an Ed25519 public key".into())
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -348,6 +380,18 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(any(unix, windows))]
+        Command::Device { step } => runtime()?.block_on(async {
+            use rtkd_core::second_device;
+            match step {
+                DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
+                DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
+                DeviceStep::Confirm { state_dir } => {
+                    rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
+                }
+                DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
+            }
+        }),
         #[cfg(any(unix, windows))]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
@@ -824,6 +868,7 @@ fn install(args: InstallArgs) -> Result<()> {
                     .stage_executable
                     .unwrap_or_else(|| format!("{}/rtkd", rtkd_core::service::PREFIX).into()),
                 services: std::iter::once(Service::Endpoint).chain(bridges).collect(),
+                cells: false,
             },
         )?
         .write(&stage)
@@ -837,18 +882,11 @@ fn install(args: InstallArgs) -> Result<()> {
         rtkd_core::service::SystemInstaller {
             root: args.root,
             operator: args.operator,
-            executable: match args.executable {
-                Some(path) => path,
-                None => std::env::current_exe()?,
-            },
-            distribution: args.distribution.ok_or_else(|| {
-                Error::refused(
-                    Outcome::SignatureInvalid,
-                    "signed distribution artifact required",
-                )
-            })?,
+            executable: args.executable,
+            release: args.release,
             conformance: args.conformance,
-            release_signers: args.release_signers,
+            cell_init: args.cell_init,
+            release_trust: args.release_trust,
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
@@ -988,6 +1026,9 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
+    if installed.is_some() {
+        config.require_installed()?;
+    }
     // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
     // custodian runs, and every gate call goes to its use API.
     let remote = config.remote_custodian().cloned();
@@ -1123,12 +1164,8 @@ async fn run(
             let _ = &bridge;
             rtkd_core::endpoint::EnrollAs::Agent
         };
+        rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
-        #[cfg(feature = "notify")]
-        let endpoint = match &bridge {
-            Some(role) if role.config.controllers_off_host => endpoint.with_controllers_off_host(),
-            _ => endpoint,
-        };
         #[cfg(target_os = "linux")]
         let endpoint = match (&installed, &remote) {
             (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),

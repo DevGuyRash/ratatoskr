@@ -19,7 +19,7 @@ use rtk_proto::Signed;
 use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
 };
-use rtk_types::{DurationMs, Outcome, ProposalId};
+use rtk_types::{Outcome, ProposalId};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,9 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 /// The daemon key that signs its local org's identity-authority statements.
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
-/// The daemon's working and offline controller keys.
-const WORKING_CONTROLLER_KEY: &str = "daemon-working-controller";
-const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a running daemon reads its principal's identity journal and publishes the result.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
@@ -90,10 +87,7 @@ fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
 /// KT. Returns the publication, if one was made.
 pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> {
     let client = runtime.sequencer().await?;
-    // Only once attached: a device's first attachment registers its untouched local state.
-    if let Err(error) = declare_posture(runtime, &client).await {
-        tracing::warn!(target: "rtk_service", %error, "this device has no controller declaration");
-    }
+    let before = runtime.endpoint().device_state().await.map_err(domain)?;
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
     #[cfg(target_os = "linux")]
@@ -108,8 +102,17 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
             .map(|()| custodian),
         None => None,
     };
+    if let Err(error) = state_custody(runtime, &client).await {
+        tracing::warn!(target: "rtk_service", %error, "where this device stands was not journaled");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
+    // What was learned moves this device's rollback counter (§4.6), which the broker keeps.
+    let after = runtime.endpoint().device_state().await.map_err(domain)?;
+    if after.statement.generation != before.statement.generation {
+        client.register_endpoint_state().await.map_err(domain)?;
+    }
     // The class waits for what KT holds, whoever publishes this principal's entry.
+    let mut custodian_published = true;
     #[cfg(target_os = "linux")]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
@@ -130,77 +133,81 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
             None => false,
         };
         custodian.publication(carried);
+        custodian_published = carried;
+    }
+    // An organization's authority that enrolled this device reads no journal: it is told.
+    let certified_by = runtime
+        .endpoint()
+        .identity()
+        .await
+        .ok()
+        .map(|identity| identity.authority.key);
+    let own_authority = authority.is_some_and(|key| certified_by == Some(key.verifying_key()));
+    if !own_authority
+        && runtime.enrollment().is_ok()
+        && let Err(error) =
+            crate::roles::enrollment::declaration(runtime, &client, custodian_published).await
+    {
+        tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
     published
 }
 
-/// Sign and record, as this principal's own org, where its controller keys are (§12.1, §12.9
-/// F1), when the operator declared them off this host. A multi-party space refuses its
-/// high-authority rights to a member without this declaration. It is refused while this daemon
-/// itself holds a key of the set, and an org kept elsewhere signs its own declarations.
-async fn declare_posture(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
-    const VALIDITY: DurationMs = DurationMs::from_hours(24);
-    const REFRESH: DurationMs = DurationMs::from_hours(1);
-    if !runtime.controllers_off_host() {
+/// Journal where this device stands (§12.9): the machine it runs on, that it serves agents, the
+/// controller keys of its principal's set it holds, and its installed custodian. The principal's
+/// identity authority declares the device's class from it, whoever that authority is.
+pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    // A runtime assembled around an SDK endpoint knows nothing of the daemon's keys.
+    let Ok(store) = runtime.identity_keys() else {
         return Ok(());
+    };
+    let mut keys = Vec::new();
+    for name in crate::second_device::CONTROLLER_KEYS {
+        keys.extend(store.signing_key(name).map_err(domain)?);
     }
     let endpoint = runtime.endpoint();
-    let now = endpoint.now();
-    let current = endpoint.posture(runtime.device()).await.map_err(domain)?;
-    if current.is_some_and(|held| now < held.statement.at.saturating_add(REFRESH)) {
-        // The declaration moved this device's rollback counter (§4.6): should its registration
-        // have failed, the next round makes it.
-        return client.register_endpoint_state().await.map_err(domain);
-    }
-    let identity = endpoint.identity().await.map_err(domain)?;
-    let separation = |reason| Error::refused(Outcome::SeparationRequired, reason);
-    let set = identity
-        .credential
-        .statement
-        .controller_set
-        .ok_or_else(|| separation("this principal has no controller set"))?;
-    let keys = runtime.identity_keys()?;
-    for name in [WORKING_CONTROLLER_KEY, RECOVERY_CONTROLLER_KEY] {
-        if let Some(key) = keys.signing_key(name).map_err(domain)?
-            && set
-                .keys()
-                .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
-        {
-            return Err(separation(
-                "a controller key of this principal is on this host",
-            ));
+    endpoint
+        .state_standing(
+            client,
+            crate::second_device::host_mark(runtime.principal()),
+            true,
+            keys,
+        )
+        .await
+        .map_err(domain)?;
+    endpoint.state_custodian(client).await.map_err(domain)
+}
+
+/// As `principal`'s identity authority: journal the declarations it owes the principal's devices
+/// (§12.1, §12.9). Every device of the principal and every member of its spaces reads them there.
+/// Whether there were any.
+async fn declare(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+    own: bool,
+) -> Result<bool> {
+    let owed = endpoint
+        .owed_postures(principal, authority)
+        .await
+        .map_err(domain)?;
+    let any = !owed.is_empty();
+    for record in owed {
+        if own {
+            endpoint
+                .submit_identity_record(client, record)
+                .await
+                .map_err(domain)?;
+        } else {
+            let access = authority_access(endpoint, authority, principal).await?;
+            endpoint
+                .authority_submit(client, access, record)
+                .await
+                .map_err(domain)?;
         }
     }
-    let root = runtime
-        .org_root()?
-        .ok_or_else(|| separation("this principal's org signs its declarations elsewhere"))?;
-    let class = rtk_types::ControllerSeparation::Cc2;
-    let posture = Signed::sign(
-        rtk_sdk::MemberPosture {
-            principal: runtime.principal(),
-            device: runtime.device(),
-            generation: rtk_types::Generation(now.as_millis()),
-            at: now,
-            expires: now.saturating_add(VALIDITY),
-            declaration: rtk_policy::MemberDeclaration {
-                controller_separation: class,
-                ..Default::default()
-            },
-            controllers: set
-                .keys()
-                .iter()
-                .map(|key| rtk_sdk::ControllerLocation {
-                    key: key.clone(),
-                    separation: class,
-                    on_agent_host: false,
-                })
-                .collect(),
-        },
-        &root,
-    )
-    .map_err(domain)?;
-    endpoint.record_posture(posture).await.map_err(domain)?;
-    client.register_endpoint_state().await.map_err(domain)
+    Ok(any)
 }
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
@@ -247,6 +254,9 @@ async fn publish_with(
         return Ok(None);
     }
     let principal = identity.certificate.statement.principal;
+    if let Err(error) = declare(endpoint, client, authority, principal, true).await {
+        tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
+    }
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
         .await
@@ -535,6 +545,8 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
         presentation: None,
         recovery_code: None,
         admission: None,
+        handover: None,
+        note: None,
     }
 }
 
@@ -556,20 +568,18 @@ async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
 /// §12.9): its working and offline controller keys, either of which uses the controller and
 /// both of which change the set without an objection window.
 fn controller_set(runtime: &EndpointRuntime) -> Result<rtk_proto::ControllerSet> {
-    let keys = runtime.identity_keys()?;
-    let key = |name: &str| {
-        keys.signing_key(name)
-            .map_err(domain)?
-            .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
-            .ok_or_else(|| Error::denied("controller key"))
-    };
-    rtk_proto::ControllerSet::new(
-        1,
-        vec![key(WORKING_CONTROLLER_KEY)?, key(RECOVERY_CONTROLLER_KEY)?],
-        1,
-        2,
-    )
-    .map_err(domain)
+    let store = runtime.identity_keys()?;
+    let keys = crate::second_device::CONTROLLER_KEYS
+        .iter()
+        .map(|name| {
+            store
+                .signing_key(name)
+                .map_err(domain)?
+                .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+                .ok_or_else(|| Error::denied("controller key"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    rtk_proto::ControllerSet::new(1, keys, 1, 2).map_err(domain)
 }
 
 /// As the org identity authority of `principal`, another principal than this daemon's own,
@@ -588,16 +598,29 @@ async fn publish_principal(
         .await
         .map_err(domain)?;
     // A principal the log does not name yet has no device that could have journaled anything.
-    let journal = match &current.entry {
-        None => 0,
-        Some(_) => endpoint
+    let read = async || -> Result<u64> {
+        if current.entry.is_none() {
+            return Ok(0);
+        }
+        endpoint
             .authority_sync(
                 client,
                 authority_access(endpoint, authority, principal).await?,
             )
             .await
-            .map_err(domain)?,
+            .map_err(domain)
     };
+    let mut journal = read().await?;
+    if current.entry.is_some() {
+        match declare(endpoint, client, authority, principal, false).await {
+            // The publication names the journal as it now is.
+            Ok(true) => journal = read().await?,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %principal, %error, "a member's devices have no current declaration");
+            }
+        }
+    }
     let previous = current
         .entry
         .as_ref()
@@ -668,6 +691,24 @@ pub(crate) async fn enroll_link(
                 operation,
                 EnrollmentResult {
                     invitation: Some(artifact(&invitation, "link invitation")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::InviteDevice => completed(
+            operation,
+            EnrollmentResult {
+                handover: Some(crate::second_device::invite(runtime).await?),
+                ..result(runtime)
+            },
+        ),
+        EnrollLink::AdmitDevice { answer, code } => {
+            let admitted = crate::second_device::admit(runtime, &answer, &code).await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    handover: Some(admitted.handover),
+                    note: Some(admitted.note),
                     ..result(runtime)
                 },
             )

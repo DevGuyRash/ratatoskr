@@ -18,11 +18,13 @@ The optional `lan` feature uses mdns-sd with bounded channels and explicit shutd
 
 ## Linux system install
 
-`rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian earns SC-2. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the signed distribution and the release signers to pin:
+`rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian earns SC-2. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the executable with its release record, and the release trust to pin:
 
 ```sh
-rtk install --system --operator alice --executable ./rtkd --distribution distribution.rce --conformance conformance.rce --release-signer HEX [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=FILE]
+rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=FILE]
 ```
+
+What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
 
 Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
 
@@ -30,14 +32,33 @@ The custodian states SC-2, and it is in force only while all of the following ho
 
 - The receipt records a finished installation, and every file it lists is unchanged and root's alone.
 - Both processes run the installed executable, the custodian as `rtk-custodian` with its keys private to it, outside a container.
-- A pinned release signer's `BuildConformance` record says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
+- A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
 - The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
 
-Running the installer again upgrades: options left out keep what is installed, the pinned signers never change, and a new version whose services do not start is replaced by the previous one. A run that was cut off is finished by the next one, or removed by `--uninstall`, which deletes services, accounts, state and keys and refuses when an installed file was edited. `--stage DIR` writes the units and account files for review, and `--root DIR` prepares an offline image without starting anything.
+Running the installer again upgrades or repairs. Options left out keep what is installed: the build with its release and conformance records, the operator and each service's files. An installed file that is missing is put back; one that was edited is refused. A run that was cut off, however often, is finished by the next one, or removed by `--uninstall`, which deletes services, accounts, state and keys. When an upgrade fails before any service serves, the previous version comes back with its services' stores as they were when they stopped, because the new version may already have migrated them. Once a service served, its stores have moved on and may hold what the previous version cannot read, so the new version stays and the installer names the failure. `--stage DIR` writes the units and account files for review, and `--root DIR` prepares an offline image without starting anything.
 
-To give a bridge its platform credential, its operator first links a second device to the bridge's principal and moves both controller keys there, then states that in the bridge's configuration with `controllers_off_host = true`. A general space refuses its high-authority rights to a member whose controller keys are on its own host (PRD §12.9 F1); the bridge, as the authority of its own local org, signs the declaration only after checking that its key store holds none of them. `rtk --service bridge-slack up` then attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` then streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on another enrolled device of the bridge, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. A handle's policy lasts at most one hour (PRD §3.9), so a running worker needs its credential rotated within that time.
+The operator's token is also what their agents hold, so no local operation may weaken the custodian. An installed custodian refuses `secret.backup` and `secret.restore` with `capability-absent`: either would hand the custody to whoever holds the token, and the backup key that could tell a person from an agent is deferred (`docs/FOLLOWUPS.md`, "Backup key"). A daemon you run yourself keeps both. `config.set` refuses the settings that belong to the administrator (custodian, trust, socket, broker and loopback). Activating a secret, widening its uses and revealing its value need a confirmation on a device that is separate from the agents' machine, and a new device cannot be linked in the shell once such a device exists. What the token can still do is stop a service or revoke a secret.
 
-Limits: the veiled cell's `rtk-cell-init` is not installed, so `secret.veiled` is unavailable. A bridge enrolled under another daemon's identity authority stays at SC-3 until that authority publishes its custodian key. The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#system-install-proof).
+Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
+
+## Second device
+
+A principal whose controller keys are where its agents run (CC-3) is refused the high-authority rights of a multi-party space with `separation-required` (PRD §12.9, §25 F1). A person moves them to a machine of their own:
+
+1. `rtk enroll --add-device` prints an invitation.
+2. `rtkd device join --state-dir DIR` on the other machine reads it, makes a device key and two controller keys there, and prints an answer and a code.
+3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
+4. `rtkd device finish --state-dir DIR` on the other machine takes the result in.
+
+`rtkd device confirm` then shows a proposal, such as a secret's activation, and signs the person's decision; `rtkd device sign` does so for a controller statement. That state directory serves no agent: `rtkd run` refuses it.
+
+The controller class follows from signed evidence in the principal's identity journal. Each device states which controller keys it holds, whether it serves agents and marks of its machine (its machine ID and boot ID, hashed under the principal). A key that an agent's machine ever held stays reachable, two devices with one mark are one machine, and the organization's authority states where the keys of an org-managed set are. The identity authority declares the class from that for each of its members, renews it every three days and replaces it at once when the evidence changes; members of the principal's spaces read it in the same journal. `rtk controller get` shows each key's class and on whose word it rests. A person who runs a second machine for the agent and calls it their own is not detected; the label then names the device whose statement that was.
+
+## Bridge credentials
+
+A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian that is cut off from the feed stops within the hour of its last token.
+
+The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#system-install-proof).
 
 ## Local API and supervised roles
 

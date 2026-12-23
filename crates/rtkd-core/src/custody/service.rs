@@ -54,7 +54,7 @@ fn stated(installation: &Installation) -> impl FnOnce([u8; 32]) -> ConformanceIn
     move |build_digest| {
         let issued_at = record
             .as_ref()
-            .map(|record| record.statement.issued_at)
+            .map(|record| record.conformance.issued_at)
             .unwrap_or_default();
         ConformanceInput {
             issued_at,
@@ -99,6 +99,34 @@ fn whole(installation: &Installation) -> Result<()> {
     Ok(())
 }
 
+/// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
+/// conformance record says the construction was proved with, and the programs the administrator
+/// put beside them.
+fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
+    #[cfg(feature = "cell-hypervisor")]
+    {
+        let named = installation
+            .conformance()
+            .ok()
+            .and_then(|record| record.conformance.cell_init);
+        match named {
+            Some(digest) => rtk_custodian::CellBackend::hypervisor_signed(
+                &crate::service::cell_init(),
+                &crate::service::veiled_programs(),
+                digest,
+            ),
+            None => rtk_custodian::CellBackend::Unconstructed(
+                "no conformance record of this installation names an rtk-cell-init".into(),
+            ),
+        }
+    }
+    #[cfg(not(feature = "cell-hypervisor"))]
+    {
+        let _ = installation;
+        rtk_custodian::CellBackend::Unavailable
+    }
+}
+
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
     let installation = Arc::new(Installation::load()?);
@@ -115,8 +143,15 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     let Opened {
         custodian,
         info,
-        restores,
-    } = open_role(&state, stated(&installation), cancellation.clone()).await?;
+        mut restores,
+    } = open_role(
+        &state,
+        Some(cells(&installation)),
+        stated(&installation),
+        cancellation.clone(),
+    )
+    .await?;
+    restores.replaceable = false;
     custodian.establish_conformance(false);
     let digest = info.conformance.statement.digest().map_err(domain)?;
     let socket = service.custodian_socket();
@@ -137,7 +172,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        hands_off: true,
+        installed: true,
         cancellation: cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,
@@ -247,6 +282,7 @@ impl ServicePeer {
                 "an installed service runs only as its own user",
             ));
         }
+        installation.verify_self()?;
         // Every later check reads only what changed; the first, which reads the whole
         // executable, is made before anyone waits for an answer.
         let _ = installation.verify();

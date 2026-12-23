@@ -137,8 +137,8 @@ pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
     directory: PathBuf,
     keys: Arc<FileKeyStore>,
-    /// A PostgreSQL store is not replaced by a restore.
-    sqlite: bool,
+    /// A PostgreSQL store is not replaced by a restore, nor are the keys of an installed custodian.
+    replaceable: bool,
     restart: CancellationToken,
 }
 impl Restores {
@@ -147,7 +147,7 @@ impl Restores {
         &self,
         backup: rtk_proto::CustodyBackup,
     ) -> std::result::Result<rtk_types::RequestId, Outcome> {
-        if !self.sqlite {
+        if !self.replaceable {
             return Err(Outcome::CapabilityAbsent);
         }
         let mut id = [0; 16];
@@ -722,6 +722,18 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custodian proxy reply")),
         }
     }
+    /// Whether this custodian exports its keys and secrets, or takes on others', for the caller of
+    /// this daemon's API. An installed one does neither: the custodian refuses it itself.
+    pub fn exports_custody(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Self::Service(_) = self {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "an installed custodian exports and replaces no keys until a recovery key of the principal's own is bound to them",
+            ));
+        }
+        Ok(())
+    }
     /// The custodian's opt-in backup of its keys and held secrets, sealed to `recovery`, with
     /// the secrets in it and their spaces (§7.9, §7.11 "Backups").
     pub async fn backup(
@@ -1015,10 +1027,11 @@ struct Opened {
 }
 
 /// Open the custodian whose state is in `state`. `conformance` states what this installation's
-/// construction earns, given the digest of the running executable. `restart` ends the role, for
-/// a restore the next start adopts.
+/// construction earns, given the digest of the running executable. `installed` is the T-CELL of a
+/// system install. `restart` ends the role, for a restore the next start adopts.
 async fn open_role(
     state: &Path,
+    installed: Option<CellBackend>,
     conformance: impl FnOnce([u8; 32]) -> ConformanceInput,
     restart: CancellationToken,
 ) -> Result<Opened> {
@@ -1111,7 +1124,7 @@ async fn open_role(
             }),
             compute,
             conformance,
-            cells: cells(&directory),
+            cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             reviewed_adapters: Default::default(),
@@ -1123,7 +1136,7 @@ async fn open_role(
         staged: Default::default(),
         directory: directory.clone(),
         keys,
-        sqlite,
+        replaceable: sqlite,
         restart,
     };
     let info = CustodianInfo {
@@ -1153,10 +1166,12 @@ struct Calls {
     /// The gate's credential on a creator's listener.
     tokens: TokenRegistry,
     token: ClientToken,
-    /// Whether the custodian leaves a creator's token beside its socket: under a system install
-    /// the client cannot write to the custodian's directory.
+    /// Whether this is a system install's custodian. It leaves a creator's token beside its socket,
+    /// because the client cannot write to its directory, and it neither exports nor replaces its
+    /// keys: what asks for either may be an agent of the operator's account, which SC-2 is
+    /// against, and no recovery key is bound to the principal yet (§7.9, §17.5).
     #[cfg(target_os = "linux")]
-    hands_off: bool,
+    installed: bool,
     cancellation: CancellationToken,
     sessions: TaskTracker,
     failed: mpsc::UnboundedSender<Error>,
@@ -1239,6 +1254,10 @@ impl Calls {
                         )
                         .await,
                 ))
+            }
+            #[cfg(target_os = "linux")]
+            Ok(Command::Backup { .. }) if self.installed => {
+                Answer::Refused(Outcome::CapabilityAbsent)
             }
             Ok(Command::Backup {
                 recovery,
@@ -1338,7 +1357,7 @@ impl Calls {
                 )
                 .await?;
                 #[cfg(target_os = "linux")]
-                if self.hands_off {
+                if self.installed {
                     service::hand_off(&socket, &token)?;
                 }
                 self.session(async move {
@@ -1447,7 +1466,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         custodian,
         info,
         restores,
-    } = open_role(&state, user_install, context.cancellation.clone()).await?;
+    } = open_role(&state, None, user_install, context.cancellation.clone()).await?;
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),
@@ -1460,7 +1479,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         tokens: context.tokens.clone(),
         token: context.token.clone(),
         #[cfg(target_os = "linux")]
-        hands_off: false,
+        installed: false,
         cancellation: context.cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,

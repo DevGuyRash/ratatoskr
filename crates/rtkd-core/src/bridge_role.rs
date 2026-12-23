@@ -51,23 +51,21 @@ pub struct BridgeConfig {
     /// configures under the platform's name in the daemon configuration's `credentials`.
     #[serde(default)]
     pub credential: Option<SecretHandleId>,
-    /// The operator's declaration that every controller key of this bridge's principal is held off
-    /// this host (CC-2, PRD §12.9 F1). Without it the bridge can have no space of its own, so it
-    /// can neither be given a platform credential nor journal a post.
-    #[serde(default)]
-    pub controllers_off_host: bool,
     /// GitHub only: the operator attests the repository is private.
     #[serde(default)]
     pub private_repository: bool,
 }
 impl BridgeConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)?;
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+    /// Validate the configuration's text itself, for a caller that already read it.
+    pub fn parse(text: &str) -> Result<Self> {
         if text.len() > 64 * 1024 {
             return Err(Error::malformed("bridge configuration size"));
         }
         let config: Self =
-            toml::from_str(&text).map_err(|_| Error::malformed("bridge configuration"))?;
+            toml::from_str(text).map_err(|_| Error::malformed("bridge configuration"))?;
         config.operator_party()?;
         if config.spaces.len() > 64 || config.workspace.is_empty() || config.target.is_empty() {
             return Err(Error::malformed("bridge configuration"));

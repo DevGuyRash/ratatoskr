@@ -1,24 +1,23 @@
 //! Applying, upgrading and removing a Linux system install as root (PRD §17.5, §20.1).
 //!
 //! Nothing here elevates: the caller is already root. Every path is checked for another
-//! account's write access before it is used, a signed distribution is verified against the
-//! signers the first installation pinned, and the receipt is written before anything else, so
-//! that an interrupted run is finished by the next one or removed by `uninstall`. An upgrade
-//! that does not come up puts the previous version back.
+//! account's write access before it is used, what may be installed is decided by the release
+//! channel ([`crate::release`], §7.8) under the trust the first installation pinned, and the
+//! receipt is written before anything else, so that an interrupted run is finished by the next one
+//! or removed by `uninstall`. An upgrade that fails before any service serves puts the previous
+//! version back, with the state its stores had.
 use super::{
     CONFIGURATION, CUSTODIAN_USER, PREFIX, Service, SystemInstall, SystemInstallRequest,
     custody_root,
     installation::{
-        CONFORMANCE, CREDENTIALS, DISTRIBUTION, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress,
-        RECEIPT, Receipt, check_path, credential_file, executable, hex, operator_file,
+        CONFORMANCE, CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE,
+        Receipt, cell_init, check_path, credential_file, executable, hex, operator_file,
         read_receipt, read_root_owned, within,
     },
 };
 use crate::{Error, Result, process::BridgePlatform};
-use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
-use rtk_proto::Signed;
-use rtk_sdk::installation::{BuildConformance, DistributionArtifact};
+use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::Outcome;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,14 +37,18 @@ pub struct SystemInstaller {
     pub root: PathBuf,
     /// The existing account that operates the services through their local APIs.
     pub operator: Option<String>,
-    /// The `rtkd` to install, and the release signer's artifact covering its exact bytes.
-    pub executable: PathBuf,
-    pub distribution: PathBuf,
-    /// The release signer's record that the §21.2 harness proved SC-2 with this build. Without
-    /// one the services run and report SC-3.
+    /// The `rtkd` to install, and the release record (`ReleaseRecord`) of its exact bytes. Both are
+    /// left out to keep the installed one.
+    pub executable: Option<PathBuf>,
+    pub release: Option<PathBuf>,
+    /// The release signers' record (`ConformanceRecord`) that the §21.2 harness proved SC-2 with
+    /// this build. Without one the services run and report SC-3.
     pub conformance: Option<PathBuf>,
-    /// The release signers to pin. Required first; an upgrade never changes them.
-    pub release_signers: Vec<VerifyingKey>,
+    /// The `rtk-cell-init` that record names, for veiled uses (§7.11 T-CELL).
+    pub cell_init: Option<PathBuf>,
+    /// The release trust (`ReleaseTrust`) to pin. Required first; only the signers it names, by a
+    /// rotation, ever change it.
+    pub release_trust: Option<PathBuf>,
     /// Bridges to run, each with its operator's configuration.
     pub bridges: BTreeMap<BridgePlatform, PathBuf>,
     /// A service's custodian destinations, when they are not public (`NetworkProvision`).
@@ -80,11 +83,15 @@ fn privilege(root: &Path) -> Result<()> {
     check_path(&within(root, Path::new("/etc")))
 }
 
-/// Only one installer works on a root at a time. The lock is on the directory itself, so a
-/// refused run leaves nothing behind, and it ends with the process.
+/// The installer's own state: what the release channel accepted, and what an upgrade in progress
+/// can go back to. Root's alone.
+const STATE: &str = "/var/lib/rtk-installer";
+
+/// Only one installer works on a root at a time. The lock is on a directory only root can open,
+/// so no other account can hold it, and it ends with the process.
 fn lock(root: &Path) -> Result<fs::File> {
-    let path = within(root, Path::new("/etc"));
-    mkdir(&path, 0o755)?;
+    let path = within(root, Path::new(STATE));
+    mkdir(&path, 0o700)?;
     let directory = fs::File::open(path)?;
     directory
         .try_lock()
@@ -212,56 +219,148 @@ fn source(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn signed<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+fn decoded<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
     rtk_codec::from_slice(bytes)
         .map_err(|_| Error::refused(Outcome::SignatureInvalid, "signed release record"))
 }
 
+/// The configuration an administrator gave earlier, which stays unless this run replaces it.
+fn configured(path: &Path) -> bool {
+    path.parent() == Some(Path::new(CONFIGURATION))
+        && ["bridge-", "network-", "broker-"].iter().any(|kind| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(kind))
+        })
+}
+
 impl SystemInstaller {
-    /// Everything this run puts in place, every input verified before the first change.
+    /// Everything this run puts in place, every input verified before the first change. The
+    /// files of `old` that this run does not name stay, unless they are another build's.
     fn plan(
         &self,
-        signers: &[VerifyingKey],
+        channel: &mut rtk_kt::ReleaseChannel,
         services: &BTreeSet<Service>,
+        old: Option<&Receipt>,
     ) -> Result<BTreeMap<PathBuf, Put>> {
+        let root = self.root.as_path();
         let mut files = BTreeMap::new();
-        let binary = source(&self.executable, MAX_EXECUTABLE)?;
+        let binary = match &self.executable {
+            Some(path) => source(path, MAX_EXECUTABLE)?,
+            // The version this host has, whole: a run that was cut off left the old or the new.
+            None => {
+                let old = old
+                    .ok_or_else(|| Error::malformed("a first installation names its executable"))?;
+                let bytes = read_root_owned(&within(root, &executable()), MAX_EXECUTABLE)?;
+                if !old.recorded(&executable(), &hex(rtk_crypto::sha256(&bytes))) {
+                    return Err(Error::denied("the installed executable was changed"));
+                }
+                bytes
+            }
+        };
         let digest = rtk_crypto::sha256(&binary);
-        let distribution = source(&self.distribution, MAX_FILE)?;
-        let artifact: Signed<DistributionArtifact> = signed(&distribution)?;
-        DistributionArtifact::check(
-            &artifact,
-            "rtkd",
-            digest,
-            rtk_env::SystemClock.now(),
-            signers,
-        )
-        .map_err(|_| {
-            Error::refused(
-                Outcome::SignatureInvalid,
-                "the distribution artifact does not cover this executable under a pinned release signer",
-            )
-        })?;
         let mut put = |path: PathBuf, bytes: Vec<u8>, mode: u32| {
             files.insert(path, Put { bytes, mode });
         };
+        let held = |path: &Path| -> Result<Option<Vec<u8>>> {
+            if old.is_none_or(|old| !old.files.contains_key(path)) {
+                return Ok(None);
+            }
+            match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        match &self.release {
+            Some(path) => {
+                let bytes = source(path, MAX_FILE)?;
+                crate::release::accept(
+                    channel,
+                    &decoded(&bytes)?,
+                    &binary,
+                    rtk_env::SystemClock.now(),
+                )
+                .map_err(|error| {
+                    Error::refused(
+                        rtk_types::HasOutcome::outcome(&error),
+                        "the release signers, log or downgrade rule do not allow this executable",
+                    )
+                })?;
+                put(RELEASE.into(), bytes, 0o644);
+            }
+            None => {
+                if old.is_none_or(|old| !old.recorded(&executable(), &hex(digest))) {
+                    return Err(Error::refused(
+                        Outcome::SignatureInvalid,
+                        "a new executable needs its release record",
+                    ));
+                }
+                if let Some(bytes) = held(Path::new(RELEASE))? {
+                    put(RELEASE.into(), bytes, 0o644);
+                }
+            }
+        }
         put(executable(), binary, 0o755);
-        put(DISTRIBUTION.into(), distribution, 0o644);
-        if let Some(path) = &self.conformance {
-            let bytes = source(path, MAX_FILE)?;
-            BuildConformance::check(&signed(&bytes)?, super::CONSTRUCTION, digest, signers)
+        let signers = channel.signers().map_err(|error| {
+            Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
+        })?;
+        let covers = |bytes: &[u8]| -> Result<ConformanceRecord> {
+            let record: ConformanceRecord = decoded(bytes)?;
+            record
+                .check(super::CONSTRUCTION, digest, &signers)
                 .map_err(|_| {
                     Error::refused(
                         Outcome::SignatureInvalid,
-                        "the conformance record does not cover this executable under a pinned release signer",
+                        "the conformance record does not cover this executable under the release signers",
                     )
                 })?;
-            put(CONFORMANCE.into(), bytes, 0o644);
+            Ok(record)
+        };
+        // The installed record stays while the build does; another build's says nothing about it.
+        let conformance = match &self.conformance {
+            Some(path) => {
+                let bytes = source(path, MAX_FILE)?;
+                Some((covers(&bytes)?, bytes))
+            }
+            None => {
+                held(Path::new(CONFORMANCE))?.and_then(|bytes| Some((covers(&bytes).ok()?, bytes)))
+            }
+        };
+        let init = match &self.cell_init {
+            Some(path) => Some(source(path, MAX_EXECUTABLE)?),
+            None => held(&cell_init())?,
+        };
+        let init = init.filter(|bytes| {
+            conformance.as_ref().is_some_and(|(record, _)| {
+                record.conformance.cell_init == Some(rtk_crypto::sha256(bytes))
+            })
+        });
+        if self.cell_init.is_some() && init.is_none() {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "the conformance record does not name this rtk-cell-init",
+            ));
+        }
+        let cells = init.is_some();
+        if let Some(bytes) = init {
+            put(cell_init(), bytes, 0o755);
+        }
+        match conformance {
+            Some((_, bytes)) => put(CONFORMANCE.into(), bytes, 0o644),
+            None => eprintln!(
+                "rtkd: no conformance record covers this build: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
+            ),
         }
         for (platform, path) in &self.bridges {
             let bytes = source(path, MAX_FILE)?;
+            // The bytes that were read are the ones checked and installed: another account may
+            // change what the path names in between.
             #[cfg(feature = "notify")]
-            crate::bridge_role::BridgeConfig::load(path)?;
+            crate::bridge_role::BridgeConfig::parse(
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| Error::malformed("bridge configuration"))?,
+            )?;
             put(
                 Service::Bridge(*platform).configured("bridge", "toml"),
                 bytes,
@@ -281,6 +380,7 @@ impl SystemInstaller {
         let generated = SystemInstall::generate(&SystemInstallRequest {
             executable: executable(),
             services: services.clone(),
+            cells,
         })?;
         for file in generated.files {
             put(
@@ -306,23 +406,7 @@ impl SystemInstaller {
                 "a removal was interrupted; run uninstall again first",
             ));
         }
-        let signers = match &old {
-            Some(old)
-                if !self.release_signers.is_empty()
-                    && self.release_signers != old.release_signers =>
-            {
-                return Err(Error::denied(
-                    "an upgrade keeps the release signers the installation pinned",
-                ));
-            }
-            Some(old) => old.release_signers.clone(),
-            None if self.release_signers.is_empty() || self.release_signers.len() > 32 => {
-                return Err(Error::malformed(
-                    "a first installation pins its release signers",
-                ));
-            }
-            None => self.release_signers.clone(),
-        };
+        let mut channel = self.channel(old.as_ref())?;
         let operator = self
             .operator
             .clone()
@@ -353,7 +437,10 @@ impl SystemInstaller {
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
-        let plan = self.plan(&signers, &services)?;
+        let plan = self.plan(&mut channel, &services, old.as_ref())?;
+        let signers = channel.signers().map_err(|error| {
+            Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
+        })?;
         let mut receipt = Receipt::new(operator, signers);
         receipt.services = services.iter().map(|service| service.name()).collect();
         for (path, put) in &plan {
@@ -362,16 +449,15 @@ impl SystemInstaller {
                 .insert(path.clone(), hex(rtk_crypto::sha256(&put.bytes)));
         }
         if let Some(old) = &old {
-            receipt.previous = old.files.clone();
-            // What the administrator configured before stays, unless this run replaces it.
+            // Attempts that were cut off add up: any of them may have left its bytes at a path.
+            receipt.previous = old.previous.clone();
             for (path, digest) in &old.files {
-                let configured = path.parent() == Some(Path::new(CONFIGURATION))
-                    && ["bridge-", "network-", "broker-"].iter().any(|kind| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with(kind))
-                    });
-                if configured && !receipt.files.contains_key(path) {
+                receipt
+                    .previous
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(digest.clone());
+                if configured(path) && !receipt.files.contains_key(path) {
                     receipt.files.insert(path.clone(), digest.clone());
                 }
             }
@@ -387,20 +473,49 @@ impl SystemInstaller {
             None => BTreeMap::new(),
         };
         write_receipt(root, &receipt)?;
+        rtk_env::failpoint!("install.receipt_written").map_err(|_| {
+            Error::refused(Outcome::Failed, "installation interrupted before its files")
+        })?;
         if live && old.is_some() {
             // Units an interrupted first run never wrote cannot be stopped.
             let _ = systemctl(root, "stop", &units(&known));
         }
+        if upgrade.is_some() {
+            // Its stores as the previous version left them: a later one may write what the
+            // previous cannot read.
+            save_state(root, &known)?;
+        }
+        let mut serving = false;
         let applied = self
             .put_in_place(&plan, &receipt, &services, operator_uid)
             .and_then(|()| {
                 receipt.progress = Progress::Complete;
                 receipt.previous = BTreeMap::new();
                 write_receipt(root, &receipt)?;
-                if live { start(root, &services) } else { Ok(()) }
+                if live {
+                    start(root, &services, &mut serving)
+                } else {
+                    Ok(())
+                }
             });
         match (applied, upgrade) {
-            (Ok(()), _) => remove(&previous(root)),
+            (Ok(()), _) => {
+                remove(&previous(root))?;
+                remove_tree(&saved_state(root))
+            }
+            // What a service did since it began to serve cannot be taken back, and its stores
+            // may hold what the previous version cannot read: this version stays.
+            (Err(error), Some(_)) if serving => {
+                remove(&previous(root))?;
+                remove_tree(&saved_state(root))?;
+                eprintln!(
+                    "rtkd: the new version is installed and serving, but not every service started ({error})"
+                );
+                Err(Error::refused(
+                    rtk_types::HasOutcome::outcome(&error),
+                    "the new version is installed; a service of it did not start, and the previous version cannot be put back once another served",
+                ))
+            }
             (Err(error), Some(old)) => {
                 eprintln!("rtkd: the upgrade failed ({error}); putting the previous version back");
                 self.roll_back(old, &receipt, saved, live)?;
@@ -418,6 +533,41 @@ impl SystemInstaller {
                 Err(error)
             }
         }
+    }
+
+    /// The release channel this installation pinned, or the one this first run pins (§7.8).
+    fn channel(&self, old: Option<&Receipt>) -> Result<rtk_kt::ReleaseChannel> {
+        let root = self.root.as_path();
+        let pinned = within(root, &Path::new(STATE).join("release-trust.rce"));
+        let given = self
+            .release_trust
+            .as_ref()
+            .map(|path| source(path, MAX_FILE))
+            .transpose()?;
+        let bytes = if old.is_none() {
+            // Nothing is installed: what an earlier refused run named pins nothing.
+            given.ok_or_else(|| Error::malformed("a first installation pins its release trust"))?
+        } else {
+            let held = read_root_owned(&pinned, MAX_FILE)?;
+            if given.is_some_and(|given| given != held) {
+                return Err(Error::denied(
+                    "an upgrade keeps the release trust the installation pinned",
+                ));
+            }
+            held
+        };
+        let database = within(root, &Path::new(STATE).join("release.db"));
+        if old.is_none() {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut path = database.clone().into_os_string();
+                path.push(suffix);
+                remove(Path::new(&path))?;
+            }
+        }
+        replace(&pinned, &bytes, 0o600, 0)?;
+        rtk_kt::ReleaseChannel::open(&database, decoded(&bytes)?).map_err(|error| {
+            Error::refused(rtk_types::HasOutcome::outcome(&error), "release trust")
+        })
     }
 
     /// Accounts, state and files this installation did not make are never adopted: an uninstall
@@ -463,13 +613,7 @@ impl SystemInstaller {
             let present = read_root_owned(&target, MAX_EXECUTABLE)
                 .map(|bytes| hex(rtk_crypto::sha256(&bytes)))
                 .map_err(|_| Error::denied("an installed file is not root's alone"))?;
-            if ![
-                old.files.get(path),
-                old.previous.get(path),
-                receipt.files.get(path),
-            ]
-            .contains(&Some(&present))
-            {
+            if !old.recorded(path, &present) && !receipt.recorded(path, &present) {
                 return Err(Error::denied(
                     "an installed file was changed; restore it, or uninstall after saving the edit",
                 ));
@@ -514,19 +658,7 @@ impl SystemInstaller {
                 within(root, Path::new("/etc/tmpfiles.d/ratatoskr.conf")).into_os_string(),
             ],
         )?;
-        mkdir(&within(root, Path::new(CREDENTIALS)), 0o700)?;
-        mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
-        for service in services {
-            seed(root, *service, "link")?;
-            let api = seed(root, *service, "api")?;
-            let (_, token) = crate::api::bootstrap_token(api)?;
-            replace(
-                &within(root, &operator_file(*service)),
-                token.authorization_header().as_str().as_bytes(),
-                0o600,
-                operator,
-            )?;
-        }
+        credentials(root, services, operator)?;
         if root == Path::new("/") {
             systemctl(root, "daemon-reload", &[])?;
         }
@@ -549,7 +681,13 @@ impl SystemInstaller {
         }
         let mut interrupted = failed.clone();
         interrupted.progress = Progress::Installing;
-        interrupted.previous = old.files.clone();
+        for (path, digest) in &old.files {
+            interrupted
+                .previous
+                .entry(path.clone())
+                .or_default()
+                .insert(digest.clone());
+        }
         write_receipt(root, &interrupted)?;
         let added: BTreeSet<_> = services.difference(&kept).copied().collect();
         if !added.is_empty() {
@@ -563,7 +701,13 @@ impl SystemInstaller {
         for (path, put) in saved {
             replace(&within(root, &path), &put.bytes, put.mode, 0)?;
         }
-        fs::rename(previous(root), within(root, &executable()))?;
+        match fs::rename(previous(root), within(root, &executable())) {
+            // It was missing before the upgrade too.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            renamed => renamed?,
+        }
+        restore_state(root, &kept)?;
+        credentials(root, &kept, operator_account(root, &old.operator)?)?;
         if live {
             systemctl(root, "daemon-reload", &[])?;
         }
@@ -572,7 +716,7 @@ impl SystemInstaller {
         }
         write_receipt(root, old)?;
         if live {
-            start(root, &kept)?;
+            start(root, &kept, &mut false)?;
         }
         Ok(())
     }
@@ -583,23 +727,106 @@ fn previous(root: &Path) -> PathBuf {
     within(root, &Path::new(PREFIX).join("rtkd.previous"))
 }
 
-/// Keep what an upgrade replaces: the executable beside itself, the small files in memory.
+/// Where the services' stores are kept while an upgrade can still go back.
+fn saved_state(root: &Path) -> PathBuf {
+    within(root, &Path::new(STATE).join("state"))
+}
+
+/// Each directory a service and its custodian keep their stores in, and its copy.
+fn stores(root: &Path, services: &BTreeSet<Service>) -> Vec<(PathBuf, PathBuf)> {
+    services
+        .iter()
+        .flat_map(|service| {
+            [
+                (service.state(), service.name()),
+                (
+                    service.custodian_state(),
+                    format!("custodian-{}", service.name()),
+                ),
+            ]
+        })
+        .map(|(state, name)| (within(root, &state), saved_state(root).join(name)))
+        .collect()
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    tool(
+        "cp",
+        &[
+            "--archive".into(),
+            "--reflink=auto".into(),
+            "--no-target-directory".into(),
+            from.as_os_str().to_owned(),
+            to.as_os_str().to_owned(),
+        ],
+    )
+}
+
+fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    remove_tree(&saved_state(root))?;
+    mkdir(&saved_state(root), 0o700)?;
+    for (state, copy) in stores(root, services) {
+        if state.exists() {
+            copy_tree(&state, &copy)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    for (state, copy) in stores(root, services) {
+        if copy.exists() {
+            remove_tree(&state)?;
+            copy_tree(&copy, &state)?;
+        }
+    }
+    remove_tree(&saved_state(root))
+}
+
+/// The operator's credential for each service, readable by that account alone.
+fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Result<()> {
+    mkdir(&within(root, Path::new(CREDENTIALS)), 0o700)?;
+    mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
+    for service in services {
+        seed(root, *service, "link")?;
+        let api = seed(root, *service, "api")?;
+        let (_, token) = crate::api::bootstrap_token(api)?;
+        replace(
+            &within(root, &operator_file(*service)),
+            token.authorization_header().as_str().as_bytes(),
+            0o600,
+            operator,
+        )?;
+    }
+    Ok(())
+}
+
+/// Keep what an upgrade replaces: the executable beside itself, the small files in memory. A file
+/// that is missing has nothing to keep; this run puts it back.
 fn save(root: &Path, old: &Receipt) -> Result<BTreeMap<PathBuf, Put>> {
     let mut saved = BTreeMap::new();
     for path in old.files.keys() {
         let target = within(root, path);
         if *path == executable() {
             remove(&previous(root))?;
-            fs::hard_link(&target, previous(root))?;
+            match fs::hard_link(&target, previous(root)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                linked => linked?,
+            }
             continue;
         }
-        saved.insert(
-            path.clone(),
-            Put {
-                bytes: read_root_owned(&target, MAX_FILE)?,
-                mode: 0o644,
-            },
-        );
+        let (limit, mode) = if *path == cell_init() {
+            (MAX_EXECUTABLE, 0o755)
+        } else {
+            (MAX_FILE, 0o644)
+        };
+        match read_root_owned(&target, limit) {
+            Ok(bytes) => {
+                saved.insert(path.clone(), Put { bytes, mode });
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(saved)
 }
@@ -629,13 +856,25 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(seed)
 }
 
-/// Start every service. The units report readiness, so a service that cannot serve fails here.
-fn start(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+/// Start every service: the custodians, which act for nobody yet, and then each service in turn.
+/// The units report readiness, so one that cannot serve fails here. `serving` says whether a
+/// service began to act for someone.
+fn start(root: &Path, services: &BTreeSet<Service>, serving: &mut bool) -> Result<()> {
     // An earlier failure must not count against this start's limit.
     let _ = systemctl(root, "reset-failed", &units(services));
-    systemctl(root, "start", &units(services))?;
+    let custodians: Vec<OsString> = services
+        .iter()
+        .map(|service| service.custodian_unit().into())
+        .collect();
+    systemctl(root, "start", &custodians)?;
+    for service in services {
+        let unit: OsString = service.unit().into();
+        systemctl(root, "start", std::slice::from_ref(&unit))?;
+        systemctl(root, "is-active", &[unit])?;
+        *serving = true;
+    }
     // `is-active` with several names succeeds if any one is active.
-    for unit in units(services) {
+    for unit in custodians {
         systemctl(root, "is-active", &[unit])?;
     }
     Ok(())
@@ -683,9 +922,9 @@ fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
 /// An interrupted removal is finished by running it again.
 pub fn uninstall(root: &Path) -> Result<()> {
     privilege(root)?;
+    let _lock = lock(root)?;
     let receipt =
         read_receipt(root)?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
-    let _lock = lock(root)?;
     let services = receipt.services()?;
     for path in receipt.files.keys().chain(receipt.previous.keys()) {
         let digest = match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
@@ -694,7 +933,7 @@ pub fn uninstall(root: &Path) -> Result<()> {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if receipt.files.get(path) != Some(&digest) && receipt.previous.get(path) != Some(&digest) {
+        if !receipt.recorded(path, &digest) {
             return Err(Error::denied(
                 "an installed file was changed; preserve the edit and restore the file first",
             ));
@@ -735,6 +974,7 @@ pub fn uninstall(root: &Path) -> Result<()> {
     }
     // The receipt goes last: until then a run started again finishes the removal.
     remove(&within(root, Path::new(RECEIPT)))?;
+    remove_tree(&within(root, Path::new(STATE)))?;
     let configuration = within(root, Path::new(CONFIGURATION));
     // Anything an administrator added beside it stays.
     let _ = fs::remove_dir(configuration);

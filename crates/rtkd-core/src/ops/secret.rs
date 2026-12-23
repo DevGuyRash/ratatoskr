@@ -1,9 +1,6 @@
 use super::*;
 use rtk_crypto::OsRng;
-use rtk_custodian::{
-    PolicyBundle,
-    protocol::{CreatorContext, ValueSource},
-};
+use rtk_custodian::protocol::{CreatorContext, ValueSource};
 use rtk_policy::CapabilityIssuer;
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
 use rtk_secrets::{
@@ -12,8 +9,8 @@ use rtk_secrets::{
     custody::CapabilityEvidence,
     ledger::Charge,
     policy::{
-        Acknowledgments, ContainedForm, Destination, ParameterRule, PolicyCredential, Recipient,
-        Reveal, UseClause, UseForm, UsePolicy,
+        Acknowledgments, ContainedForm, Destination, ParameterRule, Recipient, Reveal, UseClause,
+        UseForm, UsePolicy,
     },
 };
 use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, UseClass};
@@ -240,6 +237,7 @@ async fn backup(
             "a custody backup needs the opt-in declaration, word for word",
         ));
     }
+    peer(&context)?.exports_custody()?;
     let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
         .decode(input.recovery_key.as_bytes())
         .ok()
@@ -434,6 +432,7 @@ async fn restore(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
+    peer(&context)?.exports_custody()?;
     let backup = input
         .backup
         .decode()
@@ -680,26 +679,7 @@ async fn prepare_put(
             current.creator.root,
         ),
     };
-    let mut holder = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
-    let credential = PolicyCredential::mint(
-        policy.clone(),
-        &issuer,
-        holder,
-        endpoint.endpoint().now(),
-        policy.expires,
-        &mut OsRng,
-    )
-    .map_err(domain)?;
-    let bundle = PolicyBundle {
-        policy: policy.clone(),
-        root: None,
-        relays: Vec::new(),
-        token: credential.token().to_bytes(),
-        grant: None,
-    }
-    .encode()
-    .map_err(domain)?;
+    let bundle = crate::secret_state::policy_bundle(&policy, &issuer, endpoint.endpoint().now())?;
     let request = IngestRequest {
         space: input.metadata.space,
         display_name: input.metadata.display_name,
@@ -1384,6 +1364,17 @@ fn peer(context: &DispatchContext) -> Result<&crate::custody::CustodianPeer> {
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))
 }
 
+/// How long the person confirming lets something live, as a date and as the time from the proposal.
+fn lifetime(expires: rtk_types::Timestamp, from: rtk_types::Timestamp) -> String {
+    let minutes = expires.saturating_since(from).as_millis() / 60_000;
+    let (count, unit) = match minutes {
+        0..120 => (minutes, "minutes"),
+        120..2_880 => (minutes / 60, "hours"),
+        _ => (minutes / 1_440, "days"),
+    };
+    format!("until {} (about {count} {unit})", expires.rfc3339())
+}
+
 /// The confirming device renders these typed fields after obtaining ProposalGet, together with
 /// the controller grants it signed for the pass-through uses. It signs the custodian's
 /// activation-and-grants digest of exactly what it showed, never requester-supplied prose.
@@ -1399,22 +1390,23 @@ pub fn render_activation(
     }
     let mut text = match &created {
         None => format!(
-            "Activate imported secret {} for principal {} until {}. Importer already saw the value. Policy generation {}.\n",
+            "Activate imported secret {} for principal {} {}. Importer already saw the value. Policy generation {}.\n",
             policy.handle,
             policy.creator,
-            policy.expires.as_millis(),
+            lifetime(policy.expires, proposal.created_at),
             policy.generation.0
         ),
         Some(created) => format!(
-            "Activate secret {} ({:?}) for principal {} until {}. {} Policy generation {}.\n",
+            "Activate secret {} ({:?}) for principal {} {}. {} Policy generation {}.\n",
             policy.handle,
             created.display_name,
             policy.creator,
-            policy.expires.as_millis(),
+            lifetime(policy.expires, proposal.created_at),
             created.creation.rendered(),
             policy.generation.0
         ),
     };
+    text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
     use std::fmt::Write;
     for clause in &policy.uses {
         let _ = writeln!(
@@ -1430,12 +1422,12 @@ pub fn render_activation(
         let grant = &grant.statement;
         let _ = writeln!(
             text,
-            "Controller grant {:?} of use {:?} to principal {} at {:?} until {}: {}.",
+            "Controller grant {:?} of use {:?} to principal {} at {:?} {}: {}.",
             grant.kind,
             grant.use_name,
             grant.recipient,
             grant.destination,
-            grant.expires.as_millis(),
+            lifetime(grant.expires, proposal.created_at),
             grant.acknowledgment
         );
     }
@@ -1918,11 +1910,11 @@ pub fn render_reveal(
         let grant = &grant.statement;
         let _ = writeln!(
             text,
-            "Controller grant {:?} of {:?} to principal {} until {}: {}.",
+            "Controller grant {:?} of {:?} to principal {} {}: {}.",
             grant.kind,
             grant.use_name,
             grant.recipient,
-            grant.expires.as_millis(),
+            lifetime(grant.expires, proposal.created_at),
             grant.acknowledgment
         );
     }
