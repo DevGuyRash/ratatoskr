@@ -20,6 +20,10 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    rtk_env::on_main_stack(serve)
+}
+
+fn serve() -> ExitCode {
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
@@ -78,6 +82,12 @@ fn main() -> ExitCode {
             println!(
                 "evidence-gap space={space} request={} outcome={}",
                 gap.request_id, gap.outcome
+            );
+        }
+        for (kind, scope, failure) in &broker.report.failures {
+            println!(
+                "journal-failure {} scope={scope:?} {failure:?}",
+                kind.name()
             );
         }
         for (kind, scope) in &broker.report.unwitnessed {

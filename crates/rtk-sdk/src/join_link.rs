@@ -102,6 +102,9 @@ impl JoinLinks {
     pub(crate) fn is_open(&self, link: LinkId) -> bool {
         self.open.contains_key(&link)
     }
+    pub(crate) fn is_closed(&self, link: LinkId) -> bool {
+        self.closed.contains_key(&link)
+    }
     pub(crate) fn guests(&self) -> &BTreeMap<PrincipalId, Guest> {
         &self.guests
     }
@@ -469,6 +472,7 @@ pub(crate) fn close_fallen(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp) -> Resu
         .filter(|(_, link)| !policy.stands(link, at) || !allowed(policy, link))
         .map(|(id, _)| id)
         .collect();
+    crate::links::mark_fallen(ctx, space, policy, &fallen, at)?;
     if fallen.is_empty() {
         return Ok(());
     }

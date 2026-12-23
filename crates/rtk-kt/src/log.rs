@@ -578,20 +578,29 @@ impl<S: LogStore> TransparencyLog<S> {
         }
     }
 
-    /// Every update from position `from` (counted from 1), in order.
-    pub fn updates(&self, from: u64) -> Result<Vec<LogUpdate>, KtError> {
+    /// Every update from position `from` (counted from 1), in order, each with the log's root
+    /// before it.
+    pub fn updates(&self, from: u64) -> Result<Vec<([u8; 32], LogUpdate)>, KtError> {
         let mut updates = Vec::new();
+        let mut tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
         let mut position = 0u64;
         self.storage.visit_leaves(&self.origin, &mut |bytes| {
             position += 1;
+            let record: LogLeaf = from_slice(bytes)?;
+            let leaf = to_vec(&record.checkpoint)?;
             if position >= from {
-                let record: LogLeaf = from_slice(bytes)?;
-                updates.push(LogUpdate {
-                    identifier: record.identifier,
-                    entry: record.entry,
-                    recorded_at: record.checkpoint.recorded_at,
-                });
+                let mut root = [0; 32];
+                root.copy_from_slice(tree.root().as_bytes());
+                updates.push((
+                    root,
+                    LogUpdate {
+                        identifier: record.identifier,
+                        entry: record.entry,
+                        recorded_at: record.checkpoint.recorded_at,
+                    },
+                ));
             }
+            tree.push(leaf);
             Ok(())
         })?;
         Ok(updates)

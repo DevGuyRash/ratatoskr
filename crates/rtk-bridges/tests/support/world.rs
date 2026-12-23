@@ -163,20 +163,86 @@ impl Base {
     /// that the audience grew.
     #[allow(dead_code)]
     pub async fn late_member(&self, space: SpaceId) -> (sdk::Member, Arc<BrokerClient>) {
-        let late = self
-            .world
-            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
-            .await;
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+        let late = self.joins_late(space, 9205, &[]).await;
+        acknowledge_pending(&self.alice, space).await;
+        late
+    }
+    /// The same, with nothing confirmed yet: what Alice sends waits. The newcomer's own manifest
+    /// opts in to this world's bridge. `others` are members beside the world's own.
+    #[allow(dead_code)]
+    pub async fn joins_late(
+        &self,
+        space: SpaceId,
+        seed: u64,
+        others: &[&sdk::Member],
+    ) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = enrollment::enroll_with(
+            &self.world.pki,
+            seed,
+            PrincipalKind::Human,
+            KeyCustody::PrincipalHeld,
+            vec![opt_in_for(self.platform)],
+        )
+        .await;
+        self.world.register(&late).await;
+        for member in [&self.alice, &self.bob, &self.carol, &self.member]
+            .iter()
+            .chain(others)
+        {
             sdk::introduce(member, &late).await;
         }
         let client = self.world.client(&late).await;
         self.world.join(&self.alice, &self.a, &late, space).await;
         client.flush();
-        acknowledge_pending(&self.alice, space).await;
         (late, client)
     }
 }
+/// `author` seals `text` in `space` in the format of a bridge to `platform`, as something that a
+/// platform user said.
+#[allow(dead_code)]
+pub async fn seals_as_bridge(
+    author: &sdk::Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    platform: Platform,
+    text: &str,
+) -> MessageRef {
+    acknowledge_pending(author, space).await;
+    let content = serde_json::json!({
+        "account": {"platform": platform.name(), "workspace": "W1", "user": "42"},
+        "text": text,
+        "trust": "BridgeAsserted",
+    });
+    let info = author.endpoint.space_info(space).await.unwrap();
+    let payload = rtk_proto::ExternalPayload {
+        source: format!("{}/W1", platform.name()),
+        event_id: text.into(),
+        received_at: author.endpoint.now(),
+        content: serde_json::to_vec(&content).unwrap(),
+    };
+    let sent = author
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::External(payload),
+        ))
+        .await
+        .unwrap();
+    client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    author.endpoint.sent_ref(sent).await.unwrap()
+}
+/// What a reader is told of [`seals_as_bridge`] when the bridge vouches for it, and otherwise.
+#[allow(dead_code)]
+pub fn bridges_word(platform: Platform) -> String {
+    format!(
+        "asserted by its bridge: \"42\" on \"{}/W1\"",
+        platform.name()
+    )
+}
+#[allow(dead_code)]
+pub const MEMBERS_WORD: &str = "asserted by the member that brought it in, not by its author";
+
 /// Wait until `reader` is told `expected` of who vouches for the external message that says `text`.
 #[allow(dead_code)]
 pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expected: &str) {
@@ -192,7 +258,7 @@ pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expect
             };
             let read = reader
                 .endpoint
-                .external(space, view.facts.author, view.facts.at, payload)
+                .external(row.message, view.facts.author, view.facts.at, payload)
                 .await
                 .unwrap();
             if String::from_utf8_lossy(&read.body).contains(text) {
@@ -269,6 +335,14 @@ impl Base {
     }
     /// A change of the space's policy, published and held by every member.
     pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {
+        self.change_policy_at(change, &[&self.bob, &self.carol])
+            .await;
+    }
+    async fn change_policy_at(
+        &self,
+        change: rtk_sdk::space_management::PolicyChange,
+        peers: &[&sdk::Member],
+    ) {
         let info = self.alice.endpoint.space_info(self.space).await.unwrap();
         let (outbox, generation) = self
             .alice
@@ -282,7 +356,7 @@ impl Base {
             .publish_managed_policy(&self.a, self.space)
             .await
             .unwrap();
-        for peer in [&self.bob, &self.carol] {
+        for peer in peers {
             sdk::eventually(&peer.endpoint, || async {
                 peer.endpoint
                     .space_info(self.space)
@@ -337,11 +411,16 @@ impl Base {
     }
     /// The space now requires `threshold` distinct approvers (PRD §6.9).
     pub async fn set_threshold(&self, threshold: usize) {
-        self.change_policy(rtk_sdk::space_management::PolicyChange {
+        self.set_threshold_at(threshold, &[&self.bob, &self.carol])
+            .await;
+    }
+    /// The same, held by `peers`.
+    pub async fn set_threshold_at(&self, threshold: usize, peers: &[&sdk::Member]) {
+        let change = rtk_sdk::space_management::PolicyChange {
             approval_threshold: Some(threshold),
             ..Default::default()
-        })
-        .await;
+        };
+        self.change_policy_at(change, peers).await;
     }
     /// What Alice asks to attach: this world's bridge on its platform, for `hours`.
     pub fn plan(&self, registration: RegistrationId, hours: u64) -> AttachPlan {
@@ -800,9 +879,15 @@ impl Scenario {
             [id]
         );
         assert_eq!(
-            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
-                .await
-                .unwrap(),
+            attach::admit_offers(
+                &self.alice.endpoint,
+                &self.a,
+                None,
+                &self.attacher_store,
+                space
+            )
+            .await
+            .unwrap(),
             [id]
         );
         assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);

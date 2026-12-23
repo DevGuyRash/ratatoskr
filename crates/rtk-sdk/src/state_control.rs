@@ -54,6 +54,8 @@ fn is_named(name: &str) -> bool {
         crate::join_link::CREATED_CONTROL,
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
+        crate::bridge_approval::ATTACHMENT,
+        crate::bridge_approval::DETACHED,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -106,6 +108,11 @@ impl Author {
             device,
             key: member.device_key,
         })
+    }
+
+    /// The key the device's leaf holds at that position.
+    pub(crate) fn key(&self) -> &VerifyingKey {
+        &self.key
     }
 
     /// Whether the author itself made `signed`, which names `principal` and `device` as its
@@ -207,9 +214,12 @@ pub(crate) fn apply(
         | crate::andon::LEGACY_ANDON_CONTROL
         | crate::capability::CONTROL
         | crate::join_link::CREATED_CONTROL
-        | crate::join_link::ENDED_CONTROL => false,
+        | crate::join_link::ENDED_CONTROL
+        | crate::bridge_approval::ATTACHMENT
+        | crate::bridge_approval::DETACHED => false,
         _ => true,
     };
+    let seq = annotation.statement.seq;
     if changes_rights {
         // A right can have run out by itself since the last change, and come back with this one.
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
@@ -230,7 +240,6 @@ pub(crate) fn apply(
         }
         crate::authority::CONTROL => crate::authority::apply(ctx, space, &author, bytes)?,
         crate::governance::ROLE_CONTROL => {
-            let seq = annotation.statement.seq;
             crate::governance::apply_role_edit(ctx, space, &author, seq, bytes)?
         }
         crate::governance::GRANT_CONTROL => {
@@ -256,6 +265,14 @@ pub(crate) fn apply(
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
+        crate::bridge_approval::ATTACHMENT => {
+            crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
+            Effect::Added
+        }
+        crate::bridge_approval::DETACHED => {
+            crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
+            Effect::Bounded
+        }
         _ => return Err(Outcome::Malformed.into()),
     };
     if changes_rights {
@@ -263,6 +280,9 @@ pub(crate) fn apply(
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
         crate::contradiction::administrators(ctx, space, false)?;
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+        // A bridge stays attached only while its attacher may attach one.
+        let at = annotation.statement.delivered_at;
+        crate::bridge_approval::follow(ctx, space, &roster, (seq, at))?;
         // What a member may do changed: a participant that lost `call:join` leaves the call here.
         #[cfg(feature = "calls")]
         crate::calls::authority_changed(ctx, space)?;
@@ -273,5 +293,6 @@ pub(crate) fn apply(
             return Err(Outcome::Overloaded.into());
         }
     }
-    Ok(())
+    // Whom this device said yes to under what the space was may not come in under what it is.
+    crate::permission::follow(ctx, space)
 }

@@ -11,7 +11,7 @@
 
 use rtk_crypto::SigningKey;
 use rtk_identity::{
-    CredentialRenewal, IdentityEvent, IdentityRecord, overlong, renewal_due, replaces,
+    CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, replaces, to_renew,
 };
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 
@@ -22,11 +22,8 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// The renewal of this device's own credential that its principal's journal does not hold yet.
 const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
 
-/// Whether what this authority made, and expires at `expiry`, is to be renewed: it is due, or a
-/// clock that ran ahead made it.
-fn to_renew(expiry: Timestamp, now: Timestamp) -> bool {
-    renewal_due(expiry, now) || overlong(expiry, now)
-}
+/// When this device last took on a renewal of its own credential.
+const RENEWED_AT: &[u8] = b"credential-renewed-at";
 
 /// Take on `renewal` where it renews the credential held for its principal; `false` where it
 /// changes nothing or does not check.
@@ -56,6 +53,7 @@ fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
             identity.credential = renewal.credential.clone();
             identity.authority = renewal.authority.clone();
             ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+            ctx.tx.put(kind::SINGLETON, RENEWED_AT, &ctx.now)?;
         }
     }
     Ok(true)
@@ -75,11 +73,13 @@ pub(crate) fn settle(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     Ok(())
 }
 
-/// Settle the renewals of `principal` if the credential held for it is due for one.
+/// Settle the renewals of `principal` if the credential held for it is due for one, or a clock that
+/// ran ahead made it.
 pub(crate) fn settle_due(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
-    if crate::facts::load(ctx.tx, principal)?
-        .is_some_and(|facts| renewal_due(facts.credential.statement.expiry, ctx.now))
-    {
+    if crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
+        let held = &facts.credential.statement;
+        to_renew(held.issued_at, held.expiry, ctx.now)
+    }) {
         settle(ctx, principal)?;
     }
     Ok(())
@@ -119,6 +119,32 @@ impl Endpoint {
         .await
     }
 
+    /// Whether this device looks for a renewal of its own credential: the credential or the
+    /// certificate behind it is due or has not begun, or this device took the last renewal on while
+    /// its clock ran ahead.
+    pub async fn wants_renewal(&self) -> Result<bool> {
+        self.run(|ctx| {
+            let identity = ctx.identity()?;
+            let (held, authority) = (&identity.credential.statement, &identity.authority);
+            let renewed: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, RENEWED_AT)?;
+            Ok(renewal_due(held.expiry.min(authority.expiry), ctx.now)
+                || held.issued_at.max(authority.issued_at) > ctx.now
+                || renewed.is_some_and(|at| at > ctx.now))
+        })
+        .await
+    }
+
+    /// When this device's own credential, and the certificate of the authority key behind it,
+    /// begin to count: whichever is later.
+    pub async fn credential_begins(&self) -> Result<Timestamp> {
+        self.run(|ctx| {
+            let identity = ctx.identity()?;
+            let issued = identity.credential.statement.issued_at;
+            Ok(issued.max(identity.authority.issued_at))
+        })
+        .await
+    }
+
     /// As the founder of this endpoint's org, holding its `root` and its identity-authority key:
     /// renew the authority's certificate and this principal's credential when either is due.
     /// Refused when this device was removed from its principal, or a re-issuance ended it. The
@@ -127,8 +153,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
             let held = &identity.credential.statement;
-            let certificate_due = to_renew(identity.authority.expiry, ctx.now);
-            if !to_renew(held.expiry, ctx.now) && !certificate_due {
+            let certificate = &identity.authority;
+            let certificate_due = to_renew(certificate.issued_at, certificate.expiry, ctx.now);
+            if !to_renew(held.issued_at, held.expiry, ctx.now) && !certificate_due {
                 return Ok(false);
             }
             let live = crate::trust::root(ctx, held.org)?;
@@ -217,7 +244,7 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let held = &facts.credential.statement;
-            if !to_renew(held.expiry, ctx.now) || !renewable(ctx, principal)? {
+            if !to_renew(held.issued_at, held.expiry, ctx.now) || !renewable(ctx, principal)? {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;

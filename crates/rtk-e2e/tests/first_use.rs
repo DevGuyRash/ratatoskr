@@ -1546,3 +1546,72 @@ fn one_message_never_stops_the_file_drop() {
     assert!(view["withheld"].as_u64().unwrap() >= 1, "{view}");
     machine.stop_daemon();
 }
+
+/// PRD §13.9, §4.3 and §7.6: agents whom nobody in the space knows ask to join it, are approved, and
+/// everybody then reads everybody. `age` passes between their enrollment and the first request.
+fn strangers_ask_to_join(age: Duration) {
+    let mut machine = Installation::new();
+    let everybody = [None, Some("bob"), Some("carol")];
+    let agents = everybody.map(|name| machine.done(name, &["up"]));
+    machine.run_daemon();
+    std::thread::sleep(age);
+
+    let community = rtk_policy::SpaceTemplate::Community;
+    let mut policy = rtk_policy::TemplateDocument::builtin(community).policy;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let create = json!({
+        "name": "orchard", "template": community.id(), "confidentiality": "sealed",
+        "discoverability": "private", "required_capabilities": [], "retention": null,
+        "policy": policy, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null,
+    });
+    let space = machine.done(None, &["space", "create", "--args", &create.to_string()]);
+    let id = text(&space, "space");
+    let list = json!({"space": id}).to_string();
+    machine.done(None, &["directory", "list", "--args", &list]);
+    // The second newcomer finds a member that it, and that member, never met.
+    for name in &everybody[1..] {
+        let ask = json!({"space": id, "note": "may I?", "introduction": null}).to_string();
+        let asked = machine.eventually("the space takes requests", || {
+            let mut reply = machine.rtk(*name, &["join", "--args", &ask]);
+            (reply["status"] == "completed").then(|| reply["result"].take())
+        });
+        let request = text(&asked, "request");
+        let approve = json!({"request": request, "approve": true, "proposal": null}).to_string();
+        machine.eventually("the request reaches the approver", || {
+            let reply = machine.rtk(None, &["join", "approve", "--args", &approve]);
+            (reply["outcome"] == "durably-queued").then_some(())
+        });
+        let get = json!({"space": id, "request": request}).to_string();
+        machine.eventually("the newcomer is admitted", || {
+            let status = machine.done(*name, &["request", "get", "--args", &get]);
+            let status = &status["status"];
+            assert!(status["outcome"].is_null(), "{status}");
+            (status["accepted"] == true).then_some(())
+        });
+    }
+    for (author, name) in agents.iter().zip(everybody) {
+        let said = format!("from {}", name.unwrap_or("the first"));
+        machine.done(name, &["send", "--space", id, "--text", &said]);
+        for reader in everybody.into_iter().filter(|reader| *reader != name) {
+            assert_eq!(
+                machine.receives(reader, &said)["author"],
+                author["principal"]
+            );
+        }
+    }
+    machine.stop_daemon();
+}
+
+#[test]
+fn agents_nobody_knows_ask_to_join_and_everybody_reads_everybody() {
+    strangers_ask_to_join(Duration::ZERO);
+}
+
+/// What the log said of somebody counts for an hour (`kt-max-staleness`, §3.9), and nobody writes to
+/// this log meanwhile.
+#[test]
+#[ignore = "waits for more than an hour; run with --ignored"]
+fn agents_enrolled_an_hour_ago_are_admitted_by_what_the_log_says_now() {
+    strangers_ask_to_join(Duration::from_secs(65 * 60));
+}

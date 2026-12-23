@@ -81,6 +81,13 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+/// A deposit this process seals to a drop box before the daemon posts it.
+pub(crate) struct Deposit {
+    pub url: Zeroizing<String>,
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+    pub content: Zeroizing<Vec<u8>>,
+}
+
 mod adapter;
 pub mod command;
 mod connect;
@@ -890,6 +897,7 @@ pub struct Invocation {
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
+    pub(crate) deposit: Option<Deposit>,
     pub(crate) ticket: Option<ticket::Pending>,
     pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
@@ -910,6 +918,7 @@ impl Invocation {
             trust_bundle: None,
             native_open: None,
             native_public_open: None,
+            deposit: None,
             ticket: None,
             decision: None,
             uploads: Vec::new(),

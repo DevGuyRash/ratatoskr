@@ -6,17 +6,26 @@
 //! a tombstone is checked against those. Where the two differ, because a named authority accepted
 //! or an operator force-closed, a tombstone from the sequencer deletes nothing here and the
 //! lifecycle decides alone.
-use rtk_proto::{PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
+use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
 use rtk_retention::integrity::RequestClosure;
-use rtk_retention::request::RequestTimeline;
-use rtk_types::{BurnTrigger, HeaderDigest, RequestId, Seq, SpaceId, Timestamp};
+use rtk_retention::request::{Author, RequestParties, RequestTimeline};
+use rtk_types::{
+    BurnClass, BurnTrigger, DeviceId, HeaderDigest, Kind, PrincipalId, RequestId, Seq, SpaceId,
+    Timestamp,
+};
 
 use crate::Result;
-use crate::receive::MessageRecord;
+use crate::endpoint::{Ctx, Endpoint};
+use crate::receive::{MessageRecord, MessageStatus};
 use crate::store::Tx;
 
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
+const PARTIES: &str = "request-parties";
+/// The messages that burn with a request, by request and position.
+const DEPENDENT: &str = "request-dependent";
+/// The requests whose state changed since [`settle`] looked at them.
+const CHANGED: &str = "request-changed";
 
 fn statement_key(space: SpaceId, request: RequestId, header: HeaderDigest) -> Vec<u8> {
     let mut key = crate::request::key(space, request).to_vec();
@@ -24,32 +33,192 @@ fn statement_key(space: SpaceId, request: RequestId, header: HeaderDigest) -> Ve
     key
 }
 
-/// Keep a state change that was sequenced and accepted here.
+/// Follow the request that `header` belongs to, from the signed header alone, as the sequencer does:
+/// whether a member could read or accept the body changes nothing about it. A state change counts
+/// only from whom [`RequestParties`] lets make it.
 pub(crate) fn record(
-    tx: &Tx<'_>,
+    ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    sender: PrincipalId,
 ) -> Result<()> {
-    let Some(change) = header.statement.claimed_state_change else {
+    let statement = &header.statement;
+    let (space, request) = (statement.space, statement.subject_request());
+    let annotated = &annotation.statement;
+    let at = annotated.delivered_at;
+    let key = crate::request::key(space, request);
+    if burns_with_request(statement) {
+        ctx.tx.put(
+            DEPENDENT,
+            &dependent_key(space, request, annotated.seq),
+            &(),
+        )?;
+        ctx.tx.put(CHANGED, &key, &())?;
+    }
+    let author = Author {
+        device: statement.sender_device,
+        principal: sender,
+        may_claim: crate::space::load(ctx.tx, space)?
+            .policy
+            .holds_at(sender, "claim", at),
+    };
+    let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
+    if statement.kind == Kind::Request && parties.is_none() {
+        ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
+    }
+    let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
     };
-    let (space, request) = (header.statement.space, header.statement.subject_request());
-    let key = crate::request::key(space, request);
-    let before = tx
+    if change.is_claim()
+        && let Some(holder) = parties.holder()
+        && !stands(ctx, space, holder)?
+    {
+        parties.release();
+    }
+    if !parties.take(change, author, statement.claim_generation, at) {
+        tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
+        return Ok(());
+    }
+    ctx.tx.put(PARTIES, &key, &parties)?;
+    let before = ctx
+        .tx
         .get::<RequestTimeline>(TIMELINE, &key)?
         .unwrap_or_default();
     let mut timeline = before;
-    let annotated = &annotation.statement;
-    timeline.record(change, annotated.header_digest, annotated.delivered_at);
+    timeline.record(change, annotated.header_digest, at);
     if timeline == before {
         return Ok(());
     }
-    tx.put(TIMELINE, &key, &timeline)?;
-    tx.put(
+    ctx.tx.put(TIMELINE, &key, &timeline)?;
+    ctx.tx.put(CHANGED, &key, &())?;
+    ctx.tx.put(
         STATEMENT,
         &statement_key(space, request, annotated.header_digest),
         &annotated.seq,
     )
+}
+
+/// Whether the holder of a claim is still an active member device.
+fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
+    if !crate::space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.device == device)
+    {
+        return Ok(false);
+    }
+    let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
+        return Ok(true);
+    };
+    Ok(crate::receive::verdict(crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        principal,
+        device,
+    ))?
+    .is_ok())
+}
+
+pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
+    waits(&header.burn_class.triggers)
+}
+
+/// Whether one of `triggers` waits for a request.
+pub(crate) fn waits(triggers: &BurnClass) -> bool {
+    triggers
+        .triggers()
+        .iter()
+        .any(|trigger| waits_for_a_request(*trigger))
+}
+
+pub(crate) fn waits_for_a_request(trigger: BurnTrigger) -> bool {
+    matches!(
+        trigger,
+        BurnTrigger::OnOperationalClose | BurnTrigger::OnDisputeClose
+    )
+}
+
+/// What `class` asks of a message of `kind`. The operational close is what a result brings, so the
+/// trigger for a request's inputs never applies to one, whether its sender, the space's default or
+/// a source it was made from names it (§8.4).
+pub(crate) fn applicable(kind: &Kind, mut class: HeaderBurnClass) -> HeaderBurnClass {
+    if *kind == Kind::Result {
+        class.triggers = without(&class, |t| t == BurnTrigger::OnOperationalClose);
+    }
+    class
+}
+
+/// `class` without the triggers that wait for a request: what a space's default asks of a message
+/// that belongs to none.
+pub(crate) fn without_request(mut class: HeaderBurnClass) -> HeaderBurnClass {
+    class.triggers = without(&class, waits_for_a_request);
+    class
+}
+
+fn without(class: &HeaderBurnClass, which: impl Fn(BurnTrigger) -> bool) -> BurnClass {
+    BurnClass::new(
+        class
+            .triggers
+            .triggers()
+            .iter()
+            .copied()
+            .filter(|trigger| !which(*trigger)),
+    )
+}
+
+fn dependent_key(space: SpaceId, request: RequestId, seq: Seq) -> Vec<u8> {
+    let mut key = crate::request::key(space, request).to_vec();
+    key.extend_from_slice(&seq.0.to_be_bytes());
+    key
+}
+
+/// The lifecycle of a request changed: what burns with it is looked at once the item applied.
+pub(crate) fn changed(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    tx.put(CHANGED, &crate::request::key(space, request), &())
+}
+
+/// Delete or hide what burns with the requests of `space` that changed since (§8.1, §8.4): a
+/// closure deletes when it happens, not when somebody next reads.
+pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for (request, ()) in ctx.tx.scan::<()>(CHANGED, space.as_bytes())? {
+        ctx.tx.delete(CHANGED, &request)?;
+        dependents(ctx, space, &request)?;
+    }
+    Ok(())
+}
+
+fn dependents(ctx: &mut Ctx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
+    for (key, ()) in ctx.tx.scan::<()>(DEPENDENT, prefix)? {
+        let seq = key
+            .last_chunk::<8>()
+            .map(|seq| Seq(u64::from_be_bytes(*seq)))
+            .ok_or_else(|| crate::store::corrupt("request dependent"))?;
+        let Some(held) = crate::receive::message(ctx.tx, space, seq)? else {
+            continue;
+        };
+        if held.status == MessageStatus::Burned {
+            ctx.tx.delete(DEPENDENT, &key)?;
+        } else if held.has_content() {
+            crate::dispatch::retention_gate(ctx, held.reference()).map(drop)?;
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Delete what time alone makes due: the messages of requests that closed because an
+    /// acceptance never came or a dispute window ended (§6.5), and those of burns that waited a
+    /// day for the log. A driver calls this now and then.
+    pub async fn settle_due_burns(&self) -> Result<()> {
+        self.run_changed(|ctx| {
+            for record in crate::space::all(ctx.tx)? {
+                let _ = crate::burn_sync::settle(ctx, record.space)?;
+                dependents(ctx, record.space, record.space.as_bytes())?;
+            }
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// When `trigger` fired for a message with `header`, if the request it belongs to closed by `now`.

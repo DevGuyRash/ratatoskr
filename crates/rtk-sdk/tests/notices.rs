@@ -1798,8 +1798,8 @@ async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
 }
 
 /// PRD §8.6, §18.5: a broker and somebody who lost the right to burn while a member was away. The
-/// member reads the feed first and cannot know yet, so the burn counts. When its log reaches the
-/// burn it knows, and the space says so.
+/// member reads the feed first and cannot know yet, so it hides the message and keeps it. When its
+/// log reaches the burn it knows: the space says so, and the message is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
     let pki = common::system_pki();
@@ -1910,7 +1910,11 @@ async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
         (info.cursor, info.state),
         (held_at, rtk_sdk::SpaceState::Active)
     );
-    assert_ne!(
+    assert_eq!(
+        bob.endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    assert_eq!(
         bob.endpoint.erasure(target).await.unwrap(),
         rtk_sdk::Erasure::Held
     );
@@ -1922,6 +1926,7 @@ async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
         bob.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
     })
     .await;
+    bob.endpoint.body(target).await.unwrap();
     a.close().await;
     b.close().await;
 }

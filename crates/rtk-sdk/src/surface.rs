@@ -287,7 +287,7 @@ pub(crate) fn held_view(
         Payload::External(external) if !external.source.starts_with(DERIVED) => {
             let told = crate::external::read(
                 ctx,
-                message.space,
+                message,
                 held.sender,
                 held.annotation.statement.delivered_at,
                 &external,

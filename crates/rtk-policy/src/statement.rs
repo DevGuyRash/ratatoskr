@@ -16,7 +16,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A key by its kind and the ID under which every surface lists it.
-fn key(material: &KeyMaterial) -> Result<String, PolicyError> {
+pub fn render_key(material: &KeyMaterial) -> Result<String, PolicyError> {
     let kind = match material {
         KeyMaterial::Ed25519(_) => "Ed25519 key",
         KeyMaterial::ExternalEd25519(_) => "externally held Ed25519 key",
@@ -161,14 +161,14 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             proposed_at,
         } => {
             let change = match change {
-                ControllerSetChange::AddKey(new) => format!("add the {}", key(new)?),
+                ControllerSetChange::AddKey(new) => format!("add the {}", render_key(new)?),
                 ControllerSetChange::RemoveKey(old) => {
                     format!("remove the key {}", hex(old.as_bytes()))
                 }
                 ControllerSetChange::ReplaceKey { old, new } => format!(
                     "remove the key {} and add the {}",
                     hex(old.as_bytes()),
-                    key(new)?
+                    render_key(new)?
                 ),
                 ControllerSetChange::SetThresholds {
                     use_threshold,
@@ -215,7 +215,7 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             };
             format!(
                 "Let the {} {role}, from {} until {}. Its status is read from {:?}.\n",
-                key(&binding.key)?,
+                render_key(&binding.key)?,
                 binding.validity_start.rfc3339(),
                 binding.expiry.rfc3339(),
                 binding.status_sources

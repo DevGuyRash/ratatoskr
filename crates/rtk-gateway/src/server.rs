@@ -271,20 +271,19 @@ impl Gateway {
             ));
         }
         if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
-            return self.serve_l3(path, &parts.method, &parts.headers).await;
+            let content = match parts.method {
+                Method::POST => read_body(body).await?,
+                _ => Bytes::new(),
+            };
+            return self
+                .serve_l3(path, &parts.method, &parts.headers, content)
+                .await;
         }
         if parts.method != Method::POST {
             return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
         }
         let permit = self.auth.admit(&parts.headers).await?;
-        let bytes = tokio::time::timeout(
-            Duration::from_secs(20),
-            Limited::new(body, MAX_BODY).collect(),
-        )
-        .await
-        .map_err(|_| Error::from(Outcome::TimedOut))?
-        .map_err(|_| Error::from(Outcome::Malformed))?
-        .to_bytes();
+        let bytes = read_body(body).await?;
         let mut authenticated = self
             .auth
             .authenticate(
@@ -818,13 +817,22 @@ fn private_error(error: rtk_sdk::SdkError) -> Error {
         _ => error.into(),
     }
 }
-fn random_request() -> RequestId {
+pub(crate) fn random_request() -> RequestId {
     let mut bytes = [0; 16];
     rtk_sdk::services::crypto::rand_core::RngCore::fill_bytes(
         &mut rtk_sdk::services::crypto::OsRng,
         &mut bytes,
     );
     RequestId::from_bytes(bytes)
+}
+/// A request's body, bounded in size and time.
+async fn read_body(body: Incoming) -> Result<Bytes> {
+    let body = Limited::new(body, MAX_BODY).collect();
+    Ok(tokio::time::timeout(Duration::from_secs(20), body)
+        .await
+        .map_err(|_| Error::from(Outcome::TimedOut))?
+        .map_err(|_| Error::from(Outcome::Malformed))?
+        .to_bytes())
 }
 pub(crate) fn operation_response(
     id: OperationId,
