@@ -9,24 +9,32 @@ const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
 const OPERATORS: &str = "monitored-operator";
 
+/// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
+/// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
 fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
-    let identity = ctx.identity()?;
-    if let Some(mut expected) = ctx.tx.get::<KtEntry>(kind::SINGLETON, EXPECTED)? {
-        // This device knows its own certificate, whichever key rotation it is on.
-        let own = &identity.certificate.statement;
-        if !expected.devices.contains(own) {
-            expected.devices.push(own.clone());
+    let mut expected = match ctx.tx.get(kind::SINGLETON, EXPECTED)? {
+        Some(expected) => expected,
+        None => {
+            let identity = ctx.identity()?;
+            KtEntry {
+                principal: ctx.principal()?,
+                devices: vec![identity.certificate.statement],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set,
+                attributes: Vec::new(),
+            }
         }
-        return Ok(expected);
+    };
+    // This device knows its own certificate, whichever key rotation it is on.
+    let own = ctx.identity()?.certificate.statement;
+    if !expected.devices.contains(&own) {
+        expected.devices.push(own);
     }
-    Ok(KtEntry {
-        principal: ctx.principal()?,
-        devices: vec![identity.certificate.statement],
-        custodian_keys: Vec::new(),
-        credentials: vec![identity.credential.statement.clone()],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: Vec::new(),
-    })
+    if let Some(own) = crate::custodian_kt::own(ctx)? {
+        crate::custodian_kt::publish(&mut expected, ctx.inner.device, Some(&own));
+    }
+    Ok(expected)
 }
 
 /// Make `expected` the baseline this principal's entry is watched against, and clear the alerts
@@ -403,7 +411,8 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let proof = principal_lookup(source, principal).await?;
+        let (network, broker) = (&source.network, source.broker.as_str());
+        let proof = fetch_proof(network, broker, principal).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -660,13 +669,12 @@ impl Endpoint {
     }
 }
 
-/// `principal`'s exact-match lookup as the broker answers it; every caller verifies it.
 /// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.
-pub(crate) async fn principal_lookup(
-    source: &KtSource,
+pub(crate) async fn fetch_proof(
+    network: &rtk_net::Network,
+    broker: &str,
     principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
-    let (network, broker) = (&source.network, source.broker.as_str());
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
         let lookup = fetch(

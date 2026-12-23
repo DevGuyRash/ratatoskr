@@ -365,7 +365,7 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let live_devices = facts
                 .chain
                 .iter()

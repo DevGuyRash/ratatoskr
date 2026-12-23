@@ -202,6 +202,8 @@ async fn start_broker(
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .start()
     .await
@@ -457,4 +459,142 @@ async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
     for path in [&alice.db, &copy] {
         assert!(matches!(open(path, 293).await,Err(e) if e.outcome()==Outcome::DeviceDuplicate));
     }
+}
+
+/// PRD §8.4: a recipient's two devices take one `view-once` view between them through the real
+/// broker's claim. The device the broker refuses shows nothing and keeps no copy; the one it
+/// grants shows the message once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_take_one_view_through_the_real_broker() {
+    use rtk_sdk::BrokerClient;
+    use rtk_types::{BurnClass, BurnTrigger, HasOutcome};
+    let seed = [23; 32];
+    let mut pki = common::system_pki();
+    // The endpoints pin the key this broker derives from its seed.
+    let mut signing = [0; 32];
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        &seed,
+        b"ratatoskr.broker.signing",
+        &mut signing,
+    )
+    .unwrap();
+    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(signing), KeyClass::Broker);
+    let keys = BrokerKeys::from_seed(&seed, "sdk-views").unwrap();
+    assert_eq!(keys.verifying_key(), pki.broker.verifying_key());
+    let alice = Member::enroll(&pki, 7101, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 7102, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let broker = start_broker(&pki, &dir, &ca, keys).await;
+    publish_device(&broker, &alice, pki.now()).await;
+    publish_device(&broker, &bob, pki.now()).await;
+    let phone = bob.link_device(&pki, 7103).await;
+    let identity = phone.endpoint.identity().await.unwrap();
+    broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: bob
+                    .facts
+                    .chain
+                    .iter()
+                    .map(|entry| entry.certificate.statement.clone())
+                    .collect(),
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            pki.now(),
+        )
+        .unwrap();
+    alice
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    phone
+        .endpoint
+        .record_principal(alice.facts.clone())
+        .await
+        .unwrap();
+    let port = broker.local_addr().port();
+    let connect = || {
+        WssConnector::new(
+            loopback_network(&ca, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        )
+    };
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: bob.principal,
+            },
+        )
+        .await
+        .unwrap();
+    let a = BrokerClient::start_bootstrap(alice.endpoint.clone(), connect());
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), connect());
+    let c = BrokerClient::start_bootstrap(phone.endpoint.clone(), connect());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    alice.endpoint.publish_space(&a, space).await.unwrap();
+    for client in [&a, &b, &c] {
+        client.flush();
+    }
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &phone, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "one view between them".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    for endpoint in [&bob.endpoint, &phone.endpoint] {
+        common::eventually(endpoint, || async {
+            endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        assert!(endpoint.view_shared(message).await.unwrap());
+    }
+    let (left, right) = tokio::join!(b.claim_view(message), c.claim_view(message));
+    let (winner, loser, refusal) = match (left, right) {
+        (Ok(()), Err(refusal)) => (&bob.endpoint, &phone.endpoint, refusal),
+        (Err(refusal), Ok(())) => (&phone.endpoint, &bob.endpoint, refusal),
+        other => panic!("exactly one device may show it: {other:?}"),
+    };
+    assert_eq!(refusal.outcome(), Outcome::TargetBurned);
+    let shown = winner.dispatch(message).await.unwrap();
+    assert!(matches!(
+        shown.message_value.payload(),
+        rtk_proto::DispatchPayload::Content(rtk_proto::Payload::Text(text))
+            if text.text == "one view between them"
+    ));
+    assert!(winner.dispatch(message).await.is_err());
+    assert!(loser.dispatch(message).await.is_err());
+    assert_eq!(
+        loser.body(message).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    for client in [a, b, c] {
+        client.close().await;
+    }
+    broker.shutdown().await;
 }

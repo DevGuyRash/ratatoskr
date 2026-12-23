@@ -49,13 +49,19 @@ pub mod notify_worker;
 pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
+#[cfg(any(unix, windows))]
+pub mod org_root;
 pub mod platform;
 pub mod process;
+#[cfg(any(unix, windows))]
+pub mod recovery;
 #[cfg(any(unix, windows))]
 pub mod release;
 #[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
+#[cfg(any(unix, windows))]
+pub mod second_device;
 #[cfg(any(unix, windows))]
 pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
@@ -64,8 +70,12 @@ pub(crate) mod secret_proxy;
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) mod secret_use;
 pub mod service;
 pub mod supervisor;
+#[cfg(any(unix, windows))]
+pub mod user_service;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;
 pub use error::{Error, Result};
@@ -101,7 +111,13 @@ pub fn read_trust_bundle(
     file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Outcome::PolicyInputStale)?;
-    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+    decode_trust_bundle(&bytes)
+}
+
+/// [`read_trust_bundle`] for a caller that already read the bytes.
+fn decode_trust_bundle(bytes: &[u8]) -> std::result::Result<rtk_sdk::KtTrust, rtk_types::Outcome> {
+    use rtk_types::Outcome;
+    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(bytes).map_err(|_| Outcome::Malformed)?;
     rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
     rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
     trust

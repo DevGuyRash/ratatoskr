@@ -13,7 +13,7 @@ use crate::registration::Registration;
 use crate::{Error, Result};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future};
 
 /// What a source hands over.
 pub enum Inbound {
@@ -190,8 +190,8 @@ impl<T> Bridge<T> {
             .wait_accepted(outbox, crate::bridge::WAIT)
             .await
             .map_err(mapped)?;
-        // A typed operation is prose in the space; it becomes a proposal only for a linked
-        // principal, who confirms it on an enrolled device (PRD §17.6).
+        // A typed operation is prose in the space; it becomes a proposal, which whoever may decide
+        // it confirms on an enrolled device (PRD §17.6).
         if let Some((event_id, operation, proposer)) = typed {
             self.propose_operation(registration, &event_id, operation, proposer)
                 .await?;
@@ -240,14 +240,30 @@ impl<T> Bridge<T> {
         {
             return Ok(());
         }
-        // An account with no link has no principal to confirm for it: the operation lapses.
+        // Whoever can confirm it for themselves does. An account linked to nobody, or to someone
+        // with no enrolled device, cannot: the approvers the space's policy names are asked
+        // instead (PRD §17.6, §6.9), and where it names none the operation lapses.
+        let mut approvers = BTreeSet::new();
+        let mut asked_by = None;
         let principal = match proposer {
-            Proposer::Account(account) => self
-                .identities()
-                .linked(&account)
-                .await?
-                .map(|link| link.principal),
             Proposer::Member(principal) => Some(principal),
+            Proposer::Account(account) => {
+                let link = self.identities().linked(&account).await?;
+                match link {
+                    Some(link) if self.can_decide(&link).await => Some(link.principal),
+                    link => {
+                        let mut excluded = vec![self.principal().await?];
+                        excluded.extend(link.map(|link| link.principal));
+                        approvers = self
+                            .endpoint
+                            .approvers(config.space, excluded)
+                            .await
+                            .map_err(mapped)?;
+                        asked_by = Some(account);
+                        approvers.first().copied()
+                    }
+                }
+            }
         };
         if let Some(principal) = principal {
             let proposal = self
@@ -255,6 +271,7 @@ impl<T> Bridge<T> {
                 .propose_operation(
                     Some(principal),
                     operation,
+                    asked_by,
                     self.clock.now(),
                     &mut rtk_crypto::OsRng,
                 )
@@ -266,6 +283,7 @@ impl<T> Bridge<T> {
                 &crate::dialogue::Dialogue::OperationProposal {
                     registration: config.id,
                     proposal,
+                    approvers,
                 },
             )
             .await?;
@@ -276,7 +294,8 @@ impl<T> Bridge<T> {
     /// A mail as its own signature attributes it (PRD §17.6 "Email", §4.11). A valid OpenPGP or
     /// S/MIME signature by a key that a live mail-signing binding of a member names makes it that
     /// member's. Mail with no signature, one this build cannot check, one that does not verify or
-    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. Only a
+    /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. So is one
+    /// signed too long ago or for other recipients, which says so. Only a
     /// fault in reading a binding that may exist defers it, so an outage never costs a member
     /// their name.
     #[cfg(feature = "email")]
@@ -353,7 +372,14 @@ impl<T> Bridge<T> {
                 known.drain(..excess);
                 self.store.put(certificates_key, known).await?;
             }
-            parsed.signed_by(&mail.mime, &signed, holder.principal)
+            parsed.signed_by(
+                &mail.mime,
+                &signed,
+                key.signed_at,
+                holder.principal,
+                &mail.namespace,
+                now,
+            )
         }
     }
 

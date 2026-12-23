@@ -340,7 +340,7 @@ impl Custodian {
         let cell = CellId(self.random());
         let lineage = record.lineage;
         let owner = self.inner.keys.statement_key();
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         self.transact(|txn, _| {
             // Its only release is the admitted one, already reserved: no further need.
             txn.releases_mut().create_cell(cell, Charge::bits(0)?, 1)?;
@@ -393,7 +393,7 @@ impl Custodian {
     {
         let release = admitted.release();
         let handle = admitted.handle();
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         let (admission, fence) = self
             .transact(|txn, _| {
                 let fence = txn

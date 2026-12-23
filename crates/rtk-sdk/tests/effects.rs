@@ -1905,6 +1905,38 @@ async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until
         "never executed on missing evidence"
     );
 
+    // Carol's human learns of the gap and says so. That runs nothing, and settles nothing.
+    let gaps = async || {
+        t.carol
+            .endpoint
+            .trouble(t.space)
+            .await
+            .unwrap()
+            .evidence_gaps
+    };
+    assert_eq!(gaps().await, vec![(request, None)]);
+    let proposal = t
+        .carol
+        .endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::EvidenceGap(t.space, request))
+        .await
+        .unwrap();
+    let confirmation = common::confirmed(&t.carol, proposal).await;
+    t.carol
+        .endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await
+        .unwrap();
+    assert!(matches!(gaps().await[..], [(held, Some(_))] if held == request));
+    assert_eq!(
+        replacement
+            .run(&t.c, t.space, request, &system)
+            .await
+            .unwrap(),
+        outcome
+    );
+    assert_eq!(fake.counts().requests, 0);
+
     // A member without `reconcile` cannot resolve it; the owner can, journal-first.
     let refused = replacement
         .reconcile(&t.c, t.space, request, Resolution::ConfirmedNotDone)

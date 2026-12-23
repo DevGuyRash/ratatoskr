@@ -1040,6 +1040,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         };
         ctx.tx
             .put(kind::SINGLETON, b"consent-manifest", &reverted)?;
+        crate::consent_review::forget(ctx)?;
     }
     Ok(())
 }
@@ -1406,7 +1407,7 @@ impl Endpoint {
                         } => {
                             binding.revoke_by_device_and_recovery(
                                 statement,
-                                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+                                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                                 device_signature,
                                 recovery_signature,
                                 requested_at.into(),

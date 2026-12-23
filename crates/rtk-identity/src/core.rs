@@ -71,6 +71,24 @@ impl Statement for DeviceSetRecoveryRemoval {
     }
 }
 
+/// A principal's first recovery signer, bound by its first device (§4.6). Later ones need the
+/// signer they replace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBinding {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The recovery signer's public key.
+    pub key: VerifyingKey,
+    /// When it was bound.
+    pub bound_at: Timestamp,
+}
+
+impl Statement for RecoveryBinding {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
+    }
+}
+
 /// Authenticated replacement of the recovery verifier in the device-set chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyRotation {
@@ -816,19 +834,11 @@ pub fn verify_custodian_key_certificate(
     signed: &Signed<CustodianKeyCertificate>,
     device: &DeviceCertificate,
 ) -> Result<CustodianKeyCertificate, IdentityError> {
-    verify_custodian_key_certificate_with_key(signed, device.device, &device.device_key)
-}
-
-pub(crate) fn verify_custodian_key_certificate_with_key(
-    signed: &Signed<CustodianKeyCertificate>,
-    device: DeviceId,
-    key: &VerifyingKey,
-) -> Result<CustodianKeyCertificate, IdentityError> {
     let certificate = signed
-        .verify(key)
+        .verify(&device.device_key)
         .map_err(|_| IdentityError::SignatureInvalid)?
         .clone();
-    if certificate.device != device {
+    if certificate.device != device.device {
         return Err(IdentityError::Invalid("custodian certificate device"));
     }
     Ok(certificate)
