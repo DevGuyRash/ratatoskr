@@ -104,10 +104,31 @@ struct AgentState {
             PathBuf,
         ),
     >,
+    /// The names of agents that could not open, with their directories. Such a name stays taken:
+    /// a new agent under it would pass for the one its user knows.
+    closed: std::collections::BTreeMap<String, PathBuf>,
+}
+impl AgentState {
+    /// The agent its user calls `name`, if this installation has one.
+    fn named(&self, name: &str) -> Result<Option<Arc<crate::endpoint::EndpointRuntime>>> {
+        if self.closed.contains_key(name) {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "the agent of that name could not open when the daemon started, and stays off: its log says why. Nothing replaced it. Repair its directory under `agents` and restart the daemon",
+            ));
+        }
+        Ok(self
+            .agents
+            .values()
+            .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(name))
+            .map(|(_, runtime, _)| runtime.clone()))
+    }
 }
 
 /// The most agents one installation holds.
 const MAX_AGENTS: usize = 64;
+/// Marks the directory of an agent that is still being made. Nobody was told about it yet.
+const UNFINISHED: &str = "unfinished";
 
 /// The file that hands the owner's token to later commands of the same account, for as long as a
 /// daemon that was asked to share it runs. It is as private as the key store beside it, which
@@ -221,6 +242,13 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            if entry.path().join(UNFINISHED).exists() {
+                // The daemon ended while it made this agent.
+                if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                    tracing::warn!(directory = %entry.path().display(), %error, "an unfinished agent could not be removed");
+                }
+                continue;
+            }
             // One agent that cannot open leaves the others and the daemon working.
             let opened = if state.agents.len() >= MAX_AGENTS {
                 Err(Error::refused(Outcome::Overloaded, "local agents"))
@@ -239,6 +267,9 @@ impl AgentDirectory {
             if let Err(error) = opened {
                 let name = agent_name(&entry.path());
                 tracing::warn!(directory = %entry.path().display(), name = name.as_deref().unwrap_or("unnamed"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                if let Some(name) = name {
+                    state.closed.insert(name, entry.path());
+                }
             }
         }
         drop(state);
@@ -326,13 +357,15 @@ impl AgentDirectory {
         &self,
         settings: &rtk_types::OperationalDefaults,
     ) -> Result<()> {
-        let endpoints = self.endpoints().await;
-        for endpoint in endpoints {
-            endpoint
+        for endpoint in self.endpoints().await {
+            let configured = endpoint
                 .endpoint()
                 .configure_operational_defaults(settings.clone())
-                .await
-                .map_err(crate::ops::domain)?;
+                .await;
+            // An agent whose state cannot be written keeps what it has; the others go on.
+            if let Err(error) = configured {
+                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier operational settings");
+            }
         }
         Ok(())
     }
@@ -342,7 +375,9 @@ impl AgentDirectory {
             return Ok(());
         };
         for endpoint in self.endpoints().await {
-            crate::consent::apply(&endpoint, &founder, config).await?;
+            if let Err(error) = crate::consent::apply(&endpoint, &founder, config).await {
+                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier consent until the next round");
+            }
         }
         Ok(())
     }
@@ -418,11 +453,7 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        let held = state
-            .agents
-            .values()
-            .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(&name))
-            .map(|(_, runtime, _)| runtime.clone());
+        let held = state.named(&name)?;
         let agent = match held {
             Some(runtime) => {
                 let credential = runtime
@@ -477,7 +508,14 @@ impl AgentDirectory {
         let directory = context.state_dir.join("agents").join(agent_directory_name(
             rtk_types::PrincipalId::from_bytes(random),
         ));
-        let added = Self::add_in(&directory, &owner, context, name).await;
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        std::fs::write(directory.join(UNFINISHED), b"")?;
+        let mut added = Self::add_in(&directory, &owner, context, name).await;
+        if added.is_ok()
+            && let Err(error) = std::fs::remove_file(directory.join(UNFINISHED))
+        {
+            added = Err(error.into());
+        }
         let (endpoint, token) = match added {
             Ok(added) => added,
             Err(error) => {
@@ -650,6 +688,9 @@ pub async fn named_local_agent(
         StatusCode::NOT_FOUND => Err(Error::refused(Outcome::NotFound, "agent name")),
         StatusCode::TOO_MANY_REQUESTS => Err(Error::refused(Outcome::Overloaded, "local agents")),
         StatusCode::CONFLICT => Err(Error::refused(Outcome::NotAdmitted, "agent enrollment")),
+        StatusCode::SERVICE_UNAVAILABLE => {
+            Err(Error::refused(Outcome::TargetUnavailable, "agent state"))
+        }
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
     }
@@ -878,16 +919,31 @@ impl crate::ops::DispatchContext {
             None => Err(Error::denied("local API token has no agent binding")),
         }
     }
-    /// Take a step of the person who controls the caller's principal about its consent
-    /// (`rtk consent review`, `rtk consent block`).
+    /// Take a step of the installation's owner about the consent of its own principal or of one of
+    /// its agents (`rtk consent review`, `rtk consent block`). An agent's own token is refused: an
+    /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
         caller: ApiCaller,
-        step: crate::consent::Step,
+        request: crate::consent::Request,
     ) -> Result<Value> {
         use crate::consent::Step;
-        let runtime = self.shell_principal(caller).await?;
-        match step {
+        if !self.agents.is_owner(caller.token).await {
+            return Err(Error::denied(
+                "the owner of this installation decides what its agents accept, not an agent",
+            ));
+        }
+        let runtime = match &request.agent {
+            None => self.endpoint()?,
+            Some(name) => self
+                .agents
+                .0
+                .lock()
+                .await
+                .named(name)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "agent name"))?,
+        };
+        match request.step {
             Step::Review { code } => {
                 let operation = rtk_api::OperationId::ConsentReplace;
                 match crate::consent::review(&runtime, code.as_deref()).await? {
@@ -901,7 +957,8 @@ impl crate::ops::DispatchContext {
             Step::Block { principal } => {
                 crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
-                reported(operation, Outcome::DurablyQueued, None, None)
+                let reason = "Blocked on this device, from now on. Your other devices do not know: block there too. Messages in a space you share still arrive.";
+                reported(operation, Outcome::DurablyQueued, None, Some(reason))
             }
         }
     }
@@ -1011,7 +1068,7 @@ pub trait ApiExecutor: Send + Sync + 'static {
     fn consent_step(
         &self,
         _caller: ApiCaller,
-        _step: crate::consent::Step,
+        _request: crate::consent::Request,
     ) -> impl Future<Output = Result<Value>> + Send {
         async { Err(Error::denied("shell decisions")) }
     }
@@ -1358,15 +1415,15 @@ async fn consent_step<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     request: Request,
 ) -> Response {
-    let (caller, step) = match from_shell(&state, request).await {
+    let (caller, request) = match from_shell::<_, crate::consent::Request>(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let operation = match &step {
+    let operation = match &request.step {
         crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
     };
-    let taken = state.shared.executor.consent_step(caller, step).await;
+    let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
 }
 /// Take a step about the consent of the caller's principal over the private local socket.
@@ -1374,9 +1431,9 @@ pub async fn consent_locally(
     socket: &FsPath,
     uid: u32,
     token: &rtk_ipc::BearerToken,
-    step: &crate::consent::Step,
+    request: &crate::consent::Request,
 ) -> Result<Value> {
-    shell_post(socket, uid, token, "/v1/consent-steps", step).await
+    shell_post(socket, uid, token, "/v1/consent-steps", request).await
 }
 async fn shell_post(
     socket: &FsPath,
@@ -1429,6 +1486,7 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
             Outcome::NotFound => StatusCode::NOT_FOUND.into_response(),
             Outcome::Malformed => StatusCode::BAD_REQUEST.into_response(),
             Outcome::NotAdmitted => StatusCode::CONFLICT.into_response(),
+            Outcome::TargetUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
     }

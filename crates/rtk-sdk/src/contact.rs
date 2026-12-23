@@ -397,6 +397,38 @@ impl Endpoint {
         .await
     }
 
+    /// The introduction to `peer` that still waits, with the proposal its invitation was shown
+    /// as, if there is one: asking for the same conversation again starts no second one.
+    pub async fn waiting_introduction(
+        &self,
+        peer: PrincipalId,
+    ) -> Result<Option<(SpaceId, rtk_types::ProposalId)>> {
+        let sent = self.sent_introductions().await?;
+        let waiting = sent
+            .into_iter()
+            .filter(|sent| sent.recipient == peer && sent.status == IntroductionStatus::Pending)
+            .map(|sent| sent.space)
+            .collect::<Vec<_>>();
+        self.run(move |ctx| {
+            let kept = ctx
+                .tx
+                .scan::<rtk_proto::Proposal>(crate::store::kind::PROPOSAL, &[])?;
+            for (_, kept) in kept {
+                let Some(proposal) = crate::ceremony::pending(ctx.tx, kept.id)? else {
+                    continue;
+                };
+                if let crate::TypedDecision::OutgoingInvitation { invitation } =
+                    crate::ceremony::decision(&proposal)?
+                    && waiting.contains(&invitation.statement.space)
+                {
+                    return Ok(Some((invitation.statement.space, proposal.id)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// The introductions this principal sent, until their window lapses.
     pub async fn sent_introductions(&self) -> Result<Vec<SentIntroduction>> {
         self.run(|ctx| {

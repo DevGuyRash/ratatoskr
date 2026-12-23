@@ -551,7 +551,10 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            crate::consent_review::denied_here(ctx, &old, &manifest)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::space::reconsider_airlock(ctx)
         })
         .await
     }
@@ -1775,6 +1778,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
+            let next = crate::consent_review::keep_denials(ctx, statement, next)?;
             if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
                 crate::identity_bindings::retain_manifest(ctx, &old)?;
             }

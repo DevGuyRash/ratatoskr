@@ -107,6 +107,12 @@ fn signed_version<'a>(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     crate::governance::require_use_threshold(ctx, statement)?;
+    bounded(ctx, next)?;
+    Ok(next)
+}
+
+/// Refuse a version with an allowance that lasts longer than one may (F3).
+fn bounded(ctx: &Ctx<'_>, next: &ConsentManifest) -> Result<()> {
     let bound = ctx.now.saturating_add(ALLOWANCE);
     if next.rules.iter().any(|rule| {
         rule.decision() == ConsentDecision::Allow
@@ -114,7 +120,7 @@ fn signed_version<'a>(
     }) {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(next)
+    Ok(())
 }
 
 /// Refuse a version that was not made from `held`.
@@ -169,6 +175,7 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     if signed.principal != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
+    bounded(ctx, signed)?;
     let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
         return Ok(signed.clone());
     };
@@ -184,6 +191,61 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     if next.base_version != Some(held.version) || next.version <= held.version {
         next.base_version = Some(held.version);
         next.version = next.version.max(held.version.saturating_add(1));
+    }
+    Ok(next)
+}
+
+/// The denials this device added on its own authority, and that no controller has seen since.
+const DENIED_HERE: &[u8] = b"consent-denied-here";
+/// Marks a statement that was submitted here, and so was checked against the version in force here.
+const SUBMITTED_HERE: &str = "consent-submitted-here";
+
+/// Remember the denials that a narrowing by this device adds to `old`.
+pub(crate) fn denied_here(
+    ctx: &Ctx<'_>,
+    old: &ConsentManifest,
+    new: &ConsentManifest,
+) -> Result<()> {
+    let mut denials: Vec<ConsentRule> = ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default();
+    for rule in &new.rules {
+        if rule.decision() == ConsentDecision::Deny
+            && !old.rules.contains(rule)
+            && !denials.contains(rule)
+        {
+            denials.push(rule.clone());
+        }
+    }
+    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)
+}
+
+pub(crate) fn submitted_here(ctx: &Ctx<'_>, digest: [u8; 32]) -> Result<()> {
+    ctx.tx.put(SUBMITTED_HERE, &digest, &())
+}
+
+/// `next`, which `statement` puts in force, with the denials this device added that its controller
+/// cannot have seen. Devices count their versions on their own, so a replacement made from another
+/// device's version 2 names a version 2 here that may be this device's block, and only a controller
+/// that saw a denial removes it (§12.9).
+pub(crate) fn keep_denials(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    mut next: ConsentManifest,
+) -> Result<ConsentManifest> {
+    let mut denials: Vec<ConsentRule> = ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default();
+    if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
+        denials.retain(|rule| next.rules.contains(rule));
+        ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+    }
+    for rule in denials {
+        if !next.rules.contains(&rule) {
+            next.rules.push(rule);
+        }
     }
     Ok(next)
 }
@@ -428,7 +490,9 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            // What waited for this decision is decided by it.
+            crate::space::reconsider_airlock(ctx)
         })
         .await
     }

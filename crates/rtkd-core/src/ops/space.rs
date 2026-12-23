@@ -265,10 +265,33 @@ pub(super) async fn dispatch(
                             .await
                             .map_err(domain)?,
                     };
-                    endpoint
-                        .endpoint()
-                        .open_direct(template, peer, new, note)
-                        .await
+                    let sdk = endpoint.endpoint();
+                    if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
+                        // They started it: this side joins theirs instead of opening another.
+                        match sdk.incoming_direct(peer).await.map_err(domain)? {
+                            Some(rtk_sdk::IncomingDirect::Held(proposal)) => {
+                                return crate::api::reported(
+                                    operation,
+                                    Outcome::CeremonyRequired,
+                                    Some(proposal),
+                                    Some("they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide"),
+                                );
+                            }
+                            Some(rtk_sdk::IncomingDirect::Opening(_)) => {
+                                context.opened(&endpoint, peer).await?;
+                            }
+                            None => {}
+                        }
+                        // Asked again, the same introduction goes on waiting.
+                        let waiting = sdk.waiting_introduction(peer).await.map_err(domain)?;
+                        if let Some((space, proposal)) = waiting {
+                            return introduced(
+                                operation, &context, &endpoint, peer, space, proposal,
+                            )
+                            .await;
+                        }
+                    }
+                    sdk.open_direct(template, peer, new, note).await
                 }
             }
             .map_err(domain)?;
@@ -293,20 +316,12 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(domain)?;
                     let peer = invitation.statement.invitee;
-                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
-                        return crate::api::completed(operation, space_view(&info));
-                    }
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)
                         .await
                         .map_err(domain)?;
-                    crate::api::reported(
-                        operation,
-                        Outcome::CeremonyRequired,
-                        Some(proposal.id),
-                        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
-                    )
+                    introduced(operation, &context, &endpoint, peer, space, proposal.id).await
                 }
             }
         }
@@ -451,6 +466,26 @@ async fn create(
                 .await
                 .map_err(domain)?,
         ),
+    )
+}
+
+/// What `dm` answers about an introduction on its way: the open space, or that it waits.
+async fn introduced(
+    operation: OperationId,
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: rtk_types::PrincipalId,
+    space: rtk_types::SpaceId,
+    proposal: rtk_types::ProposalId,
+) -> Result<Value> {
+    if let Some(info) = context.introduced(endpoint, peer, space).await {
+        return crate::api::completed(operation, space_view(&info));
+    }
+    crate::api::reported(
+        operation,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
     )
 }
 

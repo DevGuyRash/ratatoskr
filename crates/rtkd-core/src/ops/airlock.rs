@@ -62,20 +62,25 @@ pub(super) async fn dispatch(
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
-    /// The direct space an introduction between two agents of this installation opened. Both are
-    /// served here, so what the peer's consent decides is known at once: `None` when it waits
-    /// for a controller, was declined, or took longer than a caller should be kept.
+    /// The direct space an introduction opened, for a caller that waits a moment: `None` when it
+    /// waits for a controller, was declined, or took longer than a caller should be kept. When
+    /// this daemon serves both sides, what the peer's consent decides is known at once; another
+    /// machine takes a few seconds, and nothing tells its silence from a person who thinks.
     pub(super) async fn introduced(
         &self,
         endpoint: &EndpointRuntime,
         peer: rtk_types::PrincipalId,
         space: rtk_types::SpaceId,
     ) -> Option<rtk_sdk::SpaceInfo> {
-        let peer = self.agents.local(peer).await?;
+        let peer = self.agents.local(peer).await;
+        let (look, limit) = match &peer {
+            Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
+            None => (Duration::from_secs(1), Duration::from_secs(10)),
+        };
         let decided = async {
             loop {
                 self.lifecycle.introductions.notify_one();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(look).await;
                 let sent = endpoint.endpoint().sent_introductions().await.ok()?;
                 match sent.into_iter().find(|sent| sent.space == space)?.status {
                     IntroductionStatus::Accepted => {
@@ -84,15 +89,44 @@ impl DispatchContext {
                     IntroductionStatus::Ended(_) => return None,
                     IntroductionStatus::Pending => {}
                 }
-                let held = peer.endpoint().airlock().await.ok()?;
-                if held.iter().any(|item| item.space == space) {
-                    return None;
+                if let Some(peer) = &peer {
+                    let held = peer.endpoint().airlock().await.ok()?;
+                    if held.iter().any(|item| item.space == space) {
+                        return None;
+                    }
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), decided)
+        tokio::time::timeout(limit, decided).await.ok()?
+    }
+
+    /// Wait for the conversation `peer` started and this principal accepted to open here.
+    pub(super) async fn opened(
+        &self,
+        endpoint: &EndpointRuntime,
+        peer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let opened = async {
+            while endpoint
+                .endpoint()
+                .direct_space(peer)
+                .await
+                .map_err(domain)?
+                .is_none()
+            {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), opened)
             .await
-            .ok()?
+            .map_err(|_| {
+                Error::refused(
+                    Outcome::TimedOut,
+                    "the conversation they started is still opening: ask again, or start another with --new",
+                )
+            })?
     }
 
     /// Send, receive and answer introductions for the owner and managed agents.

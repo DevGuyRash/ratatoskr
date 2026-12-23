@@ -298,9 +298,9 @@ pub use reputation::{
 };
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{
-    AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,
-    SpaceState, Welcome,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    MembershipChanges, PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy,
+    SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

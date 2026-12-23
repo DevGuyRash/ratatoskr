@@ -59,7 +59,14 @@ pub async fn connect(
             if let Some(lease) = lease {
                 lease.shutdown().await;
             }
-            Err(error)
+            Err(
+                match (error, rtkd_core::api::agent_directory(state, agent.name)) {
+                    (SurfaceError::AgentClosed(_), Some(directory)) => {
+                        SurfaceError::AgentClosed(directory)
+                    }
+                    (error, _) => error,
+                },
+            )
         }
     }
 }
@@ -72,7 +79,7 @@ pub(crate) enum Decision {
         answer: rtkd_core::ceremony::ShellDecision,
     },
     /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
-    Consent(rtkd_core::consent::Step),
+    Consent(rtkd_core::consent::Request),
 }
 
 /// Show the pending decision, or carry out the answer (§20.1).
@@ -87,8 +94,8 @@ pub(crate) async fn decide(
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
         }
-        Decision::Consent(step) => {
-            rtkd_core::api::consent_locally(socket, uid, &token, &step).await
+        Decision::Consent(request) => {
+            rtkd_core::api::consent_locally(socket, uid, &token, &request).await
         }
     }
     .map_err(|error| match error.outcome() {
@@ -112,6 +119,7 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
     .map_err(|error| match error.outcome() {
         Outcome::NotFound => SurfaceError::NoAgent,
         Outcome::NotAdmitted => SurfaceError::NotFounder,
+        Outcome::TargetUnavailable => SurfaceError::AgentClosed("agents".into()),
         Outcome::Malformed => SurfaceError::Malformed,
         Outcome::PolicyDenied => SurfaceError::Authentication,
         _ => SurfaceError::TargetUnavailable,

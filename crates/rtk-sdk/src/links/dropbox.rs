@@ -106,8 +106,9 @@ fn creator_task(ctx: &Ctx<'_>, task: &deposits::DepositTask) -> Result<Saved> {
 /// The creator's consent to receive from a stranger through its own box. Creating the box
 /// invited the contact, so the defaults that guard against unsolicited strangers (an agent's
 /// `deny`, a human's `ask`) do not apply: only a rule of the creator's own manifest that
-/// refuses strangers in this space ends it (§12.9: consent only subtracts).
-fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
+/// refuses strangers in this space, or the authenticated `depositor` of a secret, ends it (§12.9:
+/// consent only subtracts).
+fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> Result<()> {
     let record = crate::space::load(ctx.tx, d.space)?;
     let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
     let refused = |action: rtk_proto::ConsentAction| {
@@ -116,10 +117,15 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
                 rule.action() == action
                     && rule.decision() == rtk_proto::ConsentDecision::Deny
                     && rule.expiry().is_none_or(|expiry| ctx.now <= expiry)
-                    && matches!(
-                        rule.subject(),
-                        rtk_proto::ConsentSubject::Anyone | rtk_proto::ConsentSubject::Unknown
-                    )
+                    && match rule.subject() {
+                        rtk_proto::ConsentSubject::Anyone | rtk_proto::ConsentSubject::Unknown => {
+                            true
+                        }
+                        rtk_proto::ConsentSubject::Principal(refused) => {
+                            depositor == Some(*refused)
+                        }
+                        _ => false,
+                    }
                     && match rule.scope() {
                         rtk_proto::ConsentScope::Global => true,
                         rtk_proto::ConsentScope::Space(space) => space == d.space,
@@ -131,7 +137,7 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
         })
     };
     if refused(rtk_proto::ConsentAction::Contact)
-        || (secret && refused(rtk_proto::ConsentAction::Secrets))
+        || (depositor.is_some() && refused(rtk_proto::ConsentAction::Secrets))
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
@@ -319,7 +325,7 @@ impl BrokerClient {
                 if d.receiver.as_ref().is_none_or(|r| r.secret) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if let Err(error) = consents(ctx, &d, false) {
+                if let Err(error) = consents(ctx, &d, None) {
                     return match error.outcome() {
                         outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
                             Ok(Err(outcome))
@@ -596,7 +602,8 @@ impl BrokerClient {
                 creator_task(ctx, &task)?;
                 let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
                 verify_depositor(&task.deposit, authorization, &certificate)?;
-                if let Err(error) = consents(ctx, &d, true) {
+                let depositor = Some(certificate.principal);
+                if let Err(error) = consents(ctx, &d, depositor) {
                     return match error.outcome() {
                         outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
                             Ok(Err(outcome))

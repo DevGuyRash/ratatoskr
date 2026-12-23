@@ -1028,6 +1028,7 @@ impl Endpoint {
                         write_of(&state, digest)?;
                         if let IdentityEvent::Statement(statement) = &check {
                             crate::governance::check_effect(ctx, statement)?;
+                            crate::consent_review::submitted_here(ctx, digest)?;
                         }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
