@@ -1854,28 +1854,6 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         .await
         .unwrap()
         .main_thread;
-    // Only the space's creator mints its own request tokens; Bob requests under a grant.
-    let granted = api::completed(
-        a.call::<ops::GrantIssue>(&GrantRequest {
-            space: f.space,
-            principal: bob,
-            rights: vec![rtk_policy::Right::new("send").unwrap()],
-            expiry: f.members[0]
-                .endpoint()
-                .now()
-                .saturating_add(DurationMs::from_mins(10)),
-            delegable: false,
-            thread: None,
-            request: None,
-        })
-        .await,
-    );
-    until(async || {
-        !api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
-            .items
-            .is_empty()
-    })
-    .await;
     // The broker holds only the opted-in ask rule, so it sequences the request; the deny rule
     // stays private and is applied at Alice's endpoint.
     api::completed(
@@ -1886,7 +1864,8 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
             request: rtk_types::RequestId::from_bytes([201; 16]),
             operation: "send".into(),
             args: serde_json::json!({"text": "for alice"}),
-            capability_ref: Some(granted.capability_ref.clone()),
+            // Bob asks on his own rights, under the key his device issues with (§12.3).
+            capability_ref: None,
             parent_request: None,
             deadline: f.members[1]
                 .endpoint()
@@ -1898,6 +1877,107 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         })
         .await,
     );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// Named roles reach the rights the space's sequencer enforces (PRD §11.3, §12.2) through the
+/// API alone: a member is woken as urgently as the role now allows, no more once the role is
+/// tightened, and never above a wake ceiling the role carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_changes_the_wakes_the_sequencer_grants() {
+    use rtk_types::WakeLevel;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let bob = f.members[1].endpoint();
+    let alice = f.members[0].principal();
+    let thread = bob.space_info(f.space).await.unwrap().main_thread;
+    let wakes_alice = async || {
+        // Past the sequencer's window for coalescing wakes of one recipient.
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        let mut message = rtk_sdk::Compose::new(
+            f.space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "alice?".into(),
+                supersedes: None,
+            }),
+        );
+        message.wake = WakeLevel::Urgent;
+        message.wake_targets = [alice].into();
+        let id = bob.send(message).await.unwrap();
+        let client = f.members[1].sequencer().await.unwrap();
+        client.wait_accepted(id, support::WAIT).await.unwrap();
+        let sent = bob.sent_ref(id).await.unwrap();
+        until(async || {
+            f.members[0]
+                .endpoint()
+                .inbox_entry(sent)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        f.members[0].endpoint().dispatch(sent).await.unwrap().level
+    };
+    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    let on_call =
+        |generation, constraints: Vec<rtk_policy::Constraint>, rights: &[&str]| RoleWriteRequest {
+            role: "on-call".into(),
+            rights: rights
+                .iter()
+                .map(|right| rtk_policy::Right::new(*right).unwrap())
+                .collect(),
+            constraints,
+            holders: vec![f.members[1].principal()],
+            ..role(f.space, generation, "send")
+        };
+    let read = RoleRequest {
+        space: f.space,
+        role: "on-call".into(),
+    };
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let applied = async |generation| {
+        for api in [&a, &b] {
+            until(async || {
+                matches!(api.call::<ops::RoleGet>(&read).await.reply,
+                    Reply::Completed { result } if result.version == Generation(generation))
+            })
+            .await;
+        }
+    };
+    reported(
+        a.call::<ops::RoleCreate>(&on_call(0, vec![], &["wake:urgent"]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    applied(1).await;
+    // The daemon that wrote the role tells the sequencer before it answers.
+    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    let capped = vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)];
+    reported(
+        a.call::<ops::RoleEdit>(&on_call(1, capped.clone(), &["wake:urgent"]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    applied(2).await;
+    let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
+    assert_eq!(shown.constraints, capped);
+    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    reported(
+        a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    applied(3).await;
+    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    reported(
+        a.call::<ops::RoleEdit>(&on_call(3, vec![], &[])).await,
+        Outcome::DurablyQueued,
+    );
+    applied(4).await;
+    assert_eq!(wakes_alice().await, WakeLevel::Normal);
     a.close().await;
     b.close().await;
     f.close().await;

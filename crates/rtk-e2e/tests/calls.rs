@@ -142,55 +142,41 @@ async fn world(measured: bool) -> World {
 }
 
 impl World {
-    /// Rights are conferred by the space's authority publication, sequenced by the broker
-    /// while the daemon is stopped; no call operation can grant itself a right.
-    async fn confer_call_rights(&mut self) {
-        let process = self.daemon.process.as_mut().unwrap();
-        process.signal(nix::sys::signal::Signal::SIGTERM);
-        assert!(process.wait().await.success());
-        keys_released(self.daemon.state.path()).await;
-        let runtime = EndpointRuntime::open(self.daemon.state.path())
-            .await
-            .unwrap();
-        runtime.start_remote_broker(&self.remote).await.unwrap();
-        let client = runtime.sequencer().await.unwrap();
-        client.refresh_authority().await.unwrap();
-        let mut rights = runtime
-            .endpoint()
-            .authority_view(self.ids.space, self.ids.principal)
-            .await
-            .unwrap()
-            .rights;
-        for right in ["call:start", "call:join"] {
-            rights.insert(rtk_policy::Right::new(right).unwrap());
-        }
-        let id = runtime
-            .endpoint()
-            .publish_authority(
-                self.ids.space,
-                self.ids.principal,
-                rtk_sdk::AuthorityRules {
-                    rights: Some(rights),
-                    ..Default::default()
-                },
+    /// The operator gives itself the call rights with `rtk role create`, on the running daemon.
+    async fn confer_call_rights(&self) {
+        let role = serde_json::json!({
+            "space": self.ids.space,
+            "role": "caller",
+            "if_generation": 0,
+            "rights": ["call:start", "call:join"],
+            "constraints": [],
+            "holders": [self.ids.principal],
+            "parents": [],
+            "expires": null,
+            "reason": "calls for the team",
+        });
+        let (status, created) = self
+            .daemon
+            .cli(&["role", "create", "--args", &role.to_string()], None)
+            .await;
+        // Queued for its sequenced position: the catalogue's exit code for `durably-queued`.
+        assert_eq!(status.code(), Some(8), "{created}");
+        until(|| async {
+            completed(
+                self.daemon
+                    .call::<ops::AuthorityGet>(&AuthorityRequest {
+                        space: self.ids.space,
+                        principal: self.ids.principal,
+                        operation: Some("call:join".into()),
+                        thread: None,
+                    })
+                    .await,
             )
-            .await
-            .unwrap();
-        client.wait_accepted(id, WAIT).await.unwrap();
-        client.stop().await.unwrap();
-        drop(client);
-        runtime.stop_monitoring().await;
-        drop(runtime);
-        keys_released(self.daemon.state.path()).await;
-        self.daemon.restart().await;
-        completed(
-            self.daemon
-                .call::<ops::Up>(&UpRequest {
-                    broker: Some(self.remote.clone()),
-                    display_name: None,
-                })
-                .await,
-        );
+            .decision
+            .unwrap()
+            .allowed
+        })
+        .await;
     }
     fn start(&self) -> CallStartRequest {
         CallStartRequest {
@@ -242,7 +228,7 @@ where
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
-    let mut world = world(true).await;
+    let world = world(true).await;
     // A member holds neither call right by default: the daemon reaches the SDK's decision
     // instead of refusing every call as unreviewed.
     assert!(matches!(

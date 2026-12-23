@@ -645,6 +645,56 @@ async fn a_daemon_admitted_into_a_space_during_a_call_takes_its_state_and_joins(
     t.close().await;
 }
 
+/// `space.get` shows how sure a daemon is of the space's state (PRD §7.7). Admitted while the only
+/// other member hears nothing, it names the member it has the state from and works; the state is
+/// shown confirmed once the other member has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unconfirmed_state_is_shown_until_another_member_confirms_it() {
+    let t = Team::new().await;
+    t.gate_b.hold();
+    let c = t.admit_unconfirmed(15003, &[]).await;
+    let newcomer = Socket::start(&c.member, c.client.clone(), &t.pki).await;
+    let get = SpaceRequest { space: t.space };
+    let shown = completed(newcomer.call::<api_ops::SpaceGet>(&get).await).confirmation;
+    assert!(matches!(
+        shown,
+        SpaceConfirmation::Unchecked { source, .. } if source == t.a.principal
+    ));
+    let listed = completed(
+        newcomer
+            .call::<api_ops::SpaceList>(&PageRequest {
+                space: Some(t.space),
+                cursor: None,
+                limit: 1,
+            })
+            .await,
+    );
+    assert_eq!(listed.items[0].confirmation, shown);
+    // What `rtk space get` prints.
+    let printed = serde_json::to_value(shown).unwrap();
+    assert_eq!(printed["state"], "unchecked");
+    let send = completed(
+        newcomer
+            .call::<api_ops::AuthorityGet>(&AuthorityRequest {
+                space: t.space,
+                principal: c.member.principal,
+                operation: Some("send".into()),
+                thread: None,
+            })
+            .await,
+    );
+    assert!(send.decision.unwrap().allowed);
+    t.gate_b.release();
+    common::eventually(&c.member.endpoint, || async {
+        completed(newcomer.call::<api_ops::SpaceGet>(&get).await).confirmation
+            == SpaceConfirmation::Confirmed
+    })
+    .await;
+    newcomer.close().await;
+    c.close().await;
+    t.close().await;
+}
+
 /// A participant's offer that parses but that the forwarder cannot answer: ICE credentials
 /// are missing.
 async fn poisoned_join(t: &Team, who: &fixture::Guest, message: rtk_types::MessageRef) {

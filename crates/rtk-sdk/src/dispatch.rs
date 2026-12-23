@@ -1062,6 +1062,7 @@ enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
     loop {
@@ -1139,6 +1140,7 @@ pub(crate) fn component(
     part: u64,
 ) -> Result<std::result::Result<Dispatched, Outcome>> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::withdrawal::require_mandatory(ctx.tx)?;
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     // An agent reading a message is automation: a warning in the space pauses it
     // (§20), and nothing is consumed meanwhile.

@@ -396,3 +396,84 @@ async fn a_withdrawal_reaches_a_member_admitted_after_it() {
     a.close().await;
     c.close().await;
 }
+
+/// A mandatory-security mechanism found broken is withdrawn like any other (§23.4). Everything
+/// rests on it, so its endpoint then creates and joins no space, starts no session and clears no
+/// work, and names the mechanism; nothing is negotiated in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_mandatory_mechanism_stops_what_rests_on_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9841, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9842, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let create = async |member: &Member| {
+        member
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+    };
+    let space = create(&alice).await.unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let other = create(&alice).await.unwrap();
+    let invitation = alice.endpoint.invite(other, bob.principal).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut wake = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "work".into(),
+            supersedes: None,
+        }),
+    );
+    wake.wake = rtk_types::WakeLevel::Normal;
+    wake.wake_targets = BTreeSet::from([bob.principal]);
+    let id = alice.endpoint.send(wake).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+
+    let mandatory = rtk_proto::mandatory().next().unwrap().capability_id();
+    let signed = Signed::sign(
+        CapabilityWithdrawal {
+            capability: mandatory.clone(),
+            withdrawn_at: pki.now(),
+            reason: "forgeable".into(),
+        },
+        &pki.release,
+    )
+    .unwrap();
+    assert!(bob.endpoint.withdraw_capability(signed).await.unwrap());
+    let withdrawn = Outcome::CapabilityWithdrawn { id: mandatory };
+    assert_eq!(create(&bob).await.unwrap_err().outcome(), withdrawn);
+    assert_eq!(
+        bob.endpoint
+            .consider_invitation(invitation)
+            .await
+            .err()
+            .map(|error| error.outcome()),
+        Some(withdrawn.clone())
+    );
+    assert_eq!(
+        bob.endpoint.dispatch(message).await.unwrap_err().outcome(),
+        withdrawn
+    );
+    b.close().await;
+    let again = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    assert!(
+        again
+            .connected(std::time::Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    a.close().await;
+    again.close().await;
+}

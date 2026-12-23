@@ -1060,7 +1060,7 @@ async fn members_whose_clocks_differ_hold_the_same_state() {
     join(&pki, &alice, &a, &bob, space).await;
     join(&pki, &alice, &a, &dave, space).await;
     d.close().await;
-    let t = Team {
+    let mut t = Team {
         pki,
         alice,
         bob,
@@ -1117,6 +1117,24 @@ async fn members_whose_clocks_differ_hold_the_same_state() {
             "a grant from an issuer whose clock runs ahead counts everywhere"
         );
     }
+    // The role gone, so is what it let Bob do (his clock says so to him).
+    bobs.advance(DurationMs::from_secs(250));
+    t.pki.clock = bobs.clone();
+    t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    t.pki.clock = base.clone();
+    assert_eq!(
+        t.bob
+            .endpoint
+            .write_role(
+                space,
+                write("too-late", 0, &["send"], &[t.alice.principal]),
+                RoleMutation::Create,
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     // Dave reads all of it after the role expired.
     daves.advance(DurationMs::from_mins(10));
     let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
