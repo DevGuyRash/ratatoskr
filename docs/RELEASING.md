@@ -41,23 +41,40 @@ So the log key has exactly one copy. The command that makes the key writes the c
 **The log's machine is lost.** Nothing is compromised, and installations notice only that updates fail once the last witnessed head is older than the channel allows.
 
 1. On a new machine, run `rtkd release restore-log-key --state-dir LOG --copy FILE` and enter the passphrase.
-2. Put the copy of `release-lines` into `LOG`.
+2. Put the copy of `release-lines` into `LOG`, which has none yet. On a machine that already has a log, do nothing: a log is never replaced by an older copy.
 3. Run `rtkd release publish` for each line without a package. If the witnesses refuse, the copy of the logs is older than what they have seen. Find a newer one. Never start the log again from an old state.
 4. Keep the copy where it was. This command makes no new one.
 
-**Somebody else has the log key.** They cannot make a release, because that takes the signers. They can add entries, and every installation of all lines then refuses updates, because the newest entry is not a release. Treat the logs as finished.
+**Somebody else has the log key.** They cannot make a release, because that takes the signers. They can stop every update, by adding an entry that is not a release, and they can bring a release back that a later one replaced ([what each party could do](#what-each-party-could-do-alone)). Treat the logs as finished.
 
-1. Take the machine offline and tell the witnesses to stop co-signing these logs.
-2. Make a new log key in a new state directory, with new origins, and register them with the witnesses.
-3. Follow the last four steps of the next case.
+1. Take the machine offline. Keep its disk: nothing on it needs to be deleted.
+2. Ask the witnesses to stop co-signing these logs. No command does that for one log yet. A witness can only be stopped as a whole, which also ends its service to every other log.
+3. Make a new log key, with a new copy, in a state directory of its own beside the old one. Use new origins, and have the witnesses register them.
+4. Follow the next case from its third step. The signers stay the same.
 
 **Too few signers are left, or as many keys as the threshold are in other hands.** In the second case, whoever has them can release anything that the log's operator and the witnesses let through. Stop publishing at once, and take `package.rce` off the server.
 
 1. Choose new signers. Make new keys, and a new signer set without `--replaces`.
 2. Use new origins, so that nothing signed for the old logs counts.
-3. Write new channel files. Give `--package-version` with the version you release next, and make that higher than every version ever released. New update state starts empty, and this line is all that then refuses the old releases.
+3. Write new channel files. Give `--package-version` with the version you release next, and make that higher than every version ever released. An installation that takes on a new trust has forgotten which versions it saw, and this number is all that then refuses the old releases.
 4. Release packages with these channel files.
-5. Tell every user, through a way that does not depend on the old channel, to install the new package by hand and to start with an empty update state directory. No update can do this for them: an installation refuses any other trust than the one it pinned.
+5. Tell every user, through a way that does not depend on the old channel, to install the new package by hand and then to follow [Take on a new trust](#take-on-a-new-trust). No update can do this for them: an installation refuses any other trust than the one it pinned.
+
+### Take on a new trust
+
+An installation remembers its trust and the newest version in three files: `release.db`, `release.db-wal` and `release.db-shm`. Only these are moved aside. **Never empty or delete the directory they are in.** On a user install it is the daemon's own state, with the identity, its keys and every message, and nothing brings those back. Nobody has rehearsed these steps yet.
+
+| Installation | Where the three files are | What else is there |
+|---|---|---|
+| Packages, updated as in [Install and update](#install-and-update) | the directory given as `--state-dir`, `~/.local/state/ratatoskr-updates` above | nothing, if it was used for this alone |
+| User install (`rtk install`) | the daemon's state directory | identity, keys, messages, secrets and settings |
+| Gateway under a daemon | `gateway` in the daemon's state directory | the installed gateway and its channel file |
+| System install (`rtk install --system`) | `/var/lib/rtk-installer` | the installer's record, and during an upgrade the saved stores of the services |
+
+- **Packages.** Move the three files to another directory while no update runs. The next update uses the channel file of the new package.
+- **User install.** Run `rtk install --remove`. It stops the service and removes the installed programs and the local credential, and keeps the state. Move the three files out of the state directory. Put the new `distribution.rce` there, name the new signers in `daemon.toml`, and run `rtk --start-daemon install` with the new package's `rtk`. Use the new `rtkd.rce` from then on.
+- **Gateway.** Stop it with `rtk gateway stop`. Move the three files and the program `rtk-gateway` out of `gateway`, put the new `rtk-gateway.rce` there as `channel.rce`, and run `rtk gateway install`. Leave everything else in that directory.
+- **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([follow-up](FOLLOWUPS.md#integration-and-evidence)).
 
 ## Set up the channel once
 
@@ -117,9 +134,11 @@ rtkd release-update --state-dir ~/.local/state/ratatoskr-updates \
 sudo apt install ./ratatoskr-update.deb
 ```
 
+Use that `--state-dir` for package updates alone. A user install is updated with the daemon's own state directory instead ([user service](../crates/rtkd-core/README.md#user-service)).
+
 The command says which signers signed, which witnesses confirmed the log and how long ago. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. Do not give it the name of the package you installed first: it refuses to replace a file it did not write.
 
-Keep that state directory. It remembers the newest version seen, and refuses to go back.
+Keep the files in that state directory. They remember the newest version seen, and refuse to go back.
 
 ## Go back to an older version
 
