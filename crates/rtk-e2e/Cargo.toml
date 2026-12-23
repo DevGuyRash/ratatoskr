@@ -10,6 +10,15 @@ publish.workspace = true
 
 [dependencies]
 reqwest = { workspace = true, features = ["blocking"] }
+# The release-records tool.
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-env.workspace = true
+rtk-ipc.workspace = true
+rtk-proto.workspace = true
+rtk-sdk.workspace = true
+rtk-types.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 rtk-wasm.workspace = true
@@ -61,7 +70,7 @@ rand_core.workspace = true
 rand_chacha.workspace = true
 tokio-util.workspace = true
 tracing-subscriber.workspace = true
-nix = { workspace = true, features = ["signal", "process"] }
+nix = { workspace = true, features = ["signal", "process", "ptrace", "uio"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 bytes.workspace = true
 http.workspace = true
@@ -75,8 +84,14 @@ rusqlite.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 data-encoding.workspace = true
+url.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
+
+[[test]]
+name = "system_install"
+path = "tests/system_install.rs"
+harness = false
 
 [[test]]
 name = "hostile_host"
