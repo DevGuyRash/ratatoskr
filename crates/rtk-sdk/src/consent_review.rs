@@ -60,6 +60,34 @@ fn review(ctx: &Ctx<'_>) -> Result<Option<ConsentReview>> {
     ctx.tx.get(kind::SINGLETON, REVIEW)
 }
 
+/// Whether a live rule this principal's controller signed allows `action` in `world`. An
+/// allowance from anywhere else, such as the unsigned reference manifest, does not count.
+pub(crate) fn controller_allows(
+    ctx: &Ctx<'_>,
+    action: rtk_proto::ConsentAction,
+    world: &rtk_policy::ConsentWorld,
+) -> Result<bool> {
+    let (Some(mut manifest), policy) = crate::ops::consent_config(ctx.tx)? else {
+        return Ok(false);
+    };
+    let Some(review) = review(ctx)? else {
+        return Ok(false);
+    };
+    manifest
+        .rules
+        .retain(|rule| rule.decision() != ConsentDecision::Allow || review.issued.contains(rule));
+    let kind = ctx.identity()?.credential.statement.kind;
+    Ok(rtk_policy::evaluate_private_consent(
+        ctx.now,
+        Some(&manifest),
+        action,
+        world,
+        kind,
+        policy.as_ref(),
+    )
+    .is_allow())
+}
+
 /// The next version of `held` with every reviewed allowance that ends soon issued again, or
 /// `None` when none does or the review is no longer current.
 fn renewal(

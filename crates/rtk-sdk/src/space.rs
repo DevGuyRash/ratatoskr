@@ -1302,8 +1302,8 @@ impl Endpoint {
     /// `new` asks for another (one per topic), a proposed direct space from the signed `direct`
     /// template with the invitation the peer answers. The peer's `contact` consent decides it:
     /// when the two share a space, `allow` signs a join-consent, `ask` holds it in the airlock
-    /// and `deny` declines it; when they share none it is an introduction, which always waits in
-    /// the airlock for a ceremony (unless denied). The space goes live only when this endpoint
+    /// and `deny` declines it; when they share none it is an introduction, which waits in the
+    /// airlock for a ceremony unless it is denied or a controller-signed rule allows it. The space goes live only when this endpoint
     /// admits the peer's join; `note` travels as untrusted text.
     pub async fn open_direct(
         &self,
@@ -2520,8 +2520,9 @@ pub(crate) fn consent_withdrawn(
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
 /// space is `contact` (§6.11): with a principal sharing a space, the manifest's `allow`, `ask`
 /// or `deny` decides it; with one sharing none it is an introduction, which lands in the
-/// airlock unless denied (§12.9). Any other invitation is `admission`. Without a manifest the
-/// §12.9 defaults apply; an agent's allowances also need its operator's policy (F3).
+/// airlock unless denied (§12.9) or allowed by a rule this principal's controller signed. Any
+/// other invitation is `admission`. Without a manifest the §12.9 defaults apply; an agent's
+/// allowances also need its operator's policy (F3).
 fn admission_consent(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
@@ -2577,8 +2578,12 @@ fn admission_consent(
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
-            // An introduction is accepted only by a ceremony, whatever the manifest allows.
-            rtk_policy::ConsentResult::Allow { .. } if !introduction => {
+            // The controller accepts an introduction: in a ceremony, or beforehand by signing the
+            // rule that allows it (§4.3, F3). No other allowance speaks for the controller.
+            rtk_policy::ConsentResult::Allow { .. }
+                if !introduction
+                    || crate::consent_review::controller_allows(ctx, action, &world)? =>
+            {
                 rtk_proto::ConsentDecision::Allow
             }
             _ => rtk_proto::ConsentDecision::Ask,
