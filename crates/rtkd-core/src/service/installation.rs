@@ -91,7 +91,10 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
-            attempt: hex(rand_core::RngCore::next_u64(&mut rand_core::OsRng).to_be_bytes()),
+            attempt: format!(
+                "{:016x}",
+                rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+            ),
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.
