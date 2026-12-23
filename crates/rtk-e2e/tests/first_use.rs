@@ -481,7 +481,7 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
     let held = wake(1, "are you awake?");
     assert_eq!(held["granted"], "none", "{held}");
     assert_eq!(held["wake_outcome"], "wake-denied: recipient-policy");
-    let message = json!({"kind": "wake", "value": held["message"]});
+    let message = json!({"kind": "wake", "id": held["message"]});
     let explain = json!({"target": message, "diagram": false}).to_string();
     let explained = machine.done(None, &["explain", "--args", &explain]);
     assert_eq!(
