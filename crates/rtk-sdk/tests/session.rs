@@ -421,3 +421,60 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
         client.close().await;
     }
 }
+
+/// While one space can't be read, as when its sequencer is another broker that is away, the session
+/// goes on for the others. Only that read is tried again, until it is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_cannot_be_read_keeps_nobody_from_the_others() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7581, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7582, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    b.close().await;
+    let mut missed = Vec::new();
+    for space in &spaces {
+        let thread = alice.endpoint.space_info(*space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(*space, thread, "while Bob was away".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        missed.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+
+    broker.refuse_reads(spaces[0], 5);
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let ClientStatus::Connected { session } = b.status().borrow().clone() else {
+        panic!("connected");
+    };
+    b.flush();
+    for message in [missed[1], missed[0]] {
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.body(message).await.is_ok()
+        })
+        .await;
+    }
+    assert!(
+        matches!(b.status().borrow().clone(), ClientStatus::Connected { session: now } if now == session),
+        "one session for all of it"
+    );
+    a.close().await;
+    b.close().await;
+}

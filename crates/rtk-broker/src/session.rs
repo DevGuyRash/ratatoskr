@@ -1998,6 +1998,10 @@ where
                     None => local.push(cursor),
                 }
             }
+            // A space that can't be resumed does not keep the session from the others: one whose
+            // sequencer is away, and one this broker does not know the caller in, as after a restore
+            // from before it joined. A read of that space is what tells the caller.
+            let (mut refused, mut resumed) = (None, false);
             for (peer, cursor) in remote {
                 // A remote resume opens a live stream. During recovery use explicit cursor
                 // reads; only local resumes can limit catch-up to stored data.
@@ -2009,29 +2013,31 @@ where
                         cursors: vec![cursor],
                     },
                 )?;
-                for answer in
-                    forward(shared, peer, space, session, frame, caller.probationary).await?
-                {
-                    if answer.open::<wire::Accepted>().is_err() {
-                        return Ok(vec![answer]);
+                match forward(shared, peer, space, session, frame, caller.probationary).await {
+                    Ok(answers) => {
+                        let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
+                        match answers.into_iter().find(unlike) {
+                            Some(answer) => refused = Some(Ok(vec![answer])),
+                            None => resumed = true,
+                        }
                     }
+                    Err(error) => refused = Some(Err(error)),
                 }
             }
             let mut outbox = session.outbox.lock().await;
-            // A space this broker does not know the caller in, as after a restore from before it
-            // joined, does not keep it from the others. A read of that space is what tells it.
-            let (mut unknown, mut resumed) = (None, false);
             for cursor in local {
                 match outbox.subscribe(shared, session, cursor).await {
                     Ok(()) => resumed = true,
-                    Err(error) if error.outcome() == Outcome::NotFound => unknown = Some(error),
+                    Err(error) if error.outcome() == Outcome::NotFound => {
+                        refused = Some(Err(error));
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(error) = unknown
+            if let Some(refused) = refused
                 && !resumed
             {
-                return Err(error);
+                return refused;
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -3309,7 +3315,7 @@ where
     check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
-    let (recipient, last) = ask(retry, handle(shared, read.space), |reply| Command::Member {
+    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
         after: read.after,
         reply,
@@ -3344,7 +3350,7 @@ where
     // One read answers at most a response body's worth of records (always at least one); the
     // reader continues from `through`, so a read never amplifies into an unbounded response.
     let budget = shared.limits.max_body_bytes;
-    let mut through = read.after;
+    let mut last_read = None;
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
@@ -3353,7 +3359,7 @@ where
             break;
         }
         size = size.saturating_add(item.ciphertext.len());
-        through = item.seq;
+        last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
@@ -3368,14 +3374,22 @@ where
     }
     // At the end of the log the answer is where the space stands, also when that is before the
     // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone.
-    if whole {
-        through = if read.after > last {
-            last
-        } else {
-            through.max(last)
-        };
-    }
+    // rows would not do, because a burned one is gone. Nor would what this process holds of the
+    // space: where another holds the lease, the store alone has what was sequenced since.
+    let through = if whole {
+        let state = shared
+            .journals
+            .primary
+            .read_register(read.space, crate::journal::space_state_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let state: crate::journal::SpaceState = wire::decode(&state)?;
+        let end = Seq(state.next_seq.0.saturating_sub(1));
+        let end = recipient.until.map_or(end, |until| until.min(end));
+        last_read.map_or(end, |last| last.max(end))
+    } else {
+        last_read.unwrap_or(read.after)
+    };
     if recovery_burns.is_none() && !wanted.is_empty() {
         let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();
         let allowed = delivery_allowed(shared, read.space, seqs, recipient).await?;

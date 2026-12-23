@@ -171,7 +171,7 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         after: Seq,
-        reply: oneshot::Sender<BrokerResult<(Recipient, Seq)>>,
+        reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
         caller: Caller,
@@ -1286,13 +1286,7 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after).map(|recipient| {
-                    let last = Seq(self.state.next_seq.0.saturating_sub(1));
-                    (
-                        recipient,
-                        recipient.until.map_or(last, |until| until.min(last)),
-                    )
-                }));
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
@@ -4149,14 +4143,13 @@ where
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
-    /// Who can burn a sequenced item on request (§8.4): the author their own message, and holders
-    /// of `burn` the others'. A report is evidence, so of others only the moderators it was made to
-    /// can let go of it (§9.4). A commit or a control is how members got to where they are: one that
-    /// is gone is missing for whoever has yet to read it, so its author needs `burn`, too.
+    /// The one rule for who can burn a message on request (§8.4): the author their own, from any of
+    /// their devices, and holders of `burn` the others'. A report is evidence, so of others only the
+    /// moderators it was made to can let go of it (§9.4). A control is part of how members got to
+    /// where they are, so its author needs `burn`, too.
     fn may_burn(
         &self,
         caller: &Caller,
-        record: &LogRecord,
         header: &rtk_proto::PublicHeader,
         now: Timestamp,
     ) -> BrokerResult<()> {
@@ -4164,7 +4157,7 @@ where
             .roster
             .devices_of(caller.principal)
             .any(|device| device == header.sender_device);
-        if own && matches!(record, LogRecord::Message(_)) && header.kind != Kind::Control {
+        if own && header.kind != Kind::Control {
             return Ok(());
         }
         if let Some(moderators) = header.reports_to() {
@@ -4177,7 +4170,7 @@ where
         authorize(
             &self.shared.registry,
             caller.principal,
-            &self.policy.rights_of(caller.principal),
+            &self.rights_of(caller.principal),
             rights::BURN,
             self.space,
             None,
@@ -4209,29 +4202,6 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
-        // An author holds `burn` for its own messages, from any of its devices (§6.10).
-        let own = found
-            .as_ref()
-            .and_then(|(_, record)| record.sender())
-            .is_some_and(|sender| {
-                sender == caller.device
-                    || self
-                        .roster
-                        .members
-                        .get(&sender)
-                        .is_some_and(|entry| entry.principal == caller.principal)
-            });
-        if !own {
-            authorize(
-                &shared.registry,
-                caller.principal,
-                &self.rights_of(caller.principal),
-                rights::BURN,
-                self.space,
-                None,
-                now,
-            )?;
-        }
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
@@ -4249,7 +4219,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
-                self.may_burn(&caller, &record, &header.statement, now)?;
+                self.may_burn(&caller, &header.statement, now)?;
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
