@@ -195,7 +195,8 @@ async fn admission(env: Env) {
     assert_eq!(refusal(&mut bob, &other).await, Outcome::SignatureInvalid);
     // Prose never travels sealed here, and what must stay sealed never travels in the clear.
     let hidden = message(&alice_id, forum, 1, &Spec::text(), b"ciphertext");
-    assert_eq!(refusal(&mut alice, &hidden).await, Outcome::PolicyDenied);
+    // The broker reads content in the form its place requires, and the other form is not that.
+    assert_eq!(refusal(&mut alice, &hidden).await, Outcome::Malformed);
     let control = Spec {
         kind: Kind::Control,
         ..Spec::text()
@@ -254,7 +255,7 @@ async fn sealed(env: Env) {
         refusal(&mut alice, &clear).await;
     }
     let clear = clear_message(&alice_id, club, 1, &Spec::text(), text("in the clear?"));
-    assert_eq!(refusal(&mut alice, &clear).await, Outcome::PolicyDenied);
+    assert_eq!(refusal(&mut alice, &clear).await, Outcome::Malformed);
     let unknown = refused(
         &alice
             .call(&query(SpaceId::from_bytes(random16()), "words"))
