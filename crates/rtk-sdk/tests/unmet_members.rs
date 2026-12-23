@@ -310,7 +310,9 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     let bob = Member::enroll(&pki, 9782, PrincipalKind::Human).await;
     let mut dave = Member::enroll(&pki, 9783, PrincipalKind::Human).await;
     let carol = Member::enroll(&pki, 9784, PrincipalKind::Human).await;
-    let runs_out = pki.now().saturating_add(rtk_types::DurationMs::from_secs(20));
+    let runs_out = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_secs(20));
     let mut credential = dave.facts.credential.statement.clone();
     credential.expiry = runs_out;
     dave.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
