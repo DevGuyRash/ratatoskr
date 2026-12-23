@@ -122,6 +122,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
                 message: delivered.message,
                 text: "bootstrap delivery proof, edited".into(),
                 idempotency_key: RequestId::from_bytes([96; 16]),
+                automatic: None,
             })
             .await,
         Outcome::DurablyQueued,

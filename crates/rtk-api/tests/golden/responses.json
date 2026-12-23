@@ -8432,7 +8432,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/3"
+    "schema": "cli.json.message.edit/4"
   },
   "message.read": {
     "operation": "message.read",

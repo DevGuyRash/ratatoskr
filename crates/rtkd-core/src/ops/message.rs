@@ -190,21 +190,23 @@ pub(super) async fn dispatch(
         (OperationId::MessageEdit, Request::MessageEdit(input)) => {
             let intent = intent_digest(operation, &input)?;
             let entry = entry(&endpoint, input.message).await?;
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .edit_idempotent(
-                        input.message,
-                        entry.thread,
-                        input.text,
-                        input.idempotency_key,
-                        intent,
-                    )
-                    .await,
-                &context,
-            )
-            .await
+            let edited = endpoint
+                .endpoint()
+                .edit_idempotent(
+                    input.message,
+                    entry.thread,
+                    input.text,
+                    input.automatic,
+                    input.idempotency_key,
+                    intent,
+                )
+                .await;
+            if let Err(error) = &edited
+                && error.outcome() == Outcome::BurnConflictsRetentionFloor
+            {
+                return crate::api::reported(operation, error.outcome(), None, Some(ENDS_TOO_SOON));
+            }
+            queued(operation, edited, &context).await
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
@@ -784,8 +786,13 @@ pub(super) async fn queued_changes(
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
-    (`rtk send --directed`)";
+    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
+    `rtk message edit`";
+
+/// What the author is told whose message ends too soon to be edited (§8.3).
+const ENDS_TOO_SOON: &str = "PRD §8.3: an edit ends when the message it replaces does, and that is \
+    sooner than this conversation has to keep a message. Write a new message instead";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,
