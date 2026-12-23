@@ -57,6 +57,33 @@ pub(crate) fn audit_database(
     Ok(path)
 }
 
+/// Whether the configuration at `path` is one a broker can publish its journal heads with. That
+/// the retained file lies outside the broker's own state is checked where that state is known.
+pub fn check(path: &std::path::Path) -> BrokerResult<()> {
+    let bytes = std::fs::read(path).map_err(|e| BrokerError::Config(e.to_string()))?;
+    let config: JournalWitnessing = crate::wire::decode(&bytes)?;
+    if !config.retained_heads.is_absolute() {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    config.network(Arc::new(rtk_env::SystemClock)).map(drop)
+}
+
+impl JournalWitnessing {
+    fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<rtk_net::Network> {
+        self.policy.validate()?;
+        network(
+            &self.network,
+            &self
+                .policy
+                .witnesses
+                .iter()
+                .map(|w| w.cosigning_endpoint.clone())
+                .collect::<Vec<_>>(),
+            clock,
+        )
+    }
+}
+
 /// Consume the external audit anchors before a restore or publication can replace them.
 pub(crate) fn verify_audit(
     audit: &crate::audit::AuditStore,
@@ -150,16 +177,7 @@ impl Publisher {
             ));
         }
         let now = clock.now();
-        let network = network(
-            &config.network,
-            &config
-                .policy
-                .witnesses
-                .iter()
-                .map(|w| w.cosigning_endpoint.clone())
-                .collect::<Vec<_>>(),
-            clock,
-        )?;
+        let network = config.network(clock)?;
         let path = config.retained_heads.with_extension("log.db");
         let legacy = state.join("journal-log.db");
         if !path.exists() && legacy.exists() {
@@ -510,7 +528,11 @@ impl Publisher {
         }
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
-        let note = crate::space::run_compute(shared, move || kt.checkpoint(keys.kt_log())).await?;
+        let note = crate::space::run_compute(shared, move || {
+            kt.require_complete()?;
+            kt.checkpoint(keys.kt_log())
+        })
+        .await?;
         match self.cosign(shared, note, true).await {
             Ok(note) => shared.kt.set_cosigned(note),
             Err(error) => tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable"),
@@ -552,6 +574,9 @@ where
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
+            if owner.kt.require_complete().is_err() {
+                crate::kt::recover(&owner).await;
+            }
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
             if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }

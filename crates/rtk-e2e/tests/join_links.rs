@@ -47,8 +47,10 @@ fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> Mes
         text: text.into(),
         idempotency_key: RequestId::from_bytes([key; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,
@@ -152,6 +154,10 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     let joining = rtk(&guest, &["join", &format!("@{}", file.display())]).await;
     let code = joining["code"].as_str().unwrap().to_owned();
     assert_eq!(joining["space"], json!(space));
+    // Whoever joins learns whose space it is before anything is decided.
+    let guest_of = &joining["guest_of"];
+    assert_eq!(guest_of["space_name"], "workshop");
+    assert_eq!(guest_of["creator"]["principal"], json!(people[0].principal));
     guest.restart().await;
     host.restart().await;
     let waiting = until("the redeemer reaches the creator", async || {
@@ -165,6 +171,12 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     .await;
     assert_eq!(waiting["code"], json!(code), "both sides show one code");
     assert_eq!(waiting["principal"], json!(people[1].principal));
+    // The creator reads who asks, and the list says so too.
+    assert_eq!(waiting["who"]["principal"], waiting["principal"]);
+    assert!(waiting["who"]["org"].is_string() && waiting["who"]["kind"].is_string());
+    let args = json!({"space": space, "cursor": null, "limit": 16}).to_string();
+    let list = rtk(&host, &["link", "list", "--args", &args]).await;
+    assert_eq!(list["items"][0]["join"]["redeemers"][0], waiting);
 
     confirm(&host, &key, people[0].device, &waiting).await;
     until("the guest is in the space", async || {
@@ -283,8 +295,11 @@ async fn confirmed(
     String,
     Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
 ) {
-    let view = daemon.call::<ops::ProposalGet>(&ProposalRequest { proposal });
-    let view = completed(view.await).proposal.decode().unwrap();
+    let request = ProposalRequest { proposal };
+    let view = completed(daemon.call::<ops::ProposalGet>(&request).await)
+        .proposal
+        .decode()
+        .unwrap();
     let rendered = rtk_sdk::render_proposal(&view).unwrap();
     let confirmation = rtk_proto::Signed::sign(
         rtk_proto::CeremonyConfirmation {

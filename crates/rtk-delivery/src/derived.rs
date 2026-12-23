@@ -4,7 +4,10 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{Attachment, ControlPayload, HeaderBurnClass, Payload, Signed, Statement};
+use rtk_proto::{
+    Attachment, ControlPayload, ExternalPayload, HeaderBurnClass, Payload, SealedBody, Signed,
+    SignedAnnotation, SignedHeader, Statement,
+};
 use rtk_types::{
     Generation, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId, ThreadId, Timestamp,
 };
@@ -114,12 +117,88 @@ impl DerivedContent {
     /// Render copied prose for message reads and indexing without treating copied requests
     /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
     pub fn text(&self) -> Result<Option<String>> {
-        copied_text(&self.payloads)
+        self.text_with(|outside| outside.content.clone())
+    }
+
+    /// [`text`](Self::text), with the words of a message from outside as `read` finds them in what
+    /// its carrier wrapped around them.
+    pub fn text_with(&self, read: impl Fn(&ExternalPayload) -> Vec<u8>) -> Result<Option<String>> {
+        copied_text_with(&self.payloads, read)
+    }
+
+    /// The first message from outside its space among what was copied, however deep: a copy of
+    /// one is nobody's word either.
+    pub fn outside(&self) -> Option<ExternalPayload> {
+        let mut pending: Vec<_> = self.payloads.iter().cloned().map(|p| (0, p)).collect();
+        let mut visited = 0usize;
+        while let Some((depth, payload)) = pending.pop() {
+            visited += 1;
+            if depth > 64 || visited > 4096 {
+                return None;
+            }
+            let Payload::External(value) = payload else {
+                continue;
+            };
+            if value.source.starts_with("ratatoskr:space/") {
+                let derived = Self::decode(&value.content).ok()?;
+                pending.extend(derived.payloads.into_iter().map(|p| (depth + 1, p)));
+            } else if value.source == RESHARE_SOURCE {
+                let original = Reshared::decode(&value).and_then(|r| r.committed()).ok()?;
+                pending.push((depth + 1, original.payload));
+            } else {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
+/// The `source` of a message that a member shared again inside its own space (§7.3).
+pub const RESHARE_SOURCE: &str = "ratatoskr:re-share";
+
+/// What such a copy carries: one message as its author sent it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reshared {
+    pub author: PrincipalId,
+    pub header: SignedHeader,
+    pub annotation: SignedAnnotation,
+    /// The canonical body encoding the header's commitment covers.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+impl Reshared {
+    /// Read the content of an external payload whose source is [`RESHARE_SOURCE`].
+    pub fn decode(value: &ExternalPayload) -> Result<Self> {
+        rtk_codec::from_slice(&value.content).map_err(|_| DeliveryError::Invalid("shared message"))
+    }
+
+    /// The body the header commits to, or a refusal.
+    pub fn committed(&self) -> Result<SealedBody> {
+        let mut framed = Vec::with_capacity(self.body.len() + 10);
+        rtk_codec::write_bytes(&mut framed, &self.body);
+        let malformed = |_| DeliveryError::Invalid("shared body");
+        let body = SealedBody::from_plaintext(&framed).map_err(malformed)?;
+        let header = &self.header.statement;
+        let input = header.commitment_input().map_err(malformed)?;
+        if rtk_crypto::commit(&body.franking_key, &input, &self.body) != header.content_commitment
+            || body.payload.kind() != header.kind
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Ok(body)
     }
 }
 
 /// The prose of `payloads`, which are copied, in their order.
 pub fn copied_text(payloads: &[Payload]) -> Result<Option<String>> {
+    copied_text_with(payloads, |outside| outside.content.clone())
+}
+
+fn copied_text_with(
+    payloads: &[Payload],
+    read: impl Fn(&ExternalPayload) -> Vec<u8>,
+) -> Result<Option<String>> {
     let mut pending: Vec<_> = payloads.iter().rev().cloned().map(|p| (0, p)).collect();
     let mut text = Vec::new();
     let mut bytes = 0usize;
@@ -141,7 +220,14 @@ pub fn copied_text(payloads: &[Payload]) -> Result<Option<String>> {
                 pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
                 None
             }
-            Payload::External(value) => String::from_utf8(value.content).ok(),
+            Payload::External(value) if value.source == RESHARE_SOURCE => {
+                // Its text is the author's or nothing: never the bytes that carry it.
+                if let Ok(original) = Reshared::decode(&value).and_then(|r| r.committed()) {
+                    pending.push((depth + 1, original.payload));
+                }
+                None
+            }
+            Payload::External(value) => String::from_utf8(read(&value)).ok(),
             Payload::Control(ControlPayload::Domain { name, body }) if name == SUMMARY_CONTROL => {
                 Some(
                     rtk_codec::from_slice::<SummaryContent>(&body)
@@ -175,6 +261,13 @@ pub fn readable_text(payload: &Payload) -> Result<Option<String>> {
                 .text()
                 .ok()
                 .flatten()
+        }
+        Payload::External(value) if value.source == RESHARE_SOURCE => {
+            // A copy is never made of another one.
+            match Reshared::decode(value)?.committed()?.payload {
+                Payload::External(inner) if inner.source == RESHARE_SOURCE => None,
+                original => readable_text(&original)?,
+            }
         }
         Payload::External(value) => std::str::from_utf8(&value.content).ok().map(str::to_owned),
         Payload::Control(ControlPayload::Domain { name, body }) if name == SUMMARY_CONTROL => {

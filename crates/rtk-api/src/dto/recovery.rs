@@ -12,7 +12,8 @@ pub struct SpaceRecoveryView {
     pub space: SpaceId,
     pub contradiction: Option<ContradictionView>,
     /// Where the broker's record is older than what this device holds. While one is not
-    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work.
+    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work. In the
+    /// space itself that stays so until the broker has its record again.
     pub broker_regressions: Vec<BrokerRegressionView>,
     /// Requests that are `outcome-unknown: evidence-gap`. They are never run again.
     pub evidence_gaps: Vec<EvidenceGapView>,
@@ -27,6 +28,10 @@ pub struct ContradictionView {
     /// SHA-256 of the evidence this device keeps, in hex.
     pub evidence_digest: String,
     pub fault: ForkFault,
+    /// Whose statement or act this device disagreed with. Where `fault` names nobody, that does not
+    /// show which of them is wrong.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub disputed_with: Vec<PrincipalId>,
     /// What members can do now, in words.
     pub guidance: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
@@ -65,11 +70,13 @@ pub enum RegressionScope {
     Device,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BrokerRegressionView {
     pub scope: RegressionScope,
     pub held: u64,
     pub broker: u64,
+    /// What this means for work here, in words.
+    pub guidance: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub acknowledged_at: Option<Timestamp>,
 }
@@ -86,8 +93,9 @@ pub struct EvidenceGapView {
 pub struct RecoveredFromView {
     #[schemars(with = "Via<SpaceId>")]
     pub source: SpaceId,
-    #[schemars(with = "Via<PrincipalId>")]
-    pub excluded: PrincipalId,
+    /// The member who can't be admitted, where the evidence named one.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub excluded: Option<PrincipalId>,
     /// The last position of the source both sides agreed on.
     #[schemars(with = "Via<Seq>")]
     pub agreed: Seq,
@@ -117,18 +125,19 @@ pub enum SpaceRecoverRequest {
         request: RequestId,
     },
     /// Take the broker's loss as it is and work through it again: of the space's log, or, without
-    /// a space, of its record of this device.
+    /// a space, of its record of this device. The space itself stays held.
     AcknowledgeRegression {
         #[schemars(with = "Option<Via<SpaceId>>")]
         #[serde(default)]
         space: Option<SpaceId>,
     },
-    /// Propose a new space without the member the evidence names. The result has the proposer's
-    /// own proposal to confirm and one invitation text for each other member.
+    /// Propose a new space for the members who go on. The result has the proposer's own proposal to
+    /// confirm and one invitation text for each other member.
     Propose {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
-        /// Who goes on; every other member when absent.
+        /// Who goes on. When absent, everybody but the member the evidence names; where it names
+        /// nobody, this has to be given.
         #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
         #[serde(default)]
         members: Option<Vec<PrincipalId>>,

@@ -29,7 +29,7 @@ const REDEEMED: &str = "join-link-redeemed";
 const CREDENTIAL: &str = "join-link-credential";
 /// Who redeemed a link this device created, by link and exchange.
 const WAITING: &str = "join-link-waiting";
-/// How long a redemption waits for its creator: as long as its KeyPackage admits.
+/// How long a redemption waits for its creator.
 const PATIENCE: DurationMs = DurationMs::from_days(1);
 
 /// What a ticket box carries beside its credential: who made it, for a redeemer that never met
@@ -122,6 +122,7 @@ struct Redeemed {
     redemption: Signed<Redemption>,
     #[serde(with = "serde_bytes")]
     key_package: Vec<u8>,
+    space_name: String,
 }
 
 /// A device that redeemed a link of this endpoint's.
@@ -163,12 +164,43 @@ pub struct LinkRedemption {
     pub code: String,
     /// The creator's pending decision, if it still has to take one.
     pub proposal: Option<ProposalId>,
+    /// Who is on the other side, by the credential this device verified: for the creator who
+    /// redeemed, and for the redeemer who made the link. Nobody yet, for a new principal.
+    pub party: Option<LinkParty>,
+    /// At a redeemer: what the creator calls the space it becomes a guest of.
+    pub space_name: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkParty {
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    pub org: OrgId,
+    pub kind: rtk_proto::PrincipalKind,
+}
+fn party(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<LinkParty>> {
+    let facts = crate::facts::load(ctx.tx, principal)?;
+    Ok(facts.map(|facts| {
+        let credential = facts.credential.statement;
+        LinkParty {
+            principal,
+            handle: credential.handle,
+            org: credential.org,
+            kind: credential.kind,
+        }
+    }))
 }
 pub(crate) fn redemption_view(
+    ctx: &Ctx<'_>,
     declaration: &Declaration,
     redemption: &Redemption,
     proposal: Option<ProposalId>,
+    space_name: Option<String>,
 ) -> Result<LinkRedemption> {
+    let other = if redemption.device == ctx.inner.device {
+        declaration.creator
+    } else {
+        redemption.principal
+    };
     Ok(LinkRedemption {
         link: redemption.link,
         space: rtk_links::ticket::target_space(declaration),
@@ -177,6 +209,8 @@ pub(crate) fn redemption_view(
         device: redemption.device,
         code: comparison_code(&redemption.context(declaration)).map_err(mapped)?,
         proposal,
+        party: party(ctx, other)?,
+        space_name,
     })
 }
 
@@ -308,7 +342,9 @@ impl Endpoint {
             let declaration = ticket.declaration;
             let link = declaration.link;
             if let Some(held) = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())? {
-                let view = redemption_view(&held.declaration, &held.redemption.statement, None)?;
+                let redemption = &held.redemption.statement;
+                let name = Some(held.space_name.clone());
+                let view = redemption_view(ctx, &held.declaration, redemption, None, name)?;
                 let progress = join_flow::progress(ctx, view.request)?.ok_or(Outcome::NotFound)?;
                 // A link somebody else held may be free again, and an approval nobody gave can be
                 // asked for again. Whether this device may is the broker's to say.
@@ -335,7 +371,7 @@ impl Endpoint {
                     provider,
                     ctx.inner.keys().mls(),
                     &certificate,
-                    PATIENCE,
+                    rtk_mls::KEY_PACKAGE_LIFETIME,
                     validation,
                 )?;
                 Ok((package.encode()?, package.reference()))
@@ -348,8 +384,10 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )
             .map_err(mapped)?;
-            let view = redemption_view(&declaration, &redemption.statement, None)?;
+            let name = Some(ticket.space_name.clone());
+            let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
             let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+            crate::join_packages::answered_by(ctx, reference, expires)?;
             let progress = join_flow::redeem(ctx, link, target, view.request, expires)?;
             private_put(
                 ctx,
@@ -365,6 +403,7 @@ impl Endpoint {
                     origin: ticket.origin,
                     redemption,
                     key_package: package,
+                    space_name: ticket.space_name,
                 },
             )?;
             Ok((progress, view))
@@ -381,7 +420,8 @@ impl Endpoint {
                 .filter(|(_, waiting)| waiting.decision.is_none())
                 .map(|(_, waiting)| {
                     let redemption = &waiting.redemption.statement;
-                    redemption_view(&waiting.declaration, redemption, waiting.proposal)
+                    let declaration = &waiting.declaration;
+                    redemption_view(ctx, declaration, redemption, waiting.proposal, None)
                 })
                 .collect()
         })

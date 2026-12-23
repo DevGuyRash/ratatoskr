@@ -1378,8 +1378,7 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .endpoint
         .report_defect(
             p.space,
-            p.thread,
-            p.alice.principal,
+            Some(p.thread),
             DefectReport {
                 target: "build".into(),
                 steps: vec!["run it".into()],
@@ -1388,6 +1387,9 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
                 severity: Severity::High,
                 fingerprint: "E0001".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();
@@ -1475,8 +1477,55 @@ async fn automatic_replies_stop_at_the_depth_cap() {
     p.close().await;
 }
 
+/// Two agents that answer each other by editing what they said stop as well (§6.7 rule 6), at the
+/// cap and before it. Correcting a message nobody answered is no turn, however often.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_that_answer_by_editing_stop_too() {
+    let p = Pair::agents(219).await;
+    for member in [&p.alice, &p.bob] {
+        let limits = rtk_types::OperationalDefaults {
+            max_auto_reply_depth: 4,
+            ..Default::default()
+        };
+        let configured = member.endpoint.configure_operational_defaults(limits);
+        configured.await.unwrap();
+    }
+    let first = p.text(&p.alice, &p.bob, "ping").await;
+    for draft in 0..6 {
+        let id = p
+            .alice
+            .endpoint
+            .edit(first, p.thread, format!("ping, draft {draft}"))
+            .await
+            .unwrap();
+        p.delivered(&p.alice, id, &p.bob).await;
+    }
+    let id = p.bob.endpoint.reply(first, p.thread, "pong".into(), None);
+    let answer = p.delivered(&p.bob, id.await.unwrap(), &p.alice).await;
+    // Alice edits what Bob answered, Bob edits his answer, and so on.
+    let mut turns = 1;
+    let refused = loop {
+        let (from, to, own) = if turns % 2 == 1 {
+            (&p.alice, &p.bob, first)
+        } else {
+            (&p.bob, &p.alice, answer)
+        };
+        let text = format!("turn {turns}");
+        match from.endpoint.edit(own, p.thread, text).await {
+            Ok(id) => p.delivered(from, id, to).await,
+            Err(error) => break error,
+        };
+        turns += 1;
+        assert!(turns <= 4, "the agents never stop");
+    };
+    assert_eq!(turns, 4);
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    p.close().await;
+}
+
 /// Two agents that answer each other stop without either saying that its replies are automatic
-/// (§6.7 rule 6): the chain's depth decides, also at the one that lost an ancestor to a burn.
+/// (§6.7 rule 6): the chain's depth decides. An edit keeps its place in the chain, so editing a
+/// reply before it is answered buys no further turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_that_answer_each_other_stop_and_people_do_not() {
     let p = Pair::agents(217).await;
@@ -1495,6 +1544,14 @@ async fn agents_that_answer_each_other_stop_and_people_do_not() {
         {
             Ok(id) => target = p.delivered(from, id, to).await,
             Err(error) => break error,
+        }
+        if sent % 3 == 2 {
+            let id = from
+                .endpoint
+                .edit(target, p.thread, format!("pong {sent}, corrected"))
+                .await
+                .unwrap();
+            target = p.delivered(from, id, to).await;
         }
         sent += 1;
         assert!(sent <= 8, "the agents never stop");

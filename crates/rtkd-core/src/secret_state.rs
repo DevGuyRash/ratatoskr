@@ -71,10 +71,13 @@ pub(crate) struct Record {
     /// This device's statement of the secret's policy issuer, for its recipients.
     #[serde(default)]
     pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
-    /// The `secret` message it was sent in: burning that ends the secret everywhere (§7.11).
+    /// The `secret` message it went out in: burning that ends the secret everywhere (§7.11).
     #[serde(default)]
-    pub message: Option<rtk_types::MessageRef>,
-    /// That message burned, and the handle was revoked for it.
+    pub outbox: Option<rtk_sdk::OutboxId>,
+    /// Its creator revoked it. The space's journal may not carry that yet.
+    #[serde(default)]
+    pub revoking: bool,
+    /// It was revoked, or that message burned, and the space's journal carries the end.
     #[serde(default)]
     pub ended: bool,
 }
@@ -96,7 +99,8 @@ pub(crate) struct Received {
     /// pinned already.
     pub accepted: bool,
     pub policy: UsePolicy,
-    pub payload: SecretPayload,
+    /// Its envelope, until it is over: whatever custodian this device has then gets none.
+    pub payload: Option<SecretPayload>,
     /// What this endpoint verified about it, as its custodian was told.
     pub facts: AcceptFacts,
     /// The creator controllers' pass-through grants to this principal, with their evidence.
@@ -112,6 +116,10 @@ pub(crate) struct Received {
 
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
+/// The newest generation of each handle that its creator's messages named, by creator.
+const NEWEST: &str = "secret-generations";
+/// Secrets of other principals this version did not take in.
+const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -143,6 +151,47 @@ pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
         all.extend(load_from(state, RECORDS, handle)?);
     }
     Ok(all)
+}
+/// Note that `creator` sent generation `generation` of `handle`, whoever it was sealed to.
+pub(crate) fn note_generation(
+    state: &Path,
+    handle: SecretHandleId,
+    creator: rtk_types::PrincipalId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    let mut newest: std::collections::BTreeMap<_, _> =
+        load_from(state, NEWEST, handle)?.unwrap_or_default();
+    let known = newest.entry(creator).or_insert(generation);
+    if *known > generation {
+        return Ok(());
+    }
+    *known = generation;
+    save_in(state, NEWEST, handle, &newest)
+}
+/// Whether `creator` sent a newer generation of `handle` than `generation`.
+pub(crate) fn is_replaced(
+    state: &Path,
+    handle: SecretHandleId,
+    creator: rtk_types::PrincipalId,
+    generation: rtk_types::Generation,
+) -> Result<bool> {
+    let newest: Option<std::collections::BTreeMap<rtk_types::PrincipalId, rtk_types::Generation>> =
+        load_from(state, NEWEST, handle)?;
+    Ok(newest.is_some_and(|newest| {
+        newest
+            .get(&creator)
+            .is_some_and(|known| *known > generation)
+    }))
+}
+pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
+    save_in(state, DECLINED, handle, &true)
+}
+/// Say why there is no secret `handle` here, where somebody else sent one.
+pub(crate) fn require_not_declined(state: &Path, handle: SecretHandleId) -> Result<()> {
+    match load_from::<bool>(state, DECLINED, handle)? {
+        Some(_) => crate::secret_sharing::with_others(),
+        None => Ok(()),
+    }
 }
 /// Every secret received here, in custody or on its way there.
 pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
@@ -255,7 +304,7 @@ fn save_in<T: Serialize>(
     let directory = state.join(directory);
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
-    let path = directory.join(format!("{}.rce", record.policy.handle));
+    let path = directory.join(format!("{handle}.rce"));
     write_durably(&directory, &path, &bytes)
 }
 /// Replace the file `path` of `directory` as a whole; it survives a crash once this returns.
@@ -450,14 +499,18 @@ impl Usable {
         sequencer: rtk_crypto::VerifyingKey,
     ) -> Result<Self> {
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+            let payload = received
+                .payload
+                .filter(|_| !received.ended)
+                .ok_or_else(over)?;
             let mut sources = vec![(received.policy.creator, Some(received.device))];
-            for relayer in relayers(&received.payload)? {
+            for relayer in relayers(&payload)? {
                 sources.push((relayer, None));
             }
             return Ok(Self {
                 space: received.space,
                 policy: received.policy,
-                payload: Some(received.payload),
+                payload: Some(payload),
                 grants: received.grants,
                 facts: received.facts,
                 proposal: None,
@@ -465,7 +518,11 @@ impl Usable {
                 issuer: received.issuer,
             });
         }
+        require_not_declined(state, handle)?;
         let record = load(state, handle)?;
+        if record.ended || record.revoking {
+            return Err(over());
+        }
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -528,6 +585,13 @@ impl Usable {
             .iter()
             .find(|grant| grant.grant.statement.use_name == name)
     }
+}
+/// A secret its creator took back, whatever a restored custodian still holds of it.
+pub(crate) fn over() -> Error {
+    Error::refused(
+        Outcome::SecretUseDenied { reason: None },
+        "the secret is revoked or burned",
+    )
 }
 /// The principals whose custodians relayed `payload`'s secret here.
 pub(crate) fn relayers(payload: &SecretPayload) -> Result<Vec<rtk_types::PrincipalId>> {

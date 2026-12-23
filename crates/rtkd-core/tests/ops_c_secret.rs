@@ -448,6 +448,28 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     assert!(trace.uses.is_empty());
     assert!(explanation.detail.as_ref().unwrap()["observed"]["policy"].is_object());
     assert!(explanation.mermaid.is_some());
+    // PRD §20: the same handle, as the answer to "Can my agent read this secret?".
+    let answer = daemon
+        .client
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle }, DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result: answer } = answer.reply else {
+        panic!("the handle panel: {answer:?}")
+    };
+    assert!(
+        answer
+            .text()
+            .contains("never given to your agent, but not secret from it if it tries"),
+        "{answer:?}"
+    );
+    let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
+        panic!("UX-8")
+    };
+    assert_eq!(panel.handle, handle);
+    assert_eq!(panel.uses.len(), 1);
+    assert_eq!(panel.uses[0].class, UseClass::Mediated(MraClass::Mra4));
+    assert!(panel.use_ledger.is_empty() && !panel.revoked);
     let up = daemon
         .client
         .call::<ops::Up>(
@@ -618,32 +640,28 @@ async fn secret_list_filters_by_recipient_principal_and_space() {
     daemon.stop().await;
 }
 
-/// Revocation reaches the creator's custodian before the authority journal: a pending import
-/// is discarded there, and the refusal of a broker with no secret-revocation authority service
-/// is reported as that refusal, never as a committed revocation.
+/// SEC-7.11-REVOKE-BURN: a creator's revocation is over for its own custodian and committed to
+/// the space's authority journal by the broker the daemon itself runs, also for an import that
+/// still waits for its activation; asked for again, it is the same one.
 #[tokio::test]
-async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
-    let response = daemon
-        .client
-        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke response: {:?}",
-        response.reply
-    );
+    let revoke = async || {
+        completed(
+            daemon
+                .client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .seq
+    };
+    let first = revoke().await;
+    assert!(first.0 > 0);
+    assert_eq!(revoke().await, first);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(

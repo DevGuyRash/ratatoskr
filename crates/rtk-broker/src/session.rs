@@ -63,6 +63,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::read_claim::READ_CLAIM
                 | "retention.policy"
                 | "endpoint.evidence"
+                | crate::endpoint_evidence::EVIDENCE_GAP
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
@@ -378,11 +379,12 @@ impl Sessions {
     }
 
     /// Step 3: verify the proof and establish the session. `exporter` is the TLS exporter of the
-    /// connection the proof arrived on (direct TLS).
+    /// connection the proof arrived on (direct TLS), from `address`.
     pub(crate) async fn prove<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
         prove: SessionProve,
+        address: std::net::IpAddr,
         binding: ChannelBinding,
         liveness: Liveness,
     ) -> BrokerResult<Arc<Session>>
@@ -429,6 +431,9 @@ impl Sessions {
             Ok(statement.clone())
         })
         .await?;
+        if let Some(authority) = &prove.authority {
+            shared.renew_authority(decode(authority)?).await?;
+        }
         let credential = verify_credential(shared, &prove.credential, now).await?;
         if credential.principal_id != certificate.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -442,6 +447,7 @@ impl Sessions {
             // requests here (§18.1).
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        enlist(shared, address, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
             .is_revoked(certificate.principal, certificate.device)
@@ -467,7 +473,11 @@ impl Sessions {
         let expires = verified
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
-            .min(credential.expiry);
+            .min(certified_until(
+                &prove.credential.statement,
+                &credential,
+                now,
+            ));
         if expires <= now {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
@@ -577,6 +587,7 @@ impl Sessions {
     {
         let now = shared.now();
         let verified = verify_credential(shared, &credential, now).await?;
+        let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -629,8 +640,7 @@ impl Sessions {
             origin,
             session_key: statement.device_key,
             selection,
-            expires: verified
-                .expiry
+            expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
@@ -750,6 +760,9 @@ impl Sessions {
                     {
                         Ok(true) => continue,
                         Ok(false) => session.closer.close(Outcome::PolicyDenied),
+                        // Too many questions at once say nothing about this one's standing. The
+                        // next round asks again, and every action still asks for itself.
+                        Err(BrokerError::Overloaded { .. }) => continue,
                         Err(_) => session.closer.close(Outcome::TargetUnavailable),
                     };
                 }
@@ -770,6 +783,31 @@ impl Sessions {
     }
 }
 
+/// How long a session lasts that a device opened with a lapsed credential its identity authority
+/// has renewed in the log: enough to read the renewal from the principal's journal.
+const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
+
+/// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
+/// presented one has lapsed and the log carries its renewal, the device gets the time to read that,
+/// and comes back with it.
+fn certified_until(
+    presented: &rtk_proto::PrincipalCredential,
+    verified: &rtk_proto::PrincipalCredential,
+    now: Timestamp,
+) -> Timestamp {
+    if presented == verified {
+        verified.expiry
+    } else {
+        verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
+    }
+}
+
+/// Verify a credential under the pinned root of its org and a currently certified authority key.
+///
+/// A credential that has lapsed counts as the one the hosted log carries in its place, when the
+/// org's authority renewed it there (§4.1): the entry was checked under a current authority key
+/// when it was published. The device must still be listed in that same entry, and neither it nor
+/// its principal may be revoked, which the callers check for every credential alike.
 pub(crate) async fn verify_credential<P, J>(
     shared: &Shared<P, J>,
     credential: &Signed<rtk_proto::PrincipalCredential>,
@@ -783,10 +821,13 @@ where
     let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let known = kt
-            .entry(credential.statement.principal_id)
-            .is_some_and(|entry| entry.credentials.contains(&credential.statement));
-        let (root, authorities) = trust.known(known)?;
+        let held = &credential.statement;
+        let listed = kt
+            .entry(held.principal_id)
+            .into_iter()
+            .flat_map(|entry| entry.credentials)
+            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+        let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =
                 rtk_identity::verify_principal_credential(&credential, authority, root, now)
@@ -794,7 +835,16 @@ where
                 return Ok(verified);
             }
         }
-        Err(BrokerError::refused(Outcome::NotAdmitted))
+        listed
+            .filter(|listed| {
+                listed != held
+                    && now >= listed.issued_at
+                    && now < listed.expiry
+                    && authorities
+                        .iter()
+                        .any(|authority| credential.verify(&authority.key).is_ok())
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
     })
     .await
 }
@@ -814,6 +864,50 @@ where
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
 ///
 /// The certificate's signature is checked wherever the admitting key is known here.
+/// Have the log list the device `certificate` is of, where the org's own authority enrolled it and
+/// this broker did not see that: a person at the authority's machine, or a device a recovery code
+/// admitted. Whoever connects can claim to be such a device, so the authority is asked only so
+/// often for one address.
+async fn enlist<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    address: std::net::IpAddr,
+    certificate: &rtk_proto::DeviceCertificate,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(service) = &shared.enrollment else {
+        return Ok(());
+    };
+    let listed = shared
+        .kt
+        .entry(certificate.principal)
+        .is_some_and(|entry| entry.devices.iter().any(|listed| listed == certificate));
+    if listed {
+        return Ok(());
+    }
+    if !shared.limiter.allow(
+        "listing",
+        &[(
+            crate::limits::Subject::Address(address),
+            shared.rates.lookups,
+        )],
+        shared.now(),
+    ) {
+        return Err(BrokerError::Overloaded {
+            retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
+        });
+    }
+    match service
+        .listing(certificate.principal, certificate.device)
+        .await?
+    {
+        Some(listing) => crate::kt::list(shared, listing).await,
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -826,23 +920,6 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    // The org's own authority enrolled the device where this broker did not see it: a person at
-    // the authority's machine, or a device a recovery code admitted.
-    if !vouched && let Some(service) = &shared.enrollment {
-        let (principal, device) = (
-            certificate.statement.principal,
-            certificate.statement.device,
-        );
-        let listed = kt.entry(principal).is_some_and(|entry| {
-            entry
-                .devices
-                .iter()
-                .any(|listed| *listed == certificate.statement)
-        });
-        if !listed && let Some(listing) = service.listing(principal, device).await? {
-            crate::kt::list(shared, listing).await?;
-        }
-    }
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.
@@ -1717,6 +1794,9 @@ where
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
             crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
+            crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
             crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
         ]),
@@ -1930,8 +2010,20 @@ where
                 }
             }
             let mut outbox = session.outbox.lock().await;
+            // A space this broker does not know the caller in, as after a restore from before it
+            // joined, does not keep it from the others. A read of that space is what tells it.
+            let (mut unknown, mut resumed) = (None, false);
             for cursor in local {
-                outbox.subscribe(shared, session, cursor).await?;
+                match outbox.subscribe(shared, session, cursor).await {
+                    Ok(()) => resumed = true,
+                    Err(error) if error.outcome() == Outcome::NotFound => unknown = Some(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = unknown
+                && !resumed
+            {
+                return Err(error);
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2514,6 +2606,15 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::PolicyInputStale));
                 }
+                if !shared.limiter.allow_identity(
+                    "secret-revocation",
+                    &caller,
+                    shared.rates.secret_revocations,
+                    &shared.rates,
+                    shared.now(),
+                ) {
+                    return Err(BrokerError::refused(Outcome::Overloaded));
+                }
                 let target = handle(shared, *space);
                 let event = rtk_proto::AuthorityEvent::Revocation {
                     id: revoke.id,
@@ -2524,13 +2625,16 @@ where
                 let ack = ask_session(session, retry, target, |reply| Command::SecretRevocation {
                     credential: Box::new(caller.credential),
                     event,
-                    local: true,
                     reply,
                 })
                 .await?;
                 return Ok(vec![Frame::wrap(0, &ack)?]);
             }
             let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
+            let ack = crate::authority::revoke_member(shared, sessions, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
@@ -2579,6 +2683,15 @@ where
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+            let wire::QuietHoursRead {} = frame.open()?;
+            let choice = shared
+                .journals
+                .quiet_hours(caller.principal)
+                .await?
+                .map(|(at, hours)| wire::QuietHoursChoice { at, hours });
+            Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
+        }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
@@ -2619,10 +2732,19 @@ where
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
+                kt.require_complete()?;
                 Ok((kt.entry(read.principal), kt.head().size))
             })
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
+        }
+        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+            let exchange: wire::EnrollmentExchange = frame.open()?;
+            crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
+            let requests = shared
+                .enrollment_relay
+                .exchange(exchange.access.authority.org, exchange.answers)?;
+            Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;
@@ -2676,7 +2798,17 @@ where
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
     federation
-        .forward(peer, space, session, frame, probationary)
+        .forward(
+            peer,
+            space,
+            session,
+            frame,
+            probationary,
+            crate::org_root::trust(shared, session.caller.org)
+                .await?
+                .authorities()
+                .to_vec(),
+        )
         .await
 }
 
@@ -2954,7 +3086,11 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    if credential.principal_id != certificate.principal || credential.expiry <= now {
+    // A lapsed credential opens a session to read its renewal and sends nothing.
+    if credential.principal_id != certificate.principal
+        || credential != relayed.credential.statement
+        || credential.expiry <= now
+    {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     if shared
@@ -3087,7 +3223,7 @@ where
     check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
-    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
+    let (recipient, last) = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
         after: read.after,
         reply,
@@ -3102,6 +3238,8 @@ where
         .primary
         .read_space_from(read.space, from, max)
         .await?;
+    // Fewer than it asked for: there is nothing more to read.
+    let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
         || shared
             .journals
@@ -3125,6 +3263,7 @@ where
     let mut wanted = Vec::new();
     for item in items {
         if size >= budget {
+            whole = false;
             break;
         }
         size = size.saturating_add(item.ciphertext.len());
@@ -3140,6 +3279,16 @@ where
             }
             wanted.push((item.seq, item.generation, record, class));
         }
+    }
+    // At the end of the log the answer is where the space stands, also when that is before the
+    // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
+    // rows would not do, because a burned one is gone.
+    if whole {
+        through = if read.after > last {
+            last
+        } else {
+            through.max(last)
+        };
     }
     if recovery_burns.is_none() && !wanted.is_empty() {
         let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();

@@ -290,6 +290,11 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
     }
 }
 
+/// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
+pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    tx.get(WAKE_OUTCOME, &id.0)
+}
+
 fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&order.to_be_bytes());
@@ -529,6 +534,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
+                    crate::space_close::CONTROL,
                 ]
                 .contains(&name.as_str()))
         }
@@ -543,7 +549,34 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
-pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    check_wake_targets(ctx, compose.space, &compose.wake_targets)?;
+    queue_checked(ctx, compose)
+}
+
+/// Only members of the space are woken (§11.2): the sender learns now of one that is not.
+pub(crate) fn check_wake_targets(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    targets: &BTreeSet<PrincipalId>,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let members: BTreeSet<_> = space::roster(ctx, space)?
+        .iter()
+        .map(|member| member.principal)
+        .collect();
+    if targets.is_subset(&members) {
+        Ok(())
+    } else {
+        Err(Outcome::NotAdmitted.into())
+    }
+}
+
+/// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
+/// names one that has left since.
+pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
@@ -568,6 +601,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
     let mut burn_class = match &compose.burn {
+        // A message can be stricter than its space, never looser (§8.2).
+        Some(burn) if space::post_right(&compose.payload.kind()) == Some("send") => {
+            let mut tightened = rtk_retention::policy::tighten(&record.policy.default_burn, burn);
+            tightened.hide_until_floor = burn.hide_until_floor;
+            tightened
+        }
         Some(burn) => burn.clone(),
         // What maintains the space is not content: a member that reads it late needs it all the
         // same.
@@ -832,7 +871,12 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
         if crate::calls::without_content(name, body) {
             return Ok(true);
         }
-        name == crate::newcomer::ANCHOR_CONTROL || name == crate::newcomer::REQUEST_CONTROL
+        [
+            crate::newcomer::ANCHOR_CONTROL,
+            crate::newcomer::REQUEST_CONTROL,
+            crate::space_close::CONTROL,
+        ]
+        .contains(&name.as_str())
     })
 }
 
@@ -902,6 +946,7 @@ fn default_op_class(payload: &Payload) -> OpClass {
                     crate::andon::ANDON_CONTROL,
                     crate::andon::LEGACY_ANDON_CONTROL,
                     crate::safety::CONTROL,
+                    crate::space_close::CONTROL,
                 ]
                 .contains(&name.as_str()) =>
         {
@@ -984,6 +1029,24 @@ pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
             [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
         })
     }))
+}
+
+/// This device's newest change of a space's policy or of somebody's authority there, by space.
+const NEWEST_CHANGE: &str = "newest-policy-change";
+pub(crate) fn note_change(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    ctx.tx.put(NEWEST_CHANGE, space.as_bytes(), &id)
+}
+/// Whether that change is not applied here yet, so that this device still judges by what it is
+/// about to replace.
+pub(crate) fn change_unapplied(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let Some(id) = tx.get::<OutboxId>(NEWEST_CHANGE, record.space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(match load(tx, id)?.map(|entry| entry.state) {
+        None | Some(EntryState::Failed(_)) => false,
+        Some(EntryState::Accepted { seq, .. }) => record.cursor < seq,
+        Some(_) => true,
+    })
 }
 
 /// Queue an already prepared commit after everything queued before it.
@@ -1107,7 +1170,7 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// device's own signed side of the conflict (§7.7), after whatever was sealed before the conflict
 /// was found, which the evidence follows in the sender chain.
 fn next_open(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
-    if record.is_operational() || record.state == space::SpaceState::Leaving {
+    if record.is_followed() || record.state == space::SpaceState::Leaving {
         return first_open(ctx, record.space);
     }
     let tx = ctx.tx;
@@ -1232,7 +1295,7 @@ pub(crate) fn prepare_entry(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let body = crate::store::stored_body(&plaintext)?;
-    let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
+    let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
     let encoded = body.encode()?;
     let meta = &entry.meta;
     let mut header = PublicHeader {
@@ -1325,6 +1388,9 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if crate::contradiction::lost(ctx.tx, entry.space)? {
+        return Ok(None);
+    }
     let mut refusal = burn_refusal(ctx.tx, &entry)?;
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
@@ -1374,7 +1440,8 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     }
     let plaintext = pending_body(ctx.tx, entry)?;
     let body = crate::store::stored_body(&plaintext)?;
-    let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
+    // Padded below to what the header says, whatever the space pads to by now.
+    let (_, mut padded) = body.to_plaintext(&[])?;
     if let EntryState::Prepared {
         header,
         mls,
@@ -1397,7 +1464,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
 /// and those keys are erased (§8.1). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
-    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
+    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_followed() {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
@@ -1521,7 +1588,9 @@ pub(crate) fn sendable(
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)? {
+        if crate::device_rotation::holds(ctx.tx, space.space)?
+            || crate::contradiction::lost(ctx.tx, space.space)?
+        {
             continue;
         }
         working.space(space.space);
@@ -1632,6 +1701,28 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
+/// more. `false` if it may have been sequenced.
+pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Result<bool> {
+    let Some(mut entry) = load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    let unsent = match entry.state {
+        EntryState::Queued => true,
+        EntryState::Prepared { .. } => {
+            matches!(entry.kind, EntryKind::Message) && !crate::transmission::attempted(ctx, id)?
+        }
+        _ => false,
+    };
+    if unsent {
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(reason);
+        store(ctx.tx, &entry)?;
+        forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+    }
+    Ok(unsent)
 }
 
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
@@ -1800,7 +1891,19 @@ impl Endpoint {
 
     /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
     pub async fn wake_outcome(&self, id: OutboxId) -> Result<Option<Outcome>> {
-        self.run(move |ctx| ctx.tx.get(WAKE_OUTCOME, &id.0)).await
+        self.run(move |ctx| wake_outcome(ctx.tx, id)).await
+    }
+
+    /// The lowest wake an accepted entry was granted among those it asked to wake.
+    pub async fn wake_granted(&self, id: OutboxId) -> Result<WakeLevel> {
+        self.run(move |ctx| {
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            Ok(match entry.state {
+                EntryState::Accepted { annotation, .. } => annotation.statement.wake_granted,
+                _ => WakeLevel::None,
+            })
+        })
+        .await
     }
 
     /// The sequenced reference of an accepted outbox entry.

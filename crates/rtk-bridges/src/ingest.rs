@@ -63,6 +63,9 @@ pub struct InboundMessage {
     /// Why a member's valid signature on a mail did not make it that member's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_signature: Option<SignatureRefusal>,
+    /// The member's signature on a mail names no recipient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipients_unsigned: bool,
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
@@ -1062,6 +1065,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         operation,
         trust: Trust::BridgeAsserted,
         refused_signature: None,
+        recipients_unsigned: false,
         attachment_urls,
         attachment_refusals: vec![],
         direct,
@@ -1245,8 +1249,9 @@ pub(crate) struct TakenMail {
     pub event_id: String,
     /// The SDK already held its receipt.
     pub replay: bool,
-    /// The command a verified member's own signature carried.
-    pub command: Option<(PrincipalId, Operation)>,
+    /// The command in its subject, the address it says it is from, and the member whose own
+    /// signature carried both, if one did.
+    pub command: Option<(Option<PrincipalId>, Account, Operation)>,
 }
 #[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
@@ -1318,13 +1323,26 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
-        // A command is a proposal only of the principal whose signature carries it.
-        let command = match (&mail.trust, &mail.operation) {
-            (Trust::MemberVerified { principal }, Some(operation)) => {
-                Some((*principal, operation.clone()))
-            }
-            _ => None,
-        };
+        // A command is its signer's own proposal; one nobody signed is anybody's words. One whose
+        // signature does not say for whom is neither: anyone who received the mail could have sent
+        // it here in its author's name, so nothing acts on it.
+        let signed = matches!(mail.trust, Trust::MemberVerified { .. });
+        let command = mail
+            .operation
+            .clone()
+            .filter(|_| !(signed && mail.recipients_unsigned));
+        let command = command.map(|operation| {
+            let signer = match &mail.trust {
+                Trust::MemberVerified { principal } => Some(*principal),
+                _ => None,
+            };
+            let account = Account {
+                platform: Platform::Email,
+                workspace: event.namespace.clone(),
+                user: mail.from.clone(),
+            };
+            (signer, account, operation)
+        });
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event_id.clone())
             .await
@@ -1349,6 +1367,7 @@ impl Ingest {
             operation: mail.operation,
             trust: mail.trust,
             refused_signature: mail.refused_signature,
+            recipients_unsigned: mail.recipients_unsigned,
             attachment_urls: vec![],
             attachment_refusals: vec![],
             direct: true,

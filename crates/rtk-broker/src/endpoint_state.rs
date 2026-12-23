@@ -1,9 +1,10 @@
 //! Native device startup comparison, shared with gateway endpoints.
+use crate::wire::LogRecord;
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
-use rtk_types::{Outcome, SpaceId};
+use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -127,16 +128,8 @@ where
         };
         drop(tx);
         let mut epochs = Vec::new();
-        for (space, _) in &local.epochs {
-            let roster = roster(shared, *space).await?;
-            if !roster.members.contains_key(&caller.device) {
-                return Err(BrokerError::not_found());
-            }
-            epochs.push(EpochObservation {
-                space: *space,
-                epoch: roster.epoch,
-                queued_handshakes: 0,
-            });
+        for (space, epoch) in &local.epochs {
+            epochs.push(observe_epoch(shared, *space, caller.device, *epoch).await?);
         }
         let evidence = StartupEvidence {
             device: local.device,
@@ -193,6 +186,71 @@ where
     tx.commit().await?;
     Ok(())
 }
+
+/// The space's epoch, and how many commits past `local`, the epoch `device` is in, still wait for it
+/// (PRD §4.6 step 1). Those before its cursor it had read, so they do not explain an older copy of
+/// its state. A device that was removed while it was away is told of its own stay: it learns of the
+/// removal from the log, which it reads only after this comparison.
+///
+/// Only receipts for messages move the cursor. A copy that is older by nothing but commits it had
+/// received therefore passes for a device that was off, and reads them again. It sent nothing under
+/// the newer state, so it repeats no key. A commit the device made itself counts as sent: its
+/// generation is recorded, and finds the copy out.
+async fn observe_epoch<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    device: DeviceId,
+    local: u64,
+) -> BrokerResult<EpochObservation>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let primary = &shared.journals.primary;
+    let roster = roster(shared, space).await?;
+    let read = primary.read_cursor(space, device).await?.unwrap_or(Seq(0));
+    // A stay it has not read to its end comes first, also when it was added again since.
+    let left = roster.departed.get(&device);
+    let (joined_at, until) = match (left, roster.members.get(&device)) {
+        (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
+        (_, Some(entry)) => (entry.joined_at, None),
+        (Some(left), None) => (left.entry.joined_at, Some(left.until)),
+        (None, None) => return Err(BrokerError::not_found()),
+    };
+    let mut observed = EpochObservation {
+        space,
+        epoch: roster.epoch,
+        queued_handshakes: 0,
+    };
+    if roster.epoch <= local {
+        return Ok(observed);
+    }
+    let mut after = read.max(joined_at);
+    'log: loop {
+        let items = primary
+            .read_space_from(space, Seq(after.0.saturating_add(1)), PAGE)
+            .await?;
+        let Some(last) = items.last() else { break };
+        after = last.seq;
+        for item in &items {
+            if until.is_some_and(|until| item.seq > until) {
+                break 'log;
+            }
+            if let LogRecord::Commit(commit) = LogRecord::decode(&item.ciphertext)?
+                && commit.epoch >= local
+            {
+                observed.queued_handshakes += 1;
+                if until == Some(item.seq) {
+                    observed.epoch = commit.epoch.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(observed)
+}
+
+/// How much of a space's log one step of the comparison reads.
+const PAGE: usize = 128;
 
 async fn roster<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<crate::wire::Roster>
 where

@@ -103,7 +103,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     };
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\
@@ -135,6 +135,23 @@ pub async fn provision_identity(directory: &Path, identity: &crate::Identity) ->
 
 /// Preserve the authority's confirmation for agents approved by an external device (§4.2).
 pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) -> Result<()> {
+    provision(
+        directory,
+        &endpoint.identity().await?,
+        attributes(endpoint).await?,
+    )
+    .await
+}
+
+/// What a new broker's log says about `endpoint` before the broker first serves.
+pub async fn endpoint_entry(endpoint: &crate::Endpoint) -> Result<rtk_kt::KtEntry> {
+    Ok(entry(
+        &endpoint.identity().await?,
+        attributes(endpoint).await?,
+    ))
+}
+
+async fn attributes(endpoint: &crate::Endpoint) -> Result<Vec<rtk_kt::KtAttribute>> {
     let identity = endpoint.identity().await?;
     let certificate = &identity.certificate.statement;
     let mut attributes = Vec::new();
@@ -147,7 +164,18 @@ pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) ->
             )));
         }
     }
-    provision(directory, &identity, attributes).await
+    Ok(attributes)
+}
+
+fn entry(identity: &crate::Identity, attributes: Vec<rtk_kt::KtAttribute>) -> rtk_kt::KtEntry {
+    rtk_kt::KtEntry {
+        principal: identity.credential.statement.principal_id,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: vec![],
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes,
+    }
 }
 
 async fn provision(
@@ -158,23 +186,18 @@ async fn provision(
     // Bootstrap is not an identity-authority update. In particular, restarting an endpoint
     // must not replace a device set that may have acquired other devices or revocations.
     let enrollment = directory.join("enrollment.rce");
-    let digest = rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/1", identity)?;
+    // The device's certificate names whose broker this is. The credential beside it is renewed
+    // (§4.1), so it is no part of that.
+    let digest =
+        rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/2", &identity.certificate)?;
     match std::fs::read(&enrollment) {
         Ok(previous) if previous == digest => return Ok(()),
         Ok(_) => return Err(Outcome::PolicyInputStale.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io(error)),
     }
-    let entry = rtk_kt::KtEntry {
-        principal: identity.credential.statement.principal_id,
-        devices: vec![identity.certificate.statement.clone()],
-        custodian_keys: vec![],
-        credentials: vec![identity.credential.statement.clone()],
-        controller_set: identity.credential.statement.controller_set.clone(),
-        attributes,
-    };
     let bootstrap = directory.join("enrollment-kt.rce");
-    std::fs::write(&bootstrap, rtk_codec::to_vec(&entry)?).map_err(io)?;
+    std::fs::write(&bootstrap, rtk_codec::to_vec(&entry(identity, attributes))?).map_err(io)?;
     let mut config =
         rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).map_err(refused)?;
     config.server.listen = (std::net::Ipv4Addr::LOCALHOST, 0).into();

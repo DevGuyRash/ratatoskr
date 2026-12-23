@@ -82,7 +82,9 @@ impl Party {
         }
     }
     async fn open(env: &Env) -> Custodian {
-        Self::claiming(env, CustodianClass::Sc1).await
+        let custodian = Self::claiming(env, CustodianClass::Sc1).await;
+        custodian.vouch_for_recipients();
+        custodian
     }
     async fn claiming(env: &Env, class: CustodianClass) -> Custodian {
         let mut config = env.config();
@@ -713,23 +715,37 @@ async fn relay_child() {
 }
 
 /// §7.11 zero-trust table ("breached gate"): whom a value is sealed to is the endpoint's word, so a
-/// custodian installed to hold against its endpoint seals to nobody else, whether its class is
-/// in force or withheld. What it may still do for itself is unchanged.
+/// custodian that stands apart from its endpoint seals to nobody else, whatever class it states
+/// and whether that is in force or withheld. What it may still do for itself is unchanged.
 #[tokio::test]
-async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
+async fn a_custodian_apart_from_its_endpoint_seals_to_no_other_on_its_word() {
     let creator = Creator::new(1);
-    let env = Env::new();
-    let installed = Party {
-        custodian: Party::claiming(&env, CustodianClass::Sc2).await,
-        env,
-        principal: principal(3),
-        seed: random32(),
-    };
     let other = Party::new(4).await;
-    let policy = policy_for(&creator, &[(&installed, 2)], &[&other], 1);
-    let relay = installed.relay(&policy, &child_of(&policy, &other, 1), &other);
+    // SC-1 and SC-2 as they state themselves, and an installation whose record no longer covers
+    // its build, which states SC-3.
+    for (claimed, stands_apart) in [
+        (CustodianClass::Sc1, false),
+        (CustodianClass::Sc2, false),
+        (CustodianClass::Sc3, true),
+    ] {
+        let env = Env::new();
+        let installed = Party {
+            custodian: Party::claiming(&env, claimed).await,
+            env,
+            principal: principal(3),
+            seed: random32(),
+        };
+        if stands_apart {
+            installed.custodian.stand_apart();
+        }
+        releases_nothing(&creator, &installed, &other).await;
+    }
+}
+async fn releases_nothing(creator: &Creator, installed: &Party, other: &Party) {
+    let policy = policy_for(creator, &[(installed, 2)], &[other], 1);
+    let relay = installed.relay(&policy, &child_of(&policy, other, 1), other);
     let generate = async |recipient: &Party| {
-        let policy = policy_for(&creator, &[(recipient, 2)], &[], 0);
+        let policy = policy_for(creator, &[(recipient, 2)], &[], 0);
         let mut request = creator.request(
             &policy,
             IngestOrigin::Generate,
@@ -764,11 +780,11 @@ async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
             Outcome::CapabilityAbsent
         );
         assert!(matches!(
-            generate(&other).await,
+            generate(other).await,
             IngestAnswer::Refused(Outcome::CapabilityAbsent)
         ));
         assert!(matches!(
-            generate(&installed).await,
+            generate(installed).await,
             IngestAnswer::Sealed { .. }
         ));
     }

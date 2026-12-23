@@ -7,7 +7,7 @@ use rtk_proto::{
     rendered_digest,
 };
 use rtk_types::{
-    DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
+    DeviceId, DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
 };
 use rtkd_core::secret_confirmation::render;
 
@@ -77,6 +77,16 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
         &approval,
         &rtk_authority::render_approval(&statement).unwrap(),
     );
+    // What names its subject by an ID alone is nobody's to approve unseen, an organization's either.
+    let unseen = ControllerStatement {
+        body: ControllerStatementBody::Veto { change: [5; 32] },
+        ..statement.clone()
+    };
+    assert!(rtk_authority::render_approval(&unseen).is_err());
+    assert_eq!(
+        refused(&rtk_authority::approval_proposal(&unseen, PERSON).unwrap()),
+        Outcome::Malformed
+    );
     approval.id = ProposalId::from_bytes([8; 16]);
     assert_eq!(
         refused(&approval),
@@ -87,7 +97,10 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
     // Someone who redeems a link that a person must approve.
     let context = rtk_links::admission::AdmissionContext::Ticket {
         link: LinkId::from_bytes([10; 16]),
+        verb: rtk_links::LinkVerb::JoinGuest,
         space: SpaceId::from_bytes([2; 16]),
+        principal: PrincipalId::from_bytes([12; 16]),
+        device: DeviceId::from_bytes([13; 16]),
         key: [11; 32],
         key_package: None,
     };
@@ -104,15 +117,28 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
     // What a bridge asks on a platform user's behalf.
     #[cfg(feature = "notify")]
     {
-        let operation = rtk_bridges::identity::Operation {
-            name: "message.send".into(),
-            args: serde_json::json!({"text": "hello"}),
-        };
+        // Its words are a platform user's, and none of them moves the text around them.
+        let operation = serde_json::json!({
+            "name": "message.send",
+            "args": {"text": "hello\n\u{202e}olleh"},
+            "typed_by": {"Unlinked": {"platform": "slack", "workspace": "team", "user": "U\u{202e}1"}},
+        });
         let asked = proposal(
             CeremonyClass::BridgeProposedOperation,
             serde_json::to_vec(&operation).unwrap(),
         );
         shown(&asked, &rtk_bridges::identity::render(&asked).unwrap());
+        let (text, _) = render(&asked).unwrap();
+        for part in [
+            "message.send",
+            &PERSON.to_string(),
+            "you answer for it",
+            r#"Slack account "U\u{202e}1" in "team""#,
+            r#"{"text":"hello\n\u{202e}olleh"}"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains('\u{202e}'));
         let account = rtk_bridges::identity::Account {
             platform: rtk_bridges::Platform::Slack,
             workspace: "team".into(),

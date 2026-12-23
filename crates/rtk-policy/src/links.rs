@@ -246,6 +246,15 @@ pub fn link_grants_allowed(registry: &OperationRegistry, rights: &BTreeSet<Right
     })
 }
 
+/// Whether a gateway's bearer credential may carry `rights`: the ceiling of a link (§17.4), except
+/// for `claim`. The R1 contract has a header-only agent claim a request and return its result, so
+/// that right is granted to it by name as `send` is, and stays closed to links.
+pub fn gateway_bearer_allowed(registry: &OperationRegistry, rights: &BTreeSet<Right>) -> bool {
+    let mut others = rights.clone();
+    others.retain(|right| right.as_str() != "claim");
+    link_grants_allowed(registry, &others)
+}
+
 /// Evaluate all cells of §13.6 in a fail-closed order.
 pub fn evaluate_link(
     registry: &OperationRegistry,

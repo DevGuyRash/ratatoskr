@@ -23,7 +23,9 @@ mod installation;
 #[cfg(target_os = "linux")]
 pub use install::{SystemInstaller, uninstall};
 #[cfg(target_os = "linux")]
-pub use installation::{Access, Installation, administered, adopt, credential, notify_ready};
+pub use installation::{
+    Access, Installation, administered, adopt, credential, notify_ready, own_installer,
+};
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
 
@@ -98,6 +100,16 @@ impl Service {
             .join(CUSTODIAN_USER)
             .join(self.name())
             .join("control.sock")
+    }
+    /// The service whose private state `directory` is.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_state(directory: &Path) -> Option<Self> {
+        use BridgePlatform::*;
+        [Email, Slack, Github, Discord, Sms, Teams, Voice]
+            .map(Self::Bridge)
+            .into_iter()
+            .chain([Self::Endpoint])
+            .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// Its operator-provisioned files in [`CONFIGURATION`].
     pub fn configured(self, kind: &str, extension: &str) -> PathBuf {

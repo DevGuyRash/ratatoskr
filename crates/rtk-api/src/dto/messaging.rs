@@ -70,6 +70,20 @@ pub struct SpaceView {
     pub required_capabilities: Vec<CapabilityId>,
     pub confirmation: SpaceConfirmation,
     pub verification: SpaceVerification,
+    /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
+    /// members hold stays readable under the space's retention policy.
+    pub closed: Option<SpaceClosed>,
+    /// What everything sealed for the space is padded to, in bytes (PRD §5).
+    pub size_buckets: Vec<u32>,
+}
+
+/// Who closed a space, and when its signed close statement was sequenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceClosed {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub by: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
 }
 
 /// What this endpoint's comparison with other members says about the space (PRD §7.7), and what
@@ -281,10 +295,22 @@ pub struct MessageSendRequest {
     pub wake_targets: Vec<PrincipalId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
-    #[schemars(with = "Option<Vec<Via<BurnTrigger>>>")]
-    pub burn: Option<Vec<BurnTrigger>>,
+    pub burn: Option<BurnChoice>,
     #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
+}
+
+/// When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BurnChoice {
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub triggers: Vec<BurnTrigger>,
+    /// Accept a trigger that may fire before the space's retention floor: the message is then
+    /// hidden from every view at once and deleted at the floor. Without this such a send is
+    /// refused.
+    #[serde(default)]
+    pub hide_until_floor: bool,
 }
 
 /// A role mention before the endpoint resolves it.
@@ -405,6 +431,10 @@ pub struct QuorumView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuietHoursRequest {
+    /// The agent of this installation they are for; only the installation's owner names one.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
     pub hours: Option<QuietHours>,
 }
 
@@ -416,7 +446,8 @@ pub struct QuietHours {
     pub from: String,
     /// `HH:MM`, the first minute after it. Before `from` when the stretch passes midnight.
     pub until: String,
-    /// The clock, in minutes east of UTC.
+    /// The clock, in minutes east of UTC. It is fixed: set the hours again when daylight saving
+    /// time starts or ends.
     pub utc_offset_minutes: i16,
     /// The highest wake that still gets through; `none` withholds every wake.
     #[serde(default)]
@@ -424,12 +455,23 @@ pub struct QuietHours {
     pub ceiling: WakeLevel,
 }
 
-/// The quiet hours in force at this endpoint.
+/// The quiet hours in force for the caller.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuietHoursView {
+    /// What this device applies: the choice made here.
     pub hours: Option<QuietHours>,
-    /// Whether the broker has them too. Until it does, only this endpoint applies them.
-    pub at_broker: bool,
+    pub broker: BrokerQuietHours,
+}
+
+/// What the broker applies: the latest choice of any device of the principal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum BrokerQuietHours {
+    /// The broker could not be asked. It is told of a choice made here once it can be.
+    Unknown,
+    Applied {
+        hours: Option<QuietHours>,
+    },
 }
 
 /// Sequenced message and the separately reported wake result.
@@ -498,6 +540,20 @@ pub struct MessageCopyRequest {
     pub destination: SpaceId,
     #[schemars(with = "Option<Via<ThreadId>>")]
     pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Share earlier messages of a space with members who joined after them (PRD §7.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReshareRequest {
+    /// Messages of one space whose history policy is `re-share`.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub messages: Vec<MessageRef>,
+    /// The newcomers, who are members of that space.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub to: Vec<PrincipalId>,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
 }
@@ -660,6 +716,31 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+/// A structured defect report (§11.8). It goes to the space's owner role, whoever holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefectReportRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The space's main thread when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    /// What is defective.
+    pub target: String,
+    /// Steps to reproduce.
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    #[schemars(with = "Via<rtk_proto::Severity>")]
+    pub severity: rtk_proto::Severity,
+    /// What makes two reports the same defect. Derived from `target` and `observed` when omitted.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
 /// Resolve a request's outstanding attempt. An explicit attempt must belong to the request.
 /// The endpoint derives the effect, next epoch, device and timestamp from authenticated
 /// state and signs the reconciliation record.
@@ -740,6 +821,23 @@ pub struct AndonRequest {
     pub raised: bool,
 }
 
+/// One scope's andon in force (§14.5): which of the two controls are raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonView {
+    #[schemars(with = "Via<rtk_proto::AndonScope>")]
+    pub scope: rtk_proto::AndonScope,
+    /// No new work starts.
+    pub pause_dispatch: bool,
+    /// Work already running is interrupted.
+    pub stop_execution: bool,
+}
+
+/// The andons in force in a space, as far as this endpoint has received it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonsInForce {
+    pub andons: Vec<AndonView>,
+}
+
 /// Cooperative two-phase interrupt, with a required deadline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -761,6 +859,44 @@ pub struct BurnRequest {
     /// nothing burns and the answer asks for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_for_report: Option<bool>,
+}
+
+/// What a burn did, and what is known of the copies that left Ratatoskr. Repeat the burn to read
+/// the latest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnResult {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// One for each bridge that mirrors the space.
+    pub copies: Vec<BurnCopyView>,
+}
+
+/// The copy a bridge may have made of a burned message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnCopyView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    pub platform: Platform,
+    pub state: BurnCopyState,
+    /// The same in words, with what happens to files.
+    pub statement: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BurnCopyState {
+    /// The bridge has not said anything yet. It may hold no copy.
+    Unknown,
+    /// The platform took the request to delete it.
+    Requested,
+    /// The bridge has not succeeded, and keeps asking.
+    Unfinished,
+    /// The platform refused to delete it.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
 }
 
 /// Request a signed chain checkpoint for the space.

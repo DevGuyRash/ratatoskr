@@ -47,6 +47,8 @@ string_enum! {
         RateLimit => "rate-limit",
         /// The recipient's own policy reduced it; never says which rule (§12.9).
         RecipientPolicy => "recipient-policy",
+        /// The target is no member of the space, or no longer.
+        NotInSpace => "not-in-space",
     }
 }
 

@@ -131,11 +131,11 @@ impl<T> Bridge<T> {
             .principal)
     }
     /// Whether the principal an account is linked to has a device of their own to decide on.
-    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> bool {
+    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> Result<bool> {
         self.endpoint
-            .has_enrolled_device(link.principal)
+            .has_confirming_device(link.principal)
             .await
-            .unwrap_or(false)
+            .map_err(mapped)
     }
 
     /// Attachments this bridge holds, adopted and not yet detached.
@@ -568,6 +568,10 @@ impl<T> Bridge<T> {
         }
     }
     pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
+        self.endpoint
+            .meet_members(&welcome, &*self.client)
+            .await
+            .map_err(mapped)?;
         self.endpoint.accept_welcome(welcome).await.map_err(mapped)
     }
 }
@@ -603,9 +607,9 @@ pub(crate) fn transient(outcome: &Outcome) -> bool {
     )
 }
 
-/// A persistence boundary of adoption. A configured failpoint stands for the process stopping
-/// here; the adoption is finished by a later pass either way.
-fn boundary(name: &'static str) -> Result<()> {
+/// A persistence boundary. A configured failpoint stands for the process stopping
+/// here; the step is finished by a later pass either way.
+pub(crate) fn boundary(name: &'static str) -> Result<()> {
     rtk_env::failpoint!(name).map_err(|_| Error(Outcome::Failed))
 }
 

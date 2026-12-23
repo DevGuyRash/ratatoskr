@@ -642,6 +642,43 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     assert!(
         validate_device_link(&request(sas.clone(), outsider.verifying_key()), &device_set).is_err()
     );
+    // PRD §20.1: a person's other device confirms a link this one proposed, with its own key. A
+    // shell counts on the proposing machine only, and nobody outside the set confirms.
+    let stranger = rtk_types::DeviceId::from_bytes([216; 16]);
+    for (device, key, channel, valid) in [
+        (new_device, &new_key, CeremonyChannel::SeparateDevice, true),
+        (new_device, &new_key, CeremonyChannel::SharedShell, false),
+        (
+            approving_device,
+            &approving_key,
+            CeremonyChannel::SharedShell,
+            true,
+        ),
+        (
+            approving_device,
+            &new_key,
+            CeremonyChannel::SeparateDevice,
+            false,
+        ),
+        (stranger, &outsider, CeremonyChannel::SeparateDevice, false),
+    ] {
+        let mut confirmed = request(sas.clone(), approving_key.verifying_key());
+        confirmed.first_separate_device = true;
+        confirmed.confirmation = Signed::sign(
+            CeremonyConfirmation {
+                device,
+                channel,
+                ..confirmation.statement.clone()
+            },
+            key,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_device_link(&confirmed, &device_set).is_ok(),
+            valid,
+            "{device} {channel:?}"
+        );
+    }
 
     let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
         Signed::sign(
@@ -1131,6 +1168,7 @@ impl Org {
                 new_root: new_root.verifying_key(),
                 generation: 5,
                 issued_at: Timestamp::from_millis(10),
+                agreed_by: self.set(),
                 signers: self.set(),
                 authorities,
             },
@@ -1191,6 +1229,21 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
         .pinned(5, Some(org.set()))
         .unwrap();
     assert!(anew.ends_here(&statement));
+    // Without the old root's word or the signers' it proves nothing to them either.
+    let altered = |change: fn(&mut SignedOrgRootRotation)| {
+        let mut statement = statement.clone();
+        let OrgRootStatement::Rotation { rotation } = &mut statement else {
+            unreachable!()
+        };
+        change(rotation);
+        statement
+    };
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.signer_signatures.pop();
+    })));
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.old_root_signature = rotation.new_root_signature;
+    })));
     assert!(!anew.ends_here(&stripped));
     assert!(!org.pinned().ends_here(&statement));
     // Under the old root the same key certifies nothing any more.
@@ -1941,6 +1994,65 @@ fn a_presentation_without_a_ceremony_keeps_its_earlier_encoding() {
     })
     .unwrap();
     assert!(rtk_codec::from_slice::<TicketPresentation>(&emptied).is_err());
+}
+
+/// Whoever issues a service's ticket says who holds its keys (§4.1). A device that claims another
+/// custody is not that service, and a device that claims an operator needs a ticket that says so.
+#[test]
+fn a_ticket_is_redeemed_only_with_the_custody_it_names() {
+    let mut rng = SeededRng::from_u64(12);
+    let (principal, device, _) = ids(99);
+    let at = Timestamp::from_millis(102);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let operator: rtk_types::OperatingParty = "Acme Gateways".parse().unwrap();
+    let issue = |mode, rng: &mut SeededRng| {
+        EnrollmentTicket::issue_default(
+            TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+            rtk_types::OrgId::from_bytes([94; 16]),
+            Some(principal),
+            mode,
+            Timestamp::from_millis(100),
+            rng,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        issue(EnrollmentMode::HumanFirstDevice, &mut rng)
+            .0
+            .operated_by(operator.clone())
+            .unwrap_err(),
+        IdentityError::PolicyDenied,
+        "a human holds their own keys"
+    );
+
+    let (mut ticket, token) = issue(EnrollmentMode::AgentTicket, &mut rng);
+    let held = presentation(&ticket, device, &key, &mut rng, false);
+    let declaring = |custody| {
+        let mut declared = held.clone();
+        declared.certificate = Signed::sign(
+            DeviceCertificate {
+                key_custody: custody,
+                ..held.certificate.statement.clone()
+            },
+            &key,
+        )
+        .unwrap();
+        declared
+    };
+    let operated = declaring(KeyCustody::OperatedBy(operator.clone()));
+    let other = declaring(KeyCustody::OperatedBy("Somebody Else".parse().unwrap()));
+    let redeem = |ticket: &mut EnrollmentTicket, presented: &TicketPresentation| {
+        ticket
+            .redeem_presentation(&token, presented, None, None, at)
+            .map(drop)
+    };
+    let refused = Err(IdentityError::NotAdmitted);
+    assert_eq!(redeem(&mut ticket, &operated), refused);
+    let mut ticket = ticket.operated_by(operator).unwrap();
+    assert_eq!(redeem(&mut ticket, &held), refused);
+    assert_eq!(redeem(&mut ticket, &other), refused);
+    assert!(!ticket.is_used());
+    redeem(&mut ticket, &operated).unwrap();
 }
 
 #[test]

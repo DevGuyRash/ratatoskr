@@ -354,8 +354,26 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
             "the upgraded service has the same state"
         );
 
-        // Removal ends the service and leaves the state, which works without it.
+        // A shell outside the login session, which cannot stop the service, removes nothing of it.
         let running = pid(&user);
+        let output = user
+            .command(&user.rtk)
+            .env("XDG_RUNTIME_DIR", user.home.path())
+            .args(["--json", "--state-dir"])
+            .arg(&state)
+            .args(["install", "--remove"])
+            .output()
+            .unwrap();
+        let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            refused["reply"]["outcome"], "capability-absent",
+            "{refused}"
+        );
+        assert_eq!(pid(&user), running);
+        assert!(state.join("bin/rtkd").exists() && state.join("service/token").exists());
+        user.completed(&["daemon", "status"]);
+
+        // Removal ends the service and leaves the state, which works without it.
         user.completed(&["install", "--remove"]);
         assert!(!Path::new(&format!("/proc/{running}")).exists());
         assert!(user.units().is_empty());

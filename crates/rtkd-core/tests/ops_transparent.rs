@@ -145,7 +145,8 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
         let api = if member == 1 { &b } else { &c };
         let request = completed(
             api.call::<ops::Join>(&JoinRequest {
-                space: forum,
+                space: Some(forum),
+                link: None,
                 note: "let me in".into(),
                 introduction: None,
             })
@@ -158,6 +159,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
         })
         .await;
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,
@@ -175,7 +177,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
                 request,
             };
             let seen = api.call::<ops::RequestGet>(&join).await;
-            matches!(seen.reply, Reply::Completed { result } if result.accepted)
+            matches!(seen.reply, Reply::Completed { result } if result.status.accepted)
         })
         .await;
         let view = completed(

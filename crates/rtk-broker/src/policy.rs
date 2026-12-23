@@ -335,6 +335,19 @@ impl SpacePolicy {
                 })
     }
 
+    /// Whether this policy differs from `current` in the listing alone: a step into Listed or
+    /// from it to Unlisted, or another card (§13.9). Whoever holds `list` needs no more for it.
+    fn only_lists(&self, current: &SpacePolicy) -> bool {
+        use Discoverability::{Listed, Unlisted};
+        let mut expected = current.clone();
+        expected.generation = self.generation;
+        expected.visibility = self.visibility;
+        expected.card = self.card.clone();
+        *self == expected
+            && (self.visibility == Listed
+                || (current.visibility, self.visibility) == (Listed, Unlisted))
+    }
+
     /// Whether a message of `kind` is in the clear in this space (§6.2): the one rule by which the
     /// broker takes a message in, and reads it later.
     pub fn reads(&self, kind: &rtk_types::Kind) -> bool {
@@ -349,6 +362,17 @@ impl SpacePolicy {
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
+    }
+
+    /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
+    /// either party of a direct or bridged one, which has no administrator (§6.11).
+    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        match self.lock {
+            MembershipLock::None => holds(&held, rights::ADMIN),
+            MembershipLock::Solo(_) => false,
+            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
+        }
     }
 
     /// Check the policy's own invariants against the space it governs.
@@ -392,8 +416,9 @@ impl SpacePolicy {
     }
 
     /// Whether this policy may replace `current` when submitted by `principal`: the next
-    /// generation, the administrator right for any change, `list` for every step into or out of
-    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11) and confidentiality.
+    /// generation, the administrator right for any change but a listing alone, `list` for every
+    /// step into or out of Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11)
+    /// and confidentiality.
     pub fn check_change(
         &self,
         current: &SpacePolicy,
@@ -411,7 +436,8 @@ impl SpacePolicy {
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
         let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
-        if !holds(&held, rights::ADMIN) && !realigns {
+        let lists = holds(&held, rights::LIST) && self.only_lists(current);
+        if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();

@@ -129,8 +129,9 @@ impl ContradictionEvidence {
     ) -> Result<Self, KtError> {
         let a = left.verify(key)?;
         let b = right.verify(key)?;
+        // A broker that lost its record and gives a position out again signs under a later
+        // generation. Its members hold two histories all the same.
         if a.space != b.space
-            || a.generation != b.generation
             || a.seq != b.seq
             || a.seq.0 == 0
             || a.header_digest == b.header_digest

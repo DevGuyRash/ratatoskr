@@ -177,7 +177,7 @@ impl Device {
             &p,
             &self.signer,
             &self.certificate,
-            DurationMs::from_days(1),
+            KEY_PACKAGE_LIFETIME,
             &w.validation(),
         )
         .unwrap();

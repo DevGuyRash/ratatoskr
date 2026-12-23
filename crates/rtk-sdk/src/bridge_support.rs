@@ -285,11 +285,12 @@ pub struct BridgeCandidate {
 }
 
 impl Endpoint {
-    /// The verifying key of an active device of `principal` and how long the principal's
-    /// credential holds, from the authenticated device-set chain this endpoint already has
-    /// (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
-    /// devices, never against a key the confirming party supplies).
-    pub async fn principal_device(
+    /// The verifying key of the device `principal` confirmed a decision on and how long the
+    /// principal's credential holds, from the authenticated device-set chain this endpoint already
+    /// has (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
+    /// devices, never against a key the confirming party supplies). A device within reach of the
+    /// principal's agents is `separation-required`.
+    pub async fn confirming_device(
         &self,
         principal: PrincipalId,
         device: rtk_types::DeviceId,
@@ -302,19 +303,28 @@ impl Endpoint {
                 .device(device)
                 .filter(|held| held.is_active())
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            crate::ceremony::separated_device(ctx, principal, device)?;
             Ok((held.current_key(), facts.credential.statement.expiry))
         })
         .await
     }
 
-    /// Whether `principal` has an enrolled device that is still active, on which they can decide.
-    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+    /// Whether `principal` has an active device that [`Self::confirming_device`] accepts.
+    pub async fn has_confirming_device(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| {
             let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
                 return Ok(false);
             };
-            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            Ok(devices.active_devices().next().is_some())
+            for device in facts
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
+                .active_devices()
+            {
+                let separated = crate::ceremony::separated_device(ctx, principal, device);
+                if crate::receive::verdict(separated)?.is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .await
     }
@@ -392,6 +402,41 @@ impl Endpoint {
         .await
     }
 
+    /// Where `space` holds a control message this endpoint can no longer read, or never could: one
+    /// that burned, that was refused, or whose content did not come. What it said is unknown, and may have mattered.
+    pub async fn unreadable_controls(&self, space: SpaceId) -> Result<Vec<rtk_types::Seq>> {
+        self.run(move |ctx| {
+            let mut out = Vec::new();
+            let mut cursor = crate::store::seq_key(space, rtk_types::Seq(0));
+            loop {
+                let page = ctx.tx.scan_after::<crate::receive::MessageRecord>(
+                    crate::store::kind::MESSAGE,
+                    space.as_bytes(),
+                    Some(&cursor),
+                    CONTROL_PAGE,
+                )?;
+                let Some((last, _)) = page.last() else {
+                    return Ok(out);
+                };
+                cursor = last.clone();
+                out.extend(
+                    page.iter()
+                        .filter(|(_, held)| {
+                            held.header.statement.kind == Kind::Control
+                                && matches!(
+                                    held.status,
+                                    crate::receive::MessageStatus::Burned
+                                        | crate::receive::MessageStatus::Denied(_)
+                                        | crate::receive::MessageStatus::Withheld
+                                )
+                        })
+                        .map(|(_, held)| held.annotation.statement.seq),
+                );
+            }
+        })
+        .await
+    }
+
     /// Bind a bridge's own ingest signer to one attachment, so the data-only handoff of
     /// verified platform events can be sealed into the space (PRD §17.6 I1–I3). A bridge is a
     /// plain member with `send`; it holds no administrative right here, and a route cannot be
@@ -430,6 +475,17 @@ impl Endpoint {
                     .tx
                     .put("ingest-route", route.registration.as_bytes(), &route),
             }
+        })
+        .await
+    }
+
+    /// The devices in `space` now. One that joined after something was said there cannot read it.
+    pub async fn member_devices(&self, space: SpaceId) -> Result<BTreeSet<rtk_types::DeviceId>> {
+        self.run(move |ctx| {
+            Ok(crate::space::roster(ctx, space)?
+                .into_iter()
+                .map(|certificate| certificate.device)
+                .collect())
         })
         .await
     }

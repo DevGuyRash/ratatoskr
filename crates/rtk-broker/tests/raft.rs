@@ -243,7 +243,7 @@ async fn cluster(env: Env) {
     );
     // Advance beyond the configured Raft snapshot threshold while the first node is absent.
     // Its return must support future quorum commits, including snapshot catch-up.
-    for _ in 0..160 {
+    for _ in 0..200 {
         let create = private_space(&owner);
         create_when_led(&mut next, &create, "the majority keeps its lease").await;
     }
@@ -252,22 +252,25 @@ async fn cluster(env: Env) {
     first.abort();
     brokers[0].kill();
     brokers[0].exit().await;
-    brokers[0] = Process::spawn(&configs[0], None, false).await;
+    // It returns over a slow link. Catching up one log entry per round trip would take longer than
+    // WAIT, and the third broker is gone before it has: until then nothing can be committed.
+    brokers[0] = Process::spawn(&configs[0], Some("raft.rpc=sleep(350)"), false).await;
     let mut restarted = Client::connect(brokers[0].addr, &env.ca, &owner).await;
-    assert_eq!(
-        refused(
-            &restarted
-                .call(&message(
-                    &owner,
-                    space,
-                    1,
-                    &Spec::text(),
-                    b"old holder restarted"
-                ))
-                .await
-        ),
-        Outcome::Fenced
-    );
+    // The restarted holder never sequences at the generation it lost. On a loaded machine the
+    // majority's lease may have lapsed meanwhile; then it may hold the space again, at a new one.
+    let request = message(&owner, space, 1, &Spec::text(), b"old holder restarted");
+    let regained = match open_or_refusal::<SendAccepted>(&restarted.call(&request).await) {
+        Ok(accepted) => {
+            assert!(
+                accepted.annotation.statement.generation > after.annotation.statement.generation
+            );
+            Some(accepted)
+        }
+        Err(outcome) => {
+            assert_eq!(outcome, Outcome::Fenced);
+            None
+        }
+    };
     brokers.pop().unwrap().stop().await;
     let create = private_space(&owner);
     create_when_led(
@@ -276,10 +279,26 @@ async fn cluster(env: Env) {
         "the restarted member rejoins the quorum",
     )
     .await;
-    let last = send_text(&mut next, space, 1, b"majority continues").await;
+    let (holder, author, latest) = match regained {
+        Some(accepted) => (&mut restarted, &owner, accepted),
+        None => (&mut next, &successor, after),
+    };
+    let request = message(author, space, 1, &Spec::text(), b"majority continues");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let last = loop {
+        match open_or_refusal::<SendAccepted>(&holder.call(&request).await) {
+            Ok(accepted) => break accepted,
+            Err(outcome) => assert_eq!(outcome, Outcome::Fenced),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the space has a holder again"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(
         last.annotation.statement.seq.0,
-        after.annotation.statement.seq.0 + 1
+        latest.annotation.statement.seq.0 + 1
     );
     restarted.close().await;
     next.close().await;

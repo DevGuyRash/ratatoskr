@@ -930,6 +930,7 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
             fixture.space,
             unknown_requests[0],
             rtk_proto::Resolution::Abandoned,
+            String::new(),
         )
         .await
         .unwrap();
@@ -1180,6 +1181,7 @@ async fn a_reconciled_effect_is_released_by_the_process_and_no_longer_reported()
             fixture.space,
             request,
             rtk_proto::Resolution::Abandoned,
+            String::new(),
         )
         .await
         .unwrap();
