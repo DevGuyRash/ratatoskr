@@ -144,6 +144,21 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### Somebody who lost their computer
+
+They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:
+
+```sh
+rtk --start-daemon enroll --recover principal:…     # prints a `handover`
+rtkd recovery use                                   # paste the handover, type the code
+rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recovery use` printed
+rtk daemon run
+```
+
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
+
+An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
+
 ### Talk
 
 ```sh

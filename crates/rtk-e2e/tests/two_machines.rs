@@ -741,3 +741,92 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     bob_daemon.stop();
     running.stop();
 }
+
+/// §4.6: a person loses their computer and comes back on another one, with what they wrote down.
+#[test]
+fn a_person_who_lost_their_computer_comes_back_with_their_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let space = open_direct(&petra, &ada_id);
+    say(&petra, &space, "before the loss");
+    hears(&ada, "before the loss");
+    petra_daemon.stop();
+    drop(petra);
+
+    let new = server.join();
+    let asked = new.done(&["--start-daemon", "enroll", "--recover", &petra_id]);
+    let mut client = new
+        .command(rtkd())
+        .args(["recovery", "use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = client.stdin.take().unwrap();
+    let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&said.next().unwrap().unwrap()).unwrap() };
+    writeln!(typed, "{}", asked["handover"].as_str().unwrap()).unwrap();
+    let rendered = next();
+    assert!(rendered["rendered"].as_str().unwrap().contains(&petra_id));
+    writeln!(typed, "{written}").unwrap();
+    let sheet = next();
+    assert_eq!(sheet["principal"], petra_id.as_str());
+    assert_ne!(sheet["code"], written.as_str(), "a code works once");
+    let confirm = next();
+    writeln!(typed, "CONFIRM {}", confirm["code"].as_str().unwrap()).unwrap();
+    let proof = next();
+    assert!(client.wait().unwrap().success());
+    // The organization's server admits the new device by itself.
+    let admitted = new.done(&[
+        "--start-daemon",
+        "enroll",
+        "--recovery-proof",
+        proof["handover"].as_str().unwrap(),
+    ]);
+    assert!(admitted["credential"].is_string(), "{admitted}");
+    let (new_daemon, principal) = new.up();
+    assert_eq!(principal, petra_id);
+    let space = open_direct(&new, &ada_id);
+    say(&new, &space, "I am back");
+    hears(&ada, "I am back");
+    say(&ada, &space, "welcome back");
+    hears(&new, "welcome back");
+    new_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// One machine is off for a night, and in the meantime somebody new joins and writes.
+#[test]
+fn a_machine_that_was_off_for_a_night_reads_and_writes_in_the_morning() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let ours = open_direct(&ada, &bob_id);
+    say(&ada, &ours, "good night");
+    hears(&bob, "good night");
+    bob_daemon.stop();
+
+    let (cleo, cleo_daemon, cleo_id) = server.enroll_agent();
+    let theirs = open_direct(&cleo, &ada_id);
+    say(&cleo, &theirs, "while bob slept");
+    hears(&ada, "while bob slept");
+    say(&ada, &ours, "for bob in the morning");
+
+    let (bob_daemon, _) = bob.up();
+    hears(&bob, "for bob in the morning");
+    say(&bob, &ours, "good morning");
+    hears(&ada, "good morning");
+    let new = open_direct(&bob, &cleo_id);
+    say(&bob, &new, "nice to meet you");
+    hears(&cleo, "nice to meet you");
+    say(&cleo, &new, "and you");
+    hears(&bob, "and you");
+    for daemon in [ada_daemon, bob_daemon, cleo_daemon] {
+        daemon.stop();
+    }
+    running.stop();
+}
