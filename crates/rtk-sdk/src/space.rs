@@ -1337,8 +1337,8 @@ pub struct AirlockItem {
     pub space: SpaceId,
     /// Who sent it.
     pub inviter: PrincipalId,
-    /// The sender's org, from its authenticated credential.
-    pub org: Option<rtk_types::OrgId>,
+    /// Who that is, as the confirmation names it.
+    pub who: crate::Who,
     /// An introduction from a principal sharing no space with this one; otherwise an `ask`.
     pub introduction: bool,
     /// Whether it opens a direct space with the sender.
@@ -1779,8 +1779,7 @@ impl Endpoint {
                 items.push(AirlockItem {
                     space: statement.space,
                     inviter: statement.inviter,
-                    org: facts::load(ctx.tx, statement.inviter)?
-                        .map(|facts| facts.credential.statement.org),
+                    who: crate::Who::of(ctx, statement.inviter)?,
                     introduction: entry.introduction,
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
@@ -3420,10 +3419,8 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
-                        sender: statement.inviter,
+                        sender: crate::Who::of(ctx, statement.inviter)?,
                         invitation_digest: invitation_digest(&invitation)?,
-                        org: facts::load(ctx.tx, statement.inviter)?
-                            .map(|facts| facts.credential.statement.org),
                         space: statement.space,
                     },
                 )
@@ -3431,7 +3428,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
                         space: statement.space,
-                        inviter: statement.inviter,
+                        inviter: crate::Who::of(ctx, statement.inviter)?,
                         direct,
                         invitation_digest: invitation_digest(&invitation)?,
                         policy: statement.policy.clone(),

@@ -629,6 +629,74 @@ async fn complete_direct(
     peer.endpoint.accept_welcome(welcome).await.unwrap();
 }
 
+/// Whoever answers reads who asks, in the airlock and in the decision alike: a name only with whose
+/// word it is, and one's own agent by the name it has here.
+#[tokio::test]
+async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
+    let pki = common::system_pki();
+    let mut alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
+    let mut credential = alice.facts.credential.statement.clone();
+    credential.handle = Some("alice@acme.example".into());
+    alice.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
+    introduce(&alice, &bob).await;
+    let DirectSpace::Proposed { invitation, .. } = alice
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            bob.principal,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a proposed direct space");
+    };
+    bob.endpoint.consider_invitation(*invitation).await.unwrap();
+    let who = async || bob.endpoint.airlock().await.unwrap()[0].who.to_string();
+
+    let unverified = who().await;
+    assert!(
+        unverified.starts_with(&format!("{}, a person of ", alice.principal)),
+        "{unverified}"
+    );
+    assert!(
+        unverified.contains("unverified name: `alice@acme.example`"),
+        "{unverified}"
+    );
+    let proposal = bob.endpoint.airlock().await.unwrap()[0].proposal;
+    let decision = bob.endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        decision.contains(&format!("Who asks: {unverified}.")),
+        "{decision}"
+    );
+
+    let certificate = alice.facts.chain[0].certificate.statement.clone();
+    let mut facts = alice.facts.clone();
+    facts
+        .kt
+        .push(pki.kt_handle(certificate, "alice@acme.example"));
+    bob.endpoint.record_principal(facts).await.unwrap();
+    let verified = who().await;
+    assert!(
+        verified.starts_with(&format!(
+            "`alice@acme.example` ({}), a person",
+            alice.principal
+        )) && verified.ends_with("the key-transparency log confirms the name"),
+        "{verified}"
+    );
+
+    bob.endpoint
+        .name_own_agent(alice.principal, "helper".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        who().await,
+        format!("your own agent `helper` ({})", alice.principal)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_dm_introduces_strangers_through_the_airlock_and_asks_contact_consent_otherwise() {
     use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};

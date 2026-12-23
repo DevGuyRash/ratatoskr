@@ -533,6 +533,9 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     });
     assert_eq!(held["sender"], agent);
     assert_eq!(held["note"], "I am your build agent");
+    // Nobody can say yes to an ID: the person reads that it is their own agent, and which.
+    let who = text(&held, "who");
+    assert_eq!(who, format!("your own agent `bob` ({agent})"));
     let proposal = text(&held, "proposal");
 
     // Writing to them instead starts no second conversation: it points at the one that waits.
@@ -544,7 +547,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     let shown = machine.rtk(None, &["confirm", proposal]);
     assert_eq!(shown["outcome"], "ceremony-required");
     let decision = text(&shown, "reason");
-    assert!(decision.contains(agent), "{decision}");
+    assert!(
+        decision.contains(&format!("Who asks: {who}.")),
+        "{decision}"
+    );
     assert!(!decision.contains("build agent"), "{decision}");
     let code = decision.rsplit_once("Code: ").unwrap().1;
     let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];

@@ -259,6 +259,7 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
@@ -281,6 +282,7 @@ pub use backup::{
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
+pub use who::{Name, Who};
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
     EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,

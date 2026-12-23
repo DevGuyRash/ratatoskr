@@ -250,7 +250,7 @@ pub struct AirlockDecision {
     /// The space.
     pub space: SpaceId,
     /// Who invited.
-    pub inviter: PrincipalId,
+    pub inviter: crate::Who,
     /// Whether it is a direct space with the inviter.
     pub direct: bool,
     pub invitation_digest: [u8; 32],
@@ -262,10 +262,8 @@ pub struct AirlockDecision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionDecision {
     /// The introducing principal.
-    pub sender: PrincipalId,
+    pub sender: crate::Who,
     pub invitation_digest: [u8; 32],
-    /// Its org, from its authenticated credential.
-    pub org: Option<rtk_types::OrgId>,
     /// The proposed direct space.
     pub space: SpaceId,
 }
@@ -508,16 +506,16 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                      What you write there is sent to {platform_user:?} on {shown}, and can stay there after a burn. If you accept, you opt in to that for this conversation alone. `rtk consent withdraw` ends it.\n",
                     airlock.space
                 ));
-            } else if airlock.direct {
-                text.push_str(&format!(
-                    "{} asks to open a direct space {} with you, locked to you and them.\n",
-                    airlock.inviter, airlock.space
-                ));
             } else {
-                text.push_str(&format!(
-                    "{} invites you to join space {}.\n",
-                    airlock.inviter, airlock.space
-                ));
+                text.push_str(&format!("Who asks: {}.\n", airlock.inviter));
+                text.push_str(&if airlock.direct {
+                    format!(
+                        "They ask to open a direct space {} with you, locked to you and them.\n",
+                        airlock.space
+                    )
+                } else {
+                    format!("They invite you to join space {}.\n", airlock.space)
+                });
             }
             text.push_str(&format!(
                 "The space is meant to be {}. {}\n",
@@ -537,13 +535,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
-            let org = intro
-                .org
-                .map_or_else(|| "an unknown org".to_owned(), |org| format!("org {org}"));
             text.push_str(&format!(
-                "{} of {}, who shares no space with you, proposes a direct space {} with you, \
-                 locked to you and them.\nAccept the introduction?\n",
-                intro.sender, org, intro.space
+                "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
+                 you, locked to you and them.\nAccept the introduction?\n",
+                intro.sender, intro.space
             ));
         }
         TypedDecision::Reinitialize(recovery) => {
