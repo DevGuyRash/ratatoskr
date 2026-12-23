@@ -211,7 +211,7 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-/// The organization's handle domain, signed by its root.
+/// The organization's handle domain, signed by the root of `anchor`.
 fn namespace(
     runtime: &EndpointRuntime,
     anchor: &rtk_sdk::local_broker::TrustAnchor,
@@ -222,19 +222,7 @@ fn namespace(
         .signing_key(crate::endpoint::ROOT_KEY)
         .map_err(domain)?
         .ok_or_else(|| Error::denied("organization root"))?;
-    let signed = rtk_proto::Signed::sign(
-        rtk_identity::OrgNamespace {
-            org: anchor.org,
-            domain: name.to_ascii_lowercase(),
-            root_generation: 0,
-        },
-        &root,
-    )
-    .map_err(domain)?;
-    rtk_identity::OrgRoot::new(anchor.org, anchor.root)
-        .pin_namespace(&signed)
-        .map_err(|_| Error::malformed("organization domain"))?;
-    Ok(signed)
+    crate::founded_root::sign_domain(anchor.org, 0, &name.to_ascii_lowercase(), &root)
 }
 
 /// Record the operator's own identity in the broker's log, which starts the broker once with its

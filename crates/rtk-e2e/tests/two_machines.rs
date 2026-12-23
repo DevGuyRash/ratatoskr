@@ -855,6 +855,7 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
     let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
     assert_ne!(fingerprint, server.fingerprint);
+    assert_eq!(shown["connection"]["domain"], "example.org");
     server.fingerprint = fingerprint.to_owned();
     let (ada, ada_daemon, _) = server.enroll_agent();
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
