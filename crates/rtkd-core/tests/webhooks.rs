@@ -202,8 +202,16 @@ struct Running {
 }
 impl Running {
     async fn start(webhooks: &str, custody: Option<Custody>) -> Self {
+        Self::start_as(rtk_proto::PrincipalKind::Human, webhooks, custody).await
+    }
+    /// The same, where Alice is a principal of `kind`.
+    async fn start_as(
+        kind: rtk_proto::PrincipalKind,
+        webhooks: &str,
+        custody: Option<Custody>,
+    ) -> Self {
         let clock = OffsetClock::default();
-        let base = Base::build_for(Arc::new(clock.clone()), Platform::Slack).await;
+        let base = Base::build_as(Arc::new(clock.clone()), Platform::Slack, kind).await;
         let sink = WebhookSink::start(&base.world.ca).await;
         let road = Road::to(&sink, base.world.hook_port).await;
         let state = rtk_testkit::private_tempdir().unwrap();
@@ -589,7 +597,8 @@ fn bound(
             origin: origin.into(),
             identity_pin: [0; 32],
         },
-        class: UseClass::Mediated(MraClass::Mra3),
+        // As the daemon's own policy has it: no adapter of a shipped custodian is reviewed.
+        class: UseClass::Mediated(MraClass::Mra4),
         parameters,
         effect,
         charged: false,
@@ -862,7 +871,8 @@ fn a_shared_secret_webhook_is_signed_and_sent_from_custody() {
 }
 async fn shared_egress() {
     let _serial = SERIAL.lock().await;
-    let r = Running::start("", None).await;
+    // An agent's endpoint, as `rtk up` enrolls one: its use of the secret is on record as exposure.
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
     r.grant(&["webhook:register:egress", "secret:use"]).await;
     let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
     let secret = async |raw: &[u8; 32], path: &str| {

@@ -922,6 +922,7 @@ fn provider_key(
             } else {
                 crate::notify_worker::profile(&record, "verify")?;
             }
+            webhooks::usable_custody(context)?;
             Ok(ProviderKeyKind::Secret(handle))
         }
         (false, ..) => Err(Error::malformed("this provider signs with a public key")),
