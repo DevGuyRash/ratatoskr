@@ -59,8 +59,9 @@ pub use classes::{
 pub use defaults::Param;
 pub use error::ParseError;
 pub use ids::{
-    AttemptId, DeviceId, EffectId, Generation, HeaderDigest, LineageId, LinkId, MessageRef, OrgId,
-    PrincipalId, ProposalId, RegistrationId, RequestId, SecretHandleId, Seq, SpaceId, ThreadId,
+    ActivationId, AttemptId, DeviceId, EffectId, Generation, HeaderDigest, LineageId, LinkId,
+    MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, RequestId, SecretHandleId, Seq,
+    SpaceId, ThreadId,
 };
 pub use model::{
     BurnClass, BurnTrigger, Confidentiality, Discoverability, E3Stance, EffectClass, ExtensionKind,

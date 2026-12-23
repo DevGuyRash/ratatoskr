@@ -312,7 +312,16 @@ impl Endpoint {
     /// Open a committed device or finish an interrupted first creation. A missing database
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
-        Self::initialize(store, config, true).await
+        let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.recover().await?;
+        Ok(endpoint)
+    }
+
+    /// What a stopped process left unfinished: reserved budgets, and handling attempts whose
+    /// handler died with it (§10.1).
+    async fn recover(&self) -> Result<()> {
+        self.recover_monetary_budgets().await?;
+        self.run_changed(crate::handling::recover).await
     }
 
     async fn initialize(
@@ -485,8 +494,7 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
-        endpoint.recover_monetary_budgets().await?;
-        endpoint.run_changed(crate::handling::recover).await?;
+        endpoint.recover().await?;
         Ok(endpoint)
     }
 

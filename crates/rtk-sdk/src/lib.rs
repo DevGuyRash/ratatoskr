@@ -80,6 +80,10 @@ pub mod services {
 }
 
 mod acceptance;
+mod activation;
+pub use activation::{
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+};
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;

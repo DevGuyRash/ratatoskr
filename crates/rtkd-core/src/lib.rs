@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(unix, windows))]
+pub mod agent;
+#[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_role;

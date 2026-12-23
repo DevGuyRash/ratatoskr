@@ -85,6 +85,11 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InboxCommand>,
     },
+    /// Agent adapters: how wakes reach the local agents, and a harness's lifecycle hooks.
+    Adapter {
+        #[command(subcommand)]
+        command: AdapterCommand,
+    },
     #[command(args_conflicts_with_subcommands = true)]
     Join {
         #[command(flatten)]
@@ -561,7 +566,57 @@ simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
-simple_group!(InboxCommand { Watch => InboxWatch });
+simple_group!(InboxCommand { Watch => InboxWatch, Hook => InboxHook, Presented => InboxPresented });
+
+#[derive(Subcommand, Debug)]
+pub enum AdapterCommand {
+    /// Show each local agent's wake tier, classes, activation state and file drop.
+    Status(JsonArgs),
+    /// Install, inspect or remove the lifecycle hooks in a harness's own settings.
+    Hooks(AdapterHooksArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AdapterHooksArgs {
+    #[arg(value_enum)]
+    pub action: HooksActionArg,
+    #[arg(value_enum)]
+    pub harness: HarnessArg,
+    /// The harness's settings directory. By default the one the harness itself uses:
+    /// `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`.
+    #[arg(long, value_name = "DIR")]
+    pub directory: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum HooksActionArg {
+    Install,
+    Inspect,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum HarnessArg {
+    ClaudeCode,
+    Codex,
+}
+
+impl AdapterHooksArgs {
+    fn request(&self) -> AdapterHooksRequest {
+        AdapterHooksRequest {
+            harness: match self.harness {
+                HarnessArg::ClaudeCode => HarnessName::ClaudeCode,
+                HarnessArg::Codex => HarnessName::Codex,
+            },
+            action: match self.action {
+                HooksActionArg::Install => HooksAction::Install,
+                HooksActionArg::Inspect => HooksAction::Inspect,
+                HooksActionArg::Remove => HooksAction::Remove,
+            },
+            directory: self.directory.clone(),
+        }
+    }
+}
 simple_group!(JoinCommand { Approve => JoinApprove });
 simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
@@ -1585,6 +1640,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 .map_err(|_| SurfaceError::Malformed)
             }
         }
+        Command::Adapter { command } => match command {
+            AdapterCommand::Status(args) => generic(OperationId::AdapterStatus, &args).map(Some),
+            AdapterCommand::Hooks(args) => serde_json::to_vec(&args.request())
+                .map(|bytes| Some(Invocation::new(OperationId::AdapterHooks, bytes)))
+                .map_err(|_| SurfaceError::Malformed),
+        },
         Command::Join { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
@@ -1729,6 +1790,10 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Inbox { command, .. } => command
             .as_ref()
             .map_or(OperationId::Inbox, |c| c.request().0),
+        Command::Adapter { command } => match command {
+            AdapterCommand::Status(_) => OperationId::AdapterStatus,
+            AdapterCommand::Hooks(_) => OperationId::AdapterHooks,
+        },
         Command::Join { command, .. } => command
             .as_ref()
             .map_or(OperationId::Join, |c| c.request().0),
@@ -2408,6 +2473,23 @@ fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
     }
 }
 
+/// §4.4: the workspace identity is checked before anything else runs. Only enrolling the
+/// workspace as a new device proceeds on a machine it is not bound to, and the workspace acts
+/// only through the daemon of the device it refers to.
+fn workspace_refusal(cli: &Cli, socket: &Path) -> Option<(Outcome, &'static str)> {
+    let cwd = std::env::current_dir().ok()?;
+    let path = crate::workspace::find(&cwd)?;
+    let device = match crate::workspace::load(&path) {
+        Ok(device) => device,
+        Err(outcome) => return Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
+    };
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+    let daemon = daemon_state_for_socket(socket, cli.state_dir.as_deref(), explicit_socket)
+        .ok()
+        .and_then(|state| crate::workspace::daemon_device(&state));
+    (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
+}
+
 /// Execute one `rtk` process invocation and return the documented exit code.
 pub async fn run<I, T>(args: I) -> i32
 where
@@ -2442,6 +2524,36 @@ where
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
+    }
+    // A lifecycle hook gives its event on standard input and takes the harness's own answer
+    // format; with `--args` it is an operation like any other.
+    if let Command::Inbox {
+        command: Some(InboxCommand::Hook(JsonArgs { args: None })),
+        ..
+    } = &cli.command
+    {
+        let socket = cli
+            .socket
+            .clone()
+            .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+        let client = authorization_from_environment()
+            .filter(|_| workspace_refusal(&cli, &socket).is_none())
+            .map(|authorization| {
+                SurfaceClient::new(
+                    &socket,
+                    expected_uid_from_environment(),
+                    authorization.as_str().to_owned(),
+                )
+            });
+        return crate::adapter::hook(client).await;
+    }
+    if let Command::Adapter {
+        command: AdapterCommand::Hooks(args),
+    } = &cli.command
+    {
+        let value = crate::adapter::hooks(&args.request());
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     if let Command::Rehearse(args) = &cli.command {
         let args = args.clone();
@@ -2496,36 +2608,13 @@ where
         .socket
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
-    // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
-    // workspace as a new device proceeds on a machine it is not bound to, and the workspace
-    // acts only through the daemon of the device it refers to.
-    let cwd = std::env::current_dir().ok();
-    if let Some(path) = cwd.as_deref().and_then(crate::workspace::find) {
-        let new_device = operation == OperationId::Enroll
-            && serde_json::from_slice::<Value>(&invocation.arguments)
-                .is_ok_and(|value| value["new_device"] == true);
-        let refused = if new_device {
-            None
-        } else {
-            match crate::workspace::load(&path) {
-                Err(outcome) => Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
-                Ok(device) => {
-                    let explicit_socket =
-                        cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-                    let daemon =
-                        daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
-                            .ok()
-                            .and_then(|state| crate::workspace::daemon_device(&state));
-                    (daemon != Some(device))
-                        .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
-                }
-            }
-        };
-        if let Some((outcome, reason)) = refused {
-            let value = reported(operation, outcome, Some(reason));
-            emit_line(render(&value, cli.json));
-            return response_exit_code(&value);
-        }
+    let new_device = operation == OperationId::Enroll
+        && serde_json::from_slice::<Value>(&invocation.arguments)
+            .is_ok_and(|value| value["new_device"] == true);
+    if !new_device && let Some((outcome, reason)) = workspace_refusal(&cli, &socket) {
+        let value = reported(operation, outcome, Some(reason));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     if let Some(ticket) = approval {
         let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);

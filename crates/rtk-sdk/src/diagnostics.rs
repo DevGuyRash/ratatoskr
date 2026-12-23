@@ -395,6 +395,28 @@ impl Endpoint {
                 outcome: None,
             });
         }
+        for receipt in self.receipts(reference).await? {
+            trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
+                stage: match receipt.kind() {
+                    rtk_proto::ReceiptKind::DeliveredToEndpoint => {
+                        rtk_explain::explain::Stage::Delivered
+                    }
+                    rtk_proto::ReceiptKind::Validated => rtk_explain::explain::Stage::Validated,
+                    rtk_proto::ReceiptKind::DispatchAttempted => {
+                        rtk_explain::explain::Stage::Dispatched
+                    }
+                    rtk_proto::ReceiptKind::InjectedIntoContext => {
+                        rtk_explain::explain::Stage::Injected
+                    }
+                    rtk_proto::ReceiptKind::AcknowledgedByAgent => {
+                        rtk_explain::explain::Stage::Acknowledged
+                    }
+                    _ => continue,
+                },
+                at: receipt.observed_at(),
+                outcome: None,
+            });
+        }
         if let crate::HistoryStatus::Denied(outcome) = &observed.entry.status {
             trace
                 .denials

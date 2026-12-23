@@ -86,6 +86,9 @@ pub(crate) fn retrying(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     }) || ctx.tx.exists(
         DISPATCH_FAILURE,
         &crate::store::seq_key(message.space, message.seq),
+    )? || ctx.tx.exists(
+        ACTIVATION_FAILURE,
+        &crate::store::seq_key(message.space, message.seq),
     )?)
 }
 
@@ -98,6 +101,9 @@ struct DispatchFailure {
     reason: Outcome,
 }
 const DISPATCH_FAILURE: &str = "dispatch-failure";
+/// Failed agent runs of a wake that has no handling row of its own (§10.1, §11.7). Unlike a
+/// dispatch failure it outlives the next successful dispatch: only the run's end clears it.
+const ACTIVATION_FAILURE: &str = "activation-failure";
 pub(crate) fn dispatch_succeeded(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     ctx.tx.delete(
         DISPATCH_FAILURE,
@@ -105,23 +111,29 @@ pub(crate) fn dispatch_succeeded(ctx: &Ctx<'_>, message: MessageRef) -> Result<(
     )
 }
 pub(crate) fn dispatch_ready(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    Ok(ctx
-        .tx
-        .get::<DispatchFailure>(
-            DISPATCH_FAILURE,
-            &crate::store::seq_key(message.space, message.seq),
-        )?
-        .is_none_or(|entry| !entry.quarantined && entry.due <= ctx.now))
+    let key = crate::store::seq_key(message.space, message.seq);
+    for kind in [DISPATCH_FAILURE, ACTIVATION_FAILURE] {
+        if ctx
+            .tx
+            .get::<DispatchFailure>(kind, &key)?
+            .is_some_and(|entry| entry.quarantined || entry.due > ctx.now)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
-pub(crate) fn dispatch_failed(
+
+/// Count one failure of `message` under `kind` and decide what follows (§10.1).
+fn count_failure(
     ctx: &mut Ctx<'_>,
+    kind: &'static str,
     message: MessageRef,
     reason: Outcome,
-) -> Result<crate::InboxState> {
-    let key = crate::store::seq_key(message.space, message.seq);
+) -> Result<(DispatchFailure, RetryDecision)> {
     let mut entry = ctx
         .tx
-        .get::<DispatchFailure>(DISPATCH_FAILURE, &key)?
+        .get::<DispatchFailure>(kind, &crate::store::seq_key(message.space, message.seq))?
         .unwrap_or(DispatchFailure {
             started: ctx.now,
             failures: 0,
@@ -130,7 +142,7 @@ pub(crate) fn dispatch_failed(
             reason: reason.clone(),
         });
     entry.failures = entry.failures.saturating_add(1);
-    entry.reason = reason.clone();
+    entry.reason = reason;
     let decision = rtk_delivery::retry_after(
         policy(ctx)?,
         entry.failures,
@@ -138,6 +150,115 @@ pub(crate) fn dispatch_failed(
         entry.started,
         ctx.rng,
     )?;
+    match decision {
+        RetryDecision::RetryAt(at) => {
+            entry.due = at.max(ctx.now.saturating_add(DurationMs::from_millis(1)));
+        }
+        _ => entry.quarantined = true,
+    }
+    Ok((entry, decision))
+}
+
+/// Whether an agent's handling of `message` was begun and has not been reported.
+pub(crate) fn in_handling(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(queue(ctx, message)?
+        .entry(message)
+        .is_some_and(|entry| entry.state() == DeliveryState::Handling))
+}
+
+/// The agent a wake was taken for never ran: the wake is due again at once.
+pub(crate) fn release(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    if in_handling(ctx, message)? {
+        let mut queue = queue(ctx, message)?;
+        queue.release(message)?;
+        save(ctx, &queue, message)?;
+    }
+    let key = crate::store::seq_key(message.space, message.seq);
+    // The wake was counted and deduplicated when it was taken. This row says that taking it
+    // again is the same wake (§10.1), not a replay.
+    if !ctx.tx.exists(ACTIVATION_FAILURE, &key)? {
+        ctx.tx.put(
+            ACTIVATION_FAILURE,
+            &key,
+            &DispatchFailure {
+                started: ctx.now,
+                failures: 0,
+                due: ctx.now,
+                quarantined: false,
+                reason: Outcome::Failed,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// The agent run that carried `message` failed: a failed handling attempt, retried with
+/// backoff until the bound quarantines it.
+pub(crate) fn activation_failed(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    reason: Outcome,
+) -> Result<crate::InboxState> {
+    let rows = queue(ctx, message)?;
+    if let Some(row) = rows.entry(message) {
+        return match row.state() {
+            DeliveryState::Handling => handling_failed(ctx, row, reason),
+            // The agent reported its own handling before the run failed.
+            _ => Ok(crate::dispatch::inbox_entry(ctx.tx, message)?
+                .map_or(crate::InboxState::InboxOnly, |entry| entry.state)),
+        };
+    }
+    let (entry, decision) = count_failure(ctx, ACTIVATION_FAILURE, message, reason)?;
+    ctx.tx.put(
+        ACTIVATION_FAILURE,
+        &crate::store::seq_key(message.space, message.seq),
+        &entry,
+    )?;
+    Ok(if matches!(decision, RetryDecision::RetryAt(_)) {
+        crate::InboxState::Pending
+    } else {
+        crate::InboxState::Held(Outcome::Failed)
+    })
+}
+
+/// The agent that was given `message` ended normally. Its handling is over; what it did with a
+/// request is the request's own lifecycle.
+pub(crate) fn handled(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    if in_handling(ctx, message)? {
+        let mut queue = queue(ctx, message)?;
+        queue.handled(message)?;
+        save(ctx, &queue, message)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn activation_settled(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
+    activation_settled_at(tx, message.space, message.seq)
+}
+pub(crate) fn activation_settled_at(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    seq: rtk_types::Seq,
+) -> Result<()> {
+    tx.delete(ACTIVATION_FAILURE, &crate::store::seq_key(space, seq))
+}
+
+/// Requests whose handling at this endpoint has not ended.
+pub(crate) fn unfinished(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, RequestId)>> {
+    Ok(ctx
+        .tx
+        .scan::<DeliveryEntry>(ROW, &[])?
+        .into_iter()
+        .filter_map(|(_, row)| Some((row.item().message.space, row.item().request?)))
+        .collect())
+}
+pub(crate) fn dispatch_failed(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    reason: Outcome,
+) -> Result<crate::InboxState> {
+    let key = crate::store::seq_key(message.space, message.seq);
+    let (entry, decision) = count_failure(ctx, DISPATCH_FAILURE, message, reason.clone())?;
     let mut queue = match queue(ctx, message) {
         Ok(queue) => Some(queue),
         Err(error) => {
@@ -148,8 +269,7 @@ pub(crate) fn dispatch_failed(
         }
     };
     let state = match decision {
-        RetryDecision::RetryAt(at) => {
-            entry.due = at.max(ctx.now.saturating_add(DurationMs::from_millis(1)));
+        RetryDecision::RetryAt(_) => {
             if let Some(queue) = &mut queue
                 && queue.entry(message).is_some_and(|e| {
                     matches!(
@@ -166,7 +286,6 @@ pub(crate) fn dispatch_failed(
             crate::InboxState::Pending
         }
         _ => {
-            entry.quarantined = true;
             if let Some(queue) = &mut queue
                 && queue.entry(message).is_some_and(|e| {
                     matches!(
@@ -317,43 +436,56 @@ pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
         let Some(entry) = ctx.tx.get::<DeliveryEntry>(ROW, key)? else {
             return Ok(());
         };
-        if entry.state() != DeliveryState::Handling {
+        let message = entry.item().message;
+        // An open agent run settles its own messages when its launcher learns how it ended.
+        if entry.state() != DeliveryState::Handling || crate::activation::carries(ctx.tx, message)?
+        {
             return Ok(());
         }
-        let message = entry.item().message;
-        let mut queue = queue(ctx, message)?;
-        let unknown = if let Some(request) = entry.item().request {
-            !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
-        } else {
-            false
-        };
-        let reason = if unknown {
-            Outcome::OutcomeUnknown { reason: None }
-        } else {
-            Outcome::Failed
-        };
-        let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+        let state = handling_failed(ctx, &entry, Outcome::Failed)?;
         if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-            inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
-                crate::InboxState::Pending
-            } else {
-                crate::InboxState::Held(Outcome::Failed)
-            };
+            inbox.state = state;
             crate::dispatch::store_entry(ctx.tx, &inbox)?;
-        }
-        save(ctx, &queue, message)?;
-        if !matches!(decision, RetryDecision::RetryAt(_))
-            && let Some(request) = entry.item().request
-        {
-            ctx.tx.put(
-                "handling-close-pending",
-                &crate::store::seq_key(message.space, message.seq),
-                &(message.space, request, reason),
-            )?;
         }
         Ok(())
     })?;
     flush_closures(ctx)
+}
+
+/// A handler ended without a result: a failed attempt, or an unknown outcome where one of its
+/// external attempts is unresolved. The state its inbox entry takes.
+fn handling_failed(
+    ctx: &mut Ctx<'_>,
+    row: &DeliveryEntry,
+    reason: Outcome,
+) -> Result<crate::InboxState> {
+    let message = row.item().message;
+    let request = row.item().request;
+    let unknown = match request {
+        Some(request) => {
+            !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
+        }
+        None => false,
+    };
+    let reason = if unknown {
+        Outcome::OutcomeUnknown { reason: None }
+    } else {
+        reason
+    };
+    let mut queue = queue(ctx, message)?;
+    let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+    save(ctx, &queue, message)?;
+    if matches!(decision, RetryDecision::RetryAt(_)) {
+        return Ok(crate::InboxState::Pending);
+    }
+    if let Some(request) = request {
+        ctx.tx.put(
+            "handling-close-pending",
+            &crate::store::seq_key(message.space, message.seq),
+            &(message.space, request, reason),
+        )?;
+    }
+    Ok(crate::InboxState::Held(Outcome::Failed))
 }
 
 impl Endpoint {

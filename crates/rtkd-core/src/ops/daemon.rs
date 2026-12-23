@@ -7,6 +7,8 @@ pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
+    /// What each local agent's adapter is doing.
+    pub(crate) adapters: Arc<crate::agent::Adapters>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -14,6 +16,7 @@ impl Default for Lifecycle {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
             reminders: Default::default(),
+            adapters: Default::default(),
         }
     }
 }

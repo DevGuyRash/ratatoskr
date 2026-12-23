@@ -50,6 +50,10 @@ enum Command {
         #[arg(long)]
         token_stdin: bool,
     },
+    /// Internal keeper of one activated agent's run; its plan comes on standard input.
+    #[cfg(any(unix, windows))]
+    #[command(hide = true)]
+    AgentKeeper,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian,
     /// Run the broker library with an explicit operator/TLS/storage configuration.
@@ -276,6 +280,8 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(any(unix, windows))]
+        Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(unix, windows))]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
@@ -1046,10 +1052,7 @@ async fn run(
             context: context.clone(),
             authority_refusal: authority.err(),
         });
-        let socket = config
-            .socket_directory()
-            .map_or_else(|| state_dir.join("api"), PathBuf::from)
-            .join("rtkd.sock");
+        let socket = config.api_socket(&state_dir);
         let api = LocalApi::bind(
             &socket,
             rtk_ipc::current_user_id(),
@@ -1058,6 +1061,13 @@ async fn run(
             config.loopback(),
         )
         .await?;
+        // Agents are woken only by a daemon that stays: one that a single command owns would end
+        // the agent with itself (PRD §11.7). Wakes it receives stay due for the next.
+        let agents = if resume_embedded || !matches!(enroll, rtkd_core::endpoint::EnrollAs::Agent) {
+            None
+        } else {
+            Some(rtkd_core::agent::AgentWorker::start(context.clone()).await?)
+        };
         let admission = tokio::spawn(context.clone().run_admission());
         let reminders = tokio::spawn(context.clone().run_reminders());
         let mut signal_result = Ok(());
@@ -1113,6 +1123,9 @@ async fn run(
                 }
             })
             .await;
+        if let Some(agents) = agents {
+            agents.shutdown().await;
+        }
         #[cfg(feature = "notify")]
         {
             if let Some(notify) = notify {

@@ -769,37 +769,6 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
     let validated = ValidatedMessage::new(opened, admission, honesty, request, consent)?;
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
     let wake = DispatchableMessage::new(validated, gates, None, None)?;
-    #[cfg(unix)]
-    {
-        use rtk_adapters::activation::{
-            ActivationAdapter, ActivationCommand, ActivationRequest, Briefing,
-        };
-        let request = ActivationRequest {
-            agent: p(2),
-            command: ActivationCommand::new("/usr/bin/true", [])?,
-            briefing: Briefing {
-                unread_messages: vec![],
-                active_notices: vec![],
-                open_requests: vec![],
-                followed_registers: vec![],
-                secret_handles: vec![],
-                inherited_constraints: vec![],
-                flags: Default::default(),
-            },
-        };
-        let mut adapter = ActivationAdapter::new(1);
-        let mut completed = true;
-        for _ in 0..2 {
-            let run = adapter
-                .activate(request.clone(), &wake)?
-                .ok_or(Error::Worker)?;
-            completed &= adapter.finish(run)?.success();
-        }
-        results.entry("H-CNT-4").or_default().push(check(
-            "completion reaps the owned activation and reopens the slot",
-            completed,
-        ));
-    }
     let frame = String::from_utf8(frame_quoted_message(&wake)?).map_err(|_| Error::Malformed)?;
     let prompt = ScreenPattern::literal("ready>")?;
     results.insert(

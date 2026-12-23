@@ -24,5 +24,7 @@ pub use coordination::*;
 mod labels;
 pub use labels::*;
 
+mod adapter;
+pub use adapter::*;
 mod calls;
 pub use calls::*;

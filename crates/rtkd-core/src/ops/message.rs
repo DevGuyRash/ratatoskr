@@ -761,7 +761,7 @@ pub(super) async fn read(
     read_endpoint(endpoint.endpoint(), message).await
 }
 
-pub(super) async fn read_endpoint(
+pub(crate) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
@@ -819,7 +819,7 @@ async fn inbox_page(
     })
 }
 
-pub(super) fn hidden(outcome: &Outcome) -> bool {
+pub(crate) fn hidden(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery

@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+pub mod adapter;
 pub(crate) mod bridge;
 mod call;
 pub mod config;
@@ -143,7 +144,14 @@ pub async fn dispatch_with_caller(
     let context = if let Some(caller) = caller {
         let mut scoped = (*context).clone();
         scoped.caller = Some(caller);
-        if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+        if let Some(run) = context.agents.run(caller.token).await {
+            // An activated agent acts for the principal that was woken, at the class its run
+            // really has (PRD §12.6).
+            scoped.endpoint = Some(run.endpoint);
+            scoped.state_dir = run.state_dir;
+            scoped.custodian = None;
+            scoped.classes.enforcement = run.class.enforcement;
+        } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
             scoped.custodian = None;
@@ -219,6 +227,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::MessageSearch
                     | OperationId::Inbox
                     | OperationId::InboxWatch
+                    | OperationId::InboxHook
                     | OperationId::RoleList
                     | OperationId::GrantList
                     | OperationId::LinkList
@@ -333,6 +342,9 @@ pub async fn dispatch_with_caller(
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
             labels::dispatch(operation, request, context).await
+        }
+        AdapterStatus | AdapterHooks | InboxHook | InboxPresented => {
+            adapter::dispatch(operation, request, context).await
         }
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {

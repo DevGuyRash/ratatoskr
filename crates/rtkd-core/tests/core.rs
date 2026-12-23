@@ -102,9 +102,10 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
         assembled.socket_directory(),
         Some(std::path::Path::new(RUN_DIR).join("rtk-endpoint").as_path())
     );
+    let agent = assembled.agent().unwrap();
     assert_eq!(
-        assembled.agent_wake(),
-        Some((rtk_types::WakeTier::A, rtk_types::WakeLevel::None))
+        (agent.wake_tier, agent.wake),
+        (rtk_types::WakeTier::A, rtk_types::WakeLevel::None)
     );
     let rendered = config.to_toml().unwrap();
     let again = DaemonConfig::from_toml(&rendered).unwrap();

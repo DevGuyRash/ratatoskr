@@ -1769,6 +1769,11 @@ async fn handle_frame(
                 broker: end.through,
             });
         }
+    } else if frame.is::<Receipts>() {
+        let receipts: Receipts = frame.open()?;
+        endpoint
+            .run_changed(move |ctx| crate::activation::receive_receipts(ctx, receipts.receipts))
+            .await?;
     } else if frame.is::<Denial>() {
         let denial: Denial = frame.open()?;
         endpoint

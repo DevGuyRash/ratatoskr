@@ -65,6 +65,7 @@ ids!(
     SecretHandleId,
     LinkId,
     RegistrationId,
+    ActivationId,
     AttemptId,
     ProposalId,
     LineageId,

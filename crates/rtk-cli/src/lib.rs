@@ -79,6 +79,7 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+mod adapter;
 pub mod command;
 mod link;
 mod ticket;
