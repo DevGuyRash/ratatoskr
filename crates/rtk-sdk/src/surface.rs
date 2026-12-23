@@ -132,6 +132,8 @@ impl Endpoint {
             supersedes: None,
             superseded_by: None,
             at: held.at,
+            shared: None,
+            burn_label: None,
             host_readable: held.host_readable,
         })
     }
@@ -179,6 +181,8 @@ impl Endpoint {
             supersedes: None,
             superseded_by: None,
             at: message.at,
+            shared: None,
+            burn_label: None,
             host_readable: None,
         })
     }
@@ -297,6 +301,13 @@ pub(crate) fn held_view(
         attachments: attachments(view.attachments),
         supersedes,
         superseded_by,
+        shared: view.shared.map(|shared| dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        burn_label: view.burn_label,
         ..withheld(ctx, held, state, view.lineage.trust_floor.into())?
     })
 }
@@ -361,6 +372,8 @@ fn withheld(
         supersedes: None,
         superseded_by: None,
         at: held.annotation.statement.delivered_at,
+        shared: None,
+        burn_label: None,
         host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
     })
 }

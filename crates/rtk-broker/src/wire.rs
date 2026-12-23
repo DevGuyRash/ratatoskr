@@ -492,6 +492,13 @@ pub enum Notice {
     /// A message burned (§8.5); in catch-up, notices are delivered before the messages after
     /// the cursor (§15.2).
     Burn(BurnNotice),
+    /// Every recipient endpoint of an `after-ack` message acknowledged it (§8.4): the signed
+    /// acknowledgments its burn refers to (§8.6). A message whose floor has not passed is hidden
+    /// from here on (§8.3).
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<Receipt>>,
+    },
     /// A join request for the space's admission airlock (§13.9): the requester and its sealed
     /// request, never injected as an instruction.
     JoinRequest {

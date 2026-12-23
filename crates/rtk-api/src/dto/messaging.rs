@@ -70,6 +70,20 @@ pub struct SpaceView {
     pub required_capabilities: Vec<CapabilityId>,
     pub confirmation: SpaceConfirmation,
     pub verification: SpaceVerification,
+    /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
+    /// members hold stays readable under the space's retention policy.
+    pub closed: Option<SpaceClosed>,
+    /// What everything sealed for the space is padded to, in bytes (PRD §5).
+    pub size_buckets: Vec<u32>,
+}
+
+/// Who closed a space, and when its signed close statement was sequenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceClosed {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub by: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
 }
 
 /// What this endpoint's comparison with other members says about the space (PRD §7.7), and what
@@ -277,10 +291,22 @@ pub struct MessageSendRequest {
     pub wake_targets: Vec<PrincipalId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
-    #[schemars(with = "Option<Vec<Via<BurnTrigger>>>")]
-    pub burn: Option<Vec<BurnTrigger>>,
+    pub burn: Option<BurnChoice>,
     #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
+}
+
+/// When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BurnChoice {
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub triggers: Vec<BurnTrigger>,
+    /// Accept a trigger that may fire before the space's retention floor: the message is then
+    /// hidden from every view at once and deleted at the floor. Without this such a send is
+    /// refused.
+    #[serde(default)]
+    pub hide_until_floor: bool,
 }
 
 /// A role mention before the endpoint resolves it.
@@ -510,6 +536,20 @@ pub struct MessageCopyRequest {
     pub destination: SpaceId,
     #[schemars(with = "Option<Via<ThreadId>>")]
     pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Share earlier messages of a space with members who joined after them (PRD §7.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReshareRequest {
+    /// Messages of one space whose history policy is `re-share`.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub messages: Vec<MessageRef>,
+    /// The newcomers, who are members of that space.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub to: Vec<PrincipalId>,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
 }

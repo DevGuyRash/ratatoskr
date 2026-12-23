@@ -61,6 +61,26 @@ pub struct MessageView {
     /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
     /// restored message of a space it has not joined again.
     pub host_readable: Option<bool>,
+    /// Set for a message a member shared with a newcomer (PRD §7.3). Everything shown is then the
+    /// original's, and `author` is the member who shared it.
+    pub shared: Option<SharedFrom>,
+    /// Says what a burn trigger does before the retention floor, when the sender chose
+    /// `hide-until-floor` (PRD §8.3).
+    pub burn_label: Option<String>,
+}
+
+/// The original of a shared message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SharedFrom {
+    #[schemars(with = "Via<MessageRef>")]
+    pub original: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub author: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub sent_at: Timestamp,
+    /// Whether this endpoint checked the author's own signature. Otherwise the author's device is
+    /// unknown here, and the member who shared the message names the author.
+    pub author_verified: bool,
 }
 
 /// What this endpoint established about the message.

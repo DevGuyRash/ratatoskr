@@ -196,6 +196,20 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::SpacePolicySetPadding, Request::SpacePolicySetPadding(input)) => {
+            let change = rtk_sdk::space_management::PolicyChange {
+                size_buckets: Some(input.size_buckets.unwrap_or_default()),
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
         (OperationId::SpaceLegalHoldApply, Request::SpaceLegalHoldApply(input)) => {
             let policy = endpoint
                 .endpoint()
@@ -262,6 +276,9 @@ pub(super) async fn dispatch(
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
             remove(operation, input.space, endpoint.principal(), &endpoint).await
+        }
+        (OperationId::SpaceClose, Request::SpaceClose(input)) => {
+            close(operation, input.space, &endpoint).await
         }
         (OperationId::Dm, Request::Dm(input)) => {
             use rtk_api::dto::DmRequest;
@@ -838,6 +855,52 @@ async fn remove(
             returns_by_rule,
         },
     )
+}
+
+/// Queue the signed close statement and wait for the broker to sequence it. A closed space
+/// answers with the statement that closed it, so a retry is safe.
+async fn close(
+    operation: OperationId,
+    space: rtk_types::SpaceId,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let sdk = endpoint.endpoint();
+    if sdk
+        .space_info(space)
+        .await
+        .map_err(domain)?
+        .closed
+        .is_none()
+    {
+        let outbox = sdk.close_space(space).await.map_err(domain)?;
+        if let Ok(client) = endpoint.sequencer().await {
+            client.flush();
+            match client
+                .wait_accepted(outbox, std::time::Duration::from_secs(20))
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+                Err(error) => return Err(domain(error)),
+            }
+        }
+    }
+    let info = sdk.space_info(space).await.map_err(domain)?;
+    match info.closed {
+        Some(closed) => crate::api::completed(
+            operation,
+            rtk_api::dto::Committed {
+                generation: info.policy_generation,
+                seq: closed.seq,
+            },
+        ),
+        None => crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some("the close statement is queued; the space closes when the broker sequences it"),
+        ),
+    }
 }
 
 fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {

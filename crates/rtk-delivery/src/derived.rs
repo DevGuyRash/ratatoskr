@@ -4,7 +4,10 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{Attachment, ControlPayload, HeaderBurnClass, Payload, Signed, Statement};
+use rtk_proto::{
+    Attachment, ControlPayload, ExternalPayload, HeaderBurnClass, Payload, SealedBody, Signed,
+    SignedAnnotation, SignedHeader, Statement,
+};
 use rtk_types::{
     Generation, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId, ThreadId, Timestamp,
 };
@@ -115,6 +118,13 @@ impl DerivedContent {
                     pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
                     None
                 }
+                Payload::External(value) if value.source == RESHARE_SOURCE => {
+                    // Its text is the author's or nothing: never the bytes that carry it.
+                    if let Ok(original) = Reshared::decode(&value).and_then(|r| r.committed()) {
+                        pending.push((depth + 1, original.payload));
+                    }
+                    None
+                }
                 Payload::External(value) => String::from_utf8(value.content).ok(),
                 Payload::Control(ControlPayload::Domain { name, body })
                     if name == SUMMARY_CONTROL =>
@@ -141,6 +151,43 @@ impl DerivedContent {
     }
 }
 
+/// The `source` of a message that a member shared again inside its own space (§7.3).
+pub const RESHARE_SOURCE: &str = "ratatoskr:re-share";
+
+/// What such a copy carries: one message as its author sent it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reshared {
+    pub author: PrincipalId,
+    pub header: SignedHeader,
+    pub annotation: SignedAnnotation,
+    /// The canonical body encoding the header's commitment covers.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+impl Reshared {
+    /// Read the content of an external payload whose source is [`RESHARE_SOURCE`].
+    pub fn decode(value: &ExternalPayload) -> Result<Self> {
+        rtk_codec::from_slice(&value.content).map_err(|_| DeliveryError::Invalid("shared message"))
+    }
+
+    /// The body the header commits to, or a refusal.
+    pub fn committed(&self) -> Result<SealedBody> {
+        let mut framed = Vec::with_capacity(self.body.len() + 10);
+        rtk_codec::write_bytes(&mut framed, &self.body);
+        let malformed = |_| DeliveryError::Invalid("shared body");
+        let body = SealedBody::from_plaintext(&framed).map_err(malformed)?;
+        let header = &self.header.statement;
+        let input = header.commitment_input().map_err(malformed)?;
+        if rtk_crypto::commit(&body.franking_key, &input, &self.body) != header.content_commitment
+            || body.payload.kind() != header.kind
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Ok(body)
+    }
+}
+
 /// The prose of a message: what a search of its space finds and a feed shows. Quoted excerpts,
 /// secrets, keys and request arguments are none of it. Copied content that cannot be rendered
 /// has no prose; content that is not what its source claims is an error.
@@ -152,6 +199,13 @@ pub fn readable_text(payload: &Payload) -> Result<Option<String>> {
                 .text()
                 .ok()
                 .flatten()
+        }
+        Payload::External(value) if value.source == RESHARE_SOURCE => {
+            // A copy is never made of another one.
+            match Reshared::decode(value)?.committed()?.payload {
+                Payload::External(inner) if inner.source == RESHARE_SOURCE => None,
+                original => readable_text(&original)?,
+            }
         }
         Payload::External(value) => std::str::from_utf8(&value.content).ok().map(str::to_owned),
         Payload::Control(ControlPayload::Domain { name, body }) if name == SUMMARY_CONTROL => {

@@ -523,6 +523,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
+                    crate::space_close::CONTROL,
                 ]
                 .contains(&name.as_str()))
         }
@@ -589,6 +590,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
     let mut burn_class = match &compose.burn {
+        // A message can be stricter than its space, never looser (§8.2).
+        Some(burn) if space::post_right(&compose.payload.kind()) == Some("send") => {
+            let mut tightened = rtk_retention::policy::tighten(&record.policy.default_burn, burn);
+            tightened.hide_until_floor = burn.hide_until_floor;
+            tightened
+        }
         Some(burn) => burn.clone(),
         // What maintains the space is not content: a member that reads it late needs it all the
         // same.
@@ -839,7 +846,12 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
         if crate::calls::without_content(name, body) {
             return Ok(true);
         }
-        name == crate::newcomer::ANCHOR_CONTROL || name == crate::newcomer::REQUEST_CONTROL
+        [
+            crate::newcomer::ANCHOR_CONTROL,
+            crate::newcomer::REQUEST_CONTROL,
+            crate::space_close::CONTROL,
+        ]
+        .contains(&name.as_str())
     })
 }
 
@@ -902,6 +914,7 @@ fn default_op_class(payload: &Payload) -> OpClass {
                     crate::andon::ANDON_CONTROL,
                     crate::andon::LEGACY_ANDON_CONTROL,
                     crate::safety::CONTROL,
+                    crate::space_close::CONTROL,
                 ]
                 .contains(&name.as_str()) =>
         {
@@ -1125,7 +1138,7 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// device's own signed side of the conflict (§7.7), after whatever was sealed before the conflict
 /// was found, which the evidence follows in the sender chain.
 fn next_open(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
-    if record.is_operational() || record.state == space::SpaceState::Leaving {
+    if record.is_followed() || record.state == space::SpaceState::Leaving {
         return first_open(ctx, record.space);
     }
     let tx = ctx.tx;
@@ -1250,7 +1263,7 @@ pub(crate) fn prepare_entry(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let body = crate::store::stored_body(&plaintext)?;
-    let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
+    let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
     let encoded = body.encode()?;
     let meta = &entry.meta;
     let mut header = PublicHeader {
@@ -1395,7 +1408,8 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     }
     let plaintext = pending_body(ctx.tx, entry)?;
     let body = crate::store::stored_body(&plaintext)?;
-    let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
+    // Padded below to what the header says, whatever the space pads to by now.
+    let (_, mut padded) = body.to_plaintext(&[])?;
     if let EntryState::Prepared {
         header,
         mls,
@@ -1418,7 +1432,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
 /// and those keys are erased (§8.1). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
-    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
+    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_followed() {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;

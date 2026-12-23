@@ -691,6 +691,10 @@ where
         .get(&d.device)
         .is_some_and(|member| member.principal == d.creator);
     let revoked = shared.is_revoked(d.creator, d.device).await?;
+    // A closed space reaches nobody outside it any more (§8.4).
+    let closed = crate::closure::load(&shared.journals.primary, d.space)
+        .await?
+        .is_some();
     // A ticket lets somebody in, which its creator must still be able to do (§4.7, §13.8). The
     // rights only the endpoints know, they check at the Add.
     let inviting = !matches!(
@@ -721,7 +725,7 @@ where
         None
     };
     Ok(ActionFacts {
-        creator_authorized: creator && inviting && !revoked && !ended,
+        creator_authorized: creator && inviting && !revoked && !ended && !closed,
         revoked_capabilities: BTreeSet::new(),
         visible: d.level != LinkLevel::L0 || admission_key.is_some(),
         admission_key,

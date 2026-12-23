@@ -436,6 +436,13 @@ pub(crate) fn epoch_started(
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
+    crate::acknowledgment::members_changed(
+        ctx.tx,
+        space,
+        seq,
+        adds,
+        removes.iter().map(|removed| removed.device),
+    )?;
     let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));

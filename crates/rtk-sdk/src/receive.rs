@@ -1208,12 +1208,29 @@ fn buffer(
             ) {
                 // The same notice, sent again: the digest covers what it says, not the proof
                 // beside it, which may be missing or of no use in the one held.
-                ctx.tx.put(kind::AHEAD, &key, item)?;
+                if !proves(ctx, &existing)? {
+                    ctx.tx.put(kind::AHEAD, &key, item)?;
+                }
             }
             Ok(())
         }
         None => ctx.tx.put(kind::AHEAD, &key, item),
     }
+}
+
+/// Whether `item`, held ahead of the cursor, is the notice of a burn with a proof that fills the
+/// burned position.
+fn proves(ctx: &mut Ctx<'_>, item: &Sequenced) -> Result<bool> {
+    let Sequenced::BrokerNotice(notice) = item else {
+        return Ok(false);
+    };
+    let rtk_broker::wire::Notice::Burn(burn) = &notice.notice else {
+        return Ok(true);
+    };
+    Ok(matches!(
+        burned_ahead(ctx, burn.space, burn.seq)?,
+        Some(Ok(_))
+    ))
 }
 
 /// When the item at the cursor of `space` was sequenced.
@@ -1319,6 +1336,7 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
         let Some(next) = next else {
             return Ok(applied);
         };
+        crate::burn_sync::judge_again(ctx, space, next.annotation().statement.delivered_at)?;
         match apply(ctx, next, reports)? {
             Step::Applied => {
                 ctx.tx.delete(kind::AHEAD, &key)?;
@@ -1520,6 +1538,12 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before)?;
+            if header.statement.claimed_state_change == Some(rtk_proto::StateChange::CloseSpace)
+                && let Some(sender) = facts::principal_of(ctx.tx, header.statement.sender_device)?
+                && sender_signed(ctx, &header, sender, header.statement.sender_device, before)?
+            {
+                crate::space_close::apply(ctx, &annotation, &header, sender)?;
+            }
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
@@ -1533,6 +1557,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     dated(ctx.tx, &sequenced)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
+    crate::acknowledgment::settle(ctx, statement.space)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
@@ -1693,7 +1718,7 @@ fn header_only(
         return Ok(Processed::Wait);
     }
     // The space's state is sent without a burn trigger, so what carries one and burned was none.
-    let burned = facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some();
+    let burned = facts::proven(ctx.tx, message)?;
     // A notice counts here only with the proof that names this very message: anybody at the
     // broker can say that something burned.
     let proven = matches!(
@@ -2009,10 +2034,16 @@ pub(crate) fn accept_entry(
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
-        annotation,
-        header,
+        annotation: annotation.clone(),
+        header: header.clone(),
     };
     outbox::store(ctx.tx, &entry)?;
+    crate::space_close::apply(
+        ctx,
+        &annotation,
+        &header,
+        identity.certificate.statement.principal,
+    )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
@@ -2428,11 +2459,18 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
                 }
                 _ => record.header.statement.sender_device == ctx.inner.device,
             },
-            None => true,
+            // The trigger of a global burn can fire here before its tombstone arrives.
+            None => {
+                record.header.statement.sender_device == ctx.inner.device
+                    || !ctx
+                        .tx
+                        .get::<rtk_retention::copy::RecipientCopy>(kind::COPY, &key)?
+                        .is_some_and(|copy| copy.burned_globally())
+            }
         };
         if initiates_update
             && let Some(mut space_record) = space::find(ctx.tx, space)?
-            && space_record.is_operational()
+            && space_record.is_followed()
             && space_record
                 .policy
                 .retention_options
@@ -2471,20 +2509,23 @@ pub enum Erasure {
 /// quoting replies held here carry of it, whether or not this endpoint held the target.
 pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
-    if let Some(record) = message(ctx.tx, notice.space, notice.seq)?
-        && record.reference().header_digest == notice.header_digest
-    {
-        burn_copy(ctx, notice.space, notice.seq)?;
-    }
-    let message = MessageRef {
+    let target = MessageRef {
         space: notice.space,
         seq: notice.seq,
         header_digest: notice.header_digest,
     };
+    match message(ctx.tx, notice.space, notice.seq)? {
+        Some(record) if record.reference() == target => {
+            burn_copy(ctx, notice.space, notice.seq)?;
+        }
+        Some(_) => {}
+        // Never held here, but a copy of it may be: one shared with this newcomer (§7.3).
+        None => crate::derivation::burn_sources(ctx, target)?,
+    }
     // An archived copy of a message sent before this endpoint joined has no row of its own.
-    crate::archive::burn(ctx.tx, message)?;
-    crate::backup::burn(ctx.tx, message)?;
-    crate::burn::redact_quotes_of(ctx.tx, message)
+    crate::archive::burn(ctx.tx, target)?;
+    crate::backup::burn(ctx.tx, target)?;
+    crate::burn::redact_quotes_of(ctx.tx, target)
 }
 
 /// How a held message stands in this endpoint's history.
@@ -2586,7 +2627,8 @@ pub struct Refusal {
 impl Endpoint {
     /// A position the broker says burned without proving it, and why the proof fails (§8.6). The
     /// message there may have been kept from this device, so nothing after it in the space is
-    /// applied until the broker proves the burn or delivers the message.
+    /// applied until the broker proves the burn or delivers the message. Or a burn of a message held
+    /// here that this endpoint cannot judge although the log has passed it.
     pub async fn unproven_burn(&self) -> Result<Option<(SpaceId, Seq, Outcome)>> {
         self.run(|ctx| {
             for record in space::all(ctx.tx)? {
@@ -2597,6 +2639,9 @@ impl Endpoint {
                     && let Some(Err(outcome)) = burned_ahead(ctx, record.space, position)?
                 {
                     return Ok(Some((record.space, position, outcome)));
+                }
+                if let Some((seq, outcome)) = crate::burn_sync::unjudged(ctx, record.space)? {
+                    return Ok(Some((record.space, seq, outcome)));
                 }
             }
             Ok(None)

@@ -82,6 +82,7 @@ pub mod services {
 }
 
 mod acceptance;
+mod acknowledgment;
 mod activation;
 pub use activation::{
     ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
@@ -231,6 +232,9 @@ mod rejoin;
 mod reporting;
 mod reputation;
 mod request;
+mod request_close;
+mod reshare;
+pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
 mod search;
@@ -246,6 +250,8 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod space;
+mod space_close;
+pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 mod trust;

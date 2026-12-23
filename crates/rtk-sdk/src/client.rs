@@ -1400,7 +1400,10 @@ async fn resume<T: FrameTransport>(
             for record in space::all(ctx.tx)? {
                 if !matches!(
                     record.state,
-                    SpaceState::Active | SpaceState::Contradicted | SpaceState::Leaving
+                    SpaceState::Active
+                        | SpaceState::Contradicted
+                        | SpaceState::Leaving
+                        | SpaceState::Closed
                 ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {

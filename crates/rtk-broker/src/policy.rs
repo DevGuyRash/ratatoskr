@@ -354,6 +354,17 @@ impl SpacePolicy {
         self.lock.permits(principal)
     }
 
+    /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
+    /// either party of a direct or bridged one, which has no administrator (§6.11).
+    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        match self.lock {
+            MembershipLock::None => holds(&held, rights::ADMIN),
+            MembershipLock::Solo(_) => false,
+            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
+        }
+    }
+
     /// Check the policy's own invariants against the space it governs.
     pub fn validate(&self, space: SpaceId) -> BrokerResult<()> {
         let listed = self.visibility == Discoverability::Listed;

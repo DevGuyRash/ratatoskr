@@ -63,6 +63,10 @@ impl RecipientCopy {
     pub fn state(&self) -> CopyState {
         self.state
     }
+    /// Whether the burn was a global one, of every copy.
+    pub fn burned_globally(&self) -> bool {
+        self.global_burn
+    }
     pub fn is_deleted(&self) -> bool {
         matches!(
             self.state,

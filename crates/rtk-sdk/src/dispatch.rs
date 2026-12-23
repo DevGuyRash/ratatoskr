@@ -558,6 +558,38 @@ fn revalidate_at(
     }
 }
 
+/// The event trigger of `message` that fired, as far as this endpoint has checked it: the space
+/// closed, every recipient endpoint acknowledged, or the request it belongs to closed (§8.4).
+fn fired(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    header: &rtk_proto::PublicHeader,
+    generation: rtk_types::Generation,
+) -> Result<TriggerFacts> {
+    use rtk_types::BurnTrigger;
+    let tx = ctx.tx;
+    for trigger in header.burn_class.triggers.triggers() {
+        let at = match trigger {
+            BurnTrigger::OnSpaceClose => {
+                crate::space_close::load(tx, message.space)?.map(|closure| closure.at())
+            }
+            BurnTrigger::AfterAck => {
+                crate::acknowledgment::load(tx, message)?.map(|acknowledged| acknowledged.at)
+            }
+            BurnTrigger::OnOperationalClose | BurnTrigger::OnDisputeClose => {
+                crate::request_close::fired_at(tx, header, *trigger, ctx.now)?
+            }
+            _ => None,
+        };
+        if let Some(at) = at {
+            // The sequencer's clock can be ahead of this one.
+            let at = at.min(ctx.now);
+            return Ok(TriggerFacts::sequenced(message, *trigger, at, generation));
+        }
+    }
+    Ok(TriggerFacts::default())
+}
+
 /// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
 /// A message for others and one it refused were delivered, as far as they were meant to be (§8.5).
 fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
@@ -644,12 +676,10 @@ pub(crate) fn retention_gate(
             effective_burn.triggers = rtk_types::BurnClass::new(triggers);
         }
     }
-    let decision = copy.evaluate(
-        &crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?,
-        &effective_burn,
-        ctx.now,
-        TriggerFacts::default(),
-    )?;
+    let envelope =
+        crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
+    let facts = fired(ctx, message, &held.header.statement, envelope.generation)?;
+    let decision = copy.evaluate(&envelope, &effective_burn, ctx.now, facts)?;
     ctx.tx.put(kind::COPY, &key, &copy)?;
     match decision.burn {
         rtk_retention::policy::BurnDecision::Keep => Ok(Ok(())),
@@ -763,6 +793,11 @@ fn gate(
     ) {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
     }
+    // What a closed space holds can still be read. It starts no work: whoever asked cannot be
+    // answered any more.
+    if record.state == SpaceState::Closed && !explicit {
+        return Ok(Gate::Settled(InboxState::InboxOnly));
+    }
     // A fault of this endpoint's own storage ends the pass with that error: the entry stays
     // pending and is dispatched again, instead of being held and its sender told `failed`.
     receive::held(ctx.tx, entry.message)?;
@@ -819,12 +854,13 @@ fn gate(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, annotation.delivered_at));
     let envelope = crate::space_management::message_envelope(ctx.tx, &record, &header)?;
-    let decision = copy.deliver(
-        &envelope,
-        &header.burn_class,
-        ctx.now,
-        TriggerFacts::default(),
-    )?;
+    let facts = fired(ctx, message, &header, envelope.generation)?;
+    let decision = copy.deliver(&envelope, &header.burn_class, ctx.now, facts)?;
+    if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {
+        // Hidden from every view now, deleted at the floor (§8.3).
+        ctx.tx.put(kind::COPY, &key, &copy)?;
+        return Ok(Gate::Settled(InboxState::Held(Outcome::NotVisible)));
+    }
     if decision.refusal.is_some() {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         receive::burn_copy(ctx, message.space, message.seq)?;
@@ -1544,7 +1580,26 @@ pub(crate) fn sealed_view(
         ),
         None => (None, None),
     };
-    Ok(SealedBodyView::of(body, reply, reply_meta))
+    // A shared copy shows what its author wrote, and says where it comes from (§7.3).
+    let mut view = match crate::reshare::open(ctx.tx, body)? {
+        Some((original, shared)) => {
+            let mut view = SealedBodyView::of(&original, None, None);
+            view.lineage = body.lineage.clone();
+            view.shared = Some(shared);
+            view
+        }
+        None => SealedBodyView::of(body, reply, reply_meta),
+    };
+    if let Some(held) = receive::message(ctx.tx, message.space, message.seq)?
+        && held.header.statement.burn_class.hide_until_floor
+    {
+        let record = space::load(ctx.tx, message.space)?;
+        let floor =
+            crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?
+                .floor_at(held.annotation.statement.delivered_at)?;
+        view.burn_label = Some(rtk_retention::derivatives::hide_until_floor_label(floor));
+    }
+    Ok(view)
 }
 
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
@@ -1569,6 +1624,12 @@ pub struct SealedBodyView {
     pub mentions: Vec<rtk_proto::Mention>,
     /// Locators.
     pub refs: Vec<rtk_proto::Locator>,
+    /// For a message a member shared with a newcomer: the original it is a copy of (§7.3). The
+    /// rest of this view is then the original's.
+    pub shared: Option<crate::Provenance>,
+    /// What a burn trigger does before the retention floor, for a message whose sender chose
+    /// `hide-until-floor` (§8.3).
+    pub burn_label: Option<String>,
 }
 
 impl SealedBodyView {
@@ -1600,6 +1661,8 @@ impl SealedBodyView {
             reply_depth: body.reply_depth,
             mentions: body.mentions.clone(),
             refs: body.refs.clone(),
+            shared: None,
+            burn_label: None,
         }
     }
 }

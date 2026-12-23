@@ -114,6 +114,16 @@ impl PublicHeader {
         Ok(())
     }
 
+    /// The request this message belongs to: a request itself, or the one that a result, a progress
+    /// report or a lifecycle statement is about. A result has a lineage of its own and names the
+    /// request it closes as its parent (§6.5).
+    pub fn subject_request(&self) -> RequestId {
+        match (&self.kind, self.parent_request) {
+            (Kind::Request, _) | (_, None) => self.request_id,
+            (_, Some(parent)) => parent,
+        }
+    }
+
     /// The canonical header bytes the franking commitment covers: every field except
     /// `content_commitment` itself (§9.4), so the commitment is not circular.
     pub fn commitment_input(&self) -> Result<Vec<u8>, ProtoError> {
@@ -199,6 +209,9 @@ pub enum StateChange {
     ClaimFor(DurationMs),
     /// Renew for at least this long from sequencing time.
     RenewFor(DurationMs),
+    /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
+    /// close statement: the sequencer acts on it without reading the sealed body.
+    CloseSpace,
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.
@@ -231,20 +244,35 @@ impl StateChange {
 )]
 pub struct SizeBucket(pub u32);
 
+/// The buckets of a space that chose none (§5).
+pub const DEFAULT_SIZE_BUCKETS: [u32; 5] = [256, 1024, 4096, 16_384, 65_536];
+
 impl SizeBucket {
-    /// The bucket a plaintext of `len` bytes is padded to: the smallest configured bucket at
-    /// least `len`, or exactly `len` when the space configures no buckets. `None` when `len`
-    /// exceeds every configured bucket (§5: spaces choose size-padding buckets).
+    /// Whether a space can pad to these buckets: ascending powers of two from 256 bytes to 64 KiB.
+    /// Nothing smaller hides anything, and an attachment padded to one of these stays within the
+    /// chunks it needs anyway.
+    pub fn valid(buckets: &[u32]) -> bool {
+        !buckets.is_empty()
+            && buckets
+                .iter()
+                .all(|bucket| bucket.is_power_of_two() && (256..=65_536).contains(bucket))
+            && buckets.windows(2).all(|pair| pair[0] < pair[1])
+    }
+
+    /// The size a plaintext of `len` bytes is padded to: the smallest bucket that holds it, or
+    /// the next multiple of the largest one. No buckets leaves the length as it is, for bytes
+    /// that stay on this endpoint. `None` when the size does not fit the field.
     pub fn choose(len: usize, buckets: &[u32]) -> Option<SizeBucket> {
         let len = u32::try_from(len).ok()?;
-        if buckets.is_empty() {
+        let Some(largest) = buckets.iter().copied().max() else {
             return Some(SizeBucket(len));
-        }
+        };
         buckets
             .iter()
             .copied()
             .filter(|bucket| *bucket >= len)
             .min()
+            .or_else(|| len.checked_next_multiple_of(largest))
             .map(SizeBucket)
     }
 }

@@ -1040,6 +1040,7 @@ pub(crate) fn apply_sequenced(
         }
         _ => {}
     }
+    crate::request_close::record(ctx.tx, annotation, header)?;
     Ok(None)
 }
 
@@ -2459,6 +2460,49 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
+    /// keeps theirs. Inside the retention floor the copy has to stay
+    /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
+    /// `hide-until-floor` (§8.3).
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !held.has_content() {
+                return Ok(());
+            }
+            let me = ctx.principal()?;
+            let record = space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            let key = seq_key(message.space, message.seq);
+            let sequenced_at = held.annotation.statement.delivered_at;
+            let mut copy = ctx.tx.get(kind::COPY, &key)?.unwrap_or_else(|| {
+                rtk_retention::copy::RecipientCopy::new(message, me, sequenced_at)
+            });
+            let decision = copy.evaluate(
+                &envelope,
+                &header.burn_class,
+                ctx.now,
+                rtk_retention::policy::TriggerFacts::own_copy(
+                    message,
+                    copy.principal(),
+                    ctx.now,
+                    envelope.generation,
+                ),
+            )?;
+            ctx.tx.put(kind::COPY, &key, &copy)?;
+            match decision.burn {
+                rtk_retention::policy::BurnDecision::Delete(_) => {
+                    receive::burn_copy(ctx, message.space, message.seq)
+                }
+                _ => Ok(()),
+            }
+        })
+        .await
     }
 
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index

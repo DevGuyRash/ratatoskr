@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rtk_delivery::{AcceptanceEvidence, AcceptanceStatement, LifecycleEvent, RequestLifecycle};
-use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_proto::{ControlPayload, Payload, Signed, StateChange};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -369,15 +369,37 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             )?;
         }
     }
-    outbox::queue(
-        ctx,
-        Compose::new(
-            space,
-            held.header.statement.thread,
-            Payload::Control(ControlPayload::Domain {
-                name: CONTROL.into(),
-                body: rtk_codec::to_vec(&change)?,
-            }),
-        ),
-    )
+    let mut compose = Compose::new(
+        space,
+        held.header.statement.thread,
+        Payload::Control(ControlPayload::Domain {
+            name: CONTROL.into(),
+            body: rtk_codec::to_vec(&change)?,
+        }),
+    );
+    // The header states the change, so that the sequencer burns what the request's closure
+    // burns (§8.4).
+    let stated = match &change {
+        Change::Accept(_) => Some((StateChange::Accept, Generation(0))),
+        Change::DisputeEvidence { resolve: false, .. } => {
+            Some((StateChange::Dispute, Generation(0)))
+        }
+        Change::DisputeEvidence { resolve: true, .. } => {
+            Some((StateChange::ResolveDispute, Generation(0)))
+        }
+        Change::DeadLetter { generation, .. } => Some((StateChange::DeadLetter, *generation)),
+        Change::Redrive { .. } => None,
+    };
+    if stated.is_some() {
+        compose.state_change = stated;
+        compose.request = Some(outbox::RequestHeader {
+            request_id: held.request_id(),
+            parent: None,
+            op_class: rtk_types::OpClass::Control,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+    }
+    outbox::queue(ctx, compose)
 }
