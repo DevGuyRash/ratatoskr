@@ -1782,8 +1782,11 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         IngestAnswer::PendingActivation { .. }
     ));
 
+    let drop_box = custodian.drop_box_recipient(&[5; 32]).unwrap();
     rotate(&custodian, &device, &env).await;
     let second = custodian.identity().custodian_key;
+    // An open secret drop box keeps the recipient depositors were given (§13.5).
+    assert_eq!(custodian.drop_box_recipient(&[5; 32]).unwrap(), drop_box);
 
     // The use spent before the rotation stays spent, its passport stays used, and the same
     // policy goes on where it was.
@@ -1855,6 +1858,7 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
     let custodian = open(&env).await;
     assert_eq!(custodian.identity().custodian_key, second);
     rotate(&custodian, &device, &env).await;
+    assert_eq!(custodian.drop_box_recipient(&[5; 32]).unwrap(), drop_box);
     assert_eq!(custodian.identity().earlier, vec![second, first]);
     for _ in 0..2 {
         done(
