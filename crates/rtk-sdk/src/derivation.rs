@@ -676,6 +676,11 @@ fn prepare(
         let held = crate::receive::message(ctx.tx, source, reference.seq)?
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        // A copy would be this device's own message, readable without end: a message whose views
+        // are counted is copied only by the device that wrote it (§8.4).
+        if crate::dispatch::views_limited(&held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let permits = |right: &str| {
             if record.policy.rules(me).is_some_and(|rules| {
                 rules
