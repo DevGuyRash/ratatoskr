@@ -1,0 +1,419 @@
+//! What a broker keeps of its org's trust (§18.6), and what its key transparency log names of the
+//! people in it (§4.6), against somebody who is connected and means harm. Both stores.
+
+mod common;
+
+use common::*;
+use rtk_broker::wire::{
+    AuthorityAck, IdentityLog, IdentityLogRead, IdentityReceipt, IdentitySubmit, KtPublication,
+    KtPublish, KtPublished, OrgRootRead, OrgRootSubmit, OrgRoots, kt_entry_digest,
+};
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_identity::{
+    IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord, OrgRootRotation,
+    OrgRootStatement, OrgSigners, RecoveryAnnouncement, RecoveryCode, RootCompromiseStatement,
+    SignedOrgRootRotation,
+};
+use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+on_both! {
+    altered_copies_of_a_rotation_displace_nothing => altered_copies;
+    a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
+    a_recovered_device_is_listed_only_once_it_is_announced => announced_first;
+    an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
+    a_busy_authority_ends_no_session => busy_authority;
+}
+
+/// The org's signers, two of whom must agree.
+fn signers() -> (Vec<SigningKey>, OrgSigners) {
+    let keys: Vec<_> = (0..3)
+        .map(|_| SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority))
+        .collect();
+    let set = OrgSigners::new(keys.iter().map(SigningKey::verifying_key).collect(), 2).unwrap();
+    (keys, set)
+}
+
+/// The rotation from `old` to a new root at `generation`, complete, and that root.
+fn rotation(
+    env: &Env,
+    old: &SigningKey,
+    generation: u64,
+    (keys, set): &(Vec<SigningKey>, OrgSigners),
+) -> (SignedOrgRootRotation, SigningKey) {
+    let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    let held = &env.org.anchor.authorities[0];
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        env.org.id,
+        held.key,
+        held.issued_at,
+        held.expiry,
+        &root,
+    )
+    .unwrap();
+    let mut rotation = SignedOrgRootRotation::sign(
+        OrgRootRotation {
+            org: env.org.id,
+            old_root: old.verifying_key(),
+            new_root: root.verifying_key(),
+            generation,
+            issued_at: now(),
+            agreed_by: set.clone(),
+            signers: set.clone(),
+            authorities: vec![authority],
+        },
+        old,
+        &root,
+    )
+    .unwrap();
+    for key in &keys[..2] {
+        rotation.add_signer(key).unwrap();
+    }
+    (rotation, root)
+}
+
+fn said(rotation: &SignedOrgRootRotation) -> OrgRootStatement {
+    OrgRootStatement::Rotation {
+        rotation: rotation.clone(),
+    }
+}
+
+async fn submit(client: &mut Client, statement: OrgRootStatement) -> Result<AuthorityAck, Outcome> {
+    open_or_refusal(&client.call(&OrgRootSubmit { statement }).await)
+}
+
+async fn kept(client: &mut Client, env: &Env) -> Vec<OrgRootStatement> {
+    let read = OrgRootRead { org: env.org.id };
+    let held: OrgRoots = open_or_refusal(&client.call(&read).await).unwrap();
+    held.statements
+}
+
+/// Anybody connected can send a public statement on, whole or altered, as often as they like.
+async fn altered_copies(mut env: Env) {
+    let signers = signers();
+    env.org.anchor.signers = Some(signers.1.clone());
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let (genuine, root) = rotation(&env, &env.org.root, 1, &signers);
+    submit(&mut client, said(&genuine)).await.unwrap();
+
+    let copies: Vec<_> = (1..=33)
+        .map(|n| {
+            let mut copy = genuine.clone();
+            let again = copy.signer_signatures[n % 2].clone();
+            copy.signer_signatures.extend(vec![again; n]);
+            said(&copy)
+        })
+        .chain([{
+            let mut stripped = genuine.clone();
+            stripped.signer_signatures.clear();
+            said(&stripped)
+        }])
+        .collect();
+    for copy in &copies {
+        let _ = submit(&mut client, copy.clone()).await;
+    }
+    assert_eq!(kept(&mut client, &env).await, [said(&genuine)]);
+
+    // The new root is stolen, and its declaration outlasts the same flood.
+    let declared = OrgRootStatement::Compromise(
+        Signed::sign(
+            RootCompromiseStatement {
+                org: env.org.id,
+                root: root.verifying_key(),
+                compromised_since: now(),
+            },
+            &root,
+        )
+        .unwrap(),
+    );
+    submit(&mut client, declared.clone()).await.unwrap();
+    for copy in copies {
+        let _ = submit(&mut client, copy).await;
+    }
+    let held = [said(&genuine), declared];
+    assert_eq!(kept(&mut client, &env).await, held);
+    let stranger = |env: &Env| env.org.device_of_class(principal(), ClientClass::Native);
+    let refused = |addr| {
+        let id = stranger(&env);
+        let ca = &env.ca;
+        async move {
+            Client::establish(addr, ca, &id, Binding::Exporter)
+                .await
+                .err()
+        }
+    };
+    assert_eq!(refused(broker.addr).await, Some(Outcome::PolicyInputStale));
+    drop(client);
+    broker.stop().await;
+    // It is what the journal holds, too.
+    let broker = env.start(Start::default()).await;
+    assert_eq!(refused(broker.addr).await, Some(Outcome::PolicyInputStale));
+    broker.stop().await;
+}
+
+fn principal() -> PrincipalId {
+    PrincipalId::from_bytes(random16())
+}
+
+/// The operator pinned the newest root before this broker saw how the org came to it. Members who
+/// pin an earlier one still find the way, one rotation after another.
+async fn pinned_ahead(mut env: Env) {
+    let signers = signers();
+    let (first, second_root) = rotation(&env, &env.org.root, 1, &signers);
+    let (second, third_root) = rotation(&env, &second_root, 2, &signers);
+    env.org.anchor.root = third_root.verifying_key();
+    env.org.anchor.generation = 2;
+    env.org.anchor.signers = Some(signers.1.clone());
+    env.org.anchor.authorities = second.rotation.authorities.clone();
+    env.org.anchor.namespace = None;
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+
+    // A root of somebody's own that claims to lead here.
+    let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    let (mut forged, _) = rotation(&env, &own, 2, &signers);
+    forged.rotation.new_root = third_root.verifying_key();
+    submit(&mut client, said(&forged)).await.unwrap_err();
+    // The first leads nowhere this broker knows, until it has the second.
+    submit(&mut client, said(&first)).await.unwrap_err();
+    submit(&mut client, said(&second)).await.unwrap();
+    submit(&mut client, said(&first)).await.unwrap();
+    assert_eq!(kept(&mut client, &env).await, [said(&first), said(&second)]);
+    drop(client);
+    broker.stop().await;
+}
+
+/// A device `code` admits to `principal`, and its announcement.
+fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
+    let code = RecoveryCode::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let certificate = DeviceCertificate {
+        device: DeviceId::from_bytes(random16()),
+        principal,
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: now(),
+    };
+    let certificate = Signed {
+        signature: code.sign(&certificate).unwrap(),
+        statement: certificate,
+    };
+    let record = announcement(&certificate, &key);
+    let identity = Identity {
+        principal,
+        device: certificate.statement.device,
+        key,
+        certificate,
+        credential: env.org.credential(principal, PrincipalKind::Human),
+    };
+    (identity, record)
+}
+
+fn announcement(certificate: &Signed<DeviceCertificate>, key: &SigningKey) -> IdentityRecord {
+    IdentityRecord::Recovery {
+        announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate.statement), key)
+            .unwrap(),
+        authority: None,
+        certificate: Some(certificate.clone()),
+    }
+}
+
+/// An org's authority beside the broker that lists whatever the test gives it.
+#[derive(Default)]
+struct Beside {
+    lists: Mutex<Option<(rtk_kt::KtEntry, Vec<IdentityRecord>)>>,
+    authority: Mutex<Option<IdentityAuthorityKeyCertificate>>,
+    busy: AtomicBool,
+}
+impl rtk_broker::DeviceCodeService for Beside {
+    fn active(
+        &self,
+        _: PrincipalId,
+        _: DeviceId,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<bool>> {
+        Box::pin(async {
+            if self.busy.load(Ordering::SeqCst) {
+                Err(rtk_broker::BrokerError::Overloaded {
+                    retry_after: DurationMs::from_secs(1),
+                })
+            } else {
+                Ok(true)
+            }
+        })
+    }
+    fn listing(
+        &self,
+        _: PrincipalId,
+        device: DeviceId,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<rtk_broker::Listing>>> {
+        let authority = self.authority.lock().unwrap().clone();
+        let lists = self.lists.lock().unwrap().clone();
+        Box::pin(async move {
+            Ok(authority
+                .zip(lists)
+                .map(|(authority, (entry, recoveries))| rtk_broker::Listing {
+                    authority,
+                    device,
+                    entry,
+                    recoveries,
+                }))
+        })
+    }
+    fn exchange(
+        &self,
+        _: std::net::IpAddr,
+        _: bytes::Bytes,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<rtk_broker::DeviceCodeReply>> {
+        Box::pin(async { Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)) })
+    }
+}
+
+async fn with_authority(env: &Env) -> (rtk_broker::Launched, Arc<Beside>) {
+    let state = env.path("beside");
+    let path = write_config(env, &state, "");
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let beside = Arc::new(Beside::default());
+    *beside.authority.lock().unwrap() = Some(env.org.anchor.authorities[0].clone());
+    let broker = rtk_broker::launch_with_enrollment(&config, false, Some(beside.clone()))
+        .await
+        .unwrap();
+    (broker, beside)
+}
+
+/// The announcements in the journal of `client`'s principal, by device.
+async fn announced(client: &mut Client) -> Vec<DeviceId> {
+    let read = IdentityLogRead {
+        principal: client.id.principal,
+        after: 0,
+        authority: None,
+        space: None,
+        org: None,
+    };
+    let log: IdentityLog = open_or_refusal(&client.call(&read).await).unwrap();
+    log.entries
+        .iter()
+        .filter_map(|entry| match IdentityEvent::from_authority(&entry.event) {
+            Ok(Some(IdentityEvent::Record(IdentityRecord::Recovery {
+                certificate: Some(certificate),
+                ..
+            }))) => Some(certificate.statement.device),
+            _ => None,
+        })
+        .collect()
+}
+
+/// §4.6: whatever its authority answers, the broker names no recovered device whose announcement
+/// is missing: not the one that connects, and not another one that comes along in the same entry.
+async fn announced_first(env: Env) {
+    let (broker, beside) = with_authority(&env).await;
+    let connect = |id: Identity| {
+        let (addr, ca) = (broker.local_addr, &env.ca);
+        async move { Client::establish(addr, ca, &id, Binding::Exporter).await }
+    };
+    // Each time for somebody else, since what is journaled stays.
+    let two = || {
+        let principal = principal();
+        let (silent, first) = recovered(&env, principal);
+        let (open, second) = recovered(&env, principal);
+        let entry = kt_entry_of(
+            principal,
+            &open.credential,
+            &[&silent.certificate, &open.certificate],
+        );
+        (silent, first, open, second, entry)
+    };
+    for given in 0..3 {
+        let (_, first, open, second, entry) = two();
+        let given = match given {
+            0 => vec![],
+            1 => vec![first],
+            _ => vec![second],
+        };
+        *beside.lists.lock().unwrap() = Some((entry, given));
+        assert_eq!(connect(open).await.err(), Some(Outcome::PolicyDenied));
+    }
+    let (silent, first, open, second, entry) = two();
+    *beside.lists.lock().unwrap() = Some((entry, vec![first, second]));
+    let mut client = connect(open.clone()).await.unwrap();
+    let mut heard = announced(&mut client).await;
+    heard.sort();
+    heard.dedup();
+    let mut both = vec![silent.device, open.device];
+    both.sort();
+    assert_eq!(heard, both);
+    drop(client);
+    broker.shutdown().await;
+}
+
+/// §4.6: the same for a daemon that is its org's authority and publishes for its members.
+async fn published_after(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let authority = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &authority).await;
+    let person = principal();
+    let (device, record) = recovered(&env, person);
+    let first = env.org.device_of(person);
+    let publish = |entry: &rtk_kt::KtEntry, previous, journal| KtPublish {
+        publication: env.org.sign_kt(KtPublication {
+            org: env.org.id,
+            entry: entry.clone(),
+            previous,
+            journal,
+            issued_at: now(),
+        }),
+    };
+    let before = kt_entry_of(person, &device.credential, &[&first.certificate]);
+    let _: KtPublished = open_or_refusal(&client.call(&publish(&before, None, 0)).await).unwrap();
+    let previous = Some(kt_entry_digest(&before).unwrap());
+    let after = kt_entry_of(
+        person,
+        &device.credential,
+        &[&first.certificate, &device.certificate],
+    );
+    assert_eq!(
+        refused(&client.call(&publish(&after, previous, 0)).await),
+        Outcome::PolicyDenied
+    );
+    let submit = |record: &IdentityRecord| IdentitySubmit {
+        event: IdentityEvent::Record(record.clone())
+            .to_authority()
+            .unwrap(),
+        authority: Some(env.org.authority_access(person, now())),
+    };
+    // One dated ahead would never open the objection window. It is refused before it takes its
+    // place in the journal, so the same one is taken once its time has come.
+    let mut ahead = device.certificate.clone();
+    ahead.statement.issued_at = now().saturating_add(DurationMs::from_mins(5));
+    let ahead = announcement(&ahead, &device.key);
+    assert_eq!(
+        refused(&client.call(&submit(&ahead)).await),
+        Outcome::PolicyDenied
+    );
+    let receipt: IdentityReceipt = open_or_refusal(&client.call(&submit(&record)).await).unwrap();
+    let position = receipt.receipt.statement.position;
+    let _: KtPublished =
+        open_or_refusal(&client.call(&publish(&after, previous, position)).await).unwrap();
+    drop(client);
+    broker.stop().await;
+}
+
+/// The authority answers one question at a time, and anybody can make the broker ask. That it is
+/// busy says nothing about who is connected.
+async fn busy_authority(env: Env) {
+    let (broker, beside) = with_authority(&env).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.local_addr, &env.ca, &alice).await;
+    beside.busy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    beside.busy.store(false, Ordering::SeqCst);
+    assert_eq!(kept(&mut client, &env).await, []);
+    drop(client);
+    broker.shutdown().await;
+}

@@ -281,6 +281,13 @@ async fn publish_with(
         return Ok(None);
     }
     let principal = identity.certificate.statement.principal;
+    // A device this daemon admitted to its own principal with a recovery code (§4.6): nobody meets
+    // it before its objection window is open.
+    let access = authority_access(endpoint, authority, principal).await?;
+    endpoint
+        .announce_admitted(client, access, principal)
+        .await
+        .map_err(domain)?;
     if let Err(error) = declare(endpoint, client, authority, principal, true).await {
         tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
     }
@@ -738,13 +745,23 @@ async fn publish_principal(
         .map(kt_entry_digest)
         .transpose()
         .map_err(domain)?;
-    let Some(entry) = endpoint
+    let first = current.entry.is_none();
+    let Some(mut entry) = endpoint
         .principal_kt_entry(principal, current.entry, current.size)
         .await
         .map_err(domain)?
     else {
         return Ok(None);
     };
+    // Its journal takes this authority's records only once the log names the principal. So a first
+    // publication leaves out what a recovery code admitted, and the next one, below, announces it.
+    let known = entry.devices.len();
+    if first {
+        entry
+            .devices
+            .retain(|device| !matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_)));
+    }
+    let again = entry.devices.len() < known;
     let publication = Signed::sign(
         KtPublication {
             org: endpoint
@@ -762,11 +779,14 @@ async fn publish_principal(
         authority,
     )
     .map_err(domain)?;
-    client
+    let published = client
         .request(&KtPublish { publication }, REQUEST_TIMEOUT)
         .await
-        .map(Some)
-        .map_err(domain)
+        .map_err(domain)?;
+    if again {
+        return Box::pin(publish_principal(endpoint, client, authority, principal)).await;
+    }
+    Ok(Some(published))
 }
 
 fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -1026,13 +1046,12 @@ pub(crate) async fn enroll_link(
                 .admit_recovered_device(admission, authority.verifying_key())
                 .await
                 .map_err(domain)?;
-            publish_principal(
-                endpoint,
-                runtime.sequencer().await?.as_ref(),
-                &authority,
-                principal,
-            )
-            .await?;
+            let client = runtime.sequencer().await?;
+            if principal == runtime.principal() {
+                publish_with(endpoint, &client, Some(&authority)).await?;
+            } else {
+                publish_principal(endpoint, &client, &authority, principal).await?;
+            }
             completed(
                 operation,
                 EnrollmentResult {

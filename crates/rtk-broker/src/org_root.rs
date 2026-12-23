@@ -12,6 +12,11 @@
 //! new is accepted in the org's name: a principal already in this broker's transparency log keeps
 //! its sessions, and everyone else is `policy-input-stale`. Only a new anchor, pinned out of band,
 //! ends that.
+//!
+//! Every statement kept took the root's own signature, and a rotation its signers' too, so their
+//! number is the org's own doing: one for each rotation and one compromise for each root. None is
+//! ever dropped. Without one of them this broker would stand on an earlier root again, or forget
+//! that a root was stolen.
 
 use crate::authority::{ack, scope_lease};
 use crate::context::Shared;
@@ -22,10 +27,6 @@ use rtk_proto::{AuthorityEvent, DedupKey, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, StoreError};
 use rtk_types::{OrgId, Outcome, Timestamp};
 use std::sync::Arc;
-
-/// How many statements a broker keeps for an org. A client that is further behind has to be
-/// pinned again.
-const KEPT: usize = 32;
 
 pub(crate) fn key(org: OrgId) -> DedupKey {
     crate::wire::state_key("org-root", org.as_bytes())
@@ -73,6 +74,29 @@ impl OrgTrust {
                 self.authorities = root.authorities().cloned().collect();
                 self.root = root;
                 Ok(true)
+            }
+        }
+    }
+
+    /// Whether `statement` is a rotation on the way to the root the operator pinned, continuing
+    /// `held` backwards: a broker pinned past a rotation before it saw it still hands it on, because
+    /// members pin the roots before.
+    fn led_here(&self, held: &[OrgRootStatement], statement: &OrgRootStatement) -> bool {
+        let mut root = self.root.clone();
+        loop {
+            if root.ends_here(statement) {
+                return true;
+            }
+            let before = held.iter().find_map(|held| match held {
+                OrgRootStatement::Rotation { rotation } if root.ends_here(held) => {
+                    Some(root.before(rotation))
+                }
+                _ => None,
+            });
+            // Each step goes to an earlier generation, so this ends.
+            match before {
+                Some(before) => root = before,
+                None => return false,
             }
         }
     }
@@ -151,7 +175,10 @@ where
     let _serial = lock.lock().await;
     let live = trust(shared, org).await?;
     let held = statements(shared, org).await?;
-    if held.contains(&submit.statement) {
+    if held
+        .iter()
+        .any(|held| says_the_same(held, &submit.statement))
+    {
         return Ok(AuthorityAck {
             position: shared.journals.authority.head(scope).await?.position,
             deduplicated: true,
@@ -159,10 +186,9 @@ where
     }
     let statement = submit.statement.clone();
     let now = shared.now();
-    // A broker pinned to the new root before it saw the rotation still hands it on: the members
-    // pin the root before.
+    let kept = held.clone();
     let changes = move || {
-        let known = live.root.ends_here(&statement);
+        let known = live.led_here(&kept, &statement);
         Ok(known || live.clone().apply(&statement, now)?)
     };
     if !crate::space::run_compute(shared, changes).await? {
@@ -198,6 +224,18 @@ where
     Ok(ack(&outcome))
 }
 
+/// Whether two statements say the same, whoever signed either: a rotation is what it changes, not
+/// which of its signers' signatures came along.
+fn says_the_same(held: &OrgRootStatement, new: &OrgRootStatement) -> bool {
+    match (held, new) {
+        (
+            OrgRootStatement::Rotation { rotation: held },
+            OrgRootStatement::Rotation { rotation },
+        ) => held.rotation == rotation.rotation,
+        _ => held == new,
+    }
+}
+
 async fn stored<T: ApplyTxn>(tx: &mut T, org: OrgId) -> Result<Vec<OrgRootStatement>, StoreError> {
     tx.get(key(org))
         .await?
@@ -206,7 +244,8 @@ async fn stored<T: ApplyTxn>(tx: &mut T, org: OrgId) -> Result<Vec<OrgRootStatem
         .map(Option::unwrap_or_default)
 }
 
-/// Apply a committed statement.
+/// Apply a committed statement. Rotations are kept in the order they happened, so that whoever
+/// reads them can follow one after another.
 pub(crate) async fn apply<T: ApplyTxn>(
     tx: &mut T,
     org: OrgId,
@@ -214,9 +253,17 @@ pub(crate) async fn apply<T: ApplyTxn>(
 ) -> Result<(), StoreError> {
     let invalid = |e: rtk_codec::Error| StoreError::Invalid(e.to_string());
     let mut kept = stored(tx, org).await?;
-    kept.push(rtk_codec::from_slice(statement).map_err(invalid)?);
-    let excess = kept.len().saturating_sub(KEPT);
-    kept.drain(..excess);
+    let statement: OrgRootStatement = rtk_codec::from_slice(statement).map_err(invalid)?;
+    let generation = |statement: &OrgRootStatement| match statement {
+        OrgRootStatement::Rotation { rotation } => Some(rotation.rotation.generation),
+        OrgRootStatement::Compromise(_) => None,
+    };
+    let later = |held: &OrgRootStatement| match (generation(held), generation(&statement)) {
+        (Some(held), Some(new)) => held > new,
+        _ => false,
+    };
+    let at = kept.iter().position(later).unwrap_or(kept.len());
+    kept.insert(at, statement);
     tx.put(key(org), rtk_codec::to_vec(&kept).map_err(invalid)?)
         .await
 }

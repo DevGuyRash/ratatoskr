@@ -145,8 +145,26 @@ impl KtLog {
 }
 
 /// List a principal as the org's own authority names it: under a certificate the org's live root
-/// gave the authority, for a device nobody revoked, and after the announcement of the recovery
-/// that admitted the device is journaled (§4.6).
+/// gave the authority, for a device nobody revoked, and after the announcement of every recovery
+/// that admitted one of its devices is journaled.
+///
+/// # How a device that came with a recovery code can be met (§4.6)
+///
+/// Whoever typed a stolen code would rather nobody heard of it, so its announcement opens the
+/// objection window before anyone can meet the device. These are all the ways to it, and each ends
+/// at [`crate::identity::require_announced`]:
+///
+/// - The authority beside this broker names it: in its answer to the recovery itself, to an
+///   approved code, to a device's declaration of itself (its own or another device's of the same
+///   principal), or to this broker's question about a device that connects. All of them come here.
+/// - A daemon that is its org's authority publishes it:
+///   [`crate::identity::publish_kt`], for its own principal and for those it enrolled.
+/// - The operator names it in a `bootstrap_kt` file. That is the operator's own word about people
+///   whose journals this broker does not have; no recovery passes through it.
+/// - It connects without being listed: `verify_certificate` refuses it. A device another broker
+///   vouches for was listed by that broker, under this same rule.
+/// - Somebody hands its certificate to a member: a space admits a device only on proof that KT
+///   lists it.
 pub(crate) async fn list<P, J>(
     shared: &Arc<Shared<P, J>>,
     listing: crate::Listing,
@@ -160,7 +178,7 @@ where
         authority,
         device,
         entry,
-        recovery,
+        recoveries,
     } = listing;
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
@@ -175,9 +193,7 @@ where
     {
         return Err(refused());
     }
-    if let Some(record) = recovery {
-        crate::identity::announce(shared, entry.principal, record).await?;
-    }
+    crate::identity::announce(shared, &entry, recoveries).await?;
     let kt = shared.kt.clone();
     let now = shared.now();
     crate::space::run_compute(shared, move || {
