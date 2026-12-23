@@ -49,6 +49,7 @@ fn section_3_9() -> Vec<(Param, DefaultValue, Bound)> {
         (Param::RevocationFeedFreshness, v(mins(5)), AtMost(mins(15))),
         (Param::ConsentFreshness, v(hours(1)), AtMost(hours(24))),
         (Param::BurnSyncMaxStaleness, v(mins(15)), AtMost(hours(24))),
+        (Param::MailSignatureWindow, v(days(7)), AtMost(days(7))),
         (
             Param::ControllerObjectionWindow,
             v(hours(72)),
@@ -172,6 +173,7 @@ fn prd_named_parameters_keep_their_prd_identifiers() {
         (Param::KtMaxStaleness, "kt-max-staleness"),
         (Param::ConsentFreshness, "consent-freshness"),
         (Param::BurnSyncMaxStaleness, "burn-sync-max-staleness"),
+        (Param::MailSignatureWindow, "mail-signature-window"),
         (Param::TwinGateReissue, "twin-gate-reissue"),
         (
             Param::UnevidencedLiveValuesPerSlot,

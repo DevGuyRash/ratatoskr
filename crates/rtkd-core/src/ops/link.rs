@@ -802,10 +802,9 @@ fn snapshot_view(
     let text = match message.payload {
         rtk_proto::Payload::Text(payload) => Some(payload.text),
         rtk_proto::Payload::External(payload) => {
-            super::message::outside(&payload).and_then(|(content, statement)| {
-                provenance = Some(statement);
-                String::from_utf8(content).ok()
-            })
+            let external = rtk_sdk::external::copied(&payload);
+            provenance = Some(external.statement());
+            String::from_utf8(external.body).ok()
         }
         // A secret is never a snapshot's content (§13.5).
         rtk_proto::Payload::Secret(_) => {

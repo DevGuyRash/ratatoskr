@@ -6,18 +6,18 @@
 //!
 //! An I-2 registration is the labeled downgrade: the broker ends TLS and judges the signature, and
 //! this endpoint seals what the broker hands it as the broker's word and nothing more.
-use super::{Hook, exclusive, load, registration_removed};
+use super::{Hook, authorized, exclusive, load, registration_removed};
 use crate::{
     Error, Result,
     bridge_callback::Secrets,
     endpoint::EndpointRuntime,
-    inbound_https::serve,
+    inbound_https::{Caller, Callers, serve},
     notify_worker::{SecretUse, profile},
     ops::{DispatchContext, domain},
     secret_state,
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
@@ -38,14 +38,15 @@ use rtk_webhooks::{
         Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
         VerifiedIngest,
     },
+    registration::Kind,
     signing::{NoMac, TrustedKey},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
-/// The largest event that still fits one sealed message.
-const MAX_EVENT: usize = rtk_proto::MAX_FRAME_LEN / 2;
+/// The largest event that still fits one sealed message, with who vouches for it beside the words.
+const MAX_EVENT: usize = rtk_proto::MAX_FRAME_LEN / 2 - 1024;
 /// How often the listener's certificate is read again.
 const RENEWAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -151,6 +152,7 @@ struct Serving<G> {
     gate: Arc<G>,
     uses: Arc<SecretUse<G>>,
     pool: Arc<rtk_crypto::ComputePool>,
+    callers: Callers,
 }
 
 impl Listener {
@@ -158,6 +160,7 @@ impl Listener {
         &mut self,
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
+        uses: &Arc<SecretUse<G>>,
     ) {
         if self
             .running
@@ -175,7 +178,7 @@ impl Listener {
                 })
             }
             Some(_) => Ok(()),
-            None => match Self::start(context, gate).await {
+            None => match Self::start(context, gate, uses).await {
                 Ok(running) => {
                     self.running = running;
                     Ok(())
@@ -190,6 +193,7 @@ impl Listener {
     async fn start<G: Gate + 'static>(
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
+        uses: &Arc<SecretUse<G>>,
     ) -> Result<Option<Running>> {
         let Some(ingest) = context.config.webhooks()?.ingest else {
             return Ok(None);
@@ -200,7 +204,7 @@ impl Listener {
         let serving = Arc::new(Serving {
             context: context.clone(),
             gate: gate.clone(),
-            uses: Arc::new(SecretUse::new(context.clone(), gate.clone())),
+            uses: uses.clone(),
             pool: Arc::new(
                 rtk_crypto::ComputePool::new(
                     1.try_into()
@@ -210,6 +214,7 @@ impl Listener {
                 )
                 .map_err(domain)?,
             ),
+            callers: Callers::default(),
         });
         let router = Router::new()
             .route("/ratatoskr-ingest/{registration}", post(receive::<G>))
@@ -246,6 +251,7 @@ impl Listener {
 
 async fn receive<G: Gate + 'static>(
     State(serving): State<Arc<Serving<G>>>,
+    Extension(caller): Extension<Caller>,
     Path(registration): Path<String>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
@@ -256,9 +262,18 @@ async fn receive<G: Gate + 'static>(
     let Ok(id) = registration.parse::<RegistrationId>() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !serving.callers.judged(caller) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     match accept(&serving, id, &headers, body).await {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(()) => {
+            serving.callers.found(caller, true);
+            StatusCode::OK.into_response()
+        }
         Err(outcome) => {
+            if outcome == Outcome::SignatureInvalid {
+                serving.callers.found(caller, false);
+            }
             tracing::info!(registration = %id, %outcome, "webhook ingest not accepted");
             match outcome {
                 Outcome::NotFound => StatusCode::NOT_FOUND,
@@ -303,6 +318,8 @@ async fn accept<G: Gate + 'static>(
     {
         return Err(Outcome::NotFound);
     }
+    // A registration descends from its registrant's right, and ends with it (§4.7).
+    authorized(&runtime, ingest.space, [Kind::Ingest.right()]).await?;
     let mac = match ingest.keys.first().map(|key| &key.key) {
         Some(ProviderKeyKind::Secret(_)) if ingest.provider == Sender::StandardSymmetric => {
             Secrets::Standard(serving.uses.clone())

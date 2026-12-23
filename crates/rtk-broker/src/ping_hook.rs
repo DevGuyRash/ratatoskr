@@ -245,6 +245,8 @@ where
                 device: caller.device,
                 space,
                 // Opaque to the sink: it names this registration and no space.
+                operator: None,
+                infrastructure: None,
                 space_handle: id.to_string(),
                 sink_url,
                 sink_generation: Generation(1),

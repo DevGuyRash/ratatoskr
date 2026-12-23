@@ -286,9 +286,15 @@ async fn run<G: Gate + 'static>(
             // No endpoint, broker or credential yet is the normal state of a starting bridge.
             tracing::debug!(outcome = %error.outcome(), "bridge round skipped");
         }
+        if let Err(error) = uses.tell_rejections(false).await {
+            tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+        }
     }
     if let Some(callback) = callback {
         callback.shutdown().await;
+    }
+    if let Err(error) = uses.tell_rejections(true).await {
+        tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
     }
 }
 

@@ -4,11 +4,11 @@
 use crate::{
     Error, Result,
     bridge_role::InboundConfig,
-    inbound_https::serve,
+    inbound_https::{Caller, Callers, serve},
     notify_worker::{BoundUse, Custody, SecretUse, Used},
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
@@ -118,12 +118,14 @@ pub(crate) struct Callback<G> {
 struct Shared<G> {
     receiver: Arc<RwLock<Option<Arc<Taking<G>>>>>,
     platform: Platform,
+    callers: Arc<Callers>,
 }
 impl<G> Clone for Shared<G> {
     fn clone(&self) -> Self {
         Self {
             receiver: self.receiver.clone(),
             platform: self.platform,
+            callers: self.callers.clone(),
         }
     }
 }
@@ -140,6 +142,7 @@ impl<G: Gate + 'static> Callback<G> {
             .with_state(Shared {
                 receiver: receiver.clone(),
                 platform,
+                callers: Default::default(),
             });
         let stop = CancellationToken::new();
         let current = tls.clone();
@@ -192,6 +195,7 @@ impl<G: Gate + 'static> Callback<G> {
 
 async fn deliver<G: Gate + 'static>(
     State(shared): State<Shared<G>>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
@@ -206,10 +210,18 @@ async fn deliver<G: Gate + 'static>(
     let Some(receiver) = receiver else {
         return again();
     };
-    match receiver
+    if !shared.callers.judged(caller) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let answer = receiver
         .receive(&headers, zeroize::Zeroizing::new(body.to_vec()))
-        .await
-    {
+        .await;
+    match &answer {
+        Answer::Accepted | Answer::Proposed => shared.callers.found(caller, true),
+        Answer::Refused(Outcome::SignatureInvalid) => shared.callers.found(caller, false),
+        _ => {}
+    }
+    match answer {
         // Twilio reads the answer as instructions; an empty document gives none.
         Answer::Accepted if shared.platform == Platform::Sms => (
             StatusCode::OK,

@@ -27,6 +27,14 @@ pub trait BoundUseAuthorizer: Send + Sync {
         let _ = ledger;
         async { Ok(()) }
     }
+    /// Publish the record of a verification use that found no valid signature. Whoever knows a
+    /// callback's URL can cause one, so an endpoint may gather them before it tells the space.
+    fn record_rejection(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.record_use(ledger)
+    }
 }
 /// How an endpoint reaches its custodian's gate: the authenticated local socket of a
 /// separately run custodian, or the supervisor's channel to the managed custodian child.
@@ -48,6 +56,12 @@ impl<A: BoundUseAuthorizer + ?Sized> BoundUseAuthorizer for Arc<A> {
         ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
     ) -> impl Future<Output = Result<()>> + Send {
         (**self).record_use(ledger)
+    }
+    fn record_rejection(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).record_rejection(ledger)
     }
 }
 impl<G: Gate + ?Sized> Gate for Arc<G> {
@@ -145,33 +159,43 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))??;
         match answer {
             GateAnswer::Use(answer) => {
-                if let Some(ledger) = answer.ledger.clone() {
-                    // The use happened or was refused on the record; if that record cannot be
-                    // published the caller cannot know what the space was told.
-                    self.authorizer
-                        .record_use(ledger)
-                        .await
-                        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?;
-                }
-                match answer.result {
+                let result = match answer.result {
                     rtk_proto::UseResult::Done { output, .. } => {
                         Output::decode(&output).map_err(crate::error::mapped)
                     }
                     rtk_proto::UseResult::Refused(o) => Err(o.into()),
+                };
+                if let Some(ledger) = answer.ledger {
+                    // The use happened or was refused on the record; if that record cannot be
+                    // published the caller cannot know what the space was told.
+                    let rejected = request.operation() == "verify"
+                        && !result.as_ref().is_ok_and(|(_, body)| valid(body) == Some(true));
+                    let recorded = if rejected {
+                        self.authorizer.record_rejection(ledger).await
+                    } else {
+                        self.authorizer.record_use(ledger).await
+                    };
+                    recorded.map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?;
                 }
+                result
             }
             GateAnswer::Refused(o) => Err(o.into()),
             _ => Err(Outcome::Malformed.into()),
         }
     }
 }
+/// What a verification use answered of the signature it was asked about.
+fn valid(body: &[u8]) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("valid")?
+        .as_bool()
+}
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Whether the custodian finds the signature in `request`, a verification use, valid.
     pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
         let (status, bytes) = self.use_bound(handle, request, None).await?;
-        let answer: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        match answer.get("valid").and_then(serde_json::Value::as_bool) {
+        match valid(&bytes) {
             Some(valid) if status == 200 => Ok(valid),
             _ => Err(Outcome::TargetUnavailable.into()),
         }

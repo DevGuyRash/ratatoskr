@@ -18,10 +18,12 @@
 
 use std::collections::BTreeSet;
 
+use rtk_delivery::OutboundKind;
+use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_proto::{Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, Signed};
 use rtk_types::{
-    DeviceId, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, SpaceId,
-    Timestamp,
+    DeviceId, E3Stance, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
+    SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,16 +47,14 @@ pub struct BridgeAttachment {
     /// Who attaches it. Approval is a requirement on top of the right to attach (PRD §17.6,
     /// §6.9), so the attacher's own approval never counts toward it.
     pub attacher: PrincipalId,
-    /// The platform the bridge keeps carrying the space to.
+    /// The platform the bridge keeps carrying the space to, by its registered name.
     pub platform: String,
     pub mode: BridgeMode,
     /// Who operates the bridge; empty counts as the host (PRD §17.6).
     pub operator: String,
     pub infrastructure: String,
     /// The effect stance the platform's declared class gives its posts.
-    pub stance: String,
-    /// What the platform does with what it receives, in the words the approver is shown.
-    pub statement: String,
+    pub stance: E3Stance,
     /// The most messages the attachment may carry before it needs a new approval.
     pub reach_bound: u64,
     /// When the approval, and with it the attachment, ends.
@@ -79,32 +79,171 @@ impl BridgeAttachment {
         }
     }
 
-    /// The wording the ceremony shows for these arguments.
-    pub(crate) fn render(&self, space: SpaceId) -> String {
-        let mode = match self.mode {
-            BridgeMode::RelaySealed => "relay-sealed",
-            _ => "mirror",
+    /// The wording the ceremony shows for these arguments. What the platform does with what it
+    /// receives is this endpoint's own statement of the mode, and the parties are quoted as what
+    /// the attacher declares: nothing here is prose the requester supplied (PRD §6.9).
+    fn render(&self, space: SpaceId) -> Result<String> {
+        let (platform, _) = platform(&self.platform)?;
+        let (mode, statement) = match self.mode {
+            BridgeMode::RelaySealed => (
+                "relay-sealed",
+                format!("{RELAY_LABEL} Visible to mail providers: {UNPROTECTED_FIELDS}."),
+            ),
+            BridgeMode::Mirror => ("mirror", format!("{platform}: {MIRROR_APPROVAL}")),
+            // Notify attaches no bridge to a space.
+            BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
         };
         let party = |value: &str| {
             if value.trim().is_empty() {
                 "undeclared (counted as host-operated)".to_owned()
             } else {
-                value.to_owned()
+                format!("{value:?}, as the attacher declares")
             }
         };
-        format!(
-            "Attach bridge {} to space {space} in {mode} mode. Platform: {}. Operator: {}. \
-             Infrastructure: {}. Effect stance: {}. {} This attaches the bridge; it does not opt \
-             any author in. Until the bridge's declaration is sequenced and acknowledged, nothing \
-             crosses it.\n",
+        Ok(format!(
+            "Attach bridge {} to space {space} in {mode} mode. Platform: {platform}. Operator: {}. \
+             Infrastructure: {}. Effect stance: {}. {statement} This attaches the bridge; it does \
+             not opt any author in. Until the bridge's declaration is sequenced and acknowledged, \
+             nothing crosses it.\n",
             self.bridge,
-            self.platform,
             party(&self.operator),
             party(&self.infrastructure),
             self.stance,
-            self.statement
-        )
+        ))
     }
+}
+
+/// What approving a mirror accepts of its platform (PRD §17.6).
+pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
+/// What a relay-sealed bridge protects, and from whom it does not (PRD §17.6).
+pub const RELAY_LABEL: &str =
+    "encrypted from the bridge to your key; the bridge operator can read it,";
+pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
+
+/// A platform a bridge can carry a space to, by its registered name: the name a person is shown,
+/// and what kind of effect a post there is (PRD §10.6). An unknown one is refused, not repeated.
+fn platform(name: &str) -> Result<(&'static str, OutboundKind)> {
+    use OutboundKind::{BridgeChat, BridgeEmail, BridgePhone};
+    Ok(match name {
+        "email" => ("Email", BridgeEmail),
+        "slack" => ("Slack", BridgeChat),
+        "github" => ("GitHub", BridgeChat),
+        "discord" => ("Discord", BridgeChat),
+        "sms" => ("SMS", BridgePhone),
+        "teams" => ("Microsoft Teams", BridgeChat),
+        // A call is heard by whoever carries it, and the label names them (§6.14).
+        "voice" => (
+            "Phone calls through Telnyx and the telephone carriers",
+            BridgePhone,
+        ),
+        "matrix" => ("Matrix", BridgeChat),
+        "telegram" => ("Telegram", BridgeChat),
+        _ => return Err(Outcome::CapabilityAbsent.into()),
+    })
+}
+/// The name a person is shown for the platform registered as `name`.
+pub fn platform_display(name: &str) -> Result<&'static str> {
+    platform(name).map(|(display, _)| display)
+}
+/// What kind of effect a post to the platform registered as `name` is.
+pub fn platform_effect(name: &str) -> Result<OutboundKind> {
+    platform(name).map(|(_, kind)| kind)
+}
+
+/// The control message that tells a space of an attachment it approved.
+pub const ATTACHMENT: &str = "rtk-bridges.attachment";
+/// Sequenced member-visible declaration. Local platform credential handles are deliberately
+/// absent; they belong only to the endpoint/custodian configuration, never the space feed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BridgeDeclaration {
+    pub registration: RegistrationId,
+    pub generation: Generation,
+    pub space: SpaceId,
+    pub registrant: PrincipalId,
+    pub device: DeviceId,
+    pub destination: Destination,
+    pub expires: Timestamp,
+    pub approval_text: String,
+}
+/// A mirror or relay-sealed attachment as the space is told of it: the declaration, and the
+/// bridge endpoint it admitted to the space. Notify has no member bridge (PRD §17.6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BridgeAnnouncement {
+    pub declaration: BridgeDeclaration,
+    pub bridge: PrincipalId,
+    /// The space's approval of the attachment, sealed here because the bridge joins after it was
+    /// given and cannot read what came before. An attachment without it carries nothing.
+    pub approved: Option<BridgeApproved>,
+}
+/// The approvals an attachment relied on and the reach they bound it to (PRD §6.9 standing scope).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BridgeApproved {
+    pub reach_bound: u64,
+    pub approval: StandingApproval,
+    /// The attacher's armored certificate for relay-sealed mail (see `AttachPlan`).
+    pub relay_certificate: Option<String>,
+}
+/// The typed arguments the space's approvers sign for `declaration` (PRD §17.6, §6.9): the
+/// platform, who operates the bridge, and what the platform keeps. The attacher and the bridge
+/// derive them from the same declaration, so the approvals they judge are over the same words.
+pub fn attachment_of(
+    declaration: &BridgeDeclaration,
+    bridge: PrincipalId,
+    reach_bound: u64,
+) -> Result<BridgeAttachment> {
+    let DestinationKind::Bridge { platform, mode } = &declaration.destination.kind else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let (_, outbound) = self::platform(platform)?;
+    let (operator, infrastructure) = match &declaration.destination.placement {
+        Placement::Service {
+            operator,
+            infrastructure,
+        } => (
+            operator
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            infrastructure
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        ),
+        Placement::EndpointLocal => return Err(Outcome::PolicyDenied.into()),
+    };
+    Ok(BridgeAttachment {
+        registration: declaration.registration,
+        bridge,
+        attacher: declaration.registrant,
+        platform: platform.clone(),
+        mode: *mode,
+        operator,
+        infrastructure,
+        stance: outbound.default_stance(),
+        reach_bound,
+        expires: declaration.expires,
+    })
+}
+/// What an approver of a standing registration is shown, from its typed arguments alone. `scope`
+/// is what the approval would sign: a request whose scope is not the one its arguments state asks
+/// for something else than it shows, and is not rendered (PRD §6.9).
+pub(crate) fn render_standing(
+    op: &str,
+    args: &[u8],
+    space: SpaceId,
+    scope: &ApprovalScope,
+) -> Result<String> {
+    let (stated, text) = if op == OP {
+        let attachment: BridgeAttachment = rtk_codec::from_slice(args)?;
+        (attachment.scope(space), attachment.render(space)?)
+    } else {
+        let webhook: EgressWebhook = rtk_codec::from_slice(args)?;
+        (webhook.scope(space), webhook.render(space)?)
+    };
+    if stated != *scope {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(text)
 }
 
 /// A registration whose approval covers deliveries that do not exist yet: what the approvers
@@ -273,46 +412,60 @@ pub(crate) fn record_ask(
 pub const EGRESS_OP: &str = "webhook:register";
 
 /// An egress webhook the space is asked to approve (PRD §17.3 "Registration rights"): the member's
-/// endpoint will send matching messages, as plaintext, to a sink outside Ratatoskr.
+/// endpoint will send matching messages, as plaintext, to a sink outside Ratatoskr. It is the whole
+/// registration, so nothing about it can change after approval, and an approver is shown its facts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressWebhook {
-    pub registration: RegistrationId,
-    /// Whose endpoint sends. Its own approval never counts, as for a bridge.
-    pub registrant: PrincipalId,
-    pub selector: String,
-    /// What the registration's own text says of the sink, its effect scope, its signing and what
-    /// control is lost.
-    pub statement: String,
-    /// The digest of the whole registration, so nothing about it can change after approval.
-    pub digest: [u8; 32],
+    /// The registrant in it is whose endpoint sends. Its own approval never counts, as for a
+    /// bridge.
+    pub config: rtk_webhooks::registration::Config,
+    /// The key each payload is encrypted to, where the sink holds one.
+    pub age_recipient: Option<String>,
     pub reach_bound: u64,
-    pub expires: Timestamp,
 }
 impl EgressWebhook {
-    pub(crate) fn render(&self, space: SpaceId) -> String {
-        format!(
-            "Register egress webhook {} of {} in space {space}. {}\n",
-            self.registration, self.registrant, self.statement
-        )
+    fn render(&self, space: SpaceId) -> Result<String> {
+        if self.config.kind != rtk_webhooks::registration::Kind::Egress
+            || self.config.space != space
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let refused = |error: rtk_webhooks::Error| {
+            SdkError::Outcome(rtk_types::HasOutcome::outcome(&error))
+        };
+        let encryption = match &self.age_recipient {
+            Some(recipient) => {
+                // A key is a key: anything else in its place is not shown.
+                rtk_webhooks::event::recipient(recipient).map_err(refused)?;
+                format!("Each payload is encrypted to {recipient}.")
+            }
+            None => "Whoever carries it to the sink inside its TLS can read each payload.".into(),
+        };
+        Ok(format!(
+            "Register egress webhook {} of {} in space {space}. It {} {encryption}\n",
+            self.config.id,
+            self.config.registrant,
+            self.config.approval_text().map_err(refused)?
+        ))
     }
 }
 impl Standing for EgressWebhook {
     const OP: &'static str = EGRESS_OP;
     fn registration(&self) -> RegistrationId {
-        self.registration
+        self.config.id
     }
     fn scope(&self, space: SpaceId) -> ApprovalScope {
         ApprovalScope::Standing {
             selector: format!(
                 "messages of space {space} matching {} sent by webhook {}",
-                self.selector, self.registration
+                self.config.selector, self.config.id
             ),
             reach_bound: self.reach_bound,
-            expiry: self.expires,
+            expiry: self.config.expires,
         }
     }
     fn excluded(&self) -> Vec<PrincipalId> {
-        vec![self.registrant]
+        vec![self.config.registrant]
     }
 }
 
@@ -528,48 +681,152 @@ impl Endpoint {
     ) -> Result<()> {
         let attachment = attachment.clone();
         let standing = standing.clone();
-        self.run(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            let args = attachment.args()?;
-            let schema = schema::<S>(ctx);
-            let held: Vec<Held> = standing
-                .approvals
-                .iter()
-                .map(|carried| {
-                    (
-                        HeldApproval {
-                            approval: carried.approval.clone(),
-                            device: carried.device,
-                            principal: carried.approval.statement.approver_principal,
-                            // Where the approver sent it is not part of what it proves.
-                            message: MessageRef {
-                                space,
-                                seq: rtk_types::Seq(0),
-                                header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
-                            },
-                        },
-                        carried.ceremony.clone(),
-                    )
-                })
-                .collect();
-            let mut judged = decision(ctx, &record, &attachment, &args, &schema)?;
-            // The approvals are judged where they were signed and when the attachment was
-            // sequenced. The revocation feed cannot vouch for that past moment, and this member
-            // never held the approvers' device postures: the attacher's commit point checked both.
-            judged.generation = standing.generation;
-            judged.at = at;
-            judged.standing_fresh = true;
-            judged.posture = false;
-            let counted = approval::judge(ctx, &judged, held)?;
-            if counted.len() != standing.approvals.len() {
-                // Everything the announcement relies on must count: an approval that does not is
-                // not evidence of anything.
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            Ok(())
-        })
-        .await
+        self.run(move |ctx| verify_standing(ctx, space, &attachment, &standing, at))
+            .await
     }
+}
+/// Judge the approvals an announcement carried at `at`, when it was sequenced.
+fn verify_standing<S: Standing>(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    attachment: &S,
+    standing: &StandingApproval,
+    at: Timestamp,
+) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    let args = attachment.args()?;
+    let schema = schema::<S>(ctx);
+    let held: Vec<Held> = standing
+        .approvals
+        .iter()
+        .map(|carried| {
+            (
+                HeldApproval {
+                    approval: carried.approval.clone(),
+                    device: carried.device,
+                    principal: carried.approval.statement.approver_principal,
+                    // Where the approver sent it is not part of what it proves.
+                    message: MessageRef {
+                        space,
+                        seq: rtk_types::Seq(0),
+                        header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+                    },
+                },
+                carried.ceremony.clone(),
+            )
+        })
+        .collect();
+    let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
+    // The approvals are judged where they were signed and when the attachment was
+    // sequenced. The revocation feed cannot vouch for that past moment, and this member
+    // never held the approvers' device postures: the attacher's commit point checked both.
+    judged.generation = standing.generation;
+    judged.at = at;
+    judged.standing_fresh = true;
+    judged.posture = false;
+    let counted = approval::judge(ctx, &judged, held)?;
+    if counted.len() != standing.approvals.len() {
+        // Everything the announcement relies on must count: an approval that does not is
+        // not evidence of anything.
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    Ok(())
+}
+
+/// Keep where an attachment was announced, for the readers of what its bridge seals.
+pub(crate) fn record_announcement(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    at: Timestamp,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(attachment) = rtk_codec::from_slice::<BridgeAnnouncement>(body) else {
+        return Ok(());
+    };
+    if attachment.declaration.registrant != sender
+        || attachment.declaration.space != record.space
+        || attachment.bridge == sender
+        || !record.policy.holds_at(sender, OP, ctx.now)
+    {
+        return Ok(());
+    }
+    let Some(approved) = attachment.approved else {
+        return Ok(());
+    };
+    let Ok(typed) = attachment_of(
+        &attachment.declaration,
+        attachment.bridge,
+        approved.reach_bound,
+    ) else {
+        return Ok(());
+    };
+    // Judged under the policy in force as it was sequenced. An approver this member does not know
+    // yet leaves it undecided, and a reader asks again.
+    let judged = crate::receive::verdict(verify_standing(
+        ctx,
+        record.space,
+        &typed,
+        &approved.approval,
+        at,
+    ))?
+    .is_ok();
+    ctx.tx.put(
+        ANNOUNCED,
+        &[
+            record.space.as_bytes().as_slice(),
+            typed.bridge.as_bytes(),
+            typed.registration.as_bytes(),
+        ]
+        .concat(),
+        &Announced {
+            attachment: typed,
+            approval: approved.approval,
+            at,
+            judged,
+        },
+    )
+}
+const ANNOUNCED: &str = "bridge-announced";
+#[derive(Serialize, Deserialize)]
+struct Announced {
+    attachment: BridgeAttachment,
+    approval: StandingApproval,
+    /// When the announcement was sequenced.
+    at: Timestamp,
+    judged: bool,
+}
+
+/// Whether `principal` is a bridge this space was told of and approved for `platform` (PRD §17.6),
+/// or the bridge its own membership lock names (§6.11). A member that is neither speaks for no
+/// platform, whatever its messages look like.
+pub(crate) fn is_bridge(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    platform: &str,
+) -> Result<bool> {
+    let record = space::load(ctx.tx, space)?;
+    if let space::SpaceKind::BridgedPair { bridge, .. } = &record.policy.kind {
+        return Ok(*bridge == principal);
+    }
+    let prefix = [space.as_bytes().as_slice(), principal.as_bytes()].concat();
+    for (_, held) in ctx.tx.scan::<Announced>(ANNOUNCED, &prefix)? {
+        if held.attachment.platform == platform
+            && (held.judged
+                || crate::receive::verdict(verify_standing(
+                    ctx,
+                    space,
+                    &held.attachment,
+                    &held.approval,
+                    held.at,
+                ))?
+                .is_ok())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn carry(

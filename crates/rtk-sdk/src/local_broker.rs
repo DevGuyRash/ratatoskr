@@ -302,6 +302,7 @@ pub(crate) fn initial_policy(
         policy.join_mode = record.policy.policy.join_mode;
     }
     policy.confidentiality = record.policy.policy.confidentiality;
+    policy.webhooks = record.policy.policy.webhooks_allowed;
     policy.generation = record.policy.generation;
     Ok(policy)
 }

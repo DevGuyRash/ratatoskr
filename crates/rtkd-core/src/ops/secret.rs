@@ -2455,8 +2455,28 @@ pub(crate) async fn post_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
-    let position = endpoint.space_position(space).await.map_err(domain)?;
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
+    post_record(endpoint, client, space, "rtk.secret.use-ledger/1", body).await
+}
+/// Post several use-ledger records as one message.
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) async fn post_ledgers(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    ledgers: &[rtk_proto::Signed<rtk_custodian::UseLedgerEntry>],
+) -> Result<rtk_types::Seq> {
+    let body = rtk_codec::to_vec(ledgers).map_err(domain)?;
+    post_record(endpoint, client, space, "rtk.secret.use-ledger-batch/1", body).await
+}
+async fn post_record(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    name: &str,
+    body: Vec<u8>,
+) -> Result<rtk_types::Seq> {
+    let position = endpoint.space_position(space).await.map_err(domain)?;
     let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
         .map_err(domain)?;
     let key = rtk_types::RequestId::from_bytes(
@@ -2470,7 +2490,7 @@ pub(crate) async fn post_ledger(
                 space,
                 position.main_thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: "rtk.secret.use-ledger/1".into(),
+                    name: name.into(),
                     body,
                 }),
             ),
