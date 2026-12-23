@@ -7945,6 +7945,15 @@
         "accepted": false,
         "code": "ABCD-EFGH-JKMN-PQRS",
         "deadline": 5000,
+        "guest_of": {
+          "creator": {
+            "handle": "builder@example.org",
+            "kind": "human",
+            "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "space_name": "Example"
+        },
         "outcome": null,
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",

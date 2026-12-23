@@ -241,6 +241,20 @@ pub struct LinkRedeemerView {
     /// The proposal whose confirmation admits it, where codes are compared.
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
+    /// Who asks, by the credential its org signed. A device that enrolls is nobody yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<LinkPartyView>,
+}
+
+/// Who made a join link, or who redeemed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkPartyView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub handle: Option<String>,
+    #[schemars(with = "Via<rtk_types::OrgId>")]
+    pub org: rtk_types::OrgId,
+    pub kind: super::RequesterKind,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.

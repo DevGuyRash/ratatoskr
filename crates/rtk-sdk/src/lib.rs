@@ -139,7 +139,7 @@ pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkEnrollment};
-pub use link_join::{LinkRedemption, OpenedJoinTicket};
+pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
 pub use consent_review::{ConsentReview, ConsentUnderReview};

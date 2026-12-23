@@ -253,6 +253,19 @@ pub struct JoinView {
     /// control, before they admit this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// For a redeemed link: where it leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_of: Option<GuestOfView>,
+}
+
+/// The space a join link leads to. Whoever joins by it is a guest there: it reads every thread
+/// from then on, sends text in the ones the link names, and holds no other right (§13.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GuestOfView {
+    /// What the link's creator calls the space.
+    pub space_name: String,
+    /// Who made the link and decides.
+    pub creator: Option<crate::dto::LinkPartyView>,
 }
 
 /// Approve or decline a pending join request with any required ceremony.
