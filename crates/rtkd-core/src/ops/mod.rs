@@ -402,7 +402,7 @@ pub async fn dispatch_with_caller(
         // Recording a call starts media at this endpoint, so the call driver completes it.
         #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
-            return call::dispatch(operation, request, context).await;
+            return apart(move || call::dispatch(operation, request, context)).await;
         }
         if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } = decision {
             let confirmation = input
