@@ -257,7 +257,13 @@ pub(crate) fn held_view(
         }
         // A derived message says itself what it was made from.
         Payload::External(external) if !external.source.starts_with(DERIVED) => {
-            let told = crate::external::read(ctx, message.space, held.sender, &external)?;
+            let told = crate::external::read(
+                ctx,
+                message.space,
+                held.sender,
+                held.annotation.statement.delivered_at,
+                &external,
+            )?;
             from_outside(external, told)
         }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
