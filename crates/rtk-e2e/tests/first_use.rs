@@ -682,7 +682,8 @@ fn a_first_conversation() {
         let reply = machine.rtk(Some("helper"), &["dm", person]);
         (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
     });
-    machine.done(None, &["space", "create", "--name", "team"]);
+    let team = ["space", "create", "--name", "team", "--without-separation"];
+    machine.done(None, &team);
     for round in 0..3 {
         for (from, to, name) in [
             (None, Some("helper"), "person"),
