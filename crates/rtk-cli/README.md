@@ -67,6 +67,14 @@ Use `rtk bundle export --space "$space" --output-dir trip` to write the signed b
 
 Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 
+## Introductions, archives and backups
+
+`rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
+
+`rtk archive read` shows what a space's custodians archived, including messages sent before you joined. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
+
+`rtk backup create --recovery-key HEX --output-dir DIR` writes a backup of contacts, consent and verification state, sealed to an X25519 public key you keep the seed of. `--with-history` also takes the space's plaintext history, and the space then shows that your device keeps a user backup. Messages with a burn class are never included. `rtk backup restore` never loosens the consent in force and never restores a space: this device rejoins its spaces. `rtk backup read` shows the restored history.
+
 ## Claims and reminders
 
 Use `rtk claim --args @claim.json`, `rtk claim renew --args @claim.json` and `rtk claim release --args @claim.json` with the request's space, request ID, fencing generation and lease in milliseconds. The default broker ceiling is ten minutes. The sequencer measures the lease from acceptance and refuses longer leases. Renewing preserves the later of the current expiry and the requested deadline. A generation that has already expired cannot be renewed.
