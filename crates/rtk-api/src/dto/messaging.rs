@@ -152,6 +152,10 @@ pub struct SpaceUpdateRequest {
     pub kt_max_staleness: Option<DurationMs>,
     #[serde(default)]
     pub verified_within: Option<VerifiedWithinPolicy>,
+    /// The caller was told that listing this transparent space makes public what is said in it
+    /// from then on. Without it such a change is refused and says so.
+    #[serde(default)]
+    pub goes_public: bool,
     /// Who may write which register, as the complete table (PRD §6.13). A register it does not
     /// name can be written by every member that may send.
     #[serde(default)]
@@ -1107,8 +1111,8 @@ pub struct PostView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// The author, once its device's signatures verified under a key this endpoint authenticated.
-    /// Absent for a device this endpoint knows nothing about: who wrote the post is then only the
-    /// broker's word.
+    /// Absent for a device this endpoint knows nothing about, or not that it changed its key: who
+    /// wrote the post, and that it says this, is then only the broker's word.
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub author: Option<PrincipalId>,
     pub text: String,

@@ -553,6 +553,7 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
             })
             .await,
     );

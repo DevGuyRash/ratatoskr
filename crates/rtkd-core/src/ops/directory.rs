@@ -12,28 +12,33 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    let (space, principal, card) = match request {
+    let (space, principal, card, goes_public) = match request {
         Request::DirectoryCard(ListingRequest { space, principal })
         | Request::DirectoryUnlist(ListingRequest { space, principal }) => {
-            (space, principal, Default::default())
+            (space, principal, Default::default(), false)
         }
         Request::DirectoryList(ListingEditRequest {
             space,
             principal,
             card,
+            goes_public,
         })
         | Request::DirectoryEdit(ListingEditRequest {
             space,
             principal,
             card,
-        }) => (space, principal, card),
+            goes_public,
+        }) => (space, principal, card, goes_public),
         _ => return Err(Error::malformed("directory operation mismatch")),
     };
     if space.is_some() && principal.is_some() {
         return Err(Error::malformed("one listing at a time"));
     }
     let listing = match space {
-        Some(space) => of_space(operation, space, card, context.endpoint()?.as_ref()).await?,
+        Some(space) => {
+            let runtime = context.endpoint()?;
+            of_space(operation, space, card, goes_public, runtime.as_ref()).await?
+        }
         None => {
             if operation != OperationId::DirectoryCard {
                 require_controller(&context).await?;
@@ -156,6 +161,7 @@ async fn of_space(
     operation: OperationId,
     space: SpaceId,
     card: rtk_api::dto::CardEdit,
+    goes_public: bool,
     runtime: &EndpointRuntime,
 ) -> Result<rtk_sdk::Listing> {
     let edit = card_edit(card)?;
@@ -169,6 +175,7 @@ async fn of_space(
         OperationId::DirectoryList => PolicyChange {
             discoverability: Some(Discoverability::Listed),
             card: Some(edit),
+            goes_public,
             ..Default::default()
         },
         OperationId::DirectoryEdit => PolicyChange {

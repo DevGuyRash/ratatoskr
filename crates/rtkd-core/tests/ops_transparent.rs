@@ -12,8 +12,7 @@ use api::completed;
 use rtk_api::{dto::*, ops};
 use rtk_proto::Signed;
 use rtk_types::{
-    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
-    SpaceId, WakeLevel,
+    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId, SpaceId,
 };
 use support::Fixture;
 
@@ -29,24 +28,13 @@ async fn until(mut check: impl AsyncFnMut() -> bool) {
 }
 
 fn text(space: SpaceId, text: &str, n: u8) -> MessageSendRequest {
-    MessageSendRequest {
-        space,
-        thread: None,
-        text: text.into(),
-        idempotency_key: RequestId::from_bytes([n; 16]),
-        reply_to: None,
-        automatic: None,
-        quote: None,
-        mentions: vec![],
-        role_mentions: vec![],
-        refs: vec![],
-        attachments: vec![],
-        wake: WakeLevel::None,
-        wake_targets: vec![],
-        retention: None,
-        burn: None,
-        derivative_policy: None,
-    }
+    serde_json::from_value(serde_json::json!({
+        "space": space, "thread": null, "text": text,
+        "idempotency_key": RequestId::from_bytes([n; 16]),
+        "reply_to": null, "quote": null, "retention": null, "burn": null,
+        "derivative_policy": null,
+    }))
+    .unwrap()
 }
 
 async fn search(
@@ -225,12 +213,18 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     })
     .await;
     until(async || {
-        search(&a, forum, "", PostOrderView::Reactions)
+        search(&a, forum, "squirrels", PostOrderView::Newest)
             .await
             .first()
-            .is_some_and(|post| post.message == spam && post.reactions["disagree"] == 1)
+            .is_some_and(|post| post.reactions.get("disagree") == Some(&1))
     })
     .await;
+    assert!(
+        search(&a, forum, "", PostOrderView::Reactions)
+            .await
+            .is_empty(),
+        "what is rejected is not lifted by it"
+    );
 
     // Bob moderates once he holds `burn`, and nothing more.
     let burn = BurnRequest {

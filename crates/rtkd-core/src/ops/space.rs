@@ -124,6 +124,7 @@ pub(super) async fn dispatch(
                 kt_max_staleness: input.kt_max_staleness,
                 verified_within: input.verified_within.map(verified_within),
                 witness_k,
+                goes_public: input.goes_public,
                 register_writers: input.register_writers.map(register_writers),
                 ..Default::default()
             };
@@ -692,6 +693,8 @@ pub(super) async fn commit_policy(
         crate::api::completed(operation, committed)
     }
 }
+/// What a person reads before a transparent space becomes Listed (PRD §6.2, §17.5).
+const GOES_PUBLIC: &str = "Listing this transparent space makes public everything said in it from now on: anyone can search it and read it in a feed. What was said before stays with the members and the host. To list it, repeat the change with \"goes_public\": true.";
 /// Sequence one policy change of a space and bring the broker in line with it.
 pub(super) async fn apply_policy(
     operation: OperationId,
@@ -700,6 +703,15 @@ pub(super) async fn apply_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<rtk_api::dto::Committed> {
+    if !change.goes_public
+        && endpoint
+            .endpoint()
+            .goes_public(space, &change)
+            .await
+            .map_err(domain)?
+    {
+        return Err(Error::refused(Outcome::PolicyDenied, GOES_PUBLIC));
+    }
     let client = endpoint.sequencer().await?;
     let (outbox, generation) = endpoint
         .endpoint()

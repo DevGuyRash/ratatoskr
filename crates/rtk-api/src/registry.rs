@@ -240,8 +240,10 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain | SpaceSearch
-            | SecurityAnswer => result.extend([F::SignatureInvalid, F::DecryptFailed]),
+            SpaceInventory | DisclosureDetail | Evidence | Explain | SecurityAnswer => {
+                result.extend([F::SignatureInvalid, F::DecryptFailed])
+            }
+            SpaceSearch => result.extend([F::SignatureInvalid, F::HeaderMismatch]),
             SecretUse => result.extend([F::DecryptFailed, F::DeclinedByExecutor]),
             SecretRelay => result.push(F::DecryptFailed),
             // The tool's use of a secret is a request that this endpoint's own rules can decline.

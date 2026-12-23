@@ -1997,8 +1997,13 @@ where
             ));
         }
         if let Some(body) = &body {
-            crate::posts::sequenced(&mut txn, acceptance.seq, digest, caller.principal, body)
-                .await?;
+            let message = crate::posts::Sequenced {
+                seq: acceptance.seq,
+                digest,
+                author: caller.principal,
+                header: &header,
+            };
+            crate::posts::sequenced(&mut txn, message, body).await?;
         }
         next.next_seq = Seq(acceptance.seq.0 + 1);
         if header.op_class == OpClass::Control
@@ -2321,9 +2326,9 @@ where
         })
     }
 
-    /// What `caller` may read of this space at the broker: anyone, a Listed transparent space; a
-    /// member, any transparent space from where it joined (§7.3). Every other space, existing or
-    /// not, gets the uniform not-found.
+    /// What `caller` may read of this space at the broker: anyone, a transparent space from where
+    /// it became Listed; a member, any transparent space from where it joined (§7.3), or from
+    /// there if that is earlier. Every other space, existing or not, gets the uniform not-found.
     async fn reading(&self, caller: Option<&Caller>) -> BrokerResult<crate::posts::Reading> {
         if !self.exists() || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
         {
@@ -2342,11 +2347,18 @@ where
         {
             member = Some(entry);
         }
-        let since = match member {
-            _ if listed => Seq(1),
-            Some(entry) => entry.joined_at,
-            None => return Err(BrokerError::not_found()),
+        let public = if listed {
+            let since = crate::posts::public_since(&self.shared.journals.primary, self.space);
+            Some(since.await?.unwrap_or(self.state.next_seq))
+        } else {
+            None
         };
+        let joined = member.map(|entry| entry.joined_at);
+        let since = joined
+            .into_iter()
+            .chain(public)
+            .min()
+            .ok_or_else(BrokerError::not_found)?;
         Ok(crate::posts::Reading {
             listed,
             card: self.policy.card.clone(),

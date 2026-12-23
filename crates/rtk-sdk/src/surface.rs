@@ -272,6 +272,17 @@ pub(crate) fn held_view(
             }
             content(&ctx.inner.registry, Some(header), Payload::Notice(notice))?
         }
+        // A copy that everyone can read does not say what it was made from (§6.2). Its members were
+        // told.
+        Payload::External(external) if external.source == rtk_delivery::UNNAMED_SOURCE => {
+            let mut copy = derived(&external.content);
+            let told = receive::verdict(crate::derivation::held_manifest(ctx, message))?;
+            if let (Some(MessageContent::Derived { sources }), Ok(told)) = (&mut copy.content, told)
+            {
+                *sources = told.statement.selection.sources;
+            }
+            copy
+        }
         // A derived message says itself what it was made from.
         Payload::External(external) if !external.source.starts_with(DERIVED) => {
             let told = crate::external::read(

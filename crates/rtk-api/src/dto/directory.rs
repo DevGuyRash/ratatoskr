@@ -58,6 +58,10 @@ pub struct ListingEditRequest {
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub principal: Option<PrincipalId>,
     pub card: CardEdit,
+    /// For a transparent space that is not listed yet: the caller was told that what is said in it
+    /// from then on is public. Without it the listing is refused and says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub goes_public: bool,
 }
 
 /// Who could find it: listed means the card is in the directory exactly as shown here.

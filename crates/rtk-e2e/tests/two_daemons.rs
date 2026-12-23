@@ -438,6 +438,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         witnesses: None,
         kt_max_staleness: None,
         verified_within: Some(VerifiedWithinPolicy::Within(minute)),
+        goes_public: false,
         register_writers: None,
     };
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);

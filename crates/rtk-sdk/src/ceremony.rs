@@ -240,6 +240,8 @@ pub struct GrowthDecision {
     pub added: Vec<AddedDevice>,
     /// Devices removed.
     pub removed: Vec<DeviceId>,
+    /// Somebody else made the transparent space public (§6.2).
+    pub public: bool,
 }
 
 /// Joining a space whose invitation waits in the airlock.
@@ -457,10 +459,13 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::DestinationGrowth(growth) => {
-            text.push_str(&format!(
-                "The membership of space {} changed since you last sent (membership generation {}).\n",
-                growth.space, growth.membership_generation
-            ));
+            let changed = !growth.added.is_empty() || !growth.removed.is_empty();
+            if changed || !growth.public {
+                text.push_str(&format!(
+                    "The membership of space {} changed since you last sent (membership generation {}).\n",
+                    growth.space, growth.membership_generation
+                ));
+            }
             for added in &growth.added {
                 if added.new_principal {
                     text.push_str(&format!(
@@ -477,7 +482,16 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             for removed in &growth.removed {
                 text.push_str(&format!("- removed device {removed}\n"));
             }
-            text.push_str("Send to this membership?\n");
+            if growth.public {
+                text.push_str(&format!(
+                    "Space {} became public since you last sent. {} {}\nWhat you wrote for it before and has not been sent waits for this decision.\nSend to everyone from now on? To decline withdraws what waits.\n",
+                    growth.space,
+                    rtk_labels::labels::TRANSPARENT_TEXT,
+                    rtk_labels::labels::PUBLIC_TEXT
+                ));
+            } else {
+                text.push_str("Send to this membership?\n");
+            }
         }
         TypedDecision::AirlockAsk(airlock) => {
             if airlock.direct {
@@ -889,7 +903,15 @@ impl Endpoint {
 fn transparent_notice(policy: &crate::SpacePolicy) -> String {
     match policy.policy.confidentiality {
         rtk_types::Confidentiality::Transparent => {
-            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+            let public = if policy.policy.discoverability == rtk_types::Discoverability::Listed {
+                format!(" {}", rtk_labels::labels::PUBLIC_TEXT)
+            } else {
+                String::new()
+            };
+            format!(
+                "Transparent. {}{public}\n",
+                rtk_labels::labels::TRANSPARENT_TEXT
+            )
         }
         rtk_types::Confidentiality::Sealed => String::new(),
     }
