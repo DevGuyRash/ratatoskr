@@ -26,7 +26,7 @@ done
 ip link set lo up
 ip link set "$device" up
 ip address add 10.0.2.15/24 dev "$device"
-state=/var/lib/custodian
+state=/root/custodian
 bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 127.0.0.1 \
   --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
   --conformance records/conformance.rce > status.part
