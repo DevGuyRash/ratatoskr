@@ -126,6 +126,14 @@ pub enum SurfaceError {
     Startup,
     #[error("the daemon ended while it started")]
     DaemonEnded,
+    #[error(
+        "the daemon this command started ended before it answered; what it wrote is above. Your request may have been carried out, so look before you repeat it. `rtk up` can always be repeated and goes on where it stopped. If it ends again, run `rtk daemon run` in a second terminal and repeat the command: what the daemon writes there is what a defect report needs"
+    )]
+    DaemonDied,
+    #[error(
+        "the daemon stopped before it answered. Your request may have been carried out, so look before you repeat it. What the daemon wrote last is in the terminal that runs `rtk daemon run`, or in the log of the service if you installed one (on Linux `journalctl --user`). Start it again with `rtk daemon run`"
+    )]
+    DaemonStopped,
     #[error("the configured credential already names the agent this command acts as")]
     TwoAgents,
     #[error(
@@ -167,7 +175,9 @@ impl HasOutcome for SurfaceError {
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
-            Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::OutcomeUnknown | Self::DaemonDied | Self::DaemonStopped => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::TimedOut => Outcome::TimedOut,
         }
     }
@@ -1041,7 +1051,10 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
             None => outcome.to_owned(),
         };
         if let Some(proposal_id) = reply.get("proposal_id").filter(|value| !value.is_null()) {
-            rendered.push_str(&format!(" proposal_id={proposal_id}"));
+            // Below a text of several lines, whose last one may be a code to type.
+            let apart = if rendered.contains('\n') { '\n' } else { ' ' };
+            rendered.push(apart);
+            rendered.push_str(&format!("proposal_id={proposal_id}"));
         }
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
@@ -1053,14 +1066,18 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match proposal_text(result)
+            let above = proposal_text(result)
                 .or_else(|| call_media_note(result).map(str::to_owned))
                 // A new backup's contents were read before its file was written.
-                .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)))
-            {
-                Some(note) => format!("{note}\n{text}"),
-                None => text,
-            }
+                .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
+            // Under a long answer, where a terminal ends.
+            let below =
+                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            [above, Some(text), below]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
         },
     )
 }
@@ -1075,6 +1092,24 @@ fn proposal_text(result: &serde_json::Value) -> Option<String> {
     .decode()
     .ok()?;
     Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
+}
+
+/// What somebody needs of the answer to `rtk up`: the ID that others reach this identity by, and
+/// what is in force for it.
+fn identity_note(result: &serde_json::Value) -> Option<String> {
+    let principal = result.get("principal")?.as_str()?;
+    let consent = result.pointer("/consent/explanation")?.as_str()?;
+    Some(format!("{consent}\nYour ID: {principal}"))
+}
+
+/// An invitation that nobody has answered yet looks like one that failed.
+fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
+    let waits = result.get("recipient").is_some()
+        && result.get("accepted")? == &serde_json::json!(false)
+        && result.get("outcome")?.is_null();
+    waits.then_some(
+        "The invitation is on its way. Nothing tells whether they were asked or have not answered. `rtk airlock list` shows when they joined.",
+    )
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the

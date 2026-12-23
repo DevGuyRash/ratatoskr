@@ -609,11 +609,12 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)?;
-            // What waited for this decision is decided by it.
-            crate::space::reconsider_airlock(ctx)
+            issue(ctx, held.as_ref(), next)
         })
-        .await
+        .await?;
+        // What waited for this decision is decided by it.
+        self.reconsider_airlock().await;
+        Ok(())
     }
 
     /// Take a controller-signed manifest that needs no objection window (F1): the first one, or

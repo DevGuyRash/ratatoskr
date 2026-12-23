@@ -629,11 +629,23 @@ async fn introduced(
             ),
         );
     }
+    if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        return crate::api::reported(
+            operation,
+            outcome,
+            None,
+            Some(
+                "the introduction ended without a conversation. Who or what ended it is not told. Repeat this command with `--new` to ask again",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,
         Some(proposal),
-        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
+        Some(
+            "they are asked first, and nothing tells their silence from a no. The conversation opens by itself once they accept: `rtk airlock list` shows whether they did, and repeating this command opens it or goes on waiting",
+        ),
     )
 }
 
@@ -956,7 +968,7 @@ async fn remove(
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them"
+                "you left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
             )),
         );
     }

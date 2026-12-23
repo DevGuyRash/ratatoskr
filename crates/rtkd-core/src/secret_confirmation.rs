@@ -173,7 +173,7 @@ impl DeviceInput {
         deadline: tokio::time::Instant,
         show: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        const WHAT: &str = "type the code this device shows under the decision";
+        const WHAT: &str = "that was not the code shown under the decision, so nothing was signed: run the command again and type the new code it shows";
         let mut random = [0u8; 5];
         rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut random)
             .map_err(|_| Error::refused(Outcome::Failed, "confirmation code entropy"))?;
@@ -182,7 +182,11 @@ impl DeviceInput {
         while self.chunks.try_recv().is_ok() {}
         show(&code)?;
         let line = self.line(deadline).await?;
-        if String::from_utf8_lossy(&line).trim_end() != format!("CONFIRM {code}") {
+        // The code alone says it: it was made after everything typed before was dropped.
+        let line = String::from_utf8_lossy(&line);
+        let typed = line.trim();
+        let typed = typed.strip_prefix("CONFIRM ").unwrap_or(typed);
+        if !typed.eq_ignore_ascii_case(&code) {
             return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
         }
         Ok(())
