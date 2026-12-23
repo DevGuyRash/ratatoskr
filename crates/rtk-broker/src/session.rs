@@ -2169,7 +2169,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
             member_of(shared, &caller, get.space).await?;
-            let chunk = shared.blobs.get(&get).await?;
+            let chunk = shared.blobs.get(&get, shared.now()).await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
@@ -2177,7 +2177,7 @@ where
             member_of(shared, &caller, expire.space).await?;
             shared
                 .blobs
-                .expire(caller.device, &expire, shared.now())
+                .expire(caller.device, &expire)
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
