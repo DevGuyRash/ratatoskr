@@ -22,7 +22,7 @@ use crate::{BrokerClient, ControllerWrite, Endpoint, Result, SdkError, TypedDeci
 /// How long a removal waits for the sequencer's acknowledgement.
 const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// The devices whose removal the person confirmed, each with the confirmation.
+/// The devices whose removal was decided, each with who decided it.
 pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
 
 /// What a confirmed identity proposal did.
@@ -119,26 +119,15 @@ impl Endpoint {
                 let in_shell = matches!(decision, IdentityDecision::LinkDevice { .. })
                     && confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell
                     && !crate::declaration::has_separate_device(ctx, principal)?;
-                if !in_shell {
-                    crate::ceremony::separated_device(
-                        ctx,
-                        principal,
-                        confirmation.statement.device,
-                    )?;
-                }
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
                     if in_shell {
                         crate::ceremony::Separation::Labeled
                     } else {
                         crate::ceremony::Separation::Required
                     },
-                    ctx.now,
                 )?;
                 let confirmed = match decision {
                     IdentityDecision::LinkDevice { invitation, offer } => {
@@ -152,8 +141,11 @@ impl Endpoint {
                         Confirmed::Done(IdentityOutcome::Linked(Box::new(approval)))
                     }
                     IdentityDecision::RemoveDevice { device } => {
-                        ctx.tx
-                            .put(REMOVAL_DECIDED, device.as_bytes(), &confirmation)?;
+                        ctx.tx.put(
+                            REMOVAL_DECIDED,
+                            device.as_bytes(),
+                            &rtk_broker::wire::RemovalGround::Confirmed(Box::new(confirmation)),
+                        )?;
                         Confirmed::Done(IdentityOutcome::RemovalDecided(device))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
@@ -261,7 +253,9 @@ impl Endpoint {
                 principal,
                 device: *device,
             };
-            let requested_at = removal.statement.removed_at;
+            // Not the removal's own time: an attempt after an outage would be refused as a replay, and
+            // the removal may be dated later than now.
+            let requested_at = self.now();
             let ack: rtk_broker::wire::AuthorityAck = client
                 .request(
                     &rtk_broker::wire::RevokeSubmit {
@@ -318,6 +312,7 @@ impl Endpoint {
                     announcement: announcement.clone(),
                     authority: None,
                     certificate: None,
+                    controllers: None,
                 },
             )
             .await?;

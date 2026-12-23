@@ -564,10 +564,12 @@ impl<G: Gate> Custody for SecretUse<G> {
                 Ok(Ok(GateAnswer::Refused(outcome))) => return Used::Refused(outcome),
                 _ => return Used::Unknown,
             };
+            let in_doubt = permit.is_some() && answer.in_doubt();
             let used = match answer.result {
                 rtk_proto::UseResult::Done { output, .. } => {
                     serde_json::from_slice(&output).map_or(Used::Unknown, Used::Done)
                 }
+                _ if in_doubt => Used::Unknown,
                 rtk_proto::UseResult::Refused(Outcome::OutcomeUnknown { .. }) => Used::Unknown,
                 rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),
             };

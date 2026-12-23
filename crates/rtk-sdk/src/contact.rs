@@ -108,6 +108,9 @@ pub struct SentIntroduction {
     pub status: IntroductionStatus,
     /// Who ended it through the space, if somebody did.
     pub ended_by: Option<PrincipalId>,
+    /// The recipient was added before and nothing was heard of it since: unless something is, its
+    /// device is removed before it is asked again.
+    pub replaces: bool,
 }
 
 /// Where an invitation that was withdrawn ended.
@@ -799,6 +802,7 @@ impl Endpoint {
                             .ended_by
                             .filter(|_| matches!(status, IntroductionStatus::Ended(_))),
                         status,
+                        replaces: matches!(sent.phase, Phase::Remove(_, Next::Again)),
                     });
                 }
             }
@@ -1039,7 +1043,7 @@ impl Endpoint {
                     if space::invitation_digest(&welcome.invitation)? != asked.invitation {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    self.meet_members(&welcome, client).await?;
+                    self.meet_members(&welcome, client, kt).await?;
                     self.run_changed(move |ctx| {
                         // A Welcome accepted before this step was recorded is not accepted again.
                         if !is_member(ctx, asked.space)? {
@@ -1280,6 +1284,19 @@ impl Endpoint {
             }
             Phase::Remove(device, next) => {
                 let device = *device;
+                if matches!(next, Next::Again) {
+                    // It may have joined and written since this device last read the space.
+                    if !self.read_to_end().contains(&space) {
+                        return Ok(None);
+                    }
+                    if self.run(move |ctx| has_spoken(ctx, space, device)).await? {
+                        let joined = Sent {
+                            joined: true,
+                            ..sent
+                        };
+                        return self.ask_again(joined).await;
+                    }
+                }
                 match self.remove_unjoined(client, &sent, device).await {
                     // This device may invite but not remove. Who may sees the member that never
                     // joined, and has to remove it before it can be invited again.
@@ -1335,6 +1352,12 @@ impl Endpoint {
             };
             if held.id != sent.id || matches!(held.phase, Phase::Close(Next::Forget)) {
                 return Ok(Some(held));
+            }
+            if matches!(held.phase, Phase::Remove(_, Next::Forget)) {
+                // Withdrawn, and the device it would have replaced is in after all.
+                let forgotten = held.at(Phase::Close(Next::Forget));
+                put_sent(ctx, &forgotten)?;
+                return Ok(Some(forgotten));
             }
             let (note, asked) = (held.note, held.invitation);
             let joined = if asked == sent.invitation {

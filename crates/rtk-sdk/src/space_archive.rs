@@ -460,7 +460,10 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         {
             continue;
         }
-        let (bytes, body) = receive::held_opened(ctx.tx, &held)?;
+        // One that no member could check, or that is gone, stays out and holds up no other.
+        let Ok((bytes, body)) = receive::verdict(receive::held_opened(ctx.tx, &held))? else {
+            continue;
+        };
         if !archive::eligible(header, &body, retention) {
             continue;
         }

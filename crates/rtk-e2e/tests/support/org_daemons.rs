@@ -130,6 +130,33 @@ fn link(step: Value) -> String {
     json!({"new_device": false, "display_name": "", "link": step}).to_string()
 }
 
+/// Ask `daemon` for something its person decides, who confirms it on `phone`. Returns what the phone
+/// showed them.
+pub async fn decided(
+    daemon: &Daemon,
+    phone: &SecondDevice,
+    endpoint: &str,
+    args: &[&str],
+) -> Value {
+    let asked = reply(daemon, args).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+    let proposal = done(daemon, &["proposal", "get", "--args", &proposal]).await;
+    let (shown, confirmation) =
+        phone.confirm(daemon.executable(), "confirm", &proposal.to_string());
+    // The org's declaration of the phone may still be on its way.
+    eventually("the decision is confirmed", async || {
+        let reply = reply(daemon, &["confirm", "--args", &confirmation]).await;
+        if reply["outcome"] == "durably-queued" {
+            return Ok(());
+        }
+        attach(daemon, endpoint).await;
+        Err(reply)
+    })
+    .await;
+    shown
+}
+
 /// A second daemon for the person behind `first`, who compares the codes both show and confirms
 /// the link on `phone`.
 pub async fn another_daemon(
@@ -151,25 +178,11 @@ pub async fn another_daemon(
         "step": "approve", "invitation": invitation, "offer": offer["offer"],
     }));
     let approve = ["enroll", "--args", &approve];
-    let asked = reply(first, &approve).await;
-    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
-    let proposal = done(first, &["proposal", "get", "--args", &proposal]).await;
-    let (shown, confirmation) = phone.confirm(first.executable(), "confirm", &proposal.to_string());
+    let shown = decided(first, phone, endpoint, &approve).await;
     assert!(
         text(&shown["rendered"]).contains(text(&offer["code"])),
         "the person compares the code the new daemon shows: {shown}"
     );
-    // The org's declaration of the phone may still be on its way.
-    eventually("the link is confirmed", async || {
-        let reply = reply(first, &["confirm", "--args", &confirmation]).await;
-        if reply["outcome"] == "durably-queued" {
-            return Ok(());
-        }
-        attach(first, endpoint).await;
-        Err(reply)
-    })
-    .await;
     let approval = done(first, &approve).await;
     take_on(&mut second, &approval["approval"], endpoint).await;
     second

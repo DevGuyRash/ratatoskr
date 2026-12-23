@@ -18,7 +18,7 @@ use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::{LinkCreate, LinkCredential};
 use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption};
 use rtk_types::{
-    ConfidentialityLabel, DurationMs, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
+    ConfidentialityLabel, DurationMs, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
 };
 use world::*;
 
@@ -577,6 +577,17 @@ async fn redeem_enrollment(
     device: &Endpoint,
     url: &str,
 ) -> (PrincipalId, LinkRedemption) {
+    let (link, principal, presentation) = present(world, device, url).await;
+    let seen = device.redeem_enrollment_link(link, presentation).await;
+    (principal, seen.unwrap())
+}
+
+/// What `device` presents to become the agent behind the enrollment link `url`.
+async fn present(
+    world: &World,
+    device: &Endpoint,
+    url: &str,
+) -> (LinkId, PrincipalId, rtk_identity::TicketPresentation) {
     let network = world.holder();
     let opened = device.open_enrollment_link(url, None, &network).await;
     let (link, ticket) = opened.unwrap();
@@ -589,8 +600,7 @@ async fn redeem_enrollment(
     let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
         panic!("an agent needs no ceremony of its own")
     };
-    let seen = device.redeem_enrollment_link(link, *presentation).await;
-    (principal, seen.unwrap())
+    (link, principal, *presentation)
 }
 
 fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
@@ -716,8 +726,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             let behind = clock.now().as_millis() - 10_000;
             own.set(rtk_types::Timestamp::from_millis(behind));
         }
-        let device = new_device_at(&world, seed, std::sync::Arc::new(own)).await;
-        redeem_enrollment(&world, &device, &url).await;
+        let device = new_device_at(&world, seed, std::sync::Arc::new(own.clone())).await;
+        let (principal, _) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
         let answer = device.enrollment_link_answer(link, &network).await;
         assert!(answer.unwrap().is_none());
@@ -741,7 +751,13 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             .await
             .unwrap();
         let answer = device.enrollment_link_answer(link, &network).await;
-        assert!(answer.unwrap().is_some());
+        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+            panic!("the identity its creator made")
+        };
+        // A clock that is behind has to reach the credential's date first.
+        own.set(own.now().max(clock.now()));
+        let identity = device.install_link(*approval).await.unwrap();
+        assert_eq!(identity.credential.statement.principal_id, principal);
     }
     shutdown(world).await;
 }
@@ -781,6 +797,22 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     assert_eq!(problem, Some(Outcome::DeviceDuplicate));
     alice.drive_pending_joins(&world.client).await.unwrap();
     let answer = device.enrollment_link_answer(second, &network).await;
+    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+
+    // Nor does a claim somebody made up use the link up: its recovery signer is not bound.
+    let forger = new_device(&world, 443).await;
+    let (_, _, mut forged) = present(&world, &forger, &url).await;
+    forged.recovery.as_mut().unwrap().bound_at = rtk_types::Timestamp::from_millis(0);
+    forger.redeem_enrollment_link(second, forged).await.unwrap();
+    let answer = forger.enrollment_link_answer(second, &network).await;
+    assert!(answer.unwrap().is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    let problem = alice.enrollment_link_problem(second).await.unwrap();
+    assert_eq!(problem, Some(Outcome::NotAdmitted));
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let answer = forger.enrollment_link_answer(second, &network).await;
     assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
 
     let other = new_device(&world, 442).await;

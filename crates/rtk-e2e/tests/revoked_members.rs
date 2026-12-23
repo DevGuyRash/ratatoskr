@@ -9,7 +9,7 @@ mod second_device;
 mod support;
 
 use org_daemons::{
-    another_daemon, attach, completes, done, enrolled, eventually, joins, phone_of, reply,
+    another_daemon, attach, completes, decided, done, enrolled, eventually, joins, phone_of, reply,
 };
 use rtk_api::{
     dto::{RevokedReason, SecurityQuestion, SpaceRequest, SpaceView},
@@ -101,7 +101,8 @@ async fn a_device_its_owner_revokes_from_outside_the_space_is_removed_from_it() 
     assert!(view(&alice, space).await.leaving.is_empty());
 
     let revoke = json!({ "device": device }).to_string();
-    done(&bob, &["device", "revoke", "--args", &revoke]).await;
+    let revoke = ["device", "revoke", "--args", &revoke];
+    decided(&bob, &phone, &endpoint, &revoke).await;
     // The broker takes nothing from it any more, long before it is out.
     let words = "from the laptop somebody stole";
     let late = json!({

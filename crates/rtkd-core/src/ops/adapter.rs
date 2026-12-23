@@ -25,13 +25,13 @@ pub(super) async fn dispatch(
         ),
         Request::InboxHook(input) => hook(operation, input, &context).await,
         Request::InboxPresented(input) => {
-            if input.messages.len() > 256 {
+            if input.messages.len() > 256 || input.named.len() > 256 {
                 return Err(Error::malformed("presented messages"));
             }
             context
                 .endpoint()?
                 .endpoint()
-                .presented(input.messages, WakeTier::B)
+                .presented(input.messages, input.named, WakeTier::B)
                 .await
                 .map_err(domain)?;
             crate::api::completed(operation, dto::Empty {})
@@ -82,6 +82,7 @@ async fn hook(
             dto::InboxHookResult {
                 briefing: None,
                 shown: Vec::new(),
+                named: Vec::new(),
             },
         )
     };
@@ -116,6 +117,7 @@ async fn hook(
         dto::InboxHookResult {
             briefing: Some(briefing.text),
             shown: briefing.shown,
+            named: briefing.named,
         },
     )
 }

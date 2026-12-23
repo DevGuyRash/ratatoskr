@@ -201,7 +201,7 @@ pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
     GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,
-    ValidatedMessage,
+    ValidatedMessage, WakeCleared,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,

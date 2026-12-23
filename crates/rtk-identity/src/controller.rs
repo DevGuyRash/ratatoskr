@@ -674,6 +674,39 @@ pub(crate) fn has_device_veto(
     })
 }
 
+/// Whether any of `vetoes` is an objection to the recovery `digest`, which the journal holds first
+/// at `announced` and which brought the device `recovered` (§4.6). Whoever was in the set
+/// immediately before may object until `window` ends, also once a device of that recovery removed
+/// it: otherwise whoever holds a stolen code could silence everybody before they read of it. A
+/// device that was removed earlier has no voice, and neither has whom the recovery brought.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn has_objection(
+    principal: PrincipalId,
+    digest: [u8; 32],
+    vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    device_set: &DeviceSet,
+    announced: JournalPoint,
+    recovered: DeviceId,
+    now: Timestamp,
+    window: &Range<Timestamp>,
+) -> bool {
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == digest
+            && device_set
+                .members_before(announced)
+                .filter(|device| device_set.recovered_through(*device) != Some(recovered))
+                // With the key it had then, or one it rotated to since.
+                .flat_map(|device| {
+                    [announced, *veto_at].map(|at| device_set.device_key_at(device, at))
+                })
+                .flatten()
+                .any(|key| signed.verify(&key).is_ok())
+    })
+}
+
 /// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force where the
 /// veto was sequenced, inside `window`; a later rotation of the signer never takes it back.
 pub(crate) fn has_recovery_veto(

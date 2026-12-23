@@ -30,6 +30,8 @@ pub struct JoinProgress {
     pub request: RequestId,
     pub expires: Timestamp,
     pub status: JoinStatus,
+    /// What the next step waits for, in words for the person who waits.
+    pub waiting: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum AfterSend {
@@ -92,6 +94,9 @@ const MAX_RETRIES: u8 = 16;
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
+/// Marks a request of this device whose answer says something about it that no longer holds, and
+/// whose Welcome may be on its way.
+const OUTDATED: &str = "join-declaration-outdated";
 impl Flow {
     /// Whether this side said yes and waits for the other side's answer.
     fn invites(&self) -> bool {
@@ -239,6 +244,7 @@ fn settle(ctx: &Ctx<'_>, asked: &crate::join::PendingJoinRequest) -> Result<()> 
             request: asked.request,
             expires: asked.expires,
             status: JoinStatus::NotAdmitted,
+            waiting: None,
         },
         phase: Phase::Done,
         link: None,
@@ -315,6 +321,7 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         ELSEWHERE,
         &crate::join::request_key(flow.progress.space, flow.progress.request),
     )?;
+    ctx.tx.delete(OUTDATED, flow.progress.request.as_bytes())?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         &crate::join::request_key(flow.progress.space, flow.progress.request),
@@ -455,6 +462,7 @@ fn start(
             request,
             expires,
             status: JoinStatus::Pending,
+            waiting: None,
         },
         phase,
         link: Some(link),
@@ -561,6 +569,7 @@ impl Endpoint {
                     request: request.request,
                     expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     status: JoinStatus::Pending,
+                    waiting: None,
                 },
                 phase: Phase::Submit(bytes),
                 link: None,
@@ -644,6 +653,7 @@ impl Endpoint {
                         request,
                         expires,
                         status: JoinStatus::Pending,
+                        waiting: None,
                     },
                     phase: Phase::Send {
                         recipient: requester,
@@ -671,7 +681,9 @@ impl Endpoint {
     }
     /// As the requester, give up the requests whose approver was told that this gateway runs
     /// somewhere else than at `placement` (§13.6): what was approved is not what would come in. An
-    /// invitation that was already granted is not taken up.
+    /// invitation that was already granted is not taken up. Where this gateway's answer is out and
+    /// it may be a member already, it leaves in the step that lets it in, so that no member keeps a
+    /// device in its list that never comes.
     pub async fn end_outdated_joins(
         &self,
         placement: rtk_labels::inventory::Placement,
@@ -695,7 +707,11 @@ impl Endpoint {
                     && !joined
                     && !crate::egress::prepared_at(ctx, progress.space, &placement)?
                 {
-                    terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+                    if matches!(flow.phase, Phase::Welcome) {
+                        ctx.tx.put(OUTDATED, progress.request.as_bytes(), &())?;
+                    } else {
+                        terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+                    }
                 }
             }
             Ok(())
@@ -746,6 +762,7 @@ impl Endpoint {
                 | Phase::Commit { requester, .. } => Some(*requester),
                 _ => None,
             };
+            let (waited, phase) = (flow.progress.waiting.clone(), waits_for(&flow.phase));
             // The broker takes a step of an exchange once, and `cas-conflict` says that the exchange
             // is over: somebody else decided, or the other side ended it.
             let (sends, answers) = match &flow.phase {
@@ -753,6 +770,23 @@ impl Endpoint {
                 _ => (false, false),
             };
             let result = self.advance_join(client, kt, flow).await;
+            let waiting = match &result {
+                Err(error) if waits_for_retry(error) => Some(match error.outcome() {
+                    Outcome::PolicyInputStale => phase.to_owned(),
+                    outcome => format!("the next try, after `{outcome}`"),
+                }),
+                _ => None,
+            };
+            if waiting != waited {
+                self.run(move |ctx| {
+                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
+                        flow.progress.waiting = waiting;
+                        store(ctx, &flow)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
             if let Err(error) = result {
                 let outcome = error.outcome();
                 let over = sends && outcome == Outcome::CasConflict;
@@ -983,7 +1017,7 @@ impl Endpoint {
                     (Phase::Welcome, JoinHandoff::Welcome(welcome))
                         if welcome.invitation.statement.space == space =>
                     {
-                        self.meet_members(welcome, client).await?;
+                        self.meet_members(welcome, client, kt).await?;
                     }
                     _ => {}
                 }
@@ -1045,6 +1079,10 @@ impl Endpoint {
                                 if welcome.invitation.statement.space == space =>
                             {
                                 space::accept_welcome(ctx, welcome)?;
+                                if ctx.tx.exists(OUTDATED, request.as_bytes())? {
+                                    crate::space_management::leave(ctx, space)?;
+                                    return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                                }
                                 return terminal(ctx, &mut flow, JoinStatus::Admitted);
                             }
                             (_, JoinHandoff::Declined) => {
@@ -1129,6 +1167,20 @@ impl Endpoint {
             }
         })
         .await
+    }
+}
+
+/// What a step of a join exchange lacks when an input of it is out of date.
+fn waits_for(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Invitation | Phase::Consent(_) => {
+            "the key-transparency log's word on the device that invites"
+        }
+        Phase::Welcome => "the key-transparency log's word on the members of the space",
+        Phase::Offer { .. } | Phase::Consume { .. } => {
+            "the key-transparency log's word on the newcomer and the members; the view of the space names members nobody new can be introduced to"
+        }
+        _ => "a current view of the org's authority",
     }
 }
 

@@ -141,6 +141,41 @@ fn a_copied_key_file_refuses_to_run_on_another_machine() {
 
 #[cfg(unix)]
 #[test]
+fn a_key_file_moved_on_purpose_keeps_its_keys_and_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let right = MachineKey::load_or_create(&dir.path().join("machine.key")).unwrap();
+    let wrong = MachineKey::load_or_create(&dir.path().join("other.key")).unwrap();
+    let device = SigningKey::generate(&mut SeededRng::from_u64(71), KeyClass::Device);
+    let old =
+        FileKeyStore::create(&path, Unlock::MachineKey(&right), AT_BOUND, &machine("a")).unwrap();
+    old.put_signing_key("device", &device).unwrap();
+    old.advance_state_counter().unwrap();
+    drop(old);
+
+    assert!(matches!(
+        FileKeyStore::rebind(&path, Unlock::MachineKey(&wrong), &machine("b")),
+        Err(KeyStoreError::UnlockFailed)
+    ));
+    FileKeyStore::rebind(&path, Unlock::MachineKey(&right), &machine("b")).unwrap();
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::MachineKey(&right), &machine("a")),
+        Err(KeyStoreError::MachineBindingMismatch)
+    ));
+    let new = FileKeyStore::open(&path, Unlock::MachineKey(&right), &machine("b")).unwrap();
+    assert_eq!(new.state_counter(), 1);
+    assert_eq!(
+        new.signing_key("device")
+            .unwrap()
+            .unwrap()
+            .verifying_key()
+            .to_bytes(),
+        device.verifying_key().to_bytes()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn the_machine_key_is_private_and_stable() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("machine.key");

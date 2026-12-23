@@ -533,6 +533,9 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     });
     assert_eq!(held["sender"], agent);
     assert_eq!(held["note"], "I am your build agent");
+    // Nobody can say yes to an ID: the person reads that it is their own agent, and which.
+    let who = text(&held, "who");
+    assert_eq!(who, format!("your own agent `bob` ({agent})"));
     let proposal = text(&held, "proposal");
 
     // Writing to them instead starts no second conversation: it points at the one that waits.
@@ -544,7 +547,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     let shown = machine.rtk(None, &["confirm", proposal]);
     assert_eq!(shown["outcome"], "ceremony-required");
     let decision = text(&shown, "reason");
-    assert!(decision.contains(agent), "{decision}");
+    assert!(
+        decision.contains(&format!("Who asks: {who}.")),
+        "{decision}"
+    );
     assert!(!decision.contains("build agent"), "{decision}");
     let code = decision.rsplit_once("Code: ").unwrap().1;
     let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];
@@ -1217,6 +1223,30 @@ fn a_person_blocks_somebody_at_once() {
     assert!(held().is_empty(), "nobody was asked again");
 }
 
+/// A broker that does not start together with its daemon leaves the daemon offline only until it
+/// can: nobody has to restart anything.
+#[cfg(unix)]
+#[test]
+fn a_daemon_gets_its_broker_back_by_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let store = machine.state.path().join("broker/primary.db");
+    let readable = |mode| {
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    readable(0o000);
+    machine.run_daemon();
+    let write = ["dm", text(&bob, "principal")];
+    assert_ne!(machine.rtk(None, &write)["status"], "completed");
+    readable(0o600);
+    machine.eventually("the broker is back", || {
+        (machine.rtk(None, &write)["status"] == "completed").then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
@@ -1497,6 +1527,19 @@ fn one_message_never_stops_the_file_drop() {
     let view = &view["agents"][0]["file_drop"];
     assert_eq!(view["outcome"], Value::Null, "{view}");
     assert!(view["withheld"].as_u64().unwrap() >= 1, "{view}");
+    // What stays unwritten is not tried without a pause. Every pass lists the directory.
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        let watch = Inotify::init(InitFlags::IN_NONBLOCK).unwrap();
+        watch.add_watch(&drop, AddWatchFlags::IN_OPEN).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        let mut listed = 0;
+        while let Ok(events) = watch.read_events() {
+            listed += events.iter().filter(|event| event.name.is_none()).count();
+        }
+        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+    }
     machine.stop_daemon();
 }
 

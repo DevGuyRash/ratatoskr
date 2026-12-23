@@ -453,24 +453,14 @@ impl Endpoint {
                 .map(|(_, waiting)| waiting)
                 .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
                 .ok_or(Outcome::NotFound)?;
-            let principal = ctx.principal()?;
-            let devices = crate::facts::load(ctx.tx, principal)?
-                .ok_or(Outcome::NotAdmitted)?
-                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            match crate::ceremony::complete(
-                &pending,
-                &confirmation,
-                &devices,
-                Separation::Required,
-                ctx.now,
-            ) {
+            match crate::ceremony::complete_own(ctx, &pending, &confirmation, Separation::Required)
+            {
                 Ok(_) => {}
                 Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
                     return decide(ctx, waiting, Decision::Refuse).map(drop);
                 }
                 Err(error) => return Err(error),
             }
-            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
             waiting.approval = Some(AdmissionApproval {
                 proposal: pending,
                 confirmation,

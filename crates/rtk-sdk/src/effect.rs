@@ -379,7 +379,8 @@ pub enum EffectStanding {
     /// reconciler confirmed that it was not done. Only here may another request carry the effect: a
     /// second request has no history of the first, and would do it again.
     NotDone,
-    /// Its one call was started and nothing is on record of how it ended.
+    /// A call was started, and nothing on record says that it did not happen: neither how the last
+    /// one ended nor, where it may be repeated, how an earlier one did.
     Started,
     /// Its outcome is unknown, and a reconciler is asked for it.
     AwaitsReconciler,
@@ -1668,7 +1669,7 @@ impl EffectRunner {
                     if whole && !needs_person(ctx, space, request, effect, attempt)? {
                         return Ok(Ok(()));
                     }
-                    let asked = crate::ceremony::require_once(
+                    let (proposal, new) = crate::ceremony::require_once(
                         ctx,
                         crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                             crate::ceremony::GapResolution {
@@ -1681,10 +1682,8 @@ impl EffectRunner {
                         DurationMs::from_days(1),
                     )?;
                     // Beside the proposal and not in it: what a person confirms never shows the
-                    // words of whoever asked (§20.1).
-                    if let SdkError::CeremonyRequired(proposal) = &asked
-                        && !note.trim().is_empty()
-                    {
+                    // words of whoever asked (§20.1). Whoever asks again changes neither.
+                    if new {
                         ctx.tx.put_with_secret(
                             GAP_NOTE,
                             proposal.as_bytes(),
@@ -1692,7 +1691,7 @@ impl EffectRunner {
                             Some(note.as_bytes()),
                         )?;
                     }
-                    Ok(Err(asked))
+                    Ok(Err(SdkError::CeremonyRequired(proposal)))
                 }
             })
             .await??;
@@ -1991,12 +1990,35 @@ fn needs_person(
     }
     // A resolution that names no attempt covers the effect as a whole, and one that ended the
     // effect covers what was attempted later. Only a re-run that `confirmed-not-done` allowed for
-    // an earlier attempt is a new question.
-    Ok(resolutions(ctx, space, request)?.iter().any(|earlier| {
+    // an earlier attempt is a new question. It counts whether or not its author may still decide.
+    let mut decided = resolutions(ctx, space, request)?;
+    decided.extend(
+        ctx.tx
+            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+            .into_iter()
+            .map(|(_, record)| record),
+    );
+    Ok(decided.iter().any(|earlier| {
         earlier.attempt_id == attempt
             || earlier.attempt_id == NO_ATTEMPT
             || earlier.resolution != Resolution::ConfirmedNotDone
     }))
+}
+
+/// Resolutions the journal holds whose authors may no longer decide here. They settle nothing.
+const FORMER_DECISION: &str = "former-reconciliation";
+
+/// Keep that `record`, whose signature the caller verified, once decided about its effect.
+pub(crate) fn record_former_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    record: &Signed<ReconciliationRecord>,
+) -> Result<()> {
+    let record = &record.statement;
+    let mut key = log_key(space, record.request_id);
+    key.extend_from_slice(record.attempt_id.as_bytes());
+    key.extend_from_slice(&record.time.as_millis().to_be_bytes());
+    ctx.tx.put(FORMER_DECISION, &key, record)
 }
 
 /// What a resolution names when no attempt is known: the effect as a whole.
@@ -2839,14 +2861,17 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
             Resolution::Abandoned => EffectStanding::Ended,
         });
     }
+    // Each attempt of an effect that may be repeated is counted once an earlier one may have
+    // happened. What became of the last one says nothing about that one.
+    let earlier = log.duplicates > 0;
     match log.outcome.as_ref().map(|outcome| outcome.statement.status) {
         Some(OutcomeStatus::Done) => return Ok(EffectStanding::Done),
-        Some(OutcomeStatus::FailedDefinite) => return Ok(EffectStanding::Ended),
-        Some(OutcomeStatus::Unknown) | None => {}
+        Some(OutcomeStatus::FailedDefinite) if !earlier => return Ok(EffectStanding::Ended),
+        Some(OutcomeStatus::FailedDefinite | OutcomeStatus::Unknown) | None => {}
     }
     Ok(if pending_reconciliation(ctx, &log)?.is_some() {
         EffectStanding::AwaitsReconciler
-    } else if log.call_started == Some(attempt) && log.not_sent != Some(attempt) {
+    } else if earlier || log.call_started == Some(attempt) && log.not_sent != Some(attempt) {
         EffectStanding::Started
     } else {
         EffectStanding::NotDone
@@ -2854,23 +2879,26 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
 }
 
 fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
-    if log.result.is_some()
-        || log.resolutions.last().is_some_and(|resolution| {
-            log.record
-                .as_ref()
-                .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
-        })
-    {
+    if log.resolutions.last().is_some_and(|resolution| {
+        log.record
+            .as_ref()
+            .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
+    }) {
         return Ok(None);
     }
-    if log.evidence_gap {
-        return Ok(Some(true));
-    }
+    // Handed over as it stands now, also where the last attempt has a result and an earlier one
+    // has none.
     let pending: Option<u64> = ctx
         .tx
         .get(RECONCILE_PENDING, &log_key(log.space, log.request))?;
     if pending == Some(log.revision) {
-        return Ok(Some(false));
+        return Ok(Some(log.evidence_gap));
+    }
+    if log.result.is_some() {
+        return Ok(None);
+    }
+    if log.evidence_gap {
+        return Ok(Some(true));
     }
     Ok(log
         .outcome

@@ -491,6 +491,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::ConsentView {
+                    version: manifest.statement.version,
                     manifest: rtk_api::dto::Rce::new(&manifest)
                         .map_err(|_| Error::malformed("consent manifest"))?,
                     allowances,
@@ -1155,6 +1156,7 @@ fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
         },
         result: None,
         accepted: progress.status == JoinStatus::Admitted,
+        waiting: progress.waiting,
     }
 }
 

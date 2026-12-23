@@ -649,17 +649,16 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signed = owner.chain.iter().any(|entry| {
         let certificate = &entry.certificate.statement;
-        certificate.issued_at <= value.issued_at
-            && devices.device(certificate.device).is_some_and(|device| {
-                // A rotation leaves what the device signed before it in force (§4.5).
-                device.is_active()
-                    && [
-                        &certificate.device_key,
-                        &device.current_certificate().device_key,
-                    ]
-                    .into_iter()
-                    .any(|key| card.verify(key).is_ok())
-            })
+        devices.device(certificate.device).is_some_and(|device| {
+            // A rotation leaves what the device signed before it in force (§4.5).
+            device.is_active()
+                && [
+                    &certificate.device_key,
+                    &device.current_certificate().device_key,
+                ]
+                .into_iter()
+                .any(|key| card.verify(key).is_ok())
+        })
     });
     card_is_genuine(ctx, card, listed, signed)
 }

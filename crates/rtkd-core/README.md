@@ -71,7 +71,7 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 1. `rtk enroll --add-device` prints an invitation.
 2. `rtkd device join --state-dir DIR` on the other machine reads it, makes a device key and two controller keys there, and prints an answer and a code.
 3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
-4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It lists controller keys that were there before and stay: whoever holds one decides as you do, so remove each you do not know.
+4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It shows your recovery code: write it down with the principal it names, and type `CONFIRM` and the code under it. The daemon had made a recovery code of its own, which any program of your account could have read; that one is destroyed in step 3.
 
 The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If something changed or lost the result on its way back, repeat step 3 with the same answer and code: it finishes what is missing and prints the result again. `rtkd device join` prints that answer and code again, whatever it is given, and never replaces them; `rtkd device finish` can be repeated too. Only while nothing was admitted can you start over from step 1, with a new `--state-dir`.
 
@@ -87,18 +87,47 @@ A bridge without a configured broker is an organization of its own. To enroll on
 
 ## Recovering after losing every device
 
-A person who loses every device comes back with their recovery code (PRD §4.6). The code is shown and typed only in `rtkd recovery`, on a device of their own that hosts no agent. Do the first part while you still have your devices, because nothing can produce the code afterwards. It needs a [second device](#second-device).
-
-1. On the second device, run `rtkd recovery save --state-dir <dir>`. It prints a `recipient` and waits for a line at a time.
-2. On the daemon's machine, run `rtk enroll --recovery-setup <recipient>`. Paste what `rtk --json proposal get` prints for the proposal it names, compare what the second device shows, and type `CONFIRM` and the code under it.
-3. Pass the `confirmation` it prints to `rtk --json enroll --recovery-code <confirmation>` and paste the answer back. The second device shows the code once.
+A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it and shows it once, when it is linked. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`.
 
 After the loss:
 
-1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm.
+1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm, and keep both until the next step says that the recovery is announced. Only then is the old one used up.
 2. On the new machine, run `rtk enroll --recovery-proof <handover>`. It prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`. Where the organization runs its own authority service, that service answers at once and there is nothing to carry.
 
 Whoever admits the new device announces the recovery to all of your devices and spaces before anyone can meet it. A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+
+This gives you a machine for your agents again, and no device that decides for you. For that, go on with the next section on the recovered machine, with the new code.
+
+## Replacing the device that decides for you
+
+Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
+
+1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover`.
+2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input, and type the code. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
+3. On the daemon's machine, run `rtk enroll --admit-recovery <handover>`. If somebody else's daemon enrolled you, this announces the recovery and prints an `admission`: that person runs the same command with it. What comes out goes to the new device.
+4. On the new device, run `rtkd recovery finish --state-dir DIR` with that text on its input. It says until when others can object.
+
+The 72 hours count from the time the broker journaled the announcement, never from a time a device claims. Until they are over the lost device decides as before and the new one decides nothing. Then the keys of the new device replace all of your controllers, and the lost one decides nothing any more. Repeat steps 3 and 4 with the same text to see it, and then remove the lost device with `rtk device revoke`. An organization that manages your controllers keeps doing so, and a set that is contested waits for the organization's identity authority.
+
+Until the 72 hours are over, no device of yours has a high-risk right: nobody can invite, admit, share secrets or spend for you.
+
+### When somebody objects
+
+A device that learns of a recovery with your code says so with every `rtk` command and in `rtk daemon status`, with the time until when it can object and the command. Every device you had immediately before can object, also after the recovered one removed it: `rtk controller object` on the daemon's machine, or `rtkd recovery object --state-dir DIR` on your own device, which asks the broker itself. On an installed service that takes root (`sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`) or your own device, because an agent there must not be able to stop you. A device that was removed earlier has no voice.
+
+Nobody can tell from the record who is honest. So an objection stops the new keys for good, but it takes nothing else away: the new device goes on reading and writing. It can no longer remove or link devices, and no other recovery takes your controllers over until the objection is settled:
+
+- **Your daemon and your recovery code together** remove any other device, also the one that objected and the one that decided for you: `rtk enroll --remove-with-code <device>` on the daemon's machine, `rtkd recovery settle` on a device of your own with that text and the code, and `rtk enroll --settle <proof>` with what it prints. The next code counts from then on. After that start the replacement again; the 72 hours begin anew. The daemon must not itself have come back through a recovery.
+- **The device that decides for you** removes the one the recovery brought, if the recovery was not yours: `rtkd recovery object --state-dir DIR --remove`. The code of that recovery is void then, and no command makes another yet (`docs/FOLLOWUPS.md`).
+- **The organization's identity authority** establishes your controllers again.
+
+What somebody else can do with a part of this:
+
+- **Anyone with your code** can read and write as you at once and disconnect your devices, and becomes you if none of them objects. If you did not start a recovery, object within 72 hours, even from a disconnected device. Keep the code apart from your devices.
+- **The lost device, unlocked,** decides until the 72 hours are over and can object. It cannot object to its removal with your daemon and your code.
+- **An agent on the daemon's machine** can object as well, or keep the texts from you, and so delay a recovery. It cannot finish one, settle one or put its own keys in: that takes the code.
+- **Your code and your daemon's machine together** are enough for everything.
+
 
 Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
 
@@ -142,7 +171,7 @@ A service installed with `rtk install --system` takes its pin from its administr
 The root and the key that signs memberships are in one key store, so a thief who has one has both. Do this in order, on the operator's machine once you trust it again. The key store does not open on another machine.
 
 1. **Say so.** Stop the daemon. Run `rtkd org-root compromise --state-dir DIR --since MILLISECONDS`, with the time as above. Start the daemon and run `rtk org-root apply --args '<statement line>'`. Connected members learn of it within a minute, and nobody new is admitted in the org's name.
-2. **Replace both keys.** Stop the daemon again and run `rtkd org-root replace --state-dir DIR`. It lists everyone your daemon enrolled, with their kind and the time. Read the list before you confirm: a thief who used your daemon can have enrolled somebody. To leave somebody out, stop there and run it again with `--without <principal>`. Everyone your daemon did not enroll itself is left out already.
+2. **Replace both keys.** Stop the daemon again and run `rtkd org-root replace --state-dir DIR`. It lists everyone your daemon enrolled, with their kind and the time. Read the list before you confirm: a thief who used your daemon can have enrolled somebody. To leave somebody out, stop there and run it again with `--without <principal>`. Whoever you name leaves every space for good as well, removed by the members once they pinned the new root, and would need a new identity to come back. What you confirm says how many they are and names your own agents on this machine among them. Everyone your daemon did not enroll itself is left out already. They leave the spaces too if you name them. Whoever was expelled before stays out.
 3. **Start the daemon.** It takes the new keys into use. Every member is cut off until they have done step 5.
 4. **Tell every member.** Send them the line with `pin` by any channel. Give them the `fingerprint` in person or by phone.
 5. **Each member** stops their daemon, runs `rtkd org-root repin --state-dir DIR --fingerprint FINGERPRINT` with that line on its input, and starts it again. A broker you run elsewhere needs `rtkd org-root install --anchor ANCHOR` with the same line. A member's service installed with `rtk install --system` cannot take the new credential from its administrator's file: enroll it again.
@@ -166,7 +195,7 @@ The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end 
 
 `rtk install` puts the released `rtkd` in `<state>/bin`, registers it to start when its user logs in, and starts it (`user_service`, PRD §17.5). Nothing needs an administrator. `rtk install --no-service` installs the executable only.
 
-The program comes from the release channel that the package names, `share/ratatoskr/channels/rtkd.rce` beside the `bin` directory `rtk` runs from. It is the newest release, checked exactly as an update is (PRD §7.8), and `rtk install` says which signers and witnesses it counted. No caller can name another channel: whoever names the release signers chooses the program that runs. The first installation pins the signers, the log and the witnesses in `<state>/release.db`. `rtk-cell-init`, for veiled uses on Linux, comes the same way from a line of its own, recorded in `<state>/cell-init`. The custodian starts no other cell init than the one accepted there. A build that came with no channel file is refused with `signature-invalid`, because nobody signed it.
+The program comes from the release channel that the package names, `share/ratatoskr/channels/rtkd.rce` beside the `bin` directory `rtk` runs from. It is the newest release, checked exactly as an update is (PRD §7.8), and `rtk install` says which signers and witnesses it counted. No caller can name another channel: whoever names the release signers chooses the program that runs. The first installation pins the signers, the log and the witnesses in `<state>/release.db`. `rtk-cell-init`, for veiled uses on Linux, comes the same way from a line of its own, recorded in `<state>/cell-init`. The custodian starts no other cell init than the one accepted there. The gateway's channel file is kept as `<state>/gateway/channel.rce`, for `rtk gateway install`. `rtk install --remove` deletes it again if no gateway was installed. A build that came with no channel file is refused with `signature-invalid`, because nobody signed it.
 
 Running `rtk install` again changes nothing that is in place and still is the accepted release.
 
@@ -271,6 +300,10 @@ A person decides what a bridge asks on their [second device](#second-device), an
 - **Attach a bridge.** The one who attaches it runs `rtk bridge attach --args REQUEST`; their own approval does not count. Each approver finds it in `rtk approval list` and gives what `rtk --json approval propose --args '{"message":MESSAGE}'` prints to `rtkd device confirm`, then runs `rtk confirm --args @FILE`. The first repeats the request with `approval` set to the proposal it was told.
 - **Link an account.** Give what `rtk --json bridge link --args REQUEST` prints to `rtkd device confirm`. Then repeat the command with `--code CODE --confirmation @FILE`, where the code is the one the bridge said to that account in private.
 - **Run an operation.** Take its `id` from `rtk bridge proposals`, give what `rtk --json proposal get --args '{"proposal":ID}'` prints to `rtkd device confirm`, and run `rtk bridge confirm --args @FILE`.
+
+Whether an author's messages stand on a platform is that author's decision. They opt in with a statement signed on their second device (`rtkd device sign`, then `rtk consent bridge-opt-in --args @FILE`), for one attachment or for every bridge of an operator on a platform. From then on a plain `rtk send` crosses. After `rtk consent withdraw`, or with a `derivative_policy` that names no platform, the platform gets a placeholder. A withdrawal outweighs an opt-in: opting in again lifts a withdrawal of the same bridge that is no wider than the new opt-in, so a withdrawal for all spaces is lifted only by an opt-in for all spaces. `rtk consent list` shows the `version` that a withdrawal names. Quotes, cross-posts, links and webhooks are decided apart from this and stay as they were.
+
+When a platform user starts a conversation with one member, the invitation says that what the member writes goes to that person on the platform and can stay there after a burn. A person who accepts it on their second device opts in for that conversation alone. Whoever lets such contact in with a standing `allow` is asked nothing, so their answers cross only if they opted in to the bridge as above. An agent always needs the rule its controller signed. To end the crossing, withdraw the platform and operator with the conversation as `scope`.
 
 ## Authority service
 

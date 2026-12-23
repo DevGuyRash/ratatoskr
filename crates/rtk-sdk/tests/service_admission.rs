@@ -9,6 +9,7 @@ use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, JoinDecision, JoinOffer, SpaceKind};
 use rtk_types::{DurationMs, Generation, HasOutcome, KeyCustody, OperatingParty, Outcome, SpaceId};
+use std::collections::BTreeSet;
 
 fn party(name: &str) -> OperatingParty {
     name.parse().unwrap()
@@ -41,6 +42,36 @@ fn declaration(gateway: &Member, space: SpaceId, infrastructure: &str) -> Egress
         unmediated_paths: Vec::new(),
         unknown_paths: Vec::new(),
     }
+}
+
+/// The broker says who operates it and on whose infrastructure.
+fn operator_statement(pki: &common::Pki) -> rtk_kt::SignedOperatorStatement {
+    rtk_kt::sign_operator_statement(
+        rtk_kt::OperatorStatement {
+            operator: "Example Broker".into(),
+            jurisdiction: "test jurisdiction".into(),
+            independence: rtk_kt::IndependenceStatement {
+                controlling_entity: "Example Broker".into(),
+                hosting_account: "Example hosting account".into(),
+                ..Default::default()
+            },
+            client_ip_retention: "none".into(),
+            session_log_retention: "none".into(),
+            audit_log_retention: "30 days".into(),
+            delivery_record_retention: "30 days".into(),
+            link_webhook_log_retention: "30 days".into(),
+            join_request_retention: "30 days".into(),
+            call_metadata_retention: "none".into(),
+            roles: Default::default(),
+            at_rest_encryption: "encrypted disk".into(),
+            backup_retention_ms: None,
+            legal_demand_policy: "published".into(),
+            transparency_report_cadence: "annual".into(),
+            gateway_configs: vec![],
+        },
+        &pki.broker,
+    )
+    .unwrap()
 }
 
 async fn offer(host: &Member, gateway: &Member, space: SpaceId) -> rtk_sdk::Result<JoinOffer> {
@@ -90,36 +121,7 @@ async fn a_host_confidential_space_admits_a_gateway_only_if_the_host_does_not_op
     // member that admits has read it: what the gateway knows cannot be relied on.
     alice
         .endpoint
-        .record_broker_operator_statement(
-            rtk_kt::sign_operator_statement(
-                rtk_kt::OperatorStatement {
-                    operator: "Example Broker".into(),
-                    jurisdiction: "test jurisdiction".into(),
-                    independence: rtk_kt::IndependenceStatement {
-                        controlling_entity: "Example Broker".into(),
-                        hosting_account: "Example hosting account".into(),
-                        ..Default::default()
-                    },
-                    client_ip_retention: "none".into(),
-                    session_log_retention: "none".into(),
-                    audit_log_retention: "30 days".into(),
-                    delivery_record_retention: "30 days".into(),
-                    link_webhook_log_retention: "30 days".into(),
-                    join_request_retention: "30 days".into(),
-                    call_metadata_retention: "none".into(),
-                    roles: Default::default(),
-                    at_rest_encryption: "encrypted disk".into(),
-                    backup_retention_ms: None,
-                    legal_demand_policy: "published".into(),
-                    transparency_report_cadence: "annual".into(),
-                    gateway_configs: vec![],
-                },
-                &pki.broker,
-            )
-            .unwrap(),
-            None,
-            None,
-        )
+        .record_broker_operator_statement(operator_statement(&pki), None, None)
         .await
         .unwrap();
     let hosted = declaration(&gateway, space, "Example hosting account");
@@ -152,6 +154,8 @@ async fn a_host_confidential_space_admits_a_gateway_only_if_the_host_does_not_op
     );
     let pending = alice.endpoint.admit(offer).await.unwrap();
     client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    gateway.endpoint.accept_welcome(welcome).await.unwrap();
     assert!(
         alice
             .endpoint
@@ -161,6 +165,46 @@ async fn a_host_confidential_space_admits_a_gateway_only_if_the_host_does_not_op
             .members
             .contains(&gateway.principal)
     );
+
+    // Who the host is follows from the policy and from what the broker signed. A member that
+    // names the gateway's own parties as the host does not put it out.
+    let own = BTreeSet::from([party("Acme Gateways"), party("Acme hosting account")]);
+    let said = alice
+        .endpoint
+        .publish_gateway_inventory(space, Vec::new(), own)
+        .await
+        .unwrap();
+    client.wait_accepted(said, WAIT).await.unwrap();
+    let from = gateway.endpoint.space_info(space).await.unwrap().cursor;
+    for delivery in broker.log(space).await {
+        if delivery.annotation.statement.seq > from {
+            gateway.endpoint.process_delivery(delivery).await.unwrap();
+        }
+    }
+    let heard = gateway.endpoint.gateway_inventories(space).await.unwrap();
+    assert!(
+        heard
+            .iter()
+            .any(|inventory| inventory.host_parties.contains(&party("Acme Gateways")))
+    );
+    let must_leave = async |infrastructure: &str| {
+        let placement = Placement::Service {
+            operator: Some(party("Acme Gateways")),
+            infrastructure: Some(party(infrastructure)),
+        };
+        gateway
+            .endpoint
+            .must_leave_for_placement(space, placement)
+            .await
+            .unwrap()
+    };
+    gateway
+        .endpoint
+        .record_broker_operator_statement(operator_statement(&pki), None, None)
+        .await
+        .unwrap();
+    assert!(!must_leave("Acme hosting account").await);
+    assert!(must_leave("Example hosting account").await);
     client.close().await;
 }
 

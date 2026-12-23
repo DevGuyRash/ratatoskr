@@ -763,3 +763,116 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     );
     process.stop().await;
 }
+
+/// Run `rtk-broker` with `args` to its end: whether it succeeded, and its standard error.
+async fn run(args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+        .await
+        .unwrap();
+    let output = tokio::process::Command::new(binary)
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(WAIT, output).await.unwrap().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// One broker becomes a node of a cluster and keeps its journals: it exports the key they carry
+/// (§18.3, §19). Without its seed it cannot be restored, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_broker_grows_into_a_cluster_with_its_journals() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.dir.path().join("broker");
+    broker_directory(&state);
+    let secret = credentials(&state);
+    let (endpoint, _store, _s3) = rtk_testkit::s3::serve_s3(
+        &env.ca,
+        rtk_testkit::s3::Authentication::SigV4(secret.clone()),
+    )
+    .await;
+    let journal = object_store(&endpoint);
+    let single = configure(&env, &state, &journal);
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let process = Process::spawn(&single, None, false).await;
+    let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    open_or_refusal::<AuthorityAck>(&laptop.call(&revoke(&phone_id)).await).unwrap();
+    laptop.close().await;
+    process.stop().await;
+
+    // The node's own peer certificate, and two peers that are not running yet.
+    let ca = common::peers::PeerCa::new();
+    let certificate = ca.issue("node-0.peers.test");
+    std::fs::write(state.join("peer-cert.pem"), &certificate.cert_pem).unwrap();
+    private_file(
+        &state.join("peer-key.pem"),
+        certificate.key_pem().as_bytes(),
+    );
+    std::fs::write(state.join("peer-ca.pem"), ca.root_pem()).unwrap();
+    let own = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
+        .unwrap()
+        .verifying_key();
+    let mut members = vec![rtk_proto::BrokerId::from_key(&own)];
+    let mut peers = String::new();
+    for seed in [1, 2] {
+        let key = rtk_broker::BrokerKeys::from_seed(&[seed; 32], "rtk.broker.kt")
+            .unwrap()
+            .verifying_key();
+        members.push(rtk_proto::BrokerId::from_key(&key));
+        peers.push_str(&format!(
+            "[[federation.peers]]\nkey = \"{}\"\nname = \"node-{seed}.peers.test\"\n\
+             address = \"127.0.0.1:{}\"\nca = \"peer-ca.pem\"\norgs = []\n",
+            data_encoding::HEXLOWER.encode(&key.to_bytes()),
+            rtk_testkit::free_port(),
+        ));
+    }
+    let members = members
+        .iter()
+        .map(|member| format!("\"{}\"", data_encoding::HEXLOWER.encode(member.as_bytes())))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cluster = format!(
+        "[lease]\ncoordinator = \"raft\"\npath = \"raft.db\"\nmembers = [{members}]\n\
+         [federation]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"peer-cert.pem\"\n\
+         tls_key = \"peer-key.pem\"\n{peers}"
+    );
+    let config = configure(&env, &state, &format!("{journal}{cluster}"));
+    let (_, refusal) = Process::refused(&config).await;
+    assert!(
+        refusal.contains("--export-journal-key") && refusal.contains("openssl rand"),
+        "{refusal}"
+    );
+    let key = state.join("journal.key");
+    let export: [&std::ffi::OsStr; 3] = [
+        "--export-journal-key".as_ref(),
+        state.as_ref(),
+        key.as_ref(),
+    ];
+    let (exported, said) = run(&export).await;
+    assert!(exported, "{said}");
+    let (again, _) = run(&export).await;
+    assert!(!again, "an existing file is not written over");
+    let keyed = journal.replacen("ca = ", "key = \"journal.key\"\nca = ", 1);
+    let config = configure(&env, &state, &format!("{keyed}{cluster}"));
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
+    laptop.close().await;
+    assert_eq!(
+        Client::establish(process.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "what the single broker journaled is in force"
+    );
+    process.stop().await;
+
+    let single = configure(&env, &state, &journal);
+    std::fs::remove_file(state.join("broker.seed")).unwrap();
+    let (started, said) = run(&["--restore".as_ref(), single.as_ref()]).await;
+    assert!(!started && said.contains("broker.seed"), "{said}");
+    assert!(!state.join("broker.seed").exists(), "no new seed is made");
+}

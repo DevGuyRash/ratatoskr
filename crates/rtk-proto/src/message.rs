@@ -24,7 +24,7 @@
 //!   before the record.
 
 use rtk_crypto::VerifyingKey;
-use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, SecretHandle, WakeLevel};
+use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, PrincipalId, SecretHandle, WakeLevel};
 
 use crate::ProtoError;
 use crate::annotation::SignedAnnotation;
@@ -79,6 +79,31 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, false)
+    }
+
+    /// [`Self::open`] for a copy whose holder took the quoted excerpt out because the quoted
+    /// message burned (§8.5). What is left opens the commitment no more: the holder checked that
+    /// when the message arrived, and vouches for its own storage since. Never for a copy from
+    /// anybody else. A copy that still quotes is refused.
+    pub fn open_redacted(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, true)
+    }
+
+    fn opened(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+        redacted: bool,
+    ) -> Result<Opened, ProtoError> {
         let annotation = self.annotation.verify(sequencer_key)?;
         let header = self.header.verify(sender_key)?;
         header.validate()?;
@@ -90,13 +115,19 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
-        rtk_crypto::verify_opening(
-            &header.content_commitment,
-            &body.franking_key,
-            &header.commitment_input()?,
-            rtk_codec::read_bytes(&mut &plaintext[..])?,
-        )
-        .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+        if redacted {
+            if body.quote.is_some() {
+                return Err(ProtoError::Invalid("a redacted copy that still quotes"));
+            }
+        } else {
+            rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                rtk_codec::read_bytes(&mut &plaintext[..])?,
+            )
+            .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+        }
         Ok(Opened {
             message: self,
             digest,
@@ -346,6 +377,39 @@ impl GatesPassed {
     }
 }
 
+/// A wake that passed the gates, without what its message says: the evidence that starts an agent
+/// (§11.4, §11.7). A message with limited views is never opened for it, because the agent takes
+/// the view itself (§8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeCleared {
+    level: WakeLevel,
+    targets: std::collections::BTreeSet<PrincipalId>,
+}
+
+impl WakeCleared {
+    /// The wake of `message`, which passed `gates`; refused with
+    /// [`ProtoError::EvidenceMismatch`] when they are another message's.
+    pub fn new(message: &ValidatedMessage, gates: &GatesPassed) -> Result<Self, ProtoError> {
+        if gates.digest != message.digest {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(WakeCleared {
+            level: gates.level,
+            targets: message.header.statement.wake_targets.clone(),
+        })
+    }
+
+    /// The level it wakes at.
+    pub fn level(&self) -> WakeLevel {
+        self.level
+    }
+
+    /// Whether it starts `agent`: it names the agent, at a level that starts model work.
+    pub fn starts(&self, agent: PrincipalId) -> bool {
+        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent) && self.targets.contains(&agent)
+    }
+}
+
 /// Step 7 passed: `dispatch-attempted` is durably recorded (§8.4, §6.4 step 7), so the one
 /// permitted dispatch attempt of a `view-once` or `after-n-reads` message is on record before the
 /// message reaches a model or a view.
@@ -421,6 +485,14 @@ impl DispatchableMessage {
     /// The level it is dispatched at.
     pub fn level(&self) -> WakeLevel {
         self.level
+    }
+
+    /// Its wake.
+    pub fn wake(&self) -> WakeCleared {
+        WakeCleared {
+            level: self.level,
+            targets: self.message.header.statement.wake_targets.clone(),
+        }
     }
 
     /// Whether the message carries a per-principal burn trigger, so its `dispatch-attempted`

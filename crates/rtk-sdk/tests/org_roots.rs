@@ -194,7 +194,7 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
         for _ in 0..2 {
             member
                 .endpoint
-                .take_on_reissued(pki.authority_cert.clone(), again.clone())
+                .take_on_reissued(pki.authority_cert.clone(), again.clone(), Vec::new())
                 .await
                 .unwrap();
         }

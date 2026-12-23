@@ -70,6 +70,17 @@ impl MovedClock {
         self.moved.get()
     }
 
+    /// The words that go before a program to run it under this clock.
+    pub fn starter(&self) -> Vec<std::ffi::OsString> {
+        let command = self.command("");
+        let mut words: Vec<_> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(OsStr::to_owned)
+            .collect();
+        words.pop();
+        words
+    }
+
     /// A command that runs `program` under this clock.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new("bwrap");

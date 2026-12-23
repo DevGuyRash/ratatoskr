@@ -99,7 +99,14 @@ pub(super) async fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
-            compose.derivative_policy = input.derivative_policy.unwrap_or_default();
+            compose.derivative_policy = match input.derivative_policy {
+                Some(stated) => stated,
+                None => endpoint
+                    .endpoint()
+                    .default_derivative_policy(input.space)
+                    .await
+                    .map_err(domain)?,
+            };
             if input.burn.as_ref().is_some_and(|burn| {
                 burn.triggers.iter().any(|trigger| {
                     matches!(
@@ -791,12 +798,21 @@ pub(super) async fn queued_changes(
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::SpaceIsPublic) => crate::api::reported(
+            operation,
+            Outcome::PolicyDenied,
+            None,
+            Some(SPACE_IS_PUBLIC),
+        ),
         Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
         Err(error) => Err(domain(error)),
     }
 }
+
+/// What an agent is told once, before it writes to a transparent space that is public (§6.2).
+const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can search what is said in it and read it in a feed. Nothing was sent; send it again if everyone may read it.";
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \

@@ -326,11 +326,28 @@ fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()>
     ctx.tx.put(TAKING, &id, &taking)
 }
 
-/// Whether this endpoint is no member of `space` any more.
-fn departed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    let record: Option<crate::space::SpaceRecord> =
-        ctx.tx.get(crate::store::kind::SPACE, space.as_bytes())?;
-    Ok(record.is_none_or(|record| record.state == crate::space::SpaceState::Removed))
+/// Whether a deposit has no space of this endpoint to reach any more: the endpoint is no member, or
+/// the space is closed. A contradicted space takes no message either and may still go on, so a
+/// deposit waits there, but no longer than its link lives.
+fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
+    let space: Option<crate::space::SpaceRecord> = ctx
+        .tx
+        .get(crate::store::kind::SPACE, taking.space.as_bytes())?;
+    let Some(space) = space else {
+        return Ok(true);
+    };
+    if space.state == crate::space::SpaceState::Removed
+        || crate::space_close::load(ctx.tx, taking.space)?.is_some()
+    {
+        return Ok(true);
+    }
+    Ok(space.state == crate::space::SpaceState::Contradicted && link_over(ctx, taking.link)?)
+}
+
+/// Whether the link serves no more, as far as this endpoint knows.
+fn link_over(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
+    let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+    Ok(saved.is_none_or(|saved| saved.over(ctx.now)))
 }
 
 /// How long to wait before a message that the outbox gave up on for `outcome` is sent again, after
@@ -383,7 +400,7 @@ pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// The link was redeemed: send the deposit's message like any other of this endpoint. While the
 /// space takes none, the content stays, however long ago the link ended.
 fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
-    if departed(ctx, taking.space)? {
+    if stranded(ctx, taking)? {
         return give_up(ctx, id, taking).map(|()| None);
     }
     if !deliverable(ctx, taking.space)? {
@@ -635,14 +652,11 @@ impl BrokerClient {
         let hold = self
             .endpoint
             .run(move |ctx| {
-                if departed(ctx, space)? {
+                if stranded(ctx, &current)? {
                     // The broker answers no question of somebody who is not a member.
                     return give_up(ctx, id, &current).map(|()| true);
                 }
-                let over = ctx
-                    .tx
-                    .get::<Saved>(RECORD, link.as_bytes())?
-                    .is_none_or(|saved| saved.over(ctx.now));
+                let over = link_over(ctx, link)?;
                 // The end of a link is asked about all the same: the broker says that nothing was
                 // or will be redeemed.
                 Ok(!over && !deliverable(ctx, space)?)
@@ -703,8 +717,9 @@ impl BrokerClient {
                 if current.is_none_or(|now| now.stage != taking.stage) {
                     return Ok(None);
                 }
-                // A removal is acted on at once, whatever the message still had to wait for.
-                if ctx.now < retry && !departed(ctx, taking.space)? {
+                // That there is no space left is acted on at once, whatever the message still had
+                // to wait for.
+                if ctx.now < retry && !stranded(ctx, &taking)? {
                     return Ok(None);
                 }
                 send(ctx, id, &taking)
@@ -766,7 +781,24 @@ impl BrokerClient {
                     })
                     .await;
             }
-            Some(_) => return Ok(()),
+            Some(
+                crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. },
+            ) => {
+                // It waits in the outbox of a space it can no longer reach.
+                let taking = taking.clone();
+                return self
+                    .endpoint
+                    .run(move |ctx| {
+                        if stranded(ctx, &taking)? {
+                            // Whether or not a lost attempt of it was sequenced after all: this
+                            // endpoint cannot learn that here any more.
+                            crate::outbox::withdraw(ctx, outbox, Outcome::NotAdmitted)?;
+                            give_up(ctx, id, &taking)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
         }
         self.endpoint.run(move |ctx| forget(ctx, &id)).await
     }
@@ -900,15 +932,18 @@ impl BrokerClient {
     }
 
     /// The secret deposits whose link ended, or was used up, before it was redeemed for them, and
-    /// those of a space this endpoint is no member of any more.
+    /// those that have no space of this endpoint to reach any more.
     pub async fn abandoned_deposits(&self) -> Result<Vec<DepositRef>> {
         let mut abandoned = Vec::new();
         for (id, taking) in self.taking().await? {
-            let space = taking.space;
-            let left = self.endpoint.run(move |ctx| departed(ctx, space)).await?;
+            let current = taking.clone();
+            let stranded = self
+                .endpoint
+                .run(move |ctx| stranded(ctx, &current))
+                .await?;
             let gone = match taking.stage {
                 Stage::Abandoned => true,
-                Stage::Importing if left => true,
+                Stage::Importing if stranded => true,
                 Stage::Importing => self
                     .fetch_deposit((taking.space, taking.link, taking.level), id)
                     .await

@@ -27,8 +27,92 @@ pub async fn make<J>(
 where
     J: JournalStore,
 {
-    let now = common::now();
+    let spec = view_spec(space, id, level, mode);
+    let (live, event) = attempted(evidence, spec, id, broker, journal).await;
+    let declaration = live.declaration().clone();
+    let fragment = fragment();
+    let ciphertext = linkbox::seal(
+        &fragment,
+        None,
+        linkbox::Provenance {
+            link: declaration.link,
+            creator: id.principal,
+            device: id.device,
+            created_at: declaration.created_at,
+            source_label: rtk_types::ConfidentialityLabel::Sealed,
+            level,
+            content_digest: [0; 32],
+        },
+        b"a snapshot",
+        &id.key,
+        &mut rtk_crypto::OsRng,
+    )
+    .unwrap();
+    let row = NewLink::new(live, Some(ciphertext.clone()), None).unwrap();
+    let creation = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
+    Made {
+        declaration,
+        creation,
+        ciphertext,
+    }
+}
+
+/// A creator-signed L1 drop box that the creator receives from, and the fragment that opens it.
+#[allow(dead_code)]
+pub async fn make_box<J>(
+    evidence: &J,
+    space: rtk_types::SpaceId,
+    id: &Identity,
+    broker: rtk_proto::BrokerId,
+    secret: bool,
+) -> (
+    Signed<rtk_links::wire::CreateRequest>,
+    Declaration,
+    Fragment,
+)
+where
+    J: JournalStore,
+{
+    let key = age::x25519::Identity::generate().to_public();
     let spec = CreateSpec {
+        verb: LinkVerb::Post,
+        mode: None,
+        uses: Some(9),
+        sources: Vec::new(),
+        receiver: Some(DropReceiver {
+            principal: id.principal,
+            age_recipient: key.to_string(),
+            secret,
+        }),
+        ..view_spec(space, id, LinkLevel::L1, RetrievalMode::Repeatable)
+    };
+    let (live, event) = attempted(evidence, spec, id, broker, true).await;
+    let declaration = live.declaration().clone();
+    let fragment = fragment();
+    let descriptor = rtk_links::dropbox::seal_box(
+        &declaration,
+        &fragment,
+        None,
+        &id.key,
+        &mut rtk_crypto::OsRng,
+    )
+    .unwrap();
+    let row = NewLink::dropbox(live, descriptor).unwrap();
+    let creation = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
+    (creation, declaration, fragment)
+}
+
+fn fragment() -> Fragment {
+    Fragment::generate(rtk_net::Origin::parse("https://localhost").unwrap())
+}
+
+fn view_spec(
+    space: rtk_types::SpaceId,
+    id: &Identity,
+    level: LinkLevel,
+    mode: RetrievalMode,
+) -> CreateSpec {
+    CreateSpec {
         id: LinkId::from_bytes(random16()),
         creator: id.principal,
         device: id.device,
@@ -37,7 +121,7 @@ where
         level,
         verb: LinkVerb::View,
         mode: Some(mode),
-        expiry: Some(now.saturating_add(DurationMs::from_mins(5))),
+        expiry: Some(common::now().saturating_add(DurationMs::from_mins(5))),
         uses: None,
         sources: vec![SnapshotSource {
             message: rtk_types::MessageRef {
@@ -60,7 +144,21 @@ where
         receiver: None,
         reader: rtk_types::ReachClass::R2,
         admission_key: None,
-    };
+    }
+}
+
+/// `spec` activated by an attempt that `evidence` holds, if `journal`.
+async fn attempted<J>(
+    evidence: &J,
+    spec: CreateSpec,
+    id: &Identity,
+    broker: rtk_proto::BrokerId,
+    journal: bool,
+) -> (LedgeredLink, rtk_proto::AttemptEvent)
+where
+    J: JournalStore,
+{
+    let (now, space, level) = (common::now(), spec.space, spec.level);
     let rights = [format!("link:create:{level:?}"), "declassify".into()]
         .into_iter()
         .map(|r| rtk_policy::Right::new(r).unwrap())
@@ -84,7 +182,6 @@ where
         &rtk_policy::OperationRegistry::core(),
     )
     .unwrap();
-    let declaration = plan.declaration().clone();
     let key = rtk_crypto::EffectKey::generate(&mut rtk_crypto::OsRng);
     let attempt = rtk_proto::AttemptRecord {
         attempt_id: rtk_types::AttemptId::from_bytes(random16()),
@@ -126,36 +223,7 @@ where
             &mut rtk_labels::LabelHistory::new(),
         )
         .unwrap();
-    let fragment = Fragment::generate(rtk_net::Origin::parse("https://localhost").unwrap());
-    let ciphertext = linkbox::seal(
-        &fragment,
-        None,
-        linkbox::Provenance {
-            link: declaration.link,
-            creator: id.principal,
-            device: id.device,
-            created_at: now,
-            source_label: rtk_types::ConfidentialityLabel::Sealed,
-            level,
-            content_digest: [0; 32],
-        },
-        b"a snapshot",
-        &id.key,
-        &mut rtk_crypto::OsRng,
-    )
-    .unwrap();
-    let row = NewLink::new(
-        plan.activate(&ledger, &key, now).unwrap(),
-        Some(ciphertext.clone()),
-        None,
-    )
-    .unwrap();
-    let creation = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
-    Made {
-        declaration,
-        creation,
-        ciphertext,
-    }
+    (plan.activate(&ledger, &key, now).unwrap(), event)
 }
 
 fn frame(client: &mut Client, level: LinkLevel, op: &str, body: Vec<u8>) -> Frame {
