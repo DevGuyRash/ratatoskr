@@ -353,6 +353,15 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         json!({"text": "done"}),
         "{closed}"
     );
+
+    // A block stands above what the operator allows and what a controller signed (§12.9).
+    machine.refused(Some("bob"), &["consent", "block", alice]);
+    let request = machine.request(id, thread, bob, 3);
+    machine.eventually("the blocked request is declined", || {
+        let args = ["request", "get", "--args", &request.to_string()];
+        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-executor")
+            .then_some(())
+    });
     machine.stop_daemon();
 }
 
@@ -786,15 +795,96 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     }
     assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 2);
     machine.stop_daemon();
+}
 
-    // A daemon that ended while it made an agent told nobody about it: the name is free.
-    let half = agents.join(rtk_types::PrincipalId::from_bytes([9; 16]).to_string());
-    std::fs::create_dir(&half).unwrap();
-    std::fs::write(half.join("unfinished"), b"").unwrap();
-    std::fs::write(half.join("name"), b"zoe").unwrap();
+/// An agent with an identity is never removed and never replaced, whatever is left of its
+/// directory; a person hears which directory it is about.
+#[cfg(unix)]
+#[test]
+fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let agents = machine.state.path().join("agents");
+    let count = || std::fs::read_dir(&agents).unwrap().count();
+    let directory = |name: &str| {
+        std::fs::read_dir(&agents)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|agent| {
+                std::fs::read(agent.join("name")).is_ok_and(|held| held == name.as_bytes())
+            })
+            .unwrap()
+    };
+    let off = |machine: &Installation, name: &str, args: &[&str], path: &Path| {
+        let reply = machine.rtk(Some(name), args);
+        assert_eq!(reply["outcome"], "target-unavailable", "{reply}");
+        let reason = text(&reply, "reason");
+        assert!(reason.contains(path.to_str().unwrap()), "{reason}");
+    };
     machine.run_daemon();
+
+    // Somebody presses Ctrl-C as soon as the agent has a directory, and asks again.
+    let mut stopped = machine
+        .command(Some("kim"), &["up"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    machine.eventually("the agent has a directory", || (count() == 1).then_some(()));
+    stopped.kill().unwrap();
+    stopped.wait().unwrap();
+    let kim = machine.eventually("the name leads back to it", || {
+        let reply = machine.rtk(Some("kim"), &["up"]);
+        (reply["status"] == "completed").then(|| text(&reply["result"], "principal").to_owned())
+    });
+    assert_eq!(count(), 1);
+    let home = directory("kim");
+
+    let restart = |machine: &mut Installation| {
+        machine.stop_daemon();
+        machine.run_daemon();
+    };
+    // A power cut brings the marker of an unfinished agent back.
+    std::fs::write(home.join("unfinished"), b"").unwrap();
+    restart(&mut machine);
+    assert_eq!(machine.done(Some("kim"), &["up"])["principal"], kim);
+    assert!(!home.join("unfinished").exists());
+
+    // A restore as another user leaves a directory that cannot be read: it could be anybody.
+    machine.stop_daemon();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
+    machine.run_daemon();
+    off(&machine, "kim", &["up"], &home);
+    off(&machine, "new", &["up"], &home);
+    assert_eq!(count(), 1);
+    machine.stop_daemon();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A partial restore brings back the name and nothing else. Nobody is enrolled in its place.
+    let aside = machine.work.path().join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    for file in ["endpoint", "endpoint.db"] {
+        std::fs::rename(home.join(file), aside.join(file)).unwrap();
+    }
+    machine.run_daemon();
+    off(&machine, "kim", &["inbox"], &home);
+    off(&machine, "kim", &["up"], &home);
+    machine.stop_daemon();
+    for file in ["endpoint", "endpoint.db"] {
+        let _ = std::fs::remove_dir_all(home.join(file));
+        std::fs::rename(aside.join(file), home.join(file)).unwrap();
+    }
+    machine.run_daemon();
+    assert_eq!(machine.done(Some("kim"), &["up"])["principal"], kim);
+
+    // Two directories with one name: neither is picked.
     machine.done(Some("zoe"), &["up"]);
-    assert!(!half.exists());
+    let other = directory("zoe");
+    std::fs::write(other.join("name"), b"kim").unwrap();
+    restart(&mut machine);
+    off(&machine, "kim", &["inbox"], &home);
+    off(&machine, "kim", &["inbox"], &other);
+    assert_eq!(count(), 2);
 }
 
 /// An agent holds its own token and no other. With it, it does not extend what its person once

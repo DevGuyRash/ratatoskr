@@ -59,14 +59,7 @@ pub async fn connect(
             if let Some(lease) = lease {
                 lease.shutdown().await;
             }
-            Err(
-                match (error, rtkd_core::api::agent_directory(state, agent.name)) {
-                    (SurfaceError::AgentClosed(_), Some(directory)) => {
-                        SurfaceError::AgentClosed(directory)
-                    }
-                    (error, _) => error,
-                },
-            )
+            Err(error)
         }
     }
 }
@@ -116,13 +109,15 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         agent.create,
     )
     .await
-    .map_err(|error| match error.outcome() {
-        Outcome::NotFound => SurfaceError::NoAgent,
-        Outcome::NotAdmitted => SurfaceError::NotFounder,
-        Outcome::TargetUnavailable => SurfaceError::AgentClosed("agents".into()),
-        Outcome::Malformed => SurfaceError::Malformed,
-        Outcome::PolicyDenied => SurfaceError::Authentication,
-        _ => SurfaceError::TargetUnavailable,
+    .map_err(|error| match (error.agents(), error.outcome()) {
+        (Some(reason), _) => SurfaceError::AgentsOff(reason.to_owned()),
+        (None, outcome) => match outcome {
+            Outcome::NotFound => SurfaceError::NoAgent,
+            Outcome::NotAdmitted => SurfaceError::NotFounder,
+            Outcome::Malformed => SurfaceError::Malformed,
+            Outcome::PolicyDenied => SurfaceError::Authentication,
+            _ => SurfaceError::TargetUnavailable,
+        },
     })?;
     Ok(SurfaceClient::new(
         &owner.socket,

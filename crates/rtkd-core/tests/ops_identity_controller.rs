@@ -795,9 +795,9 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
     blocked.rules.push(block.clone());
     endpoint.narrow_consent(blocked).await.unwrap();
 
-    // The other device journals its controllers' statement; this one learns it from there.
-    let both = [&daemon.working, &daemon.recovery];
-    let elsewhere = replace_consent(&daemon, without_contact(&first, 2), &both);
+    // The other device journals its controller's statement, which waits out its window. The same
+    // statement given to this device too was still made from the other device's version.
+    let elsewhere = replace_consent(&daemon, without_contact(&first, 2), &[&daemon.working]);
     let statement = elsewhere.statement.decode().unwrap();
     let _: rtk_broker::wire::IdentityReceipt = daemon
         .client
@@ -810,17 +810,34 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         )
         .await
         .unwrap();
+    proposed(
+        a.call::<ops::ConsentReplace>(&elsewhere).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
     maintain_clocked(&daemon).await;
     let held = consent_of(&daemon).await;
     assert!(!allows_contact(&held), "the replacement applied");
     assert!(held.rules.contains(&block), "and removed a block");
 
+    let both = [&daemon.working, &daemon.recovery];
     let mut lifted = without_contact(&held, held.version);
     lifted.rules.retain(|rule| *rule != block);
-    reported(
-        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, lifted.clone(), &both))
-            .await,
-        Outcome::DurablyQueued,
+    let reply = a
+        .call::<ops::ConsentReplace>(&replace_consent(&daemon, lifted.clone(), &both))
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        reason: Some(reason),
+        ..
+    } = reply.reply
+    else {
+        panic!("the reply names the block it lifts: {reply:?}");
+    };
+    assert!(
+        reason.contains("lifts what was blocked on this device: secrets"),
+        "{reason}"
     );
     assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
     a.close().await;

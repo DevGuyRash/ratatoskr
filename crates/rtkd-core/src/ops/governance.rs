@@ -531,6 +531,9 @@ pub(super) async fn dispatch(
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
             }
+            let sdk = endpoint.endpoint();
+            let lifts = sdk.denials_lifted(&statement).await.map_err(domain)?;
+            let submitted = statement.clone();
             // Set changes, vetoes and high-risk statements are authority events of the
             // principal's identity journal; routine statements apply at this endpoint, and only
             // they can without the sequencer.
@@ -552,16 +555,38 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            // Whoever signed this has to hear what else it does on this device.
+            let first = sdk.first_submitted_here(&submitted).await.map_err(domain)?;
+            let lifted = lifts
+                .iter()
+                .filter(|_| first)
+                .map(|rule| {
+                    let rule = rtk_policy::RuleRef::from_rule(rule);
+                    format!("{} by {}", rule.action, rule.subject)
+                })
+                .collect::<Vec<_>>();
+            let lifted = (!lifted.is_empty()).then(|| {
+                format!(
+                    "It lifts what was blocked on this device: {}.",
+                    lifted.join(", ")
+                )
+            });
             match result {
                 rtk_sdk::ControllerWrite::Applied => {
-                    crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+                    crate::api::reported(operation, Outcome::DurablyQueued, None, lifted.as_deref())
                 }
-                rtk_sdk::ControllerWrite::Pending(change) => crate::api::reported(
-                    operation,
-                    Outcome::DurablyQueued,
-                    Some(rtk_sdk::proposal_id(&change.digest)),
-                    Some("PRD §12.9: the change takes effect after an unvetoed objection window"),
-                ),
+                rtk_sdk::ControllerWrite::Pending(change) => {
+                    let window =
+                        "PRD §12.9: the change takes effect after an unvetoed objection window.";
+                    let reason = [Some(window), lifted.as_deref()];
+                    let reason: Vec<_> = reason.into_iter().flatten().collect();
+                    crate::api::reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        Some(rtk_sdk::proposal_id(&change.digest)),
+                        Some(&reason.join(" ")),
+                    )
+                }
                 rtk_sdk::ControllerWrite::Vetoed => {
                     crate::api::reported(operation, Outcome::PolicyDenied, None, None)
                 }

@@ -19,6 +19,8 @@ use rtk_proto::{
 use rtk_sdk::ConsentUnderReview;
 use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
 
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
 /// Put `config` and the consent manifest that is due in force at `runtime`, an agent of the
 /// installation of `founder` (or that endpoint itself). A principal other than an agent decides
 /// each request itself, by the defaults of §12.9.
@@ -232,9 +234,9 @@ pub(crate) async fn review(
     .map_err(domain)?;
     let expected = crate::ceremony::short_code(&digest);
     let Some(code) = code else {
-        let pending = endpoint.pending_controller_changes().await;
-        let pending = pending.map_err(domain)?.len();
-        let text = render(&shown, pending, endpoint.now(), &expected);
+        let events = endpoint.identity_events(runtime.principal()).await;
+        let events = events.map_err(domain)?;
+        let text = render(&shown, &events, endpoint.now(), &expected);
         return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
     };
     if !code.trim().eq_ignore_ascii_case(&expected) {
@@ -257,7 +259,12 @@ pub(crate) async fn review(
     Ok(None)
 }
 
-fn render(shown: &ConsentUnderReview, pending: usize, now: Timestamp, code: &str) -> String {
+fn render(
+    shown: &ConsentUnderReview,
+    events: &rtk_identity::IdentityState,
+    now: Timestamp,
+    code: &str,
+) -> String {
     use std::fmt::Write;
     let signed = shown.review.is_some();
     let rule = |text: &mut String, rule: &rtk_proto::ConsentRule| {
@@ -282,7 +289,7 @@ fn render(shown: &ConsentUnderReview, pending: usize, now: Timestamp, code: &str
             Some(end) if end < now => ", lapsed".to_owned(),
             Some(end) => format!(
                 ", {} days left",
-                end.saturating_since(now).as_millis() / DurationMs::from_days(1).as_millis()
+                end.saturating_since(now).as_millis() / DAY
             ),
             None => String::new(),
         };
@@ -349,8 +356,8 @@ fn render(shown: &ConsentUnderReview, pending: usize, now: Timestamp, code: &str
     }
     text.push_str(&match &shown.review {
         Some(review) if review.due() >= now => format!(
-            "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer.\n",
-            review.due().saturating_since(now).as_millis() / DurationMs::from_days(1).as_millis()
+            "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer. A bridge opt-in does not renew.\n",
+            review.due().saturating_since(now).as_millis() / DAY
         ),
         Some(_) => {
             "The last review is over 90 days old: the allowances no longer renew themselves.\n"
@@ -359,15 +366,40 @@ fn render(shown: &ConsentUnderReview, pending: usize, now: Timestamp, code: &str
         None => "No controller has signed this version: its allowances end without renewal.\n"
             .to_owned(),
     });
-    if pending > 0 {
+    for record in events.pending() {
+        let rtk_identity::StatementState::Pending(change) = &record.state else {
+            continue;
+        };
+        let days = change
+            .window_ends
+            .saturating_since(now)
+            .as_millis()
+            .div_ceil(DAY);
+        let (what, rules) = match &record.statement.statement.body {
+            ControllerStatementBody::ConsentLoosen(next)
+            | ControllerStatementBody::ConsentReplace(next) => {
+                ("these rules replace the ones above", next.rules.as_slice())
+            }
+            ControllerStatementBody::BridgeOptIn { .. } => ("a bridge opt-in is added", &[][..]),
+            ControllerStatementBody::ControllerChange { .. } => {
+                ("the controller keys of this principal change", &[][..])
+            }
+            _ => (
+                "another signed change of this principal takes effect",
+                &[][..],
+            ),
+        };
         let _ = writeln!(
             text,
-            "{pending} signed changes of this principal still wait out their objection window; `rtk controller get` lists them."
+            "Signed already, and in force within {days} days unless vetoed: {what}."
         );
+        for waiting in rules {
+            rule(&mut text, waiting);
+        }
     }
     let _ = write!(
         text,
-        "Approving renews these rules for another 90 days, the last time for up to 30 days more. It is your own review of your own version, made on a machine your agents share.\nCode: {code}"
+        "Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more. It is your own review of your own version, made on a machine your agents share.\nCode: {code}"
     );
     text
 }

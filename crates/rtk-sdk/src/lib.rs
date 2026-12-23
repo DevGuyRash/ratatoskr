@@ -333,8 +333,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
-    SpacePolicy,
-    SpacePosition, SpaceState, Welcome,
+    SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

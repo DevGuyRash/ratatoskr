@@ -104,30 +104,76 @@ struct AgentState {
             PathBuf,
         ),
     >,
-    /// The names of agents that could not open, with their directories. Such a name stays taken:
-    /// a new agent under it would pass for the one its user knows.
-    closed: std::collections::BTreeMap<String, PathBuf>,
+    /// What its user calls each of them, read once: a name file that goes missing later frees no
+    /// name.
+    names: std::collections::BTreeMap<rtk_types::PrincipalId, String>,
+    /// Agents that could not open: the name, where it can be read, the directory and why.
+    closed: Vec<(Option<String>, PathBuf, Outcome)>,
+    /// Directories of agents that are open and have lost their name.
+    unnamed: Vec<PathBuf>,
+    /// Agents whose making stopped before they had an identity, by name. The next request for that
+    /// name goes on there.
+    unfinished: std::collections::BTreeMap<String, PathBuf>,
 }
 impl AgentState {
-    /// The agent its user calls `name`, if this installation has one.
+    /// The agent its user calls `name`, if this installation has one. A name that a closed
+    /// directory or two directories carry is refused, with their paths: nothing here picks one or
+    /// lets a new agent pass for the one its user knows.
     fn named(&self, name: &str) -> Result<Option<Arc<crate::endpoint::EndpointRuntime>>> {
-        if self.closed.contains_key(name) {
-            return Err(Error::refused(
-                Outcome::TargetUnavailable,
-                "the agent of that name could not open when the daemon started, and stays off: its log says why. Nothing replaced it. Repair its directory under `agents` and restart the daemon",
-            ));
+        let open: Vec<_> = self
+            .names
+            .iter()
+            .filter(|(_, held)| *held == name)
+            .filter_map(|(principal, _)| self.agents.get(principal))
+            .collect();
+        let closed: Vec<_> = self
+            .closed
+            .iter()
+            .filter(|(held, ..)| held.as_deref() == Some(name))
+            .collect();
+        match (open.as_slice(), closed.as_slice()) {
+            ([], []) => Ok(None),
+            ([(_, runtime, _)], []) => Ok(Some(runtime.clone())),
+            ([], [(_, directory, why)]) => Err(Error::Agents(format!(
+                "the agent {name} could not open when the daemon started ({why}) and stays off. Nothing replaced it: its identity and conversations are in {}. Repair that directory and restart the daemon, or move it out of `agents` to give the name to a new agent",
+                directory.display()
+            ))),
+            _ => {
+                let directories = open
+                    .iter()
+                    .map(|(_, _, directory)| directory)
+                    .chain(closed.iter().map(|(_, directory, _)| directory))
+                    .map(|directory| directory.display().to_string())
+                    .collect::<Vec<_>>();
+                Err(Error::Agents(format!(
+                    "more than one directory holds an agent called {name}: {}. Decide which one is yours, move the other out of `agents` and restart the daemon",
+                    directories.join(", ")
+                )))
+            }
         }
-        Ok(self
-            .agents
-            .values()
-            .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(name))
-            .map(|(_, runtime, _)| runtime.clone()))
+    }
+    /// Refuse a new name while an agent whose name is unknown could be the one that is meant.
+    fn may_add(&self) -> Result<()> {
+        let unknown = self
+            .closed
+            .iter()
+            .filter(|(name, ..)| name.is_none())
+            .map(|(_, directory, _)| directory)
+            .chain(&self.unnamed)
+            .next();
+        match unknown {
+            None => Ok(()),
+            Some(directory) => Err(Error::Agents(format!(
+                "the name of an agent of this installation cannot be read, so a new one could take its place: see {}. Repair it, or write its name into the file `name` there, or move the directory out of `agents`. Then restart the daemon",
+                directory.display()
+            ))),
+        }
     }
 }
 
 /// The most agents one installation holds.
 const MAX_AGENTS: usize = 64;
-/// Marks the directory of an agent that is still being made. Nobody was told about it yet.
+/// Marks the directory of an agent that is still being made.
 const UNFINISHED: &str = "unfinished";
 
 /// The file that hands the owner's token to later commands of the same account, for as long as a
@@ -186,6 +232,17 @@ const AGENT_NAME: &str = "name";
 fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
+/// Create `path` with `contents`, or leave it when it is there already, and put it on disk.
+fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let mut file = rtk_crypto::private_fs::create(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
+}
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
@@ -203,6 +260,133 @@ fn agent_directory_name(id: rtk_types::PrincipalId) -> String {
     } else {
         id.to_string()
     }
+}
+
+impl AgentState {
+    /// Take in what is on disk for one agent. An agent with an identity is never removed and never
+    /// replaced here, only opened or named:
+    ///
+    /// | identity | `name` | `unfinished` | at start | `up --agent NAME` |
+    /// |---|---|---|---|---|
+    /// | opens | readable | no | open | returns it |
+    /// | opens | readable | yes | its making is completed, then open | returns it |
+    /// | opens | missing or unreadable | any | open, name unknown | refuses every new name |
+    /// | does not open | readable | any | closed | refuses that name |
+    /// | does not open | missing or unreadable | any | closed, name unknown | refuses every new name |
+    /// | gone (keys, state or identity) | readable | no | closed: it had one | refuses that name |
+    /// | gone | readable | yes | left alone: it never had one | goes on in that directory |
+    /// | gone | missing | yes | left alone: making it stopped before its name | makes a new one |
+    ///
+    /// An empty `name` is an agent that was made without one. Two directories with one name are
+    /// both opened, and the name is refused. A name file is on disk before any key is made, and the
+    /// marker goes after everything else; if a power cut brings it back, completing again changes
+    /// nothing.
+    async fn reopen(
+        &mut self,
+        tokens: &TokenRegistry,
+        directory: &FsPath,
+        installation: &Arc<crate::endpoint::EndpointRuntime>,
+    ) {
+        let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
+            Ok(name) => Some(name),
+            Err(error) => {
+                tracing::warn!(directory = %directory.display(), %error, "the name of an agent cannot be read");
+                None
+            }
+        };
+        match self.open_one(tokens, directory, installation).await {
+            Ok((token, endpoint)) => {
+                let principal = endpoint.principal();
+                match name {
+                    Some(name) => {
+                        self.names.insert(principal, name);
+                    }
+                    None => self.unnamed.push(directory.to_owned()),
+                }
+                self.agents
+                    .insert(principal, (token, endpoint, directory.to_owned()));
+            }
+            Err(error)
+                if error.outcome() == Outcome::NotFound
+                    && directory.join(UNFINISHED).try_exists().unwrap_or(false) =>
+            {
+                tracing::info!(directory = %directory.display(), "making this agent stopped before it had an identity");
+                if let Some(name) = name.filter(|name| !name.is_empty()) {
+                    self.unfinished.insert(name, directory.to_owned());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                self.closed
+                    .push((name, directory.to_owned(), error.outcome()));
+            }
+        }
+    }
+    async fn open_one(
+        &self,
+        tokens: &TokenRegistry,
+        directory: &FsPath,
+        installation: &Arc<crate::endpoint::EndpointRuntime>,
+    ) -> Result<(Option<TokenId>, Arc<crate::endpoint::EndpointRuntime>)> {
+        if !std::fs::symlink_metadata(directory)?.is_dir() {
+            return Err(Error::denied("agent identity directory"));
+        }
+        if self.agents.len() >= MAX_AGENTS {
+            return Err(Error::refused(Outcome::Overloaded, "local agents"));
+        }
+        let endpoint =
+            crate::endpoint::EndpointRuntime::reopen_agent(directory, installation).await?;
+        if self.agents.contains_key(&endpoint.principal()) {
+            return Err(Error::denied("duplicate agent principal"));
+        }
+        let credential = endpoint
+            .endpoint()
+            .local_api_credential()
+            .await
+            .map_err(crate::ops::domain)?;
+        let token = match credential {
+            Some(value) => {
+                Some(tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?)?)
+            }
+            // Without the marker its credential was revoked, and it stays so.
+            None if directory.join(UNFINISHED).try_exists()? => {
+                Some(issue_credential(tokens, &endpoint).await?.id())
+            }
+            None => None,
+        };
+        finished(directory);
+        Ok((token, Arc::new(endpoint)))
+    }
+}
+
+/// Take the marker away: the agent in `directory` is complete. If this fails or does not reach the
+/// disk, the next start completes it again.
+fn finished(directory: &FsPath) {
+    let removed = match std::fs::remove_file(directory.join(UNFINISHED)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        removed => removed.and_then(|()| rtk_crypto::private_fs::sync_directory(directory)),
+    };
+    if let Err(error) = removed {
+        tracing::warn!(directory = %directory.display(), %error, "a complete agent is still marked as unfinished");
+    }
+}
+
+/// Mint the credential of an agent and store it with the agent.
+async fn issue_credential(
+    tokens: &TokenRegistry,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> Result<rtk_ipc::ClientToken> {
+    let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
+    let value = zeroize::Zeroizing::new(token.authorization_header().as_str().to_owned());
+    if let Err(error) = endpoint
+        .endpoint()
+        .store_local_api_credential(Some(value))
+        .await
+    {
+        revoke_agent_token(tokens, token.id());
+        return Err(crate::ops::domain(error));
+    }
+    Ok(token)
 }
 
 impl AgentDirectory {
@@ -242,59 +426,10 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
-            if entry.path().join(UNFINISHED).exists() {
-                // The daemon ended while it made this agent.
-                if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-                    tracing::warn!(directory = %entry.path().display(), %error, "an unfinished agent could not be removed");
-                }
-                continue;
-            }
-            // One agent that cannot open leaves the others and the daemon working.
-            let opened = if state.agents.len() >= MAX_AGENTS {
-                Err(Error::refused(Outcome::Overloaded, "local agents"))
-            } else {
-                Self::reopen(tokens, &entry, &installation).await
-            };
-            let opened = opened.and_then(|(token, endpoint)| {
-                if state.agents.contains_key(&endpoint.principal()) {
-                    return Err(Error::denied("duplicate agent principal"));
-                }
-                state
-                    .agents
-                    .insert(endpoint.principal(), (token, endpoint, entry.path()));
-                Ok(())
-            });
-            if let Err(error) = opened {
-                let name = agent_name(&entry.path());
-                tracing::warn!(directory = %entry.path().display(), name = name.as_deref().unwrap_or("unnamed"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
-                if let Some(name) = name {
-                    state.closed.insert(name, entry.path());
-                }
-            }
+            state.reopen(tokens, &entry.path(), &installation).await;
         }
         drop(state);
         Ok(directory)
-    }
-    async fn reopen(
-        tokens: &TokenRegistry,
-        entry: &std::fs::DirEntry,
-        installation: &Arc<crate::endpoint::EndpointRuntime>,
-    ) -> Result<(Option<TokenId>, Arc<crate::endpoint::EndpointRuntime>)> {
-        if !entry.file_type()?.is_dir() {
-            return Err(Error::denied("agent identity directory"));
-        }
-        let endpoint = Arc::new(
-            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation).await?,
-        );
-        let credential = endpoint
-            .endpoint()
-            .local_api_credential()
-            .await
-            .map_err(crate::ops::domain)?;
-        let token = credential
-            .map(|value| tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?))
-            .transpose()?;
-        Ok((token, endpoint))
     }
     /// The endpoint whose installation `runtime` is another agent of, or `None` for that
     /// endpoint itself.
@@ -502,39 +637,52 @@ impl AgentDirectory {
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
         crate::identity::require_founder(&owner).await?;
-        // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
-        rtk_ipc::ensure_secure_socket_dir(&directory)?;
-        std::fs::write(directory.join(UNFINISHED), b"")?;
-        let mut added = Self::add_in(&directory, &owner, context, name).await;
-        if added.is_ok()
-            && let Err(error) = std::fs::remove_file(directory.join(UNFINISHED))
-        {
-            added = Err(error.into());
-        }
-        let (endpoint, token) = match added {
-            Ok(added) => added,
-            Err(error) => {
-                // Nobody was told about this agent: leave nothing that looks like one.
-                let _ = std::fs::remove_dir_all(&directory);
-                return Err(error);
+        let root = context.state_dir.join("agents");
+        let begun = name.and_then(|name| state.unfinished.get(name).cloned());
+        let directory = match begun {
+            Some(directory) => directory,
+            None => {
+                state.may_add()?;
+                // The directory name is independent of registry IDs, which restart from one.
+                let mut random = [0; 16];
+                rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+                let directory = root.join(agent_directory_name(
+                    rtk_types::PrincipalId::from_bytes(random),
+                ));
+                rtk_ipc::ensure_secure_socket_dir(&directory)?;
+                directory
             }
         };
+        // On disk before anything that makes it an agent, so that whatever stops the rest, the
+        // name leads back here.
+        write_once(&directory.join(UNFINISHED), b"")?;
+        write_once(
+            &directory.join(AGENT_NAME),
+            name.unwrap_or_default().as_bytes(),
+        )?;
+        rtk_crypto::private_fs::sync_directory(&directory)?;
+        rtk_crypto::private_fs::sync_directory(&root)?;
+        if let Some(name) = name {
+            state.unfinished.insert(name.to_owned(), directory.clone());
+        }
+        let (endpoint, token) = Self::make(&directory, &owner, context).await?;
         let principal = endpoint.principal();
         let device = endpoint.device();
+        // Known here before anything else is awaited: a caller that hangs up from now on finds
+        // this agent under its name.
+        finished(&directory);
+        let name = name.unwrap_or_default();
+        state.unfinished.remove(name);
+        state.names.insert(principal, name.to_owned());
+        state
+            .agents
+            .insert(principal, (Some(token.id()), endpoint.clone(), directory));
         // Without a broker session the agent works offline until the installation has one.
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await
         {
             tracing::warn!(%principal, outcome = %error.outcome(), "agent remains offline");
         }
-        state
-            .agents
-            .insert(principal, (Some(token.id()), endpoint, directory));
         Ok(MintedAgent {
             token,
             principal,
@@ -542,34 +690,20 @@ impl AgentDirectory {
         })
     }
     /// Make an agent of `owner`'s installation in `directory`, with its credential.
-    async fn add_in(
+    async fn make(
         directory: &FsPath,
         owner: &Arc<crate::endpoint::EndpointRuntime>,
         context: &crate::ops::DispatchContext,
-        name: Option<&str>,
     ) -> Result<(Arc<crate::endpoint::EndpointRuntime>, rtk_ipc::ClientToken)> {
         let endpoint =
             Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner).await?);
-        if let Some(name) = name {
-            std::fs::write(directory.join(AGENT_NAME), name)?;
-        }
         endpoint
             .endpoint()
             .configure_operational_defaults(context.config.active_operational().clone())
             .await
             .map_err(crate::ops::domain)?;
         crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;
-        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
-        if let Err(error) = endpoint
-            .endpoint()
-            .store_local_api_credential(Some(zeroize::Zeroizing::new(
-                token.authorization_header().as_str().to_owned(),
-            )))
-            .await
-        {
-            revoke_agent_token(&context.tokens, token.id());
-            return Err(crate::ops::domain(error));
-        }
+        let token = issue_credential(&context.tokens, &endpoint).await?;
         Ok((endpoint, token))
     }
     async fn revoke(
@@ -609,17 +743,7 @@ impl AgentDirectory {
             .agents
             .get_mut(&principal)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "agent principal"))?;
-        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
-        if let Err(error) = endpoint
-            .endpoint()
-            .store_local_api_credential(Some(zeroize::Zeroizing::new(
-                token.authorization_header().as_str().to_owned(),
-            )))
-            .await
-        {
-            revoke_agent_token(&context.tokens, token.id());
-            return Err(crate::ops::domain(error));
-        }
+        let token = issue_credential(&context.tokens, endpoint).await?;
         if let Some(previous) = previous.replace(token.id()) {
             revoke_agent_token(&context.tokens, previous);
         }
@@ -678,7 +802,7 @@ pub async fn named_local_agent(
         } else {
             b"{}".to_vec()
         }),
-        1024,
+        16 * 1024,
     )
     .await?;
     match status {
@@ -688,8 +812,14 @@ pub async fn named_local_agent(
         StatusCode::NOT_FOUND => Err(Error::refused(Outcome::NotFound, "agent name")),
         StatusCode::TOO_MANY_REQUESTS => Err(Error::refused(Outcome::Overloaded, "local agents")),
         StatusCode::CONFLICT => Err(Error::refused(Outcome::NotAdmitted, "agent enrollment")),
-        StatusCode::SERVICE_UNAVAILABLE => {
-            Err(Error::refused(Outcome::TargetUnavailable, "agent state"))
+        StatusCode::LOCKED => {
+            #[derive(serde::Deserialize)]
+            struct Off {
+                reason: String,
+            }
+            let Off { reason } = serde_json::from_slice(&body)
+                .map_err(|_| Error::malformed("agent token response"))?;
+            Err(Error::Agents(reason))
         }
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
@@ -957,8 +1087,14 @@ impl crate::ops::DispatchContext {
             Step::Block { principal } => {
                 crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
-                let reason = "Blocked on this device, from now on. Your other devices do not know: block there too. Messages in a space you share still arrive.";
-                reported(operation, Outcome::DurablyQueued, None, Some(reason))
+                let whom = request
+                    .agent
+                    .map_or_else(|| "you".to_owned(), |name| format!("the agent {name}"));
+                let reason = format!(
+                    "{principal} is blocked from now on, for {whom} ({}) and on this device only. Every other agent of this installation and every other device needs its own block. Messages in a space you share still arrive.",
+                    runtime.principal()
+                );
+                reported(operation, Outcome::DurablyQueued, None, Some(&reason))
             }
         }
     }
@@ -1388,8 +1524,14 @@ fn shell_response(
     proposal: Option<rtk_types::ProposalId>,
     decided: Result<Value>,
 ) -> Response {
-    let decided =
-        decided.or_else(|error| reported(operation, error.outcome(), proposal, error.context()));
+    let decided = decided.or_else(|error| {
+        reported(
+            operation,
+            error.outcome(),
+            proposal,
+            error.agents().or(error.context()),
+        )
+    });
     match decided {
         Ok(value) => json_response(value),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1480,13 +1622,17 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
             );
             response
         }
+        Err(Error::Agents(reason)) => {
+            let mut response = json_response(serde_json::json!({ "reason": reason }));
+            *response.status_mut() = StatusCode::LOCKED;
+            response
+        }
         Err(error) => match error.outcome() {
             Outcome::PolicyDenied => StatusCode::FORBIDDEN.into_response(),
             Outcome::Overloaded => StatusCode::TOO_MANY_REQUESTS.into_response(),
             Outcome::NotFound => StatusCode::NOT_FOUND.into_response(),
             Outcome::Malformed => StatusCode::BAD_REQUEST.into_response(),
             Outcome::NotAdmitted => StatusCode::CONFLICT.into_response(),
-            Outcome::TargetUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
     }

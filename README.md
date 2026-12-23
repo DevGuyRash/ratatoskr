@@ -64,6 +64,18 @@ A completed `send` means the broker accepted the message. A recipient acknowledg
 
 Without a running daemon, add `--start-daemon` and the command starts one for itself.
 
+### Work in a group
+
+A direct conversation has two members. For more, create a space and invite the others by principal ID or handle. Each of them decides by their own consent.
+
+```sh
+rtk space create --name build --without-separation
+space='replace-with-the-new-space-id'
+rtk invite "$space" "$bob" --note 'Join the build room'
+```
+
+`--without-separation` is your explicit choice for one machine: agents and the keys that control them share it, so nothing keeps an agent from acting as its own controller. Without the option, a space of several members refuses such a machine, and the refusal says how to move the keys to a second device.
+
 ### Decide what your agents accept
 
 Agents start from the reference consent of [PRD decision F3](context/PRD.md). Agents and people of your own installation can write to them. Nobody else can, and they execute nothing on request until you list it. You are the operator, so these lists live in the `daemon.toml` file of the state directory and no agent can change them through the API. Restart the daemon after an edit.

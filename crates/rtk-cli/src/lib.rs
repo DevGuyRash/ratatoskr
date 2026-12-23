@@ -118,11 +118,9 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
-    #[error(
-        "the agent of that name could not open when the daemon started, and stays off. Nothing replaced it: its identity and conversations are in {}. The daemon's log says what is wrong. Repair that directory and restart the daemon, or move it away to give the name to a new agent",
-        .0.display()
-    )]
-    AgentClosed(std::path::PathBuf),
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
 }
 
 impl HasOutcome for SurfaceError {
@@ -133,7 +131,7 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup | Self::AgentClosed(_) => {
+            Self::TargetUnavailable | Self::Startup | Self::AgentsOff(_) => {
                 Outcome::TargetUnavailable
             }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
