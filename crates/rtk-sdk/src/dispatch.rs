@@ -1442,14 +1442,13 @@ impl Endpoint {
             };
             if held.header.statement.burn_class.hide_until_floor {
                 let record = space::load(ctx.tx, message.space)?;
-                view.hidden_until = Some(
-                    crate::space_management::message_envelope(
-                        ctx.tx,
-                        &record,
-                        &held.header.statement,
-                    )?
-                    .floor_at(held.annotation.statement.delivered_at)?,
-                );
+                let floor = crate::space_management::message_envelope(
+                    ctx.tx,
+                    &record,
+                    &held.header.statement,
+                )?
+                .floor_at(held.annotation.statement.delivered_at)?;
+                view.burn_label = Some(rtk_retention::derivatives::hide_until_floor_label(floor));
             }
             Ok(Ok(view))
         })
@@ -1483,9 +1482,9 @@ pub struct SealedBodyView {
     /// For a message a member shared with a newcomer: the original it is a copy of (§7.3). The
     /// rest of this view is then the original's.
     pub shared: Option<crate::Provenance>,
-    /// When the retention floor passes, for a message whose sender chose `hide-until-floor`: a
-    /// trigger that fires earlier hides it at once and deletes it then (§8.3).
-    pub hidden_until: Option<rtk_types::Timestamp>,
+    /// What a burn trigger does before the retention floor, for a message whose sender chose
+    /// `hide-until-floor` (§8.3).
+    pub burn_label: Option<String>,
 }
 
 impl SealedBodyView {
@@ -1518,7 +1517,7 @@ impl SealedBodyView {
             mentions: body.mentions.clone(),
             refs: body.refs.clone(),
             shared: None,
-            hidden_until: None,
+            burn_label: None,
         }
     }
 }

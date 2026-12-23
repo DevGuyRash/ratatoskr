@@ -1,11 +1,12 @@
 //! Re-sharing with a newcomer against a dishonest member (PRD §7.3, §9.4): the newcomer checks the
 //! author's commitment and signature itself, whatever the member who shares sends it.
 mod common;
-use common::{Member, Pki, introduce, join};
+use common::{Member, introduce, join};
+use rtk_crypto::FrankingKey;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
-    Audience, ExternalPayload, FrankingKey, Payload, PrincipalKind, SealedBody, SignedAnnotation,
-    SignedHeader, TextPayload,
+    Audience, ExternalPayload, Payload, PrincipalKind, SealedBody, SignedAnnotation, SignedHeader,
+    TextPayload,
 };
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{MessageRef, PrincipalId, RequestId, SpaceId};
@@ -61,7 +62,24 @@ async fn a_newcomer_refuses_words_the_author_did_not_send() {
     }
     let space = author
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Project), SpaceKind::Group)
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "shared history".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    history: rtk_mls::HistoryPolicy::ReShare,
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
         .await
         .unwrap();
     join(&pki, &author, &a, &sharer, space).await;

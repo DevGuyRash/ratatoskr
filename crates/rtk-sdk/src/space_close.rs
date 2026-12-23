@@ -5,10 +5,11 @@
 //! closed never depends on whether a member could read the sealed body.
 //!
 //! Who may close follows the space's shape. An administrator closes a general space. A locked
-//! space has no administrator (§6.11), so either of its parties closes it.
+//! space has no administrator (§6.11), so either of its parties closes it. A note-to-self space is
+//! where its owner's notes, pastes and own secrets live, and is not closed.
 //!
 //! A closed space takes nothing new: queued sends fail, a call in it ends, nobody is admitted,
-//! links to it stop, and bridges, hooks and agents stop acting in it. Its members stay on the
+//! links to it stop, its secrets are not used, and bridges, hooks and agents stop acting in it. Its members stay on the
 //! roster and keep what they hold under the space's retention policy. They can read, search,
 //! export, report and burn it, and record the outcome of an effect that was already under way.
 //! Messages that burn with the space burn now, or at the floor when their sender chose
@@ -69,11 +70,11 @@ pub(crate) fn view(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceClosure>> 
 }
 
 fn may_close(record: &SpaceRecord, principal: PrincipalId, at: Timestamp) -> bool {
-    let right = match record.policy.kind {
-        SpaceKind::Group => "space:admin",
-        _ => "send",
-    };
-    record.policy.holds_at(principal, right, at)
+    match record.policy.kind {
+        SpaceKind::Group => record.policy.holds_at(principal, "space:admin", at),
+        SpaceKind::Solo => false,
+        _ => record.policy.holds_at(principal, "send", at),
+    }
 }
 
 /// Whether `header` is a close statement (the form the sequencer requires of one).

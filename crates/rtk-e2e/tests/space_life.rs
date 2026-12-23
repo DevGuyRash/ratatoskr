@@ -64,7 +64,7 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
             &["space", "create"],
             &SpaceCreateRequest {
                 name: "a project".into(),
-                template: "template.project".parse().unwrap(),
+                template: "template.team".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),

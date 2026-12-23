@@ -59,7 +59,7 @@ With `hide-until-floor`, a trigger that fires inside the floor hides the message
 
 ## Closing a space
 
-A closed space takes nothing new. The broker refuses messages, admissions, policy changes, join requests, registrations and new effect attempts. Links to the space stop serving, a call in it ends, and bridges, webhooks and agents act only in open spaces. Its members stay on the roster. They can read, search, export, report and burn what they hold, under the retention policy that was in force, and record the outcome of an effect that was under way. The one commit a closed space still takes is one that adds nobody, because it erases the keys of what burned (§8.1). Nothing reopens a closed space.
+A closed space takes nothing new. The broker refuses messages, admissions, policy changes, join requests, registrations and new effect attempts. Links to the space stop serving, a call in it ends, its secrets are not used, and bridges, webhooks and agents act only in open spaces. A note-to-self space is not closed. Its members stay on the roster. They can read, search, export, report and burn what they hold, under the retention policy that was in force, and record the outcome of an effect that was under way. The one commit a closed space still takes is one that adds nobody, because it erases the keys of what burned (§8.1). Nothing reopens a closed space.
 
 ## Sharing history with a newcomer
 

@@ -1052,7 +1052,7 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         refs,
         attachments,
         shared,
-        hidden_until,
+        burn_label,
         ..
     } = body;
     let mut provenance = None;
@@ -1147,10 +1147,6 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
             sent_at: shared.sent_at,
             author_verified: shared.author_verified,
         }),
-        burn_label: hidden_until.map(|floor| {
-            format!(
-                "A burn trigger hides this message from every view at once. It is deleted at the retention floor, {floor}."
-            )
-        }),
+        burn_label,
     })
 }
