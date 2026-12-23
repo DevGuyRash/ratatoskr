@@ -300,7 +300,7 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
     let layout = Layout::new(dir)?;
     let connection = upkeep::set_witnesses(&layout, witnesses, required)?;
     println!(
-        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored copy is complete.",
+        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored journal is behind what the witnesses saw.",
         domain = connection.domain().unwrap_or_default(),
         heads = dir.join("witnessed").display(),
         file = layout.connection().display(),

@@ -763,8 +763,20 @@ pub struct DmArgs {
 pub enum SpaceCommand {
     #[command(about = OperationId::SpaceCreate.spec().description)]
     Create(SpaceCreateArgs),
+    /// Remove somebody from a space: what is written from then on is not encrypted for them.
+    Remove(SpaceRemoveArgs),
     #[command(flatten)]
     Other(SpaceOperation),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("who").required(true).multiple(true).args(["space", "args"]))]
+pub struct SpaceRemoveArgs {
+    #[arg(requires = "principal", conflicts_with = "args")]
+    pub space: Option<rtk_types::SpaceId>,
+    pub principal: Option<rtk_types::PrincipalId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
 }
 
 #[derive(Args, Debug)]
@@ -936,7 +948,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1035,7 +1047,57 @@ simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
 simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
-simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
+#[derive(Subcommand, Debug)]
+pub enum DeviceCommand {
+    /// The devices of a principal, by ID.
+    List(DeviceListArgs),
+    /// Shut a device of your own out for good, such as a lost one. Its messages stay where they are.
+    Revoke(DeviceRevokeArgs),
+    #[command(flatten)]
+    Operation(DeviceOperation),
+}
+impl DeviceCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::List(_) => OperationId::DeviceList,
+            Self::Revoke(_) => OperationId::DeviceRevoke,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+    fn invocation(&self) -> Result<Invocation, SurfaceError> {
+        match self {
+            Self::List(args) => match args.principal {
+                Some(principal) => plain::<ops::DeviceList>(&PrincipalPageRequest {
+                    principal,
+                    cursor: None,
+                    limit: 256,
+                }),
+                None => generic(self.operation(), &args.json),
+            },
+            Self::Revoke(args) => match args.device {
+                Some(device) => plain::<ops::DeviceRevoke>(&DeviceRequest { device }),
+                None => generic(self.operation(), &args.json),
+            },
+            Self::Operation(command) => generic(self.operation(), command.request().1),
+        }
+    }
+}
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("whose").required(true).args(["principal", "args"]))]
+pub struct DeviceListArgs {
+    pub principal: Option<rtk_types::PrincipalId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
+}
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("which").required(true).args(["device", "args"]))]
+pub struct DeviceRevokeArgs {
+    /// As `rtk device list` names it.
+    pub device: Option<rtk_types::DeviceId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
+}
+simple_group!(DeviceOperation { Get => DeviceGet, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
 simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
 simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
@@ -1516,6 +1578,12 @@ fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, Surfac
         operation,
         json_arguments(args.args.as_deref())?,
     ))
+}
+
+/// An operation whose request the arguments spell out.
+fn plain<O: Operation>(request: &O::Request) -> Result<Invocation, SurfaceError> {
+    let request = serde_json::to_vec(request).map_err(|_| SurfaceError::Malformed)?;
+    Ok(Invocation::new(O::ID, request))
 }
 
 fn parse_value<T: DeserializeOwned>(value: &str) -> Result<T, SurfaceError> {
@@ -3105,6 +3173,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
             SpaceCommand::Create(args) => space_create_invocation(&args),
+            SpaceCommand::Remove(args) => match (args.space, args.principal) {
+                (Some(space), Some(principal)) => {
+                    plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
+                }
+                _ => generic(operation, &args.json),
+            },
             SpaceCommand::Other(command) => generic(operation, command.request().1),
         }
         .map(Some),
@@ -3206,7 +3280,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         Command::Device {
             command: Some(command),
-        } => generic(operation, command.request().1).map(Some),
+        } => command.invocation().map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
         Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
         Command::Custodian { command } => generic(operation, command.request().1).map(Some),
@@ -3315,6 +3389,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Other(command) => command.request().0,
         },
         Command::Template { command } => command.request().0,
@@ -3389,7 +3464,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Enroll(_) => OperationId::Enroll,
         Command::Device { command } => command
             .as_ref()
-            .map_or(OperationId::SecurityAnswer, |c| c.request().0),
+            .map_or(OperationId::SecurityAnswer, DeviceCommand::operation),
         Command::Key { command } => command.request().0,
         Command::OrgRoot { command } => command.request().0,
         Command::Custodian { command } => command.request().0,

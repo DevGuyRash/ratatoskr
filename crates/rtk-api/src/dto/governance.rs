@@ -674,6 +674,10 @@ pub struct EnrollmentResult {
 /// Canonical signed device certificate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceView {
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// Whether it is the device that answers.
+    pub this_device: bool,
     #[schemars(
         description = "Canonical RCE artifact: Signed<DeviceCertificate>. Signatures and authority are verified by the executor."
     )]
