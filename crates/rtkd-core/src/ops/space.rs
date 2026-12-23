@@ -15,26 +15,13 @@ pub(super) async fn dispatch(
                 if input.space.is_some_and(|selected| selected != space) {
                     continue;
                 }
-                items.push(space_view(
-                    &endpoint
-                        .endpoint()
-                        .space_info(space)
-                        .await
-                        .map_err(domain)?,
-                ));
+                items.push(held(&endpoint, space).await?);
             }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
-        (OperationId::SpaceGet, Request::SpaceGet(input)) => crate::api::completed(
-            operation,
-            space_view(
-                &endpoint
-                    .endpoint()
-                    .space_info(input.space)
-                    .await
-                    .map_err(domain)?,
-            ),
-        ),
+        (OperationId::SpaceGet, Request::SpaceGet(input)) => {
+            crate::api::completed(operation, held(&endpoint, input.space).await?)
+        }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
             guided(
                 operation,
@@ -792,6 +779,29 @@ async fn auto_admit(
     )
     .await
 }
+/// A space as it is held here, with the revoked members that are still in it.
+async fn held(
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<rtk_api::dto::SpaceView> {
+    use rtk_api::dto::{RevokedMember, RevokedReason};
+    let sdk = endpoint.endpoint();
+    let mut view = space_view(&sdk.space_info(space).await.map_err(domain)?);
+    let leaving = sdk.departures(space).await.map_err(domain)?;
+    view.leaving = leaving
+        .into_iter()
+        .map(|member| RevokedMember {
+            principal: member.principal,
+            device: member.device,
+            reason: match member.reason {
+                rtk_sdk::DepartureReason::DeviceRemoved => RevokedReason::DeviceRemoved,
+                rtk_sdk::DepartureReason::Expelled => RevokedReason::Expelled,
+            },
+        })
+        .collect();
+    Ok(view)
+}
+
 fn register_writers(
     table: std::collections::BTreeMap<String, rtk_api::dto::RegisterWriters>,
 ) -> std::collections::BTreeMap<String, rtk_sdk::RegisterWriters> {

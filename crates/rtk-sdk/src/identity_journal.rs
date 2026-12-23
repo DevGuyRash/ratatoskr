@@ -380,7 +380,8 @@ pub(crate) fn held_recoveries(
     )?)
 }
 
-/// Whether `principal`'s identity has ended (§4.6): its identity authority re-issued it (the
+/// Whether `principal`'s identity has ended (§4.6, §4.7): its identity authority expelled it, or
+/// re-issued it (the
 /// re-issuance journaled for the replaced principal names no device; the one that marks the new
 /// principal names its first device) and that re-issuance stood unvetoed through its objection
 /// window, so a new principal took its place without continuity. It is terminal: KT lists no
@@ -391,6 +392,9 @@ pub(crate) fn ended(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
+    if crate::departure::expelled(tx, trust, principal)? {
+        return Ok(true);
+    }
     Ok(held_recoveries(tx, trust, now, principal)?
         .iter()
         .any(|record| {
@@ -1820,7 +1824,8 @@ impl Endpoint {
         self.run(move |ctx| state_of(ctx, principal)).await
     }
 
-    /// Whether `principal`'s identity has ended here: a re-issuance of it stood unvetoed through
+    /// Whether `principal`'s identity has ended here: its org expelled it (§4.7), or a re-issuance
+    /// of it stood unvetoed through
     /// its objection window, and a new principal took its place without continuity (§4.6).
     pub async fn identity_ended(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| ended(ctx.tx, &ctx.inner.trust, ctx.now, principal))

@@ -89,11 +89,11 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, IdentityContext, IdentityEvent,
-    IdentityRecord, IdentityState, JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY,
-    RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement, RecoveryRecord, RecoveryState,
-    RevocationState, StatementRecord, StatementState, replay_custody, replay_identity,
-    replay_recoveries,
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
+    IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
+    RecoveryRecord, RecoveryState, RevocationState, StatementRecord, StatementState,
+    replay_custody, replay_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
@@ -163,6 +163,7 @@ mod invariants {
             crate::handles::IDENTITY_ATTESTATION,
             crate::journal::RECOVERY_ANNOUNCEMENT_DEVICE,
             crate::journal::RECOVERY_ANNOUNCEMENT_AUTHORITY,
+            crate::journal::EXPULSION,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
