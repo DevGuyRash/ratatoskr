@@ -470,14 +470,11 @@ impl Sessions {
         let expires = verified
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
-            .min(credential.expiry);
-        // The credential presented has lapsed and the log carries its renewal: the device gets
-        // the time to read it, and comes back with it.
-        let expires = if prove.credential.statement == credential {
-            expires
-        } else {
-            expires.min(now.saturating_add(RENEWAL_SESSION))
-        };
+            .min(certified_until(
+                &prove.credential.statement,
+                &credential,
+                now,
+            ));
         if expires <= now {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
@@ -587,6 +584,7 @@ impl Sessions {
     {
         let now = shared.now();
         let verified = verify_credential(shared, &credential, now).await?;
+        let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -639,8 +637,7 @@ impl Sessions {
             origin,
             session_key: statement.device_key,
             selection,
-            expires: verified
-                .expiry
+            expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
@@ -783,6 +780,21 @@ impl Sessions {
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
 /// has renewed in the log: enough to read the renewal from the principal's journal.
 const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
+
+/// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
+/// presented one has lapsed and the log carries its renewal, the device gets the time to read that,
+/// and comes back with it.
+fn certified_until(
+    presented: &rtk_proto::PrincipalCredential,
+    verified: &rtk_proto::PrincipalCredential,
+    now: Timestamp,
+) -> Timestamp {
+    if presented == verified {
+        verified.expiry
+    } else {
+        verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
+    }
+}
 
 /// Verify a credential under the pinned root of its org and a currently certified authority key.
 ///
@@ -2996,7 +3008,11 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    if credential.principal_id != certificate.principal || credential.expiry <= now {
+    // A lapsed credential opens a session to read its renewal and sends nothing.
+    if credential.principal_id != certificate.principal
+        || credential != relayed.credential.statement
+        || credential.expiry <= now
+    {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     if shared

@@ -79,7 +79,7 @@ pub(crate) async fn catch_up(
 const VISIBLE: rtk_types::DurationMs = rtk_types::DurationMs::from_days(8);
 
 const OWN_LAPSED: &str = "the credential of this installation has expired and it could not renew it: the root key of its organization is missing here, was replaced, or was declared compromised";
-const MEMBER_LAPSED: &str = "the credential of this identity has expired: the identity authority of its organization has to renew it, so ask whoever runs that to start it. This daemon then takes the renewal by itself, and nothing has to be enrolled again";
+const MEMBER_LAPSED: &str = "the credential of this identity has expired: the identity authority of its organization has to renew it, so ask whoever runs that to start it, and then run `rtk up` again. Nothing has to be enrolled again";
 const OWN_OVERDUE: &str = "this installation has not been able to renew its own credential: the root key of its organization is missing here, was replaced, or was declared compromised";
 const MEMBER_OVERDUE: &str = "the identity authority of its organization has not renewed it: ask whoever runs that to start it";
 
