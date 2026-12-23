@@ -1629,6 +1629,28 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     Ok(())
 }
 
+/// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
+/// more. `false` if it may have been sequenced.
+pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Result<bool> {
+    let Some(mut entry) = load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    let unsent = match entry.state {
+        EntryState::Queued => true,
+        EntryState::Prepared { .. } => {
+            matches!(entry.kind, EntryKind::Message) && !crate::transmission::attempted(ctx, id)?
+        }
+        _ => false,
+    };
+    if unsent {
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(reason);
+        store(ctx.tx, &entry)?;
+        forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+    }
+    Ok(unsent)
+}
+
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
 /// sender chain steps back over it, and every later prepared entry is linked again behind the
 /// last sequenced one. A later commit cannot be relinked (its MLS commit binds its header): it is

@@ -1996,13 +1996,7 @@ pub(crate) fn apply_narrowing(
     bytes: &[u8],
 ) -> Result<()> {
     let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
-    projection.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    crate::facts::sent(ctx, sender, device, &projection)?;
     let manifest = &projection.statement;
     if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
         return Err(Outcome::PolicyDenied.into());

@@ -510,7 +510,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            "link-created" if !history_only => {
+            crate::egress::LINK_CREATED if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
                     record.space,
@@ -621,7 +621,7 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
-            "rtk-sdk.disclosure" => {
+            crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
             crate::verification::CONTROL if !history_only => {

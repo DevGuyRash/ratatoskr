@@ -53,6 +53,7 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    last_at: rtk_types::Timestamp,
 }
 
 struct SessionHandle {
@@ -572,6 +573,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
         Ok(())
@@ -755,6 +757,30 @@ where
                 body: body.ok()?,
                 ..frame
             }]);
+        }
+        if frame.is::<rtk_proto::CursorRead>() {
+            let read: rtk_proto::CursorRead = frame.open().ok()?;
+            let principal = {
+                let state = self.inner.state.lock().await;
+                state.sessions.get(&session).map(|handle| handle.principal)
+            }?;
+            let after = Seq(read.after.0 + 1);
+            let max = usize::try_from(read.max).ok()?;
+            let primary = &self.inner.primary;
+            let items = primary.read_space_from(read.space, after, max).await.ok()?;
+            let mut through = read.after;
+            let mut out = Vec::new();
+            for item in items {
+                let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
+                through = item.seq;
+                out.push(Frame::wrap(0, &routed(&deliver, principal)).ok()?);
+            }
+            let end = CursorEnd {
+                space: read.space,
+                through,
+            };
+            out.push(Frame::wrap(frame.corr, &end).ok()?);
+            return Some(out);
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
@@ -1417,6 +1443,9 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        // As the broker does: no item is dated before the one it follows.
+        let now = now.max(log.last_at);
+        log.last_at = now;
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 space: header.space,

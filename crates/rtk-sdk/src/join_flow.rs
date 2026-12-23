@@ -935,6 +935,11 @@ impl Endpoint {
                                         consume: Box::new(consume),
                                     }
                                 } else {
+                                    // This asks about the running exchange. `judge_request` asks about the one the
+                                    // invitation names, which may be an earlier one, or none.
+                                    if withdrawn(ctx, request)? {
+                                        return Err(Outcome::NotAdmitted.into());
+                                    }
                                     // What was approved is the KeyPackage the request named.
                                     let asked =
                                         crate::join::pending_request(ctx, Some(space), request)?;

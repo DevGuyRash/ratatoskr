@@ -5,17 +5,19 @@ use rtk_types::{DeviceId, Generation, MessageRef, Outcome, ProposalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.
+/// One to ten 20 ms mono PCM16 capture frames of 960 samples at 48 kHz, one after the other, for this
+/// endpoint's media process. A caller that waits for each answer sends more of them at once the
+/// longer an answer takes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CallAudioInput {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
-    #[schemars(length(min = 960, max = 960))]
+    #[schemars(length(min = 960, max = 9600))]
     pub samples: Vec<i16>,
 }
 
-/// What became of a capture frame: it is heard only while the voice is `sending`.
+/// What became of the capture frames: they are heard only while the voice is `sending`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallAudioQueued {
     pub voice: CallVoice,

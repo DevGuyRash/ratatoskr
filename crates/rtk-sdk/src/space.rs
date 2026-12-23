@@ -4322,6 +4322,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
     let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
+    crate::receive::dated(ctx.tx, &welcome.commit)?;
     let inviter_key = facts::device_key(
         ctx.tx,
         ctx.now,

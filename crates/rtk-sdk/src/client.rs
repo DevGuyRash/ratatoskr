@@ -1230,6 +1230,11 @@ async fn run_session<T: FrameTransport>(
             last_pass = tokio::time::Instant::now();
             changes.mark_unchanged();
             inflight.push.present(endpoint, &mut session).await?;
+            // Items past a long wait were dropped, and nobody sends them again unasked.
+            for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
+                inflight.read_after.insert(space, after);
+                inflight.read_next.insert(space, after);
+            }
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
                 steps
@@ -1356,6 +1361,7 @@ async fn run_session<T: FrameTransport>(
             _ = changes.changed() => due = true,
             _ = &mut maintenance_timer => {
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
+                endpoint.run(receive::retry_early).await?;
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());

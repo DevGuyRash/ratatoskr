@@ -229,6 +229,8 @@ Source reviews: `.git/review-claude-w2-calls.md`, `.git/review-claude-w2-policy.
 
 - **A device that stopped with `missing-control` stays stopped** (owner `rtk-sdk` `newcomer.rs`, `rejoin.rs`): it lacks a control whose content is gone, for instance after it was away for longer than the retention ceiling while a role changed, and by reading the code nothing brings it back: a contradicted space sends no request to leave and takes no new Welcome. It should ask for the readmission of a restored device by itself, and only where that is the sole reason the space is contradicted at it; `accept_welcome` refuses every contradicted space today. Why that is safe is in [newcomer-state.md](notes/newcomer-state.md).
 
+- **A broker can date an item back as far as the last one in a quiet space** (owner `rtk-sdk` `receive.rs`, `well_dated`): working with a member that held a right or a device then, it can have a new item count as if it had been sent in that window, at members that cannot know better. Nothing a member sees proves it, and a member that refused the item by its own clock would part from those that were away. Whatever is sequenced closes the window; the notice of a removed device that members pass into their spaces does so for a device.
+
 - **A role's wake ceiling reaches the broker through an administrator** (owner `rtk-broker` `policy.rs`, `SpacePolicy::realigns`): the broker cannot see the sealed roles, so it lets an editor of named roles add only rights it holds itself and remove only what a departure had added. A restriction that takes an assigned role's right away is published by the next maintenance round of a member with `space:admin`; every endpoint applies it at its own position meanwhile (§11.3).
 
 

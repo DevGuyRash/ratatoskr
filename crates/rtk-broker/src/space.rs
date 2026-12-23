@@ -545,6 +545,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        restored.last_at = restored.last_at.max(current.last_at);
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -1699,6 +1700,7 @@ where
             policy_generation: policy.generation,
             noticed_through: 0,
             changes: None,
+            last_at: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -1914,10 +1916,11 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
+        let mut next = state;
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
             mls: message.mls,
-            accepted_at: now,
+            accepted_at: next.stamp(now),
             epoch,
             grants,
             wake,
@@ -1933,7 +1936,6 @@ where
             crate::posts::sequenced(&mut txn, acceptance.seq, digest, caller.principal, body)
                 .await?;
         }
-        let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
@@ -2105,7 +2107,7 @@ where
         .await?;
         let record = LogRecord::Notice(NoticeRecord {
             legacy_encoding: false,
-            accepted_at: now,
+            accepted_at: state.stamp(now),
             epoch: state.epoch,
             burn_proof: None,
             notice: Notice::BudgetSettled {
@@ -3160,10 +3162,11 @@ where
         };
         let rotated = commit.rotation.map(|rotated| rotated.certificate);
         let mut consents = commit.consents.into_iter();
+        let mut next = state;
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
-            accepted_at: now,
+            accepted_at: next.stamp(now),
             epoch: envelope.epoch,
             adds: commit.adds,
             removes: commit.removes,
@@ -3208,7 +3211,6 @@ where
             entry.certificate = certificate;
         }
         roster.epoch = envelope.epoch.saturating_add(1);
-        let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
         next.epoch = roster.epoch;
         next.roster_version = next.roster_version.saturating_add(1);
@@ -5049,7 +5051,7 @@ where
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
         for (key, mut notice) in notices {
-            notice.accepted_at = now;
+            notice.accepted_at = state.stamp(now);
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;

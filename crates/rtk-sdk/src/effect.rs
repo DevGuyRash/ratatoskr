@@ -694,6 +694,8 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
 pub(crate) type EffectLocks =
     std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
 
+/// What tells the members of a space of a disclosure (§7.10).
+pub(crate) const DISCLOSURE_CONTROL: &str = "rtk-sdk.disclosure";
 /// What a reconciler sends into the space with its journaled resolution, so executors learn it.
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
@@ -2013,8 +2015,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let reconciler = record.statement.reconciler;
     let principal = crate::facts::principal_of(ctx.tx, reconciler)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
-    record.verify(&key)?;
+    crate::facts::sent(ctx, principal, reconciler, &record)?;
     let held = space::load(ctx.tx, space)?;
     if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -2066,13 +2067,7 @@ pub(crate) fn receive_attempt_copy(
     }
     let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    attempt.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        principal,
-        sender,
-    )?)?;
+    crate::facts::sent(ctx, principal, sender, attempt)?;
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
     if let Some(id) = record.disclosure_ref {
         let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
@@ -2395,7 +2390,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     log.space,
                     log.thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: "rtk-sdk.disclosure".into(),
+                        name: DISCLOSURE_CONTROL.into(),
                         body: rtk_codec::to_vec(intent)?,
                     }),
                 ))
@@ -3376,13 +3371,7 @@ pub(crate) fn receive_disclosure(
     if intent.statement.space != space || intent.statement.time > ctx.now {
         return Err(Outcome::PolicyDenied.into());
     }
-    intent.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        intent.statement.actor,
-    )?)?;
+    crate::facts::sent(ctx, sender, intent.statement.actor, &intent)?;
     record_disclosure(ctx, &intent)
 }
 
