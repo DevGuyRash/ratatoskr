@@ -1918,7 +1918,7 @@ where
                 seq: acceptance.seq,
                 digest,
                 author: caller.principal,
-                header,
+                header: &header,
             };
             crate::posts::sequenced(&mut txn, message, body).await?;
         }
