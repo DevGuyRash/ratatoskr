@@ -683,6 +683,152 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
     close_broker_client(team.b).await;
 }
 
+/// §6.8, §12.9: a mention reaches its target in a thread it does not follow only once the target
+/// has let the mentioner pull it in, which takes a ceremony; stopping that takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
+    let team = Team::new().await;
+    let (a, b) = team.sockets().await;
+    let bob = team.bob.principal;
+    let followed = ThreadRequest {
+        space: team.space,
+        thread: team.thread,
+    };
+    completed(b.call::<ops::ThreadUnfollow>(&followed).await);
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "not following".into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        let info = team.alice.endpoint.space_info(team.space).await.unwrap();
+        info.cursor >= seq
+    })
+    .await;
+
+    // Whether Bob is flagged, and what Alice is told.
+    let mention = async |key: u8| {
+        let mut request = send(team.space, &format!("ask bob, {key}"));
+        request.idempotency_key = RequestId::from_bytes([key; 16]);
+        request.mentions = vec![rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Principal(bob),
+            start: 4,
+            end: 7,
+        }];
+        refused(
+            a.call::<ops::MessageSend>(&request).await,
+            Outcome::DurablyQueued,
+        );
+        let search = SearchRequest {
+            space: Some(team.space),
+            query: request.text.clone(),
+            page: page(team.space),
+        };
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let found = completed(b.call::<ops::MessageSearch>(&search).await).items;
+                if let Some(found) = found.into_iter().next() {
+                    break found.message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let flagged = async |message| {
+        completed(
+            b.call::<ops::Inbox>(&InboxRequest {
+                page: page(team.space),
+                wait: DurationMs::ZERO,
+                mentioned: true,
+                replied_to: false,
+            })
+            .await,
+        )
+        .messages
+        .iter()
+        .any(|item| item.message == message)
+    };
+    let told = async |message, expected: Option<Outcome>| {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let results = a
+                    .call::<ops::MentionResults>(&MessageRequest { message })
+                    .await;
+                if completed(results)
+                    .iter()
+                    .any(|report| report.principal == bob && report.outcome == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let before = mention(81).await;
+    assert!(!flagged(before).await);
+    told(before, Some(Outcome::ValidNotDelivered)).await;
+
+    let mut pull = MentionPullRequest {
+        space: team.space,
+        principal: team.alice.principal,
+        allow: true,
+    };
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(proposal),
+        ..
+    } = b.call::<ops::MentionPull>(&pull).await.reply
+    else {
+        panic!("letting a member pull one in is a loosening");
+    };
+    team.bob
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, team.pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = team.bob.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = team
+        .bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    completed(
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: Vec::new(),
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            proposal,
+        })
+        .await,
+    );
+    let allowed = mention(82).await;
+    assert!(flagged(allowed).await);
+    told(allowed, None).await;
+
+    pull.allow = false;
+    completed(b.call::<ops::MentionPull>(&pull).await);
+    let after = mention(83).await;
+    assert!(!flagged(after).await);
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_attestation() {
     let team = Team::new().await;

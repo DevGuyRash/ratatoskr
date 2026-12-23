@@ -272,8 +272,8 @@ fn minute(text: &str) -> Result<u16> {
     parsed.ok_or_else(|| Error::malformed("quiet hours time"))
 }
 
-fn quiet_hours(hours: rtk_api::dto::QuietHours) -> Result<rtk_proto::QuietHours> {
-    Ok(rtk_proto::QuietHours {
+fn quiet_hours(hours: rtk_api::dto::QuietHours) -> Result<rtk_types::QuietHours> {
+    Ok(rtk_types::QuietHours {
         from_minute: minute(&hours.from)?,
         until_minute: minute(&hours.until)?,
         utc_offset_minutes: hours.utc_offset_minutes,

@@ -64,7 +64,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
-    pub(crate) quiet_hours: Mutex<HashMap<PrincipalId, Option<rtk_proto::QuietHours>>>,
+    pub(crate) quiet_hours: Mutex<HashMap<PrincipalId, Option<rtk_types::QuietHours>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,

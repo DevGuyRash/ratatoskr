@@ -1439,10 +1439,13 @@ async fn automatic_replies_stop_at_the_depth_cap() {
 async fn agents_that_answer_each_other_stop_and_people_do_not() {
     let p = Pair::agents(217).await;
     let mut target = p.text(&p.alice, &p.bob, "ping").await;
-    let mut turn = [(&p.bob, &p.alice), (&p.alice, &p.bob)].into_iter().cycle();
     let mut sent = 0;
     let refused = loop {
-        let (from, to) = turn.next().unwrap();
+        let (from, to) = if sent % 2 == 0 {
+            (&p.bob, &p.alice)
+        } else {
+            (&p.alice, &p.bob)
+        };
         match from
             .endpoint
             .reply(target, p.thread, format!("pong {sent}"), None)

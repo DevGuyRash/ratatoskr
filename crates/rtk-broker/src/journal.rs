@@ -893,7 +893,7 @@ where
     pub(crate) async fn quiet_hours(
         &self,
         principal: PrincipalId,
-    ) -> BrokerResult<Option<(Timestamp, Option<rtk_proto::QuietHours>)>> {
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
         self.authority_state(Scope::Principal(principal), quiet_hours_key())
             .await?
             .map(|bytes| crate::wire::decode(&bytes))

@@ -21,11 +21,11 @@ use rtk_identity::MembershipLock;
 use rtk_policy::Right;
 use rtk_proto::{
     Audience, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope,
-    ConsentSubject, Deliver, QuietHours, ReceiptKind, SendAccepted, StateChange,
+    ConsentSubject, Deliver, ReceiptKind, SendAccepted, StateChange,
 };
 use rtk_types::{
-    DurationMs, EffectClass, Generation, Outcome, PrincipalId, RequestId, SpaceId, WakeLevel,
-    WakeReason,
+    DurationMs, EffectClass, Generation, Outcome, PrincipalId, QuietHours, RequestId, SpaceId,
+    WakeLevel, WakeReason,
 };
 use rtk_wake::QuorumDecision;
 

@@ -133,7 +133,7 @@ pub use approval::{
     Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
 };
 pub use authority::{
-    AuthorityCategory, AuthorityEvent, LinkEnd, QuietHours, RegistrationKind, RevocationTarget,
+    AuthorityCategory, AuthorityEvent, LinkEnd, RegistrationKind, RevocationTarget,
     VisibilityTarget,
 };
 pub use body::{

@@ -912,7 +912,7 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
             AuthorityEvent::QuietHoursChange {
                 principal: principal(),
                 at: T0,
-                hours: Some(rtk_proto::QuietHours {
+                hours: Some(rtk_types::QuietHours {
                     from_minute: 22 * 60,
                     until_minute: 7 * 60,
                     utc_offset_minutes: -420,

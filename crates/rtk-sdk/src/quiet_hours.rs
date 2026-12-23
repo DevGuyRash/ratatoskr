@@ -2,8 +2,7 @@
 //! they are disclosed to it; this endpoint applies them too, whatever the broker granted.
 use std::time::Duration;
 
-use rtk_proto::QuietHours;
-use rtk_types::{Outcome, Timestamp, WakeLevel};
+use rtk_types::{Outcome, QuietHours, Timestamp, WakeLevel};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;

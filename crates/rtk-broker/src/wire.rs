@@ -674,7 +674,7 @@ pub struct QuietHoursSubmit {
     /// When the principal chose them. The latest choice stands.
     pub at: Timestamp,
     /// The hours, or none.
-    pub hours: Option<rtk_proto::QuietHours>,
+    pub hours: Option<rtk_types::QuietHours>,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the

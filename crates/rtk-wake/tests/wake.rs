@@ -735,7 +735,7 @@ fn quiet_hours_follow_the_recipients_clock_and_pass_midnight() {
     let at = |hour: u64, minute: u64| {
         rtk_types::Timestamp::from_millis(((20_000 * 24 + hour) * 60 + minute) * 60_000)
     };
-    let hours = |from: u16, until: u16, utc_offset_minutes: i16| rtk_proto::QuietHours {
+    let hours = |from: u16, until: u16, utc_offset_minutes: i16| rtk_types::QuietHours {
         from_minute: from,
         until_minute: until,
         utc_offset_minutes,

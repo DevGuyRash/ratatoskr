@@ -538,11 +538,11 @@ impl WakeCoalescer {
 }
 
 /// The highest wake a recipient's quiet hours let through at `now` (§11.2).
-pub fn quiet_hours_ceiling(hours: Option<&rtk_proto::QuietHours>, now: Timestamp) -> WakeLevel {
+pub fn quiet_hours_ceiling(hours: Option<&rtk_types::QuietHours>, now: Timestamp) -> WakeLevel {
     let Some(hours) = hours else {
         return WakeLevel::Interrupt;
     };
-    let day = i64::from(rtk_proto::QuietHours::DAY);
+    let day = i64::from(rtk_types::QuietHours::DAY);
     let minute = i64::try_from(now.as_millis() / 60_000)
         .unwrap_or(0)
         .saturating_add(i64::from(hours.utc_offset_minutes))
