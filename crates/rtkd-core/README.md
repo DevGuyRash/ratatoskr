@@ -71,7 +71,7 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 1. `rtk enroll --add-device` prints an invitation.
 2. `rtkd device join --state-dir DIR` on the other machine reads it, makes a device key and two controller keys there, and prints an answer and a code.
 3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
-4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It lists controller keys that were there before and stay: whoever holds one decides as you do, so remove each you do not know.
+4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It shows your recovery code: write it down with the principal it names, and type `CONFIRM` and the code under it. The daemon had made a recovery code of its own, which any program of your account could have read; that one is destroyed in step 3.
 
 The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If something changed or lost the result on its way back, repeat step 3 with the same answer and code: it finishes what is missing and prints the result again. `rtkd device join` prints that answer and code again, whatever it is given, and never replaces them; `rtkd device finish` can be repeated too. Only while nothing was admitted can you start over from step 1, with a new `--state-dir`.
 
@@ -87,15 +87,11 @@ A bridge without a configured broker is an organization of its own. To enroll on
 
 ## Recovering after losing every device
 
-A person who loses every device comes back with their recovery code (PRD §4.6). The code is shown and typed only in `rtkd recovery`, on a device of their own that hosts no agent. Do the first part while you still have your devices, because nothing can produce the code afterwards. It needs a [second device](#second-device).
-
-1. On the second device, run `rtkd recovery save --state-dir <dir>`. It prints a `recipient` and waits for a line at a time.
-2. On the daemon's machine, run `rtk enroll --recovery-setup <recipient>`. Paste what `rtk --json proposal get` prints for the proposal it names, compare what the second device shows, and type `CONFIRM` and the code under it.
-3. Pass the `confirmation` it prints to `rtk --json enroll --recovery-code <confirmation>` and paste the answer back. The second device shows the code once.
+A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it and shows it once, when it is linked. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`.
 
 After the loss:
 
-1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm.
+1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm, and keep both until the next step says that the recovery is announced. Only then is the old one used up.
 2. On the new machine, run `rtk enroll --recovery-proof <handover>`. It prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`. Where the organization runs its own authority service, that service answers at once and there is nothing to carry.
 
 Whoever admits the new device announces the recovery to all of your devices and spaces before anyone can meet it. A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
@@ -107,17 +103,29 @@ This gives you a machine for your agents again, and no device that decides for y
 Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
 
 1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover`.
-2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input, and type the code. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed.
+2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input, and type the code. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
 3. On the daemon's machine, run `rtk enroll --admit-recovery <handover>`. If somebody else's daemon enrolled you, this announces the recovery and prints an `admission`: that person runs the same command with it. What comes out goes to the new device.
 4. On the new device, run `rtkd recovery finish --state-dir DIR` with that text on its input. It says until when others can object.
 
 The 72 hours count from the time the broker journaled the announcement, never from a time a device claims. Until they are over the lost device decides as before and the new one decides nothing. Then the keys of the new device replace all of your controllers, and the lost one decides nothing any more. Repeat steps 3 and 4 with the same text to see it, and then remove the lost device with `rtk device revoke`. An organization that manages your controllers keeps doing so, and a set that is contested waits for the organization's identity authority.
 
+Until the 72 hours are over, no device of yours has a high-risk right: nobody can invite, admit, share secrets or spend for you.
+
+### When somebody objects
+
+Every device you had before the recovery can object (`rtk controller object`), and nobody can tell from the record who is honest. So an objection stops the new keys for good, but it takes nothing else away: the new device goes on reading and writing. It can no longer remove or link devices, and no other recovery takes your controllers over until the objection is settled:
+
+- **Your daemon and your recovery code together** remove any other device, also the one that objected and the one that decided for you: `rtk enroll --remove-with-code <device>` on the daemon's machine, `rtkd recovery settle` on a device of your own with that text and the code, and `rtk enroll --settle <proof>` with what it prints. The next code counts from then on. After that start the replacement again; the 72 hours begin anew. The daemon must not itself have come back through a recovery.
+- **The device that decides for you** removes the one the recovery brought, if the recovery was not yours. The code of that recovery is void then, and no command makes another yet (`docs/FOLLOWUPS.md`).
+- **The organization's identity authority** establishes your controllers again.
+
 What somebody else can do with a part of this:
 
-- **Your code** is enough to become you, if no device you had objects within 72 hours (`rtk controller object`). Whoever recovers with it can also remove your other devices at once, and a removed device can no longer object. Keep the code apart from your devices, and look into it at once when your spaces show a recovery you did not make.
-- **The lost device, unlocked,** decides until the 72 hours are over and can object, which stops the recovery. On an installed service, root removes it first. Elsewhere your organization's identity authority has to identify you again.
-- **An agent on the daemon's machine** can object as well, because that machine is one of your devices, or can keep the texts from you. So it can prevent a recovery, with the same two ways out. It cannot finish one or put its own keys in: the code and the new device sign what is announced.
+- **Your code** is enough to become you, if no device you had objects within 72 hours. Whoever has it can also read and write as you at once and remove your other devices, and a removed device cannot reach the broker any more to object. Keep the code apart from your devices, and look into it at once when your spaces show a recovery you did not make.
+- **The lost device, unlocked,** decides until the 72 hours are over and can object. It cannot object to its removal with your daemon and your code.
+- **An agent on the daemon's machine** can object as well, or keep the texts from you, and so delay a recovery. It cannot finish one, settle one or put its own keys in: that takes the code.
+- **Your code and your daemon's machine together** are enough for everything.
+
 
 Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
 

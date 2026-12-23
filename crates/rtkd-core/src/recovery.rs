@@ -1,8 +1,11 @@
 //! The native client of a person's recovery code (PRD §4.6, §4.2, §20.1): the only place a code is
 //! shown, and the only place it is typed.
 //!
-//! - [`save`], on the person's second device: the daemon releases the code its device made at
-//!   enrollment, sealed to a key made here, once the person confirmed that here.
+//! - A person's own device makes the code in force when it is linked and shows it once
+//!   ([`crate::second_device::finish`]).
+//! - [`save`], on a device that decides without having been linked that way: the daemon releases the
+//!   code its device made at enrollment, sealed to a key made here, once the person confirmed that
+//!   here.
 //! - [`spend`], on any device of the person that hosts no agent, when every device of the principal
 //!   is lost: the new device's request and the code go in; a certificate for that device and the
 //!   change to a fresh code come out. The person has the fresh code before anything signed with the
@@ -12,7 +15,8 @@
 //!   there. They take over once the objection window closed without an objection. [`finish`] takes
 //!   on what the daemon hands back.
 //!
-//! No code, and nothing it is derived from, is written to a file, an argument or a daemon.
+//! No code, and nothing it is derived from, goes into an argument or leaves the machine it was made
+//! on, except to the person's eyes.
 
 use crate::{
     Error, Result,
@@ -128,6 +132,15 @@ fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
         "code": written(code).as_str(),
         "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery use` on a device of your own.",
     })
+}
+
+/// The same for the code a device of the person holds.
+pub(crate) fn sheet_of(principal: PrincipalId, code: &[u8]) -> Result<serde_json::Value> {
+    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
+        code.try_into()
+            .map_err(|_| Error::malformed("recovery code"))?,
+    );
+    Ok(sheet(principal, &code))
 }
 
 /// On the person's second device: receive the recovery code of its principal, once.
