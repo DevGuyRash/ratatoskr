@@ -309,7 +309,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
     crate::space::require_sendable(&record)?;
     let registry = authority_registry(ctx, &operation.op)?;
     if delegate.bearer
-        && !rtk_policy::link_grants_allowed(
+        && !rtk_policy::gateway_bearer_allowed(
             &registry,
             &registry.resolve(&operation.op).required_rights,
         )
@@ -326,7 +326,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         Boundary::ToolCall,
         true,
     )?;
-    if delegate.bearer && !rtk_policy::link_grants_allowed(&registry, &rights) {
+    if delegate.bearer && !rtk_policy::gateway_bearer_allowed(&registry, &rights) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -657,7 +657,7 @@ pub(crate) fn check_received(
         return Err(Outcome::PolicyDenied.into());
     }
     if a.bearer
-        && !rtk_policy::link_grants_allowed(
+        && !rtk_policy::gateway_bearer_allowed(
             &authority_registry(ctx, op)?,
             &ctx.inner.registry.resolve(op).required_rights,
         )

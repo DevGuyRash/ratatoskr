@@ -15,6 +15,19 @@ impl Endpoint {
         self.run(|ctx| embedded(ctx.tx)).await
     }
 
+    /// The parties that operate this endpoint's broker, as its authenticated statements name them.
+    pub async fn broker_operating_parties(
+        &self,
+    ) -> Result<std::collections::BTreeSet<rtk_types::OperatingParty>> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .get("label-operator-parties", b"broker")?
+                .unwrap_or_default())
+        })
+        .await
+    }
+
     pub async fn record_operator_statement(
         &self,
         space: SpaceId,

@@ -125,6 +125,24 @@ pub struct KtSource {
 }
 
 impl Endpoint {
+    /// Read the operator statement of this endpoint's broker over its public surface and record
+    /// it (§3.8): whose the host is decides which services count as host-operated. Without the
+    /// release log's inclusion proof it stays marked as unlogged.
+    pub async fn refresh_operator_statement(
+        &self,
+        network: &rtk_net::Network,
+        broker: &str,
+    ) -> Result<()> {
+        let bytes = fetch(
+            network,
+            &format!("{broker}/v1/operator-statement"),
+            Vec::new(),
+        )
+        .await?;
+        self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
+            .await
+    }
+
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
     /// goes directly through rtk-net, independently of the authenticated broker session.
     pub async fn refresh_transparency(

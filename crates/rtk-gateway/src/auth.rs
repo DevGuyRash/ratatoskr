@@ -16,7 +16,7 @@ use rtk_sdk::{DelegateContext, Endpoint};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 use zeroize::Zeroizing;
@@ -28,7 +28,8 @@ pub struct DelegateRegistration {
     /// Required HTTP signature key; absent means bearer-class, with its complete rights ceiling.
     pub signature_key: Option<[u8; 32]>,
     pub space: SpaceId,
-    pub thread: ThreadId,
+    /// The threads its capability is scoped to; it sees and touches no other.
+    pub threads: BTreeSet<ThreadId>,
     pub assistant: Option<Assistant>,
     pub services: Vec<String>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
@@ -189,7 +190,9 @@ impl AuthStore {
         registration: DelegateRegistration,
         token: CapabilityToken,
     ) -> Result<()> {
-        if registration.services.len() > 32
+        if registration.threads.is_empty()
+            || registration.threads.len() > 64
+            || registration.services.len() > 32
             || registration
                 .services
                 .iter()
@@ -216,11 +219,15 @@ impl AuthStore {
         );
         let delegated = self.endpoint.delegate(context);
         let mut allowed = false;
-        for op in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"] {
+        // A capability that authorizes nothing in the named threads is not worth a credential.
+        for (op, thread) in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
+            .into_iter()
+            .flat_map(|op| registration.threads.iter().map(move |thread| (op, *thread)))
+        {
             let checked = delegated
                 .authorize(OperationRequest {
                     space: Some(registration.space),
-                    thread: Some(registration.thread),
+                    thread: Some(thread),
                     ..OperationRequest::new(op, Vec::new())
                 })
                 .await;

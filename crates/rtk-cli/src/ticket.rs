@@ -9,7 +9,7 @@
 use rtk_api::dto::{Rce, TicketPrincipal};
 use rtk_crypto::X25519Secret;
 use rtk_identity::{TicketGrant, TicketPresentation};
-use rtk_sdk::TicketHandoff;
+use rtk_sdk::{TicketBearer, TicketHandoff};
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 pub enum Pending {
     /// The key the requested ticket's bearer token is sealed to.
     Issue(X25519Secret),
-    /// The handed-over ticket, whose token is sealed into the claim.
-    Present(Box<TicketHandoff>),
+    /// The handed-over ticket's bearer token, to seal into the claim.
+    Present(TicketBearer),
 }
 
 /// The `issue-ticket` link step for a new key this process holds until the answer arrives.
@@ -45,12 +45,12 @@ pub fn present(handoff: &str) -> Result<(Value, Pending), Outcome> {
         None => Zeroizing::new(handoff.to_owned()),
     };
     let handoff = TicketHandoff::parse(&text).map_err(|_| Outcome::Malformed)?;
-    let ticket = Rce::new(handoff.ticket()).map_err(|_| Outcome::Malformed)?;
+    let ticket = Rce::new(&handoff.ticket).map_err(|_| Outcome::Malformed)?;
     let link = serde_json::json!({
         "step": "present-ticket",
         "ticket": serde_json::to_value(&ticket).map_err(|_| Outcome::Malformed)?,
     });
-    Ok((link, Pending::Present(Box::new(handoff))))
+    Ok((link, Pending::Present(handoff.bearer)))
 }
 
 /// Finish a ticket step on the daemon's completed answer: print the opened ticket to hand
@@ -66,12 +66,12 @@ pub fn finish(pending: Pending, value: &mut Value) -> Result<(), Outcome> {
             let text = handoff.to_text().map_err(|error| error.outcome())?;
             result["handoff"] = Value::String(text.to_string());
         }
-        Pending::Present(handoff) => {
+        Pending::Present(bearer) => {
             let presentation: Rce<TicketPresentation> =
                 serde_json::from_value(result["presentation"].clone())
                     .map_err(|_| Outcome::Malformed)?;
             let presentation = presentation.decode().map_err(|_| Outcome::Malformed)?;
-            let claim = handoff.claim(presentation).map_err(|_| Outcome::Failed)?;
+            let claim = bearer.claim(presentation).map_err(|_| Outcome::Failed)?;
             result["claim"] =
                 serde_json::to_value(Rce::new(&claim).map_err(|_| Outcome::Malformed)?)
                     .map_err(|_| Outcome::Malformed)?;

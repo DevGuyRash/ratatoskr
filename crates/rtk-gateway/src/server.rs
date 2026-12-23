@@ -7,11 +7,10 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_sdk::services::{
     api::{self, OperationId, dto},
-    crypto::VerifyingKey,
     env::Clock,
     net,
-    proto::{Payload, Signed},
-    types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
+    proto::Payload,
+    types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, ThreadId, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -28,6 +27,8 @@ pub struct Gateway {
     pub(crate) endpoint: Endpoint,
     pub(crate) broker: Arc<BrokerClient>,
     pub(crate) auth: AuthStore,
+    /// The gateway's own principal, a member of every space it serves.
+    pub principal: PrincipalId,
     pub declaration: Declaration,
     pub(crate) origin: String,
     pub(crate) clock: Arc<dyn Clock>,
@@ -43,28 +44,13 @@ impl Gateway {
         endpoint: Endpoint,
         broker: Arc<BrokerClient>,
         auth: AuthStore,
-        declaration: Option<Signed<Declaration>>,
-        operator_key: VerifyingKey,
+        declaration: Declaration,
         origin: String,
         clock: Arc<dyn Clock>,
         custodian: crate::CustodianClient,
         pool: Arc<rtk_sdk::services::crypto::ComputePool>,
     ) -> Result<Self> {
-        let identity = endpoint.identity().await?;
-        let declaration = Declaration::verify(
-            declaration.as_ref(),
-            &operator_key,
-            identity.certificate.statement.principal,
-            clock.now(),
-        )?;
-        if identity.certificate.statement.key_custody
-            != KeyCustody::OperatedBy(declaration.operator.clone())
-        {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "gateway device must declare operated-by custody",
-            ));
-        }
+        let principal = endpoint.identity().await?.certificate.statement.principal;
         let parsed: http::Uri = origin
             .parse()
             .map_err(|_| Error::from(Outcome::Malformed))?;
@@ -81,6 +67,7 @@ impl Gateway {
             endpoint,
             broker,
             auth,
+            principal,
             declaration,
             origin: origin.trim_end_matches('/').to_owned(),
             clock,
@@ -88,8 +75,15 @@ impl Gateway {
             pool,
             links: Default::default(),
         };
-        gateway.publish_inventory().await?;
         Ok(gateway)
+    }
+    /// Who receives what a delegate with these services reads, as its ledger entry names them.
+    pub(crate) async fn disclosure(
+        &self,
+        services: &[String],
+    ) -> Result<rtk_sdk::GatewayRecipients> {
+        let host = self.endpoint.broker_operating_parties().await?;
+        Ok(self.declaration.disclosure(&host, services.to_vec()))
     }
     pub fn auth(&self) -> &AuthStore {
         &self.auth
@@ -124,7 +118,7 @@ impl Gateway {
                     changed=changes.changed()=>{
                         if changed.is_err(){break;}
                         if registrar.endpoint.startup_state()==rtk_sdk::StartupState::Normal {
-                            let _=registrar.broker.register_gateway_state().await;
+                            let _=registrar.broker.register_endpoint_state().await;
                         }
                     }
                 }
@@ -334,7 +328,7 @@ impl Gateway {
                     .ok_or(Outcome::NotFound)?;
                 if entry.message != args.message
                     || entry.message.space != registration.space
-                    || entry.thread != registration.thread
+                    || !registration.threads.contains(&entry.thread)
                 {
                     return Err(Outcome::NotFound.into());
                 }
@@ -342,20 +336,18 @@ impl Gateway {
                 let read = self
                     .endpoint
                     .delegate(context)
-                    .prepare_read(
-                        args.message,
-                        self.declaration.disclosure(registration.services.clone()),
-                    )
+                    .prepare_read(args.message, self.disclosure(&registration.services).await?)
                     .await
                     .map_err(private_error)?;
                 value(message_view(read)?)
             }
             api::Request::MessageSend(args) => {
-                if args.space != registration.space
-                    || args.thread.is_some_and(|t| t != registration.thread)
-                {
+                if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
+                let thread = self
+                    .post_thread(registration, args.thread, args.reply_to)
+                    .await?;
                 if args.wake != WakeLevel::None
                     || !args.wake_targets.is_empty()
                     || args.quote.is_some()
@@ -372,17 +364,13 @@ impl Gateway {
                 let id = match args.reply_to {
                     Some(target) => {
                         endpoint
-                            .reply(args.space, registration.thread, target, args.text)
+                            .reply(args.space, thread, target, args.text)
                             .await?
                     }
-                    None => {
-                        endpoint
-                            .send_text(args.space, registration.thread, args.text)
-                            .await?
-                    }
+                    None => endpoint.send_text(args.space, thread, args.text).await?,
                 };
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::SendResult {
                     message: self.endpoint.sent_ref(id).await?,
                     requested: WakeLevel::None,
@@ -411,20 +399,20 @@ impl Gateway {
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 let info = endpoint.request_info(args.space, args.request).await?;
-                if info.thread != registration.thread {
+                if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
                 let id = endpoint
                     .claim_for(
                         args.space,
-                        registration.thread,
+                        info.thread,
                         args.request,
                         generation,
                         args.lease,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 let current = endpoint.request_info(args.space, args.request).await?;
                 if current.claim.is_none_or(|claim| claim.0 != generation) {
                     return Err(Outcome::Fenced.into());
@@ -437,7 +425,8 @@ impl Gateway {
                 })
             }
             api::Request::RequestSubmit(args) => {
-                if args.space != registration.space || args.thread != registration.thread {
+                if args.space != registration.space || !registration.threads.contains(&args.thread)
+                {
                     return Err(Outcome::NotFound.into());
                 }
                 if args.wake != WakeLevel::None
@@ -466,7 +455,7 @@ impl Gateway {
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::RequestView {
                     space: args.space,
                     request,
@@ -493,7 +482,7 @@ impl Gateway {
                 let info = endpoint
                     .request_info(args.space, args.result.request)
                     .await?;
-                if info.thread != registration.thread {
+                if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
                 if info
@@ -507,14 +496,14 @@ impl Gateway {
                 let id = endpoint
                     .result(
                         args.space,
-                        registration.thread,
+                        info.thread,
                         args.result.request,
                         args.result.status,
                         output,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::RequestView {
                     space: args.space,
                     request: args.result.request,
@@ -530,6 +519,38 @@ impl Gateway {
             }
             _ => Err(Outcome::UnsupportedForReachClass.into()),
         }
+    }
+    /// The thread a delegate posts to: the one it names, the one of the message it answers, or its
+    /// only one. A delegate of several threads has to say which.
+    async fn post_thread(
+        &self,
+        registration: &crate::DelegateRegistration,
+        named: Option<ThreadId>,
+        reply_to: Option<rtk_sdk::services::types::MessageRef>,
+    ) -> Result<ThreadId> {
+        let thread = match (named, reply_to) {
+            (Some(thread), _) => thread,
+            (None, Some(target)) => {
+                self.endpoint
+                    .history_entry(target)
+                    .await?
+                    .ok_or(Outcome::NotFound)?
+                    .thread
+            }
+            (None, None) => match registration.threads.first() {
+                Some(thread) if registration.threads.len() == 1 => *thread,
+                _ => {
+                    return Err(Error::new(
+                        Outcome::Malformed,
+                        "name the thread: this credential covers several",
+                    ));
+                }
+            },
+        };
+        if !registration.threads.contains(&thread) {
+            return Err(Outcome::NotFound.into());
+        }
+        Ok(thread)
     }
     async fn inbox(&self, auth: &Authenticated, args: dto::InboxRequest) -> Result<dto::InboxPage> {
         self.custodian.conformance().await?;
@@ -553,9 +574,9 @@ impl Gateway {
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
             let (references, mut next) = endpoint
-                .read_page_filtered(
+                .read_page(
                     registration.space,
-                    registration.thread,
+                    registration.threads.clone(),
                     after,
                     args.page.limit.min(128) as usize,
                     args.mentioned,
@@ -567,14 +588,9 @@ impl Gateway {
             // Leave room for the response envelope and cursor. A bounded reference page
             // must also stay within the public API's byte bound after JSON expansion.
             let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
+            let recipients = self.disclosure(&registration.services).await?;
             for reference in references {
-                match endpoint
-                    .prepare_read(
-                        reference,
-                        self.declaration.disclosure(registration.services.clone()),
-                    )
-                    .await
-                {
+                match endpoint.prepare_read(reference, recipients.clone()).await {
                     Ok(read) => {
                         let view = message_view(read)?;
                         let size = serde_json::to_vec(&view)

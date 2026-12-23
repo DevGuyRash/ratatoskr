@@ -126,7 +126,7 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::GatewayInventory;
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -173,7 +173,7 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketHandoff, TicketPresented};
+pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
 mod broker_consent;
 mod reinitialize;
