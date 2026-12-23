@@ -112,7 +112,8 @@ struct Inner<P, J> {
     receipts: AtomicU64,
     overload_sends: AtomicU64,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
-    quorum_answers: StdMutex<std::collections::VecDeque<Result<rtk_wake::QuorumDecision, Outcome>>>,
+    quorum_answers:
+        StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
@@ -344,7 +345,7 @@ where
 
     pub fn answer_quorums(
         &self,
-        answers: impl IntoIterator<Item = Result<rtk_wake::QuorumDecision, Outcome>>,
+        answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
@@ -1183,7 +1184,7 @@ where
         if frame.is::<rtk_broker::quorum::QuorumWatch>() {
             let watch: rtk_broker::quorum::QuorumWatch = frame.open().ok()?;
             let answer = self.inner.quorum_answers.lock().unwrap().pop_front();
-            let answer = match answer.unwrap_or(Ok(rtk_wake::QuorumDecision::Fired)) {
+            let answer = match answer.unwrap_or(Ok(rtk_broker::quorum::QuorumDecision::Fired)) {
                 Ok(decision) => Frame::wrap(
                     frame.corr,
                     &rtk_broker::quorum::QuorumState {
