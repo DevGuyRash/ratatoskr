@@ -1741,6 +1741,19 @@ async fn handle_frame(
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
 async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
+    // `fenced` on a claim's transition is about the claim, and is final. On any other message it
+    // says that the broker does not hold the space's sequencer lease now, as while its cluster
+    // elects a leader: nothing was sequenced, and the message waits for a sequencer (§18.3).
+    let unled = outcome == Outcome::Fenced
+        && endpoint
+            .run(move |ctx| {
+                Ok(outbox::load(ctx.tx, id)?.is_some_and(|entry| {
+                    matches!(&entry.state, EntryState::Prepared { header, .. }
+                        if header.statement.claimed_state_change.is_none())
+                }))
+            })
+            .await?;
+    let outcome = if unled { Outcome::Overloaded } else { outcome };
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {
