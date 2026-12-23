@@ -271,6 +271,30 @@ impl SpacePolicy {
         policy
     }
 
+    /// Whether this policy differs from `current` only in departures a publisher holding `held` may
+    /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
+    /// adds only rights it holds itself, and takes away only what a departure had added: neither
+    /// lets it raise itself or shut anybody out. The rest is an administrator's to publish.
+    fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>) -> bool {
+        let assigned = current.assigned();
+        let mut unchanged = assigned.clone();
+        unchanged.generation = self.generation;
+        self.assigned() == unchanged
+            && self
+                .assignments
+                .keys()
+                .chain(current.assignments.keys())
+                .all(|principal| {
+                    let before = current.rights_of(*principal);
+                    let after = self.rights_of(*principal);
+                    let base = assigned.rights_of(*principal);
+                    after
+                        .difference(&before)
+                        .all(|added| held.iter().any(|right| right.covers(added)))
+                        && before.difference(&after).all(|gone| !base.contains(gone))
+                })
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
@@ -328,11 +352,9 @@ impl SpacePolicy {
         if self.lock != current.lock {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        // An editor of named roles decides who holds which right in the space's sealed policy; it
-        // may bring the rights enforced here in line, and nothing else.
-        let mut realigned = current.assigned();
-        realigned.generation = self.generation;
-        let realigns = holds(&held, rights::ROLE_EDIT) && self.assigned() == realigned;
+        // An editor of named roles may bring the rights enforced here in line with them, and
+        // change nothing else.
+        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
         if !holds(&held, rights::ADMIN) && !realigns {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
