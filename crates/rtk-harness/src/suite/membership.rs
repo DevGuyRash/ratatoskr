@@ -97,6 +97,7 @@ pub(super) fn run(
         key_package_ref: package,
         inviter_principal: p(1),
         join_consent: Some(consent),
+        sequenced_at: now,
     };
     let valid = validate_add_commit(&add, &policy, now)?.device() == d(2);
     let rejected = |candidate: &AdmissionRequest, at, expected| {

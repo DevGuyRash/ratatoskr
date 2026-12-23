@@ -831,7 +831,16 @@ pub(super) async fn read_endpoint(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    message_view(&entry, body)
+    view(
+        Shown {
+            message: entry.message,
+            author: entry.sender,
+            thread: entry.thread,
+            kind: entry.kind,
+            at: entry.at,
+        },
+        body,
+    )
 }
 
 async fn inbox_page(
@@ -1000,7 +1009,16 @@ pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>,
     ))
 }
 
-fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
+/// The public facts of a message a read shows beside its content.
+pub(super) struct Shown {
+    pub message: rtk_types::MessageRef,
+    pub author: rtk_types::PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub at: rtk_types::Timestamp,
+}
+
+pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
         reply_to,
@@ -1069,10 +1087,10 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         _ => (None, None),
     };
     Ok(rtk_api::dto::MessageView {
-        message: entry.message,
-        author: entry.sender,
-        thread: entry.thread,
-        kind: entry.kind.clone(),
+        message: shown.message,
+        author: shown.author,
+        thread: shown.thread,
+        kind: shown.kind,
         text,
         provenance,
         secret,
@@ -1093,6 +1111,6 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 size: attachment.size,
             })
             .collect(),
-        at: entry.at,
+        at: shown.at,
     })
 }

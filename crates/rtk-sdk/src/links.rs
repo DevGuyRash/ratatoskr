@@ -462,7 +462,9 @@ fn required_rights(input: &LinkCreate) -> Result<BTreeSet<rtk_policy::Right>> {
         .collect()
 }
 
-/// A token for this device's own link-creation request, limited to rights the requester holds.
+/// A token for this device's own request about a link, limited to rights the requester holds: the
+/// capability of a grant that carries them all, or one this device issues to itself for rights its
+/// principal has by default or by a role (§12.2, §12.3).
 fn mint_own_capability(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -470,43 +472,10 @@ fn mint_own_capability(
 ) -> Result<rtk_proto::CapabilityRef> {
     let record = crate::space::load(ctx.tx, space)?;
     let principal = ctx.principal()?;
-    if record.policy.creator != principal {
-        return crate::governance::held_capability(ctx, &record, principal, &required)?
-            .ok_or_else(|| Outcome::PolicyDenied.into());
+    if let Some(held) = crate::governance::held_capability(ctx, &record, principal, &required)? {
+        return Ok(held);
     }
-    if !required
-        .iter()
-        .all(|right| record.policy.holds_at(principal, right.as_str(), ctx.now))
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let sealed = record.issuer.as_ref().ok_or(Outcome::PolicyDenied)?;
-    let seed = crate::keys::open_local(
-        ctx.inner.keystore.as_ref(),
-        sealed,
-        crate::space::ISSUER_INFO,
-        space.as_bytes(),
-    )?;
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
-        seed.as_slice()
-            .try_into()
-            .map_err(|_| SdkError::from(Outcome::Malformed))?,
-    );
-    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&seed);
-    let mut claims = rtk_policy::CapabilityClaims::new(
-        format!("space:{}", space.to_bare_string()),
-        format!("space:{}", space.to_bare_string()),
-        ctx.inner.keys().verifying_key().to_bytes(),
-        required,
-        ctx.now,
-        ctx.now.saturating_add(DurationMs::from_mins(10)),
-    );
-    claims.scopes.insert(format!("space:{}", space));
-    Ok(rtk_proto::CapabilityRef(
-        issuer
-            .mint(&ctx.inner.registry, ctx.now, &claims, ctx.rng)?
-            .to_bytes(),
-    ))
+    crate::space::own_capability(ctx, &record, required, DurationMs::from_mins(10))
 }
 
 /// The registry's descriptor for `op`, with the requirements §13.8 makes conditional on the
