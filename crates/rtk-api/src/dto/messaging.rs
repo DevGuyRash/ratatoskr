@@ -274,6 +274,11 @@ pub struct MessageView {
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
+    /// The author's delegate that wrote it under its own capability (§10.6, §12.5). The author
+    /// vouches for this name; it is no member of the space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub on_behalf_of: Option<PrincipalId>,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     #[schemars(with = "Via<Kind>")]

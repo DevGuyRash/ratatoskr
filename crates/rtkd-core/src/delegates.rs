@@ -1,0 +1,571 @@
+//! PRD §12.5: the delegates this daemon serves on its own machine. Each has a token of its own in
+//! a registry of its own, so the token opens nothing that is meant for the daemon's clients, and
+//! signs every request with a key only it holds. A delegate whose program the daemon started in
+//! the sandbox is D1 and reaches the daemon only through a listener inside that sandbox. Every
+//! other one is D2.
+use crate::{Error, Result, endpoint::EndpointRuntime, ops::DispatchContext};
+use rtk_sdk::{DelegateEnd, LocalDelegate};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
+use rtk_webhooks::http_signatures::{HolderKey, Policy, Proof, ReplayCache, Request, sign, verify};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use zeroize::Zeroizing;
+
+/// The environment variable that names a delegate's credential file.
+pub const CREDENTIAL_ENV: &str = "RTK_CREDENTIAL_FILE";
+const MAX_LIVE: usize = 32;
+/// How many finished programs keep their exit code and the end of their output.
+const MAX_FINISHED: usize = 32;
+/// Requests a delegate can make within one signature window.
+const REPLAY_ENTRIES: usize = 16 * 1024;
+const PROOF_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
+
+/// Where a delegate's requests go.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum DelegateRoute {
+    /// The daemon's own socket.
+    Socket(PathBuf),
+    /// The listener inside the delegate's sandbox.
+    Loopback(SocketAddr),
+}
+
+/// What a delegate is given: where to go, the token that names it and the key it signs with.
+/// Neither Debug nor Clone, and wiped when dropped.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateCredential {
+    pub route: DelegateRoute,
+    authorization: Zeroizing<String>,
+    key: Zeroizing<String>,
+}
+
+impl DelegateCredential {
+    /// Read the private file [`CREDENTIAL_ENV`] names.
+    pub fn read(path: &Path) -> Result<Self> {
+        use std::io::Read;
+        let mut text = Zeroizing::new(String::with_capacity(4096));
+        rtk_crypto::private_fs::open(path)?
+            .take(4096)
+            .read_to_string(&mut text)?;
+        serde_json::from_str(&text).map_err(|_| Error::malformed("delegate credential"))
+    }
+    pub fn authorization(&self) -> &str {
+        &self.authorization
+    }
+    pub fn signer(&self) -> Result<DelegateSigner> {
+        let mut seed = Zeroizing::new([0; 32]);
+        if self.key.len() != 2 * seed.len() {
+            return Err(Error::malformed("delegate key"));
+        }
+        data_encoding::HEXLOWER
+            .decode_mut(self.key.as_bytes(), &mut *seed)
+            .map_err(|_| Error::malformed("delegate key"))?;
+        Ok(DelegateSigner(HolderKey::from_seed(seed)))
+    }
+}
+
+/// Signs a delegate's requests (RFC 9421), so that its token alone is worth nothing.
+pub struct DelegateSigner(HolderKey);
+impl DelegateSigner {
+    /// Sign a POST of `body` whose headers already carry `Host` and `Authorization`.
+    pub fn sign(&self, path: &str, headers: &mut http::HeaderMap, body: &[u8]) -> Result<()> {
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let mut nonce = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let proof: Proof = sign(
+            &Request {
+                method: &http::Method::POST,
+                uri: &absolute(headers, path)?,
+                headers,
+                body,
+            },
+            &self.0,
+            KEY_ID,
+            &data_encoding::HEXLOWER.encode(&nonce),
+            now,
+            now.saturating_add(PROOF_WINDOW),
+        )
+        .map_err(crate::ops::domain)?;
+        proof.insert_into(headers).map_err(crate::ops::domain)
+    }
+}
+/// The token already names the delegate, so the key needs no name of its own.
+const KEY_ID: &str = "delegate";
+
+/// The address a request was sent to, as both ends see it.
+fn absolute(headers: &http::HeaderMap, path: &str) -> Result<http::Uri> {
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| Error::malformed("request host"))?;
+    format!("http://{host}{path}")
+        .parse()
+        .map_err(|_| Error::malformed("request address"))
+}
+
+/// A delegate that can act now.
+pub struct Live {
+    pub delegate: LocalDelegate,
+    /// The daemon as its parent sees it: the parent's endpoint and gate.
+    pub(crate) parent: Arc<DispatchContext>,
+    pub(crate) endpoint: Arc<EndpointRuntime>,
+    token: rtk_ipc::TokenId,
+    /// D1: only requests that come through its own listener are its own.
+    confined: bool,
+    replay: Mutex<ReplayCache>,
+    pub(crate) credential_file: Option<PathBuf>,
+    pub(crate) isolation_unavailable: Option<String>,
+    /// Cancelled when it can no longer act. Its connections close with it.
+    pub ended: CancellationToken,
+    /// Cancelled when its process is gone too.
+    gone: CancellationToken,
+}
+
+/// How a program the daemon started ended.
+#[derive(Clone)]
+pub(crate) struct Finished {
+    pub exit: Option<i32>,
+    pub output: String,
+}
+
+/// The listener inside a D1 delegate's sandbox, for the local API to serve.
+pub struct Door {
+    pub live: Arc<Live>,
+    pub listener: std::net::TcpListener,
+    /// The sandbox's first process, whose network namespace the listener is in.
+    pub namespace_init: u32,
+}
+
+#[derive(Clone)]
+pub struct Delegates(Arc<Inner>);
+struct Inner {
+    tokens: rtk_ipc::TokenRegistry,
+    live: Mutex<BTreeMap<rtk_ipc::TokenId, Arc<Live>>>,
+    finished: Mutex<Vec<(PrincipalId, Finished)>>,
+    doors: tokio::sync::mpsc::Sender<Door>,
+    opened: Mutex<Option<tokio::sync::mpsc::Receiver<Door>>>,
+    tasks: TaskTracker,
+    /// The daemon's state directory and its socket, once it serves.
+    root: OnceLock<PathBuf>,
+    socket: OnceLock<PathBuf>,
+}
+impl Default for Delegates {
+    fn default() -> Self {
+        let (doors, opened) = tokio::sync::mpsc::channel(MAX_LIVE);
+        Self(Arc::new(Inner {
+            tokens: Default::default(),
+            live: Default::default(),
+            finished: Default::default(),
+            doors,
+            opened: Mutex::new(Some(opened)),
+            tasks: TaskTracker::new(),
+            root: OnceLock::new(),
+            socket: OnceLock::new(),
+        }))
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Delegates {
+    /// The local API at `socket` takes over the listeners of confined delegates. Only one does.
+    pub fn serve(&self, socket: &Path) -> Option<tokio::sync::mpsc::Receiver<Door>> {
+        let doors = locked(&self.0.opened).take()?;
+        let _ = self.0.socket.set(socket.to_owned());
+        Some(doors)
+    }
+
+    /// Where the daemon keeps what no confined program may reach.
+    #[cfg(target_os = "linux")]
+    fn private_directories(&self) -> impl Iterator<Item = &Path> {
+        let socket = self.0.socket.get().and_then(|socket| socket.parent());
+        self.0
+            .root
+            .get()
+            .map(PathBuf::as_path)
+            .into_iter()
+            .chain(socket)
+    }
+
+    /// The live delegate whose token this is, if the request came the way that delegate's
+    /// requests come. Its signature is still to be checked.
+    pub fn named(&self, authorization: &str, door: Option<&Arc<Live>>) -> Option<Arc<Live>> {
+        let token = self.0.tokens.verify_authorization(authorization).ok()?;
+        let live = locked(&self.0.live).get(&token)?.clone();
+        let own_way = match door {
+            Some(door) => Arc::ptr_eq(door, &live),
+            None => !live.confined,
+        };
+        (own_way && live.active()).then_some(live)
+    }
+
+    pub(crate) fn of(
+        &self,
+        endpoint: &EndpointRuntime,
+        principal: PrincipalId,
+    ) -> Option<Arc<Live>> {
+        locked(&self.0.live)
+            .values()
+            .find(|live| {
+                live.delegate.principal == principal && live.endpoint.device() == endpoint.device()
+            })
+            .cloned()
+    }
+    pub(crate) fn finished(&self, principal: PrincipalId) -> Option<Finished> {
+        locked(&self.0.finished)
+            .iter()
+            .find(|(of, _)| *of == principal)
+            .map(|(_, finished)| finished.clone())
+    }
+
+    /// Take a delegate's token and connections away, then record why. The first half cannot fail.
+    pub(crate) async fn end(&self, live: &Live, reason: DelegateEnd) -> Result<LocalDelegate> {
+        self.0.tokens.revoke(live.token);
+        locked(&self.0.live).remove(&live.token);
+        live.ended.cancel();
+        if let Some(file) = &live.credential_file
+            && let Err(error) = std::fs::remove_file(file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(delegate = %live.delegate.principal, %error, "credential file of an ended delegate remains");
+        }
+        live.endpoint
+            .endpoint()
+            .end_local_delegate(live.delegate.principal, reason)
+            .await
+            .map_err(crate::ops::domain)
+    }
+
+    /// End every delegate of a parent that may no longer act itself.
+    pub(crate) async fn end_all_of(&self, parent: PrincipalId) {
+        let live: Vec<_> = locked(&self.0.live)
+            .values()
+            .filter(|live| live.endpoint.principal() == parent)
+            .cloned()
+            .collect();
+        for live in live {
+            self.record(&live, DelegateEnd::Revoked).await;
+        }
+    }
+
+    /// End a delegate and wait until its process is gone.
+    pub(crate) async fn stop(&self, live: &Live, reason: DelegateEnd) -> Result<LocalDelegate> {
+        let ended = self.end(live, reason).await;
+        live.gone.cancelled().await;
+        ended
+    }
+
+    /// Delegates live in memory only. Those of an earlier daemon ended with it, whether or not
+    /// it could write that down.
+    pub async fn open(&self, context: &DispatchContext) -> Result<()> {
+        let _ = self.0.root.set(context.state_dir.clone());
+        for endpoint in context
+            .agents
+            .endpoints()
+            .await
+            .iter()
+            .chain(&context.endpoint)
+        {
+            Self::recover(endpoint).await?;
+        }
+        Ok(())
+    }
+    async fn recover(endpoint: &EndpointRuntime) -> Result<()> {
+        match std::fs::remove_dir_all(credential_directory(endpoint)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        for delegate in endpoint
+            .endpoint()
+            .local_delegates()
+            .await
+            .map_err(crate::ops::domain)?
+        {
+            if delegate.ended.is_none() {
+                endpoint
+                    .endpoint()
+                    .end_local_delegate(delegate.principal, DelegateEnd::Stopped)
+                    .await
+                    .map_err(crate::ops::domain)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// End every delegate and wait until their processes are gone.
+    pub async fn shutdown(&self) {
+        let live: Vec<_> = locked(&self.0.live).values().cloned().collect();
+        for live in live {
+            self.record(&live, DelegateEnd::Stopped).await;
+        }
+        self.0.tasks.close();
+        self.0.tasks.wait().await;
+    }
+}
+
+impl Live {
+    pub fn active(&self) -> bool {
+        !self.ended.is_cancelled() && self.now() < self.delegate.scope.expires
+    }
+    /// Changes at the parent's endpoint, a message that arrives among them.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.endpoint.endpoint().changes()
+    }
+    fn now(&self) -> Timestamp {
+        self.endpoint.endpoint().now()
+    }
+    /// Whether the delegate itself made this request, and made it once.
+    pub fn signed(&self, parts: &http::request::Parts, body: &[u8]) -> bool {
+        let Ok(uri) = absolute(&parts.headers, parts.uri.path()) else {
+            return false;
+        };
+        let Ok(key) =
+            rtk_webhooks::Ed25519VerifyingKey::from_bytes(&self.delegate.holder.to_bytes())
+        else {
+            return false;
+        };
+        verify(
+            &Request {
+                method: &parts.method,
+                uri: &uri,
+                headers: &parts.headers,
+                body,
+            },
+            KEY_ID,
+            key,
+            Policy::default(),
+            &mut locked(&self.replay),
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )
+        .is_ok()
+    }
+}
+
+fn credential_directory(endpoint: &EndpointRuntime) -> PathBuf {
+    endpoint.state_dir().join("delegates")
+}
+
+/// What a new delegate is to be.
+pub(crate) struct Plan {
+    pub scope: rtk_sdk::DelegateScope,
+    /// The program to confine, or none to hand the credential to the caller.
+    pub program: Option<rtk_api::dto::DelegateProgram>,
+}
+
+impl Delegates {
+    /// Create a delegate of the endpoint `parent` acts for, of the class the environment earns.
+    pub(crate) async fn create(
+        &self,
+        parent: Arc<DispatchContext>,
+        plan: Plan,
+    ) -> Result<Arc<Live>> {
+        let endpoint = parent.endpoint()?;
+        let socket = self
+            .0
+            .socket
+            .get()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "local API"))?;
+        if locked(&self.0.live).len() >= MAX_LIVE {
+            return Err(Error::refused(Outcome::Overloaded, "local delegates"));
+        }
+        let client = endpoint.sequencer().await?;
+        client
+            .refresh_authority()
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .check_delegate_scope(plan.scope.clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        let mut seed = Zeroizing::new([0; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+        let key = Zeroizing::new(data_encoding::HEXLOWER.encode(&*seed));
+        let holder = rtk_crypto::VerifyingKey::from_bytes(
+            &HolderKey::from_seed(seed).public_key().to_bytes(),
+        )
+        .map_err(crate::ops::domain)?;
+
+        let (cell, isolation_unavailable) = match plan.program {
+            None => (None, None),
+            Some(program) => match cell::confine(program, &parent).await {
+                Ok(cell) => (Some(cell), None),
+                Err(cell::Unavailable::Isolation(reason)) => (None, Some(reason)),
+                Err(cell::Unavailable::Refused(error)) => return Err(error),
+            },
+        };
+        let class = cell
+            .as_ref()
+            .map_or(rtk_types::DelegateClass::D2, |cell| cell.class());
+        let door = cell.as_ref().map(|cell| cell.address()).transpose()?;
+        // Members learn that this one uses such delegates before one of them reads anything.
+        if let Some(outbox) = endpoint
+            .endpoint()
+            .publish_delegate_class(plan.scope.space, class)
+            .await
+            .map_err(crate::ops::domain)?
+        {
+            client
+                .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        let delegate = endpoint
+            .endpoint()
+            .create_local_delegate(holder, class, plan.scope)
+            .await
+            .map_err(crate::ops::domain)?;
+        let token = self
+            .0
+            .tokens
+            .mint(&mut rand_core::OsRng)
+            .map_err(Error::from)?;
+        let live = Arc::new(Live {
+            credential_file: cell.is_none().then(|| {
+                credential_directory(&endpoint)
+                    .join(format!("{}.json", delegate.principal.to_bare_string()))
+            }),
+            delegate,
+            endpoint,
+            token: token.id(),
+            confined: cell.is_some(),
+            replay: Mutex::new(ReplayCache::new(REPLAY_ENTRIES).map_err(crate::ops::domain)?),
+            isolation_unavailable,
+            ended: CancellationToken::new(),
+            gone: CancellationToken::new(),
+            parent,
+        });
+        locked(&self.0.live).insert(live.token, live.clone());
+        let credential = |route| DelegateCredential {
+            route,
+            authorization: Zeroizing::new(token.authorization_header().as_str().to_owned()),
+            key: key.clone(),
+        };
+        let handed_over = match cell.zip(door) {
+            Some((cell, door)) => {
+                let credential = credential(DelegateRoute::Loopback(door));
+                self.start(live.clone(), cell, credential).await
+            }
+            None => hand_out(&live, &credential(DelegateRoute::Socket(socket.clone())))
+                .map(|()| self.watch(live.clone())),
+        };
+        if let Err(error) = handed_over {
+            live.gone.cancel();
+            self.end(&live, DelegateEnd::Stopped).await?;
+            return Err(error);
+        }
+        Ok(live)
+    }
+
+    /// End a D2 delegate at its expiry. Its process is the caller's.
+    fn watch(&self, live: Arc<Live>) {
+        let delegates = self.clone();
+        live.gone.cancel();
+        self.0.tasks.spawn(async move {
+            tokio::select! {
+                () = live.ended.cancelled() => {}
+                () = expiry(&live) => delegates.record(&live, DelegateEnd::Expired).await,
+            }
+        });
+    }
+
+    async fn record(&self, live: &Live, reason: DelegateEnd) {
+        if let Err(error) = self.end(live, reason).await {
+            tracing::warn!(delegate = %live.delegate.principal, outcome = %error.outcome(), "end of a delegate not recorded");
+        }
+    }
+}
+
+/// Wait for the delegate's expiry on this machine's clock, which may be set while we wait.
+async fn expiry(live: &Live) {
+    loop {
+        let left = live
+            .delegate
+            .scope
+            .expires
+            .saturating_since(live.now())
+            .as_millis();
+        if left == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(left.min(30_000))).await;
+    }
+}
+
+/// Write the credential where only this user can read it.
+fn hand_out(live: &Live, credential: &DelegateCredential) -> Result<()> {
+    use std::io::Write;
+    let path = live
+        .credential_file
+        .as_ref()
+        .ok_or_else(|| Error::malformed("delegate credential file"))?;
+    if let Some(directory) = path.parent() {
+        rtk_ipc::ensure_secure_socket_dir(directory)?;
+    }
+    let text = encode(credential)?;
+    let mut file = rtk_crypto::private_fs::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+fn encode(credential: &DelegateCredential) -> Result<Zeroizing<String>> {
+    serde_json::to_string(credential)
+        .map(Zeroizing::new)
+        .map_err(|_| Error::malformed("delegate credential"))
+}
+
+#[cfg(target_os = "linux")]
+mod cell;
+#[cfg(target_os = "linux")]
+pub use cell::peer_uid;
+#[cfg(not(target_os = "linux"))]
+mod cell {
+    //! No sandbox is built for this platform, so no delegate on it is D1 (§17.5).
+    use super::*;
+    pub(super) enum Unavailable {
+        Isolation(String),
+        #[allow(dead_code)]
+        Refused(Error),
+    }
+    pub(super) enum Cell {}
+    impl Cell {
+        pub fn class(&self) -> rtk_types::DelegateClass {
+            match *self {}
+        }
+        pub fn address(&self) -> Result<SocketAddr> {
+            match *self {}
+        }
+    }
+    pub(super) async fn confine(
+        _program: rtk_api::dto::DelegateProgram,
+        _parent: &DispatchContext,
+    ) -> std::result::Result<Cell, Unavailable> {
+        Err(Unavailable::Isolation(
+            crate::platform::classify(
+                &crate::platform::HostProbe::unsupported(crate::platform::Platform::current()),
+                Default::default(),
+            )
+            .d1_unavailable
+            .map_or_else(String::new, |unavailable| unavailable.reason),
+        ))
+    }
+    impl Delegates {
+        pub(super) async fn start(
+            &self,
+            _live: Arc<Live>,
+            cell: Cell,
+            _credential: DelegateCredential,
+        ) -> Result<()> {
+            match cell {}
+        }
+    }
+}

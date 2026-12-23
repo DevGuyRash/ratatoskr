@@ -15,6 +15,7 @@ pub(crate) mod bridge;
 mod call;
 pub mod config;
 pub mod daemon;
+pub mod delegate;
 pub mod device;
 pub mod diagnostics;
 pub mod extension;
@@ -52,6 +53,8 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
+    /// The local delegates of every endpoint this daemon serves (§12.5).
+    pub delegates: crate::delegates::Delegates,
     pub join_driver: Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, rtk_sdk::JoinDriver>>,
     >,
@@ -154,7 +157,7 @@ pub async fn dispatch_with_caller(
                 "local API token has no agent binding",
             ));
         }
-        if matches!(
+        if (matches!(
             operation,
             OperationId::RequestForceClose
                 | OperationId::BudgetApply
@@ -164,11 +167,10 @@ pub async fn dispatch_with_caller(
                 | OperationId::DaemonStop
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
-                | OperationId::DelegateCreate
-                | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
                 | OperationId::SecretRestore
-        ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
+        ) || delegate::for_gateway(&request))
+            && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
         {
@@ -443,8 +445,9 @@ pub async fn dispatch_with_caller(
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(request, context).await
+        GatewayStart | GatewayStatus | GatewayStop => gateway::dispatch(request, context).await,
+        DelegateCreate | DelegateList | DelegateRevoke => {
+            Box::pin(delegate::dispatch(request, context)).await
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList

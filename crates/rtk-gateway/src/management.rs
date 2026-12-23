@@ -145,7 +145,13 @@ async fn create(
     state: &Path,
     input: dto::DelegateCreateRequest,
 ) -> Result<serde_json::Value> {
-    if input.class != DelegateClass::Gd {
+    let (Some(DelegateClass::Gd), Some(principal), None) =
+        (input.class, input.principal, &input.program)
+    else {
+        return Err(Outcome::UnsupportedForReachClass.into());
+    };
+    // Secrets are never used for a gateway delegate (§7.11), and one is bound to one thread.
+    if !input.secrets.is_empty() || input.threads.len() > 1 {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
     let space = gateway.endpoint.space_info(input.space).await?;
@@ -159,18 +165,19 @@ async fn create(
         .grant_capability(
             input.space,
             gateway.endpoint.device_key(),
-            input.rights.into_iter().collect(),
+            input.rights.iter().cloned().collect(),
             lifetime,
         )
         .await?;
     let token =
         policy::CapabilityToken::from_bytes(capability.0).map_err(|e| Error::from(e.outcome()))?;
+    let thread = input.threads.first().copied().unwrap_or(space.main_thread);
     let registration = DelegateRegistration {
-        principal: input.principal,
+        principal,
         holder: gateway.endpoint.device_key(),
         signature_key: None,
         space: input.space,
-        thread: space.main_thread,
+        thread,
         assistant: None,
         services: Vec::new(),
         expires: Some(input.expiry),
@@ -210,9 +217,23 @@ async fn create(
         })?
         .await??;
     serde_json::to_value(dto::DelegateView {
-        principal: input.principal,
-        class: input.class,
-        credential_proposal: proposal,
+        principal,
+        class: DelegateClass::Gd,
+        space: input.space,
+        threads: vec![thread],
+        rights: input.rights,
+        secrets: Vec::new(),
+        expires: input.expiry,
+        state: dto::DelegateState::Active,
+        credential_proposal: Some(proposal),
+        credential_file: None,
+        started: false,
+        isolation: "isolated by the gateway's process and network boundary; compromise of the \
+                    gateway exposes every delegate under it"
+            .into(),
+        isolation_unavailable: None,
+        exit: None,
+        output: None,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
 }

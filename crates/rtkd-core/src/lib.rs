@@ -16,6 +16,8 @@ pub mod ceremony;
 pub mod config;
 #[cfg(any(unix, windows))]
 pub mod custody;
+#[cfg(any(unix, windows))]
+pub mod delegates;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]

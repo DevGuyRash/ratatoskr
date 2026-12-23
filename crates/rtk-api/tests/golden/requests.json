@@ -262,12 +262,27 @@
   "delegate.create": {
     "class": "D1",
     "expiry": 0,
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "rights": [],
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "principal": null,
+    "program": {
+      "command": [
+        "/usr/bin/true"
+      ],
+      "workspace": null
+    },
+    "rights": [
+      "read",
+      "send"
+    ],
+    "secrets": [],
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "threads": [
+      "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
   },
+  "delegate.list": {},
   "delegate.revoke": {
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "exited": false
   },
   "device.get": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"

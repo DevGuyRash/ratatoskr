@@ -1551,9 +1551,12 @@ async fn scenario(mut env: Env) {
         &mut input,
         &mut output,
         ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
-            principal: created_principal,
-            class: rtk_types::DelegateClass::Gd,
+            principal: Some(created_principal),
+            class: Some(rtk_types::DelegateClass::Gd),
             space,
+            threads: Vec::new(),
+            secrets: Vec::new(),
+            program: None,
             rights: vec![rtk_policy::Right::new("read").unwrap()],
             expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
         }),
@@ -1599,8 +1602,9 @@ async fn scenario(mut env: Env) {
     let revoked = managed_call(
         &mut input,
         &mut output,
-        ManagementRequest::DelegateRevoke(dto::PrincipalRequest {
+        ManagementRequest::DelegateRevoke(dto::DelegateRevokeRequest {
             principal: created_principal,
+            exited: false,
         }),
     )
     .await;

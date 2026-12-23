@@ -59,3 +59,6 @@ workspace = true
 age.workspace = true
 rtk-testkit.workspace = true
 tokio-rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+seccompiler.workspace = true

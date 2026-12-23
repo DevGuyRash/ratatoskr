@@ -771,7 +771,13 @@ pub(super) async fn read_endpoint(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    message_view(&entry, body)
+    let mut view = message_view(&entry, body)?;
+    view.on_behalf_of = endpoint
+        .delegate_attribution(message)
+        .await
+        .map_err(domain)?
+        .map(|attribution| attribution.principal);
+    Ok(view)
 }
 
 async fn inbox_page(
@@ -906,7 +912,10 @@ async fn search(
     )
 }
 
-fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
+pub(super) fn message_view(
+    entry: &HistoryEntry,
+    body: SealedBodyView,
+) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
         reply_to,
@@ -969,6 +978,7 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
     Ok(rtk_api::dto::MessageView {
         message: entry.message,
         author: entry.sender,
+        on_behalf_of: None,
         thread: entry.thread,
         kind: entry.kind.clone(),
         text,

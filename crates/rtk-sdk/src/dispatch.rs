@@ -1368,37 +1368,44 @@ impl Endpoint {
     /// decision in force now is applied first: a trigger that elapsed burns the copy here, and
     /// that burn is committed before the refusal.
     pub async fn body(&self, message: MessageRef) -> Result<SealedBodyView> {
-        self.run_changed(move |ctx| {
-            if let Err(outcome) = retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            if matches!(
-                held.status,
-                MessageStatus::Burned | MessageStatus::Denied(_)
-            ) {
-                return Ok(Err(Outcome::NotVisible));
-            }
-            let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
-                Ok(body) => body,
-                Err(outcome) => return Ok(Err(outcome)),
-            };
-            if held.header.statement.burn_class.is_per_principal() {
-                return Ok(Err(Outcome::NotVisible));
-            }
-            let (reply, reply_meta) = match body.reply_to {
-                Some(_) => (
-                    Some(crate::ops::reply_state(ctx, message)?),
-                    Some(crate::ops::reply_meta(ctx.tx, message, &body)?),
-                ),
-                None => (None, None),
-            };
-            Ok(Ok(SealedBodyView::of(&body, reply, reply_meta)))
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| local_body(ctx, message))
+            .await?
+            .map_err(SdkError::Outcome)
     }
+}
+
+/// [`Endpoint::body`] inside a transaction. A burn the retention decision makes is kept only when
+/// the caller commits, so a refusal is returned as a value.
+pub(crate) fn local_body(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<SealedBodyView, Outcome>> {
+    if let Err(outcome) = retention_gate(ctx, message)? {
+        return Ok(Err(outcome));
+    }
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    if matches!(
+        held.status,
+        MessageStatus::Burned | MessageStatus::Denied(_)
+    ) {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
+        Ok(body) => body,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    if held.header.statement.burn_class.is_per_principal() {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let (reply, reply_meta) = match body.reply_to {
+        Some(_) => (
+            Some(crate::ops::reply_state(ctx, message)?),
+            Some(crate::ops::reply_meta(ctx.tx, message, &body)?),
+        ),
+        None => (None, None),
+    };
+    Ok(Ok(SealedBodyView::of(&body, reply, reply_meta)))
 }
 
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
