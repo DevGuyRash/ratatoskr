@@ -138,6 +138,10 @@ pub struct SpaceUpdateRequest {
     pub kt_max_staleness: Option<DurationMs>,
     #[serde(default)]
     pub verified_within: Option<VerifiedWithinPolicy>,
+    /// The caller was told that listing this transparent space makes public what is said in it
+    /// from then on. Without it such a change is refused and says so.
+    #[serde(default)]
+    pub goes_public: bool,
 }
 
 /// Create an opaque thread with sealed title and optional retention.

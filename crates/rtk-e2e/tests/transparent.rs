@@ -11,7 +11,7 @@ mod provisioned;
 mod support;
 
 use common::{Backend, Env, Https};
-use provisioned::provisioned;
+use provisioned::{provisioned, team};
 use rtk_api::{dto::*, ops};
 use rtk_types::{
     Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
@@ -406,4 +406,172 @@ async fn a_sealed_space_never_becomes_transparent_or_asks_its_host_to_search_it(
         }
     }
     assert!(stored > 0, "the broker's store was read");
+}
+
+async fn attach(daemon: &Daemon, remote: &str) -> UpResult {
+    let request = UpRequest {
+        broker: Some(remote.into()),
+        display_name: None,
+    };
+    completed(daemon.call::<ops::Up>(&request).await)
+}
+
+fn https(env: &Env, remote: &str) -> Https {
+    let address = remote
+        .trim_start_matches("wss://")
+        .trim_end_matches("/v1/ws")
+        .parse()
+        .unwrap();
+    Https::new(address, &env.ca)
+}
+
+/// Two people, each with the shipped programs: one finds the other's forum in the directory, reads
+/// it, asks to join, is told who reads it before they decide, and posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut daemons, broker, remote) = team(&env, &["", ""]).await;
+    let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
+    attach(&alice, &remote).await;
+    let me = attach(&bob, &remote).await.principal;
+    let create = creation(
+        "Open Forum",
+        "template.forum",
+        Confidentiality::Transparent,
+        Discoverability::Listed,
+    );
+    let view = rtk(&alice, &["space", "create"], &create).await;
+    let view: SpaceView = serde_json::from_value(view).unwrap();
+    let https = https(&env, &remote);
+    let owner = Forum {
+        daemon: &alice,
+        space: view.space,
+        https: &https,
+    };
+    owner.post("Introduce yourself here").await;
+
+    // Bob knows nothing but what the directory says.
+    let search = json!({
+        "direct_fetch_disclosed": true, "query": "forum",
+        "page": {"space": null, "cursor": null, "limit": 10},
+    });
+    let mut listed = None;
+    until(async || {
+        let found = rtk(&bob, &["directory", "search"], &search).await;
+        let found: Page<CardResult> = serde_json::from_value(found).unwrap();
+        listed = found
+            .items
+            .first()
+            .map(|item| item.card.decode().unwrap().subject);
+        listed.is_some()
+    })
+    .await;
+    let Some(rtk_proto::CardSubject::Space(space)) = listed else {
+        panic!("a space is listed: {listed:?}")
+    };
+    assert_eq!(space, view.space);
+    let visitor = Forum {
+        daemon: &bob,
+        space,
+        https: &https,
+    };
+    let posts = visitor.search("introduce", "newest").await;
+    assert_eq!(posts[0]["text"], "Introduce yourself here");
+
+    let ask = json!({"space": space, "note": "hello", "introduction": null});
+    let asked = rtk(&bob, &["join"], &ask).await["request"].clone();
+    let waiting = json!({"space": space, "cursor": null, "limit": 10});
+    until(async || {
+        let requests = rtk(&alice, &["join", "list"], &waiting).await;
+        requests["items"][0]["request"] == asked
+    })
+    .await;
+    let approve = json!({"request": asked, "approve": true, "proposal": null}).to_string();
+    let (_, approved) = alice
+        .cli(&["join", "approve", "--args", &approve], None)
+        .await;
+    assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
+    // Bob's manifest lets their org invite them; for this space they are asked all the same.
+    let mut held = Value::Null;
+    until(async || {
+        let (_, airlock) = bob.cli(&["airlock", "list"], None).await;
+        held = airlock["reply"]["result"]["held"][0].clone();
+        !held.is_null()
+    })
+    .await;
+    assert_eq!(held["confidentiality"], "transparent");
+    let proposal = held["proposal"].as_str().unwrap();
+    let (_, shown) = bob.cli(&["confirm", proposal], None).await;
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    assert!(decision.contains(NOTICE), "{decision}");
+    assert!(decision.contains("public feed"), "{decision}");
+    let code = decision.rsplit_once("Code: ").unwrap().1;
+    let (_, accepted) = bob.cli(&["confirm", proposal, "--code", code], None).await;
+    assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+    let progress = json!({"space": space, "request": asked});
+    until(async || rtk(&bob, &["request", "get"], &progress).await["accepted"] == true).await;
+
+    visitor.post("I am Bob, and I like squirrels").await;
+    until(async || owner.search("squirrels", "newest").await.len() == 1).await;
+    let post = owner.search("squirrels", "newest").await[0].clone();
+    assert_eq!(post["author"], json!(me));
+    assert_eq!(owner.fed().await[0], "I am Bob, and I like squirrels");
+    drop((alice, bob, broker));
+}
+
+/// A person who makes a transparent space public reads what that means first. What was said
+/// before stays where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_a_transparent_space_asks_first_and_publishes_nothing_from_before() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (daemon, broker, remote) = provisioned(&env, "").await;
+    attach(&daemon, &remote).await;
+    let create = creation(
+        "Notes",
+        "template.forum",
+        Confidentiality::Transparent,
+        Discoverability::Private,
+    );
+    let view = rtk(&daemon, &["space", "create"], &create).await;
+    let view: SpaceView = serde_json::from_value(view).unwrap();
+    assert!(!view.label_text.contains("public feed"));
+    let https = https(&env, &remote);
+    let notes = Forum {
+        daemon: &daemon,
+        space: view.space,
+        https: &https,
+    };
+    notes.post("a note among ourselves").await;
+    let mut update = json!({
+        "space": view.space,
+        "if_generation": view.policy_generation,
+        "discoverability": "listed",
+    });
+    let line = ["space", "update", "--args"];
+    let (status, refused) = daemon
+        .cli(&[line.as_slice(), &[&update.to_string()]].concat(), None)
+        .await;
+    assert!(!status.success());
+    let reason = refused["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("makes public"), "{reason}");
+    assert_eq!(notes.feed("json").await.status, 404);
+
+    update["goes_public"] = json!(true);
+    let listed = rtk(&daemon, &["space", "update"], &update).await;
+    let listed: SpaceView = serde_json::from_value(listed).unwrap();
+    assert!(
+        listed.label_text.contains("public feed"),
+        "every member sees it: {}",
+        listed.label_text
+    );
+    until(async || notes.feed("json").await.status == 200).await;
+    assert!(notes.fed().await.is_empty());
+    notes.post("an announcement").await;
+    assert_eq!(notes.fed().await, ["an announcement"]);
+    assert_eq!(
+        notes.search("note", "newest").await.len(),
+        1,
+        "a member still finds it"
+    );
+    drop((daemon, broker));
 }

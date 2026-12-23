@@ -2419,8 +2419,12 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
                 &inventories.plaintext,
                 &inventories.exported,
             );
+            let mut shown = lines.label;
+            if crate::transparent::is_public(&record.policy) {
+                shown = format!("{shown} {}", rtk_labels::labels::PUBLIC_TEXT);
+            }
             let label_text = [
-                lines.label,
+                shown,
                 lines.declared_destinations,
                 lines.history,
                 lines.exported_objects,

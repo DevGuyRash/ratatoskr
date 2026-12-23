@@ -1530,6 +1530,32 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
         team.bob.endpoint.space_info(source).await.unwrap().cursor >= seq
     })
     .await;
+    // The space's state and keys are never copied, whatever their sender allows.
+    let mut state = Compose::new(
+        source,
+        team.alice
+            .endpoint
+            .space_info(source)
+            .await
+            .unwrap()
+            .main_thread,
+        Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "example.space-key".into(),
+            body: vec![7; 32],
+        }),
+    );
+    state.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let id = team.alice.endpoint.send(state).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let state = MessageCopyRequest {
+        sources: vec![team.alice.endpoint.sent_ref(id).await.unwrap()],
+        idempotency_key: RequestId::from_bytes([130; 16]),
+        ..input.clone()
+    };
+    refused(
+        a.call::<ops::MessageCrossPost>(&state).await,
+        Outcome::PolicyDenied,
+    );
     let proposal = match a.call::<ops::MessageCrossPost>(&input).await.reply {
         Reply::Reported {
             outcome: Outcome::CeremonyRequired,

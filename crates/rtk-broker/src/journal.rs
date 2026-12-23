@@ -1379,6 +1379,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 generation, policy, ..
             } => {
                 let (policy, floor) = crate::floor::decode_policy(policy).map_err(store_invalid)?;
+                let before = tx
+                    .get(policy_key())
+                    .await?
+                    .map(|bytes| {
+                        rtk_codec::from_slice::<crate::SpacePolicy>(&bytes).map_err(store_invalid)
+                    })
+                    .transpose()?;
                 tx.put(policy_key(), store_encode(&policy)?).await?;
                 if let Some(floor) = floor {
                     tx.put(crate::floor::state_key(), store_encode(&floor)?)
@@ -1392,6 +1399,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,
                     space_state_key(),

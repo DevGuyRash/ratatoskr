@@ -25,6 +25,7 @@ on_both! {
     a_transparent_space_takes_only_what_its_sender_signed => admission;
     a_sealed_space_takes_nothing_in_the_clear => sealed;
     feeds_exist_only_for_listed_transparent_spaces => feeds;
+    listing_a_space_publishes_nothing_said_before => listing;
     search_answers_only_who_may_read => search_access;
     a_long_search_continues_where_it_stopped => paging;
     edits_and_reactions_follow_their_post => standing;
@@ -361,6 +362,118 @@ async fn feeds(env: Env) {
     broker.stop().await;
 }
 
+/// What was said before a space was Listed stays with those who could read it then.
+async fn listing(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id, carol_id, dave_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    // Dave never joins.
+    let mut dave = Client::connect(broker.addr, &env.ca, &dave_id).await;
+    let place = space(
+        &mut alice,
+        Discoverability::Private,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let set = |generation, visibility| {
+        let mut policy = SpacePolicy::new_private(alice_id.principal);
+        policy.generation = rtk_types::Generation(generation);
+        policy.confidentiality = Confidentiality::Transparent;
+        policy.visibility = visibility;
+        if visibility == Discoverability::Listed {
+            policy.join_mode = JoinMode::RequestToJoin;
+            let mut card = space_card(&alice_id, place, "Open Forum", "in the clear").statement;
+            card.version = generation;
+            policy.card = Some(Signed::sign(card, &alice_id.key).unwrap());
+        }
+        PolicyChange {
+            space: place,
+            policy,
+        }
+    };
+    let private = post(&mut alice, place, text("said among ourselves")).await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&set(2, Discoverability::Listed)).await).unwrap();
+    add_members(&mut alice, place, 1, &[&carol_id]).await;
+    let say = |text: &str| {
+        let message = clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
+        message
+    };
+    open_or_refusal::<SendAccepted>(&alice.call(&say("said to everyone")).await).unwrap();
+    let all = query(place, "");
+    let now_public = ["said to everyone"];
+    for reader in [&mut carol, &mut dave] {
+        assert_eq!(texts(&found(reader, &all).await, &[&alice_id]), now_public);
+    }
+    assert_eq!(
+        texts(&found(&mut bob, &all).await, &[&alice_id]),
+        ["said to everyone", "said among ourselves"],
+        "a member keeps what it could read"
+    );
+    let items = feed_items(&env, &broker, place).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["content_text"], "said to everyone");
+    // Nor does a reaction bring it up in the ranking.
+    let liking = clear_message(
+        &alice_id,
+        place,
+        2,
+        &Spec::text(),
+        reaction(private, ReactionToken::Agree),
+    );
+    open_or_refusal::<SendAccepted>(&alice.call(&liking).await).unwrap();
+    let ranked = SpaceSearch {
+        order: PostOrder::Reactions,
+        ..all.clone()
+    };
+    assert!(found(&mut dave, &ranked).await.posts.is_empty());
+
+    // Listed again, it is public from there.
+    let unlisted = set(3, Discoverability::Unlisted);
+    open_or_refusal::<AuthorityAck>(&alice.call(&unlisted).await).unwrap();
+    open_or_refusal::<SendAccepted>(&alice.call(&say("among ourselves again")).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&alice.call(&set(4, Discoverability::Listed)).await).unwrap();
+    assert!(found(&mut dave, &all).await.posts.is_empty());
+    assert!(feed_items(&env, &broker, place).await.is_empty());
+
+    // A space created as Listed is public from its first post, although its card comes later.
+    let place = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.confidentiality = Confidentiality::Transparent;
+    policy.visibility = Discoverability::Unlisted;
+    policy.awaiting_card = true;
+    let created = SpaceCreate {
+        space: place,
+        epoch: 0,
+        policy: policy.clone(),
+    };
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&alice.call(&created).await).unwrap();
+    add_members(&mut alice, place, 0, &[&bob_id]).await;
+    post(&mut alice, place, text("the very first post")).await;
+    refused(&dave.call(&query(place, "")).await);
+    assert_eq!(feed(&env, &broker, place, "json").await.status, 404);
+    policy.generation = rtk_types::Generation(2);
+    policy.awaiting_card = false;
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&alice_id, place, "Open Forum", "in the clear"));
+    let change = PolicyChange {
+        space: place,
+        policy,
+    };
+    open_or_refusal::<AuthorityAck>(&alice.call(&change).await).unwrap();
+    assert_eq!(
+        texts(&found(&mut dave, &query(place, "")).await, &[&alice_id]),
+        ["the very first post"]
+    );
+    for client in [alice, bob, carol, dave] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
 async fn search_access(env: Env) {
     let broker = env.start(Start::default()).await;
     let [alice_id, bob_id, carol_id, dave_id] = std::array::from_fn(|_| env.org.identity());
@@ -514,6 +627,11 @@ async fn standing(env: Env) {
     // A second reaction replaces the first (§6.9: coalesced).
     post(&mut bob, forum, reaction(liked, Thanks)).await;
     post(&mut carol, forum, reaction(noted, Agree)).await;
+    // What people reject is not lifted by it; the count shows it all the same.
+    let spam = post(&mut bob, forum, text("buy now")).await;
+    for member in [&mut alice, &mut carol] {
+        post(member, forum, reaction(spam, ReactionToken::Disagree)).await;
+    }
     // One that names a post that is not there counts for nothing.
     let mut elsewhere = quiet;
     elsewhere.header_digest = liked.header_digest;
@@ -544,11 +662,13 @@ async fn standing(env: Env) {
         [
             "Bob was here",
             "a liked post, edited twice",
+            "buy now",
             "a noted post",
             "a quiet post"
         ]
     );
     let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items[2]["_ratatoskr"]["reactions"]["disagree"], 2);
     assert_eq!(items[1]["content_text"], "a liked post, edited twice");
     assert_eq!(items[1]["_ratatoskr"]["reactions"]["thanks"], 2);
 
@@ -634,14 +754,20 @@ async fn burns(env: Env) {
 
     done(carol.call(&burn(&carol_id, liking)).await).unwrap();
     assert!(found(&mut bob, &ranked).await.posts.is_empty());
+    // What an edit replaced is history: it does not come back when the edit burns (§6.10).
     done(bob.call(&burn(&bob_id, changed)).await).unwrap();
+    for search in [query(forum, ""), query(forum, "question"), ranked] {
+        assert!(found(&mut bob, &search).await.posts.is_empty());
+    }
+    assert!(feed_items(&env, &broker, forum).await.is_empty());
+    // To burn a replaced version takes nothing from the one shown.
+    let draft = post(&mut bob, forum, text("a draft")).await;
+    post(&mut bob, forum, edit(draft, "the final text")).await;
+    done(bob.call(&burn(&bob_id, draft)).await).unwrap();
     assert_eq!(
         texts(&found(&mut bob, &query(forum, "")).await, &authors),
-        ["a question"],
-        "without its edit the post is what it was"
+        ["the final text"]
     );
-    done(bob.call(&burn(&bob_id, kept)).await).unwrap();
-    assert!(found(&mut bob, &query(forum, "")).await.posts.is_empty());
     for client in [alice, bob, carol] {
         client.close().await;
     }

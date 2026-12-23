@@ -14,7 +14,7 @@
 
 use rtk_mls::{Group, GroupPolicy};
 use rtk_proto::{ClearMessage, DeviceCertificate, SignedHeader, travels_clear};
-use rtk_types::{Confidentiality, Kind, Outcome, SpaceId};
+use rtk_types::{Confidentiality, Discoverability, Kind, Outcome, SpaceId};
 
 use crate::endpoint::{Ctx, with_mls, with_mls_read};
 use crate::error::{Result, SdkError};
@@ -42,6 +42,12 @@ pub(crate) fn check_agreement(policy: &SpacePolicy, group: &GroupPolicy) -> Resu
         return Err(Outcome::HeaderMismatch.into());
     }
     Ok(())
+}
+
+/// Whether anyone can read what is said in a space with this policy: it is transparent and Listed.
+pub(crate) fn is_public(policy: &SpacePolicy) -> bool {
+    policy.policy.confidentiality == Confidentiality::Transparent
+        && policy.policy.discoverability == Discoverability::Listed
 }
 
 /// Frame the padded body `header` commits to for its space's current epoch: MLS ciphertext, or,

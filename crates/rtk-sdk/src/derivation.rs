@@ -640,7 +640,11 @@ fn prepare(
             return Err(Outcome::Overloaded.into());
         }
         let body = crate::store::stored_body(&bytes)?;
-        if matches!(body.payload, Payload::Secret(_)) {
+        // Only what people say is copied, and a summary of it. The kinds that stay sealed in every
+        // space (§6.2) hold secrets, and the space's state and keys.
+        let summary = matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. })
+            if name == rtk_delivery::SUMMARY_CONTROL);
+        if !summary && !rtk_proto::travels_clear(&held.header.statement.kind) {
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.

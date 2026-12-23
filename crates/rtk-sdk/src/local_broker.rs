@@ -340,6 +340,8 @@ pub(crate) fn initial_policy(
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
         policy.visibility = rtk_types::Discoverability::Unlisted;
+        policy.awaiting_card =
+            record.policy.policy.discoverability == rtk_types::Discoverability::Listed;
         policy.join_mode = record.policy.policy.join_mode;
     }
     policy.confidentiality = record.policy.policy.confidentiality;

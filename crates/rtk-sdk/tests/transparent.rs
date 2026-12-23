@@ -13,8 +13,8 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, HistoryStatus, JoinDecision, SpaceKind};
 use rtk_types::{
-    Confidentiality, ConfidentialityLabel, HasOutcome, Kind, MessageRef, Outcome, Seq, SpaceId,
-    ThreadId,
+    Confidentiality, ConfidentialityLabel, Discoverability, HasOutcome, Kind, MessageRef, Outcome,
+    Seq, SpaceId, ThreadId,
 };
 
 struct Pair {
@@ -574,6 +574,47 @@ async fn no_policy_change_turns_one_kind_of_space_into_the_other() {
         let after = pair.alice.endpoint.space_info(pair.space).await.unwrap();
         assert_eq!(after, info, "nothing changed");
     }
+}
+
+/// Listing makes public what is said from then on. Whoever does it is told, and every member sees
+/// it in the space.
+#[tokio::test]
+async fn a_transparent_space_goes_public_only_on_purpose_and_says_so() {
+    let pair = pair(SpaceTemplate::Forum, 7771).await;
+    let alice = &pair.alice.endpoint;
+    let set = async |discoverability, goes_public| {
+        let info = alice.space_info(pair.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            discoverability: Some(discoverability),
+            goes_public,
+            ..Default::default()
+        };
+        let asks = alice.goes_public(pair.space, &change).await.unwrap();
+        let changed = alice
+            .change_space_policy(pair.space, info.policy_generation, change)
+            .await;
+        if let Ok((id, _)) = &changed {
+            let seq = pair.a.wait_accepted(*id, WAIT).await.unwrap();
+            pair.reaches(&pair.bob, seq).await;
+        }
+        (asks, changed.map_err(|error| error.outcome()).err())
+    };
+    let says_so = async |expected: bool| {
+        for member in [&pair.alice, &pair.bob] {
+            let shown = member.endpoint.space_info(pair.space).await.unwrap();
+            let text = shown.label_text;
+            assert_eq!(text.contains("public feed"), expected, "{text}");
+        }
+    };
+    // A forum is Listed from its creation.
+    says_so(true).await;
+    assert_eq!(set(Discoverability::Unlisted, false).await, (false, None));
+    says_so(false).await;
+    let refused = Some(Outcome::PolicyDenied);
+    assert_eq!(set(Discoverability::Listed, false).await, (true, refused));
+    says_so(false).await;
+    assert_eq!(set(Discoverability::Listed, true).await, (true, None));
+    says_so(true).await;
 }
 
 /// Bob knows the space as sealed. An administrator who invites him back into a transparent group

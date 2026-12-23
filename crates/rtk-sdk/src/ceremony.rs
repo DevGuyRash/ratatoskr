@@ -679,7 +679,15 @@ impl Endpoint {
 fn transparent_notice(policy: &crate::SpacePolicy) -> String {
     match policy.policy.confidentiality {
         rtk_types::Confidentiality::Transparent => {
-            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+            let public = if policy.policy.discoverability == rtk_types::Discoverability::Listed {
+                format!(" {}", rtk_labels::labels::PUBLIC_TEXT)
+            } else {
+                String::new()
+            };
+            format!(
+                "Transparent. {}{public}\n",
+                rtk_labels::labels::TRANSPARENT_TEXT
+            )
         }
         rtk_types::Confidentiality::Sealed => String::new(),
     }

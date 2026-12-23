@@ -124,7 +124,7 @@ const ASSIGNED: &str = "assigned:";
 const DEFAULTS: &str = "assigned-defaults";
 
 /// The broker-enforced policy of one space.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SpacePolicy {
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
@@ -149,6 +149,49 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// The space's own policy says Listed, and the space is Unlisted here only until its card can
+    /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
+    /// for everyone, and becomes readable with the card.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_card: bool,
+}
+
+impl<'de> Deserialize<'de> for SpacePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use rtk_proto::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            generation: Generation,
+            roles: BTreeMap<String, BTreeSet<Right>>,
+            assignments: BTreeMap<PrincipalId, BTreeSet<String>>,
+            default_roles: BTreeSet<String>,
+            lock: MembershipLock,
+            visibility: Discoverability,
+            confidentiality: Confidentiality,
+            join_mode: JoinMode,
+            card: Option<Signed<Card>>,
+            max_hops: u32,
+            budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+            #[serde(default)]
+            awaiting_card: compat::Newer<bool>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(SpacePolicy {
+            generation: fields.generation,
+            roles: fields.roles,
+            assignments: fields.assignments,
+            default_roles: fields.default_roles,
+            lock: fields.lock,
+            visibility: fields.visibility,
+            confidentiality: fields.confidentiality,
+            join_mode: fields.join_mode,
+            card: fields.card,
+            max_hops: fields.max_hops,
+            budgets: fields.budgets,
+            awaiting_card: fields.awaiting_card.0,
+        })
+    }
 }
 
 impl SpacePolicy {
@@ -197,6 +240,7 @@ impl SpacePolicy {
             card: None,
             max_hops: 8,
             budgets: BTreeMap::new(),
+            awaiting_card: false,
         }
     }
 
@@ -308,6 +352,11 @@ impl SpacePolicy {
         self.confidentiality == Confidentiality::Transparent && rtk_proto::travels_clear(kind)
     }
 
+    /// Whether the space is Listed, or is as soon as its card can carry an admission key.
+    pub fn lists(&self) -> bool {
+        self.visibility == Discoverability::Listed || self.awaiting_card
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
@@ -328,6 +377,8 @@ impl SpacePolicy {
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok
+            || (self.awaiting_card
+                && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
             || self.budgets.iter().any(|(name, slice)| {
                 name.is_empty()
@@ -392,8 +443,9 @@ impl SpacePolicy {
         {
             return Err(BrokerError::refused(Outcome::BudgetDenied));
         }
-        let listing_step = (self.visibility == Discoverability::Listed)
-            != (current.visibility == Discoverability::Listed);
+        let listing_step = self.lists() != current.lists()
+            || (self.visibility == Discoverability::Listed)
+                != (current.visibility == Discoverability::Listed);
         let relisting = self.visibility == Discoverability::Listed && self.card != current.card;
         if (listing_step || relisting) && !holds(&held, rights::LIST) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

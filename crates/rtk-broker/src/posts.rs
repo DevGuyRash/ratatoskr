@@ -19,12 +19,14 @@ use rtk_store::{
     StoreResult,
 };
 use rtk_types::{
-    Generation, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq, SpaceId, Timestamp, WakeLevel,
+    Confidentiality, Generation, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq, SpaceId,
+    Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
+use crate::policy::SpacePolicy;
 use crate::session::ask;
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{
@@ -41,9 +43,6 @@ const SEARCH_WINDOW: u64 = 4096;
 /// The most posts a space ranks. A post that drops out returns with its next reaction, because
 /// its own standing keeps the count.
 const RANKED: usize = 1024;
-/// The most versions of one post that are told apart; the newest always counts.
-const VERSIONS: usize = 64;
-
 /// Where a post, an edit or a reaction belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Place {
@@ -52,23 +51,27 @@ struct Place {
     root: Seq,
 }
 
-/// What came after a post's first version.
+/// A post as it stands. It is gone once its current version burned: a version that was superseded
+/// is history (§6.10), and is never shown again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Standing {
     author: PrincipalId,
-    /// The first version is gone.
-    burned: bool,
+    /// The version to show: the post itself, or the last edit of it.
+    current: Seq,
     /// A moderator the operator named took it out of what the broker shows.
     hidden: bool,
-    edits: BTreeSet<Seq>,
     /// Each principal's current reaction and where it was sequenced.
     reactions: BTreeMap<PrincipalId, (ReactionToken, Seq)>,
 }
 
 impl Standing {
-    /// The version to show: an edit replaces what came before it (§6.10).
-    fn current(&self, root: Seq) -> Seq {
-        self.edits.last().copied().unwrap_or(root)
+    /// What the post is ranked by: how many principals reacted to it, other than to disagree. The
+    /// PRD leaves the formula open (§6.9); what everyone rejects must not come out on top.
+    fn rank(&self) -> usize {
+        self.reactions
+            .values()
+            .filter(|(token, _)| *token != ReactionToken::Disagree)
+            .count()
     }
 
     fn counts(&self) -> BTreeMap<ReactionToken, u32> {
@@ -92,6 +95,51 @@ fn ranking_key() -> rtk_proto::DedupKey {
     state_key("post-ranking", &[])
 }
 
+fn public_key() -> rtk_proto::DedupKey {
+    state_key("post-public-since", &[])
+}
+
+/// A policy takes effect while `next` is the next position. A space that becomes Listed is public
+/// from there on: what was said before was said to the members and the host, and stays with them.
+/// Part of the transaction that applies the policy, also on a restore, where a later position than
+/// the first time only shows less.
+pub(crate) async fn policy_applied<T: ApplyTxn>(
+    tx: &mut T,
+    before: Option<&SpacePolicy>,
+    policy: &SpacePolicy,
+    next: Seq,
+) -> StoreResult<()> {
+    if policy.confidentiality != Confidentiality::Transparent {
+        return Ok(());
+    }
+    let listed = before.is_some_and(SpacePolicy::lists);
+    match (listed, policy.lists()) {
+        (false, true) => {
+            let bytes = rtk_codec::to_vec(&next)
+                .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
+            tx.put_sequenced(StateTable::Registers, public_key(), bytes)
+                .await
+        }
+        (true, false) => {
+            tx.delete_sequenced(StateTable::Registers, public_key())
+                .await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Where the space became Listed, if it is.
+pub(crate) async fn public_since<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+) -> BrokerResult<Option<Seq>> {
+    primary
+        .read_register(space, public_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// Put `root` in the ranking with `count` reactions, or out of it without any.
 fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
     let count = u32::try_from(count).unwrap_or(u32::MAX);
@@ -110,14 +158,25 @@ fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
     }
 }
 
-/// Take a clear message into account, in the transaction that sequences it at `seq`.
+/// A clear message being sequenced.
+#[derive(Clone, Copy)]
+pub(crate) struct Sequenced {
+    pub(crate) seq: Seq,
+    pub(crate) digest: HeaderDigest,
+    pub(crate) author: PrincipalId,
+}
+
+/// Take a clear message into account, in the transaction that sequences it.
 pub(crate) async fn sequenced<T: SequencedTxn>(
     txn: &mut T,
-    seq: Seq,
-    digest: HeaderDigest,
-    author: PrincipalId,
+    message: Sequenced,
     body: &SealedBody,
 ) -> BrokerResult<()> {
+    let Sequenced {
+        seq,
+        digest,
+        author,
+    } = message;
     const TABLE: StateTable = StateTable::Registers;
     let about = match &body.payload {
         Payload::Reaction(reaction) => Some(reaction.target),
@@ -147,17 +206,14 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
                 Some(bytes) => decode(&bytes)?,
                 None => BTreeMap::new(),
             };
-            rank(&mut ranking, target.root, standing.reactions.len());
+            rank(&mut ranking, target.root, standing.rank());
             txn.put(TABLE, ranking_key(), encode(&ranking)?).await?;
         } else if standing.author == author {
-            standing.edits.insert(seq);
-            if standing.edits.len() > VERSIONS {
-                standing.edits.pop_first();
-            }
+            standing.current = seq;
         } else {
             // Only the author's principal supersedes a post (§6.10). The members refuse this one;
             // here it is nothing but a message of its own.
-            return first(txn, seq, digest, author).await;
+            return first(txn, message).await;
         }
         txn.put(TABLE, standing_key(target.root), encode(&standing)?)
             .await?;
@@ -171,21 +227,20 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
     if reaction.is_some() {
         return Ok(());
     }
-    first(txn, seq, digest, author).await
+    first(txn, message).await
 }
 
 /// File a post under itself.
-async fn first<T: SequencedTxn>(
-    txn: &mut T,
-    seq: Seq,
-    digest: HeaderDigest,
-    author: PrincipalId,
-) -> BrokerResult<()> {
+async fn first<T: SequencedTxn>(txn: &mut T, message: Sequenced) -> BrokerResult<()> {
+    let Sequenced {
+        seq,
+        digest,
+        author,
+    } = message;
     let standing = Standing {
         author,
-        burned: false,
+        current: seq,
         hidden: false,
-        edits: BTreeSet::new(),
         reactions: BTreeMap::new(),
     };
     txn.put(
@@ -225,9 +280,9 @@ pub(crate) async fn moderate<T: SequencedTxn>(
     Ok(())
 }
 
-/// The message at `seq` burned: a post goes with its reactions, an edit gives way to the version
-/// before it, and a reaction no longer counts. Part of the transaction that removes its content,
-/// whatever burned it.
+/// The message at `seq` burned: a post whose current version it was goes with its reactions, a
+/// version that was superseded changes nothing, and a reaction no longer counts. Part of the
+/// transaction that removes its content, whatever burned it.
 pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()> {
     const TABLE: StateTable = StateTable::Registers;
     let invalid = |e: rtk_codec::Error| rtk_store::StoreError::Invalid(e.to_string());
@@ -240,15 +295,12 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
         return Ok(());
     };
     let mut standing: Standing = rtk_codec::from_slice(&bytes).map_err(invalid)?;
-    if seq == place.root {
-        standing.burned = true;
-    } else if !standing.edits.remove(&seq) {
-        standing.reactions.retain(|_, (_, at)| *at != seq);
-    }
-    let gone = standing.burned && standing.edits.is_empty();
+    // Without a standing, nothing the earlier versions are filed under is shown.
+    let gone = standing.current == seq;
     if gone {
         tx.delete_sequenced(TABLE, standing_key(place.root)).await?;
     } else {
+        standing.reactions.retain(|_, (_, at)| *at != seq);
         let bytes = rtk_codec::to_vec(&standing).map_err(invalid)?;
         tx.put_sequenced(TABLE, standing_key(place.root), bytes)
             .await?;
@@ -259,7 +311,7 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
         rank(
             &mut ranking,
             place.root,
-            if gone { 0 } else { standing.reactions.len() },
+            if gone { 0 } else { standing.rank() },
         );
         if ranking != before {
             let bytes = rtk_codec::to_vec(&ranking).map_err(invalid)?;
@@ -358,7 +410,7 @@ impl Reading {
             return Ok(None);
         };
         let standing: Standing = decode(&standing)?;
-        if standing.hidden || standing.current(place.root) != item.seq {
+        if standing.hidden || standing.current != item.seq {
             return Ok(None);
         }
         Ok(Some(Post {
@@ -412,7 +464,7 @@ async fn newest<P: PrimaryStore>(
     Ok((posts, (stop > first).then_some(stop)))
 }
 
-/// The posts with the most reactions that are `wanted`, most first; of two with as many, the newer.
+/// The posts with the highest rank that are `wanted`, highest first; of two alike, the newer.
 async fn ranked<P: PrimaryStore>(
     primary: &P,
     space: SpaceId,
@@ -434,7 +486,7 @@ async fn ranked<P: PrimaryStore>(
         let Some(standing) = primary.read_register(space, standing_key(root)).await? else {
             continue;
         };
-        let seq = decode::<Standing>(&standing)?.current(root);
+        let seq = decode::<Standing>(&standing)?.current;
         let item = primary
             .read_space_from(space, seq, 1)
             .await?
