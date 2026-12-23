@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use rtk_crypto::VerifyingKey;
 use rtk_policy::{CapabilityToken, OperationRequest, Right};
 use rtk_types::{
-    DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Seq, SpaceId, ThreadId, Timestamp, defaults,
+    DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
+    ThreadId, Timestamp, defaults,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,16 +21,16 @@ const RECORD: &str = "local-delegate";
 const KEPT: DurationMs = DurationMs::from_days(30);
 const MAX_THREADS: usize = 64;
 const MAX_RIGHTS: usize = 32;
-const MAX_SECRETS: usize = 32;
+/// A delegate is short-lived, like every other authority that is handed on (§3.9). A longer-lived
+/// subagent is a member.
+const MAX_LIFE: DurationMs = DurationMs::from_hours(24);
 
-/// What a parent hands to a delegate: threads of one space, rights in them, and the secret
-/// handles it may ask the parent's gate to use.
+/// What a parent hands to a delegate: threads of one space and rights in them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegateScope {
     pub space: SpaceId,
     pub threads: BTreeSet<ThreadId>,
     pub rights: BTreeSet<Right>,
-    pub secrets: BTreeSet<SecretHandleId>,
     pub expires: Timestamp,
 }
 
@@ -79,12 +79,26 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         || scope.threads.len() > MAX_THREADS
         || scope.rights.is_empty()
         || scope.rights.len() > MAX_RIGHTS
-        || scope.secrets.len() > MAX_SECRETS
     {
         return Err(Outcome::Malformed.into());
     }
     if scope.expires <= ctx.now {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if scope.expires > ctx.now.saturating_add(MAX_LIFE) {
+        return Err(Outcome::BoundViolated {
+            parameter: rtk_types::Param::CapabilityTokenLifetime,
+        }
+        .into());
+    }
+    // A use of a secret names in its journal and ledger only the member that asks for it, so a
+    // delegate's use would pass for its parent's.
+    if scope
+        .rights
+        .iter()
+        .any(|right| right.as_str().starts_with("secret"))
+    {
+        return Err(Outcome::CapabilityAbsent.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
@@ -95,9 +109,6 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         if !crate::authority::may(ctx, &record, me, right)? {
             return Err(Outcome::PolicyDenied.into());
         }
-    }
-    if !scope.secrets.is_empty() && !scope.rights.contains(&Right::new("secret:use")?) {
-        return Err(Outcome::PolicyDenied.into());
     }
     for thread in &scope.threads {
         if *thread != record.main_thread

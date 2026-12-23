@@ -530,6 +530,23 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
         refused(parent.scope("create", &["deploy.production"], "1h"), &[]).await,
         "policy-denied"
     );
+    assert_eq!(
+        refused(parent.scope("create", &["read"], "25h"), &[]).await,
+        "bound-violated"
+    );
+    // A secret's ledger would name the parent alone, so no delegate gets one used.
+    assert_eq!(
+        refused(parent.scope("create", &["read", "secret:use"], "1h"), &[]).await,
+        "capability-absent"
+    );
+    let with_secret = json!({"space": parent.space, "threads": [parent.shared],
+        "rights": ["read"], "secrets": [rtk_types::SecretHandleId::from_bytes([7; 16])],
+        "expiry": rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_mins(5))});
+    let (with_secret, _) = parent
+        .rtk(&["delegate", "create", "--args", &with_secret.to_string()])
+        .await;
+    assert_eq!(outcome(&with_secret), "capability-absent", "{with_secret}");
     let mut unknown = parent.scope("create", &["read"], "1h");
     let thread = ThreadId::from_bytes([9; 16]).to_string();
     unknown.extend(["--thread".into(), thread]);
@@ -552,6 +569,166 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
         std::fs::read_to_string(workspace.path().join("file")).unwrap(),
         "made\n"
     );
+}
+
+/// PRD §10.6: work is its claimant's. The broker sees one device, so the daemon keeps the agent
+/// and its delegates apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_does_its_own_work_and_never_takes_over_its_agents() {
+    let parent = Parent::start().await;
+    let view = parent.create(&["read", "claim", "send"], "10m", &[]).await;
+    let file = PathBuf::from(view.credential_file.unwrap());
+    let submit = async || {
+        let request = random();
+        let submitted = completed(
+            parent
+                .daemon
+                .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    independently_reproducible_evidence: false,
+                    space: parent.space,
+                    thread: parent.shared,
+                    request,
+                    operation: "send".into(),
+                    args: json!({"text": "count them"}),
+                    capability_ref: None,
+                    parent_request: None,
+                    deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                        .saturating_add(rtk_types::DurationMs::from_mins(30)),
+                    wake: rtk_types::WakeLevel::None,
+                    targets: Vec::new(),
+                    idempotency_key: request,
+                })
+                .await,
+        );
+        assert_eq!(submitted.state, RequestStateView::Submitted);
+        request
+    };
+    let claim = |request, generation: Option<u64>| ClaimRequest {
+        space: parent.space,
+        request,
+        generation: generation.map(rtk_types::Generation),
+        lease: rtk_types::DurationMs::from_mins(5),
+    };
+    let result = |request, generation, output: &str| ResultRequest {
+        space: parent.space,
+        generation: rtk_types::Generation(generation),
+        result: ResultInput {
+            request,
+            status: rtk_proto::ResultStatus::Completed,
+            output: json!({"count": output}),
+        },
+    };
+    let delegate = async |args: &[&str], input: Value| {
+        let input = input.to_string();
+        let mut args = args.to_vec();
+        args.extend(["--args", &input]);
+        as_delegate(&file, &args).await.0
+    };
+
+    // The agent holds this one. Naming its generation, or the next one, takes nothing over.
+    let held = submit().await;
+    completed(
+        parent
+            .daemon
+            .call::<ops::Claim>(&claim(held, Some(1)))
+            .await,
+    );
+    for (args, input) in [
+        (&["claim"][..], json!(claim(held, Some(1)))),
+        (&["claim"], json!(claim(held, Some(2)))),
+        (&["claim", "renew"], json!(claim(held, Some(1)))),
+        (&["claim", "release"], json!(claim(held, Some(1)))),
+        (&["result"], json!(result(held, 1, "stolen"))),
+    ] {
+        let answer = delegate(args, input).await;
+        assert_eq!(outcome(&answer), "fenced", "{args:?} {answer}");
+    }
+    let closed = completed(
+        parent
+            .daemon
+            .call::<ops::Result>(&result(held, 1, "mine"))
+            .await,
+    );
+    assert_eq!(closed.state, RequestStateView::OperationallyClosed);
+
+    // Work the delegate claims itself is its own, up to the result.
+    let own = submit().await;
+    let claimed = delegate(&["claim"], json!(claim(own, None))).await;
+    assert_eq!(claimed["reply"]["result"]["generation"], 1, "{claimed}");
+    for (args, input) in [
+        (&["claim", "renew"][..], json!(claim(own, Some(1)))),
+        (&["result"], json!(result(own, 1, "twelve"))),
+    ] {
+        let answer = delegate(args, input).await;
+        assert_eq!(outcome(&answer), "completed", "{args:?} {answer}");
+    }
+    let done = completed(
+        parent
+            .daemon
+            .call::<ops::RequestGet>(&RequestRef {
+                space: parent.space,
+                request: own,
+            })
+            .await,
+    );
+    assert_eq!(done.status.state, RequestStateView::OperationallyClosed);
+    let Some(ReadableMessage::Readable { message }) = done.result else {
+        panic!("{done:?}");
+    };
+    assert_eq!(message.on_behalf_of, Some(view.principal));
+}
+
+/// PRD §12.5: a delegate's token ends with its task, however the command that runs it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_is_told_to_stop_takes_its_delegate_along() {
+    let mut parent = Parent::start().await;
+    for signal in [
+        nix::sys::signal::Signal::SIGTERM,
+        nix::sys::signal::Signal::SIGHUP,
+    ] {
+        let mut args = parent.scope("run", &["read"], "10m");
+        args.extend(["--", "/usr/bin/sleep", "600"].map(String::from));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut run = parent.command(&args);
+        let run = run.stdout(Stdio::piped()).spawn().unwrap();
+        let live = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let listed = completed(parent.daemon.call::<ops::DelegateList>(&Empty {}).await);
+                if let Some(live) = listed
+                    .delegates
+                    .into_iter()
+                    .find(|delegate| delegate.state == DelegateState::Active)
+                {
+                    break live;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the delegate runs");
+        let pid = nix::unistd::Pid::from_raw(run.id().unwrap().try_into().unwrap());
+        nix::sys::signal::kill(pid, signal).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), run.wait_with_output())
+            .await
+            .expect("the command ends")
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(130), "{signal}");
+        assert_eq!(
+            parent.listed(live.principal).await.state,
+            DelegateState::Revoked
+        );
+    }
+    // A daemon that would end with the command cannot keep a delegate either.
+    parent.daemon.kill();
+    let mut args: Vec<String> = vec!["--start-daemon".into()];
+    args.extend(parent.scope("create", &["read"], "10m"));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut create = parent.command(&args);
+    create
+        .env_remove("RTK_API_TOKEN")
+        .env("RTKD_BIN", &parent.daemon.binary);
+    let (refused, _) = answer(create.output().await.unwrap());
+    assert_eq!(outcome(&refused), "target-unavailable", "{refused}");
 }
 
 /// Several agents share a daemon (§4.9). Each delegates its own authority only, and its delegates

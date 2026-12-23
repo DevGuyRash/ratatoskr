@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 /// The environment variable that names a delegate's credential file.
 pub const CREDENTIAL_ENV: &str = "RTK_CREDENTIAL_FILE";
+/// Live delegates of one agent.
 const MAX_LIVE: usize = 32;
 /// How many finished programs keep their exit code and the end of their output.
 const MAX_FINISHED: usize = 32;
@@ -322,11 +323,12 @@ impl Delegates {
 
     /// End every delegate and wait until their processes are gone.
     pub async fn shutdown(&self) {
+        // Closed first: a creation still under way sees it and ends its own delegate.
+        self.0.tasks.close();
         let live: Vec<_> = locked(&self.0.live).values().cloned().collect();
         for live in live {
             self.record(&live, DelegateEnd::Stopped).await;
         }
-        self.0.tasks.close();
         self.0.tasks.wait().await;
     }
 }
@@ -402,7 +404,12 @@ impl Delegates {
             .socket
             .get()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "local API"))?;
-        if locked(&self.0.live).len() >= MAX_LIVE {
+        let device = endpoint.device();
+        let live = locked(&self.0.live)
+            .values()
+            .filter(|live| live.endpoint.device() == device)
+            .count();
+        if live >= MAX_LIVE {
             return Err(Error::refused(Outcome::Overloaded, "local delegates"));
         }
         let client = endpoint.sequencer().await?;
@@ -483,6 +490,24 @@ impl Delegates {
             parent,
         });
         locked(&self.0.live).insert(live.token, live.clone());
+        // Whoever revoked the agent or stopped the daemon meanwhile did not see this delegate yet.
+        let revoked = live
+            .parent
+            .caller
+            .is_some_and(|caller| !live.parent.tokens.is_active(caller.token));
+        if revoked || self.0.tasks.is_closed() {
+            live.gone.cancel();
+            let (reason, error) = if revoked {
+                (DelegateEnd::Revoked, Error::denied("the agent was revoked"))
+            } else {
+                (
+                    DelegateEnd::Stopped,
+                    Error::refused(Outcome::TargetUnavailable, "the daemon is stopping"),
+                )
+            };
+            self.end(&live, reason).await?;
+            return Err(error);
+        }
         let credential = |route| DelegateCredential {
             route,
             authorization: Zeroizing::new(token.authorization_header().as_str().to_owned()),

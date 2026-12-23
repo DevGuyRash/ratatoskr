@@ -10,9 +10,7 @@ use rtk_api::{
     },
     ops,
 };
-use rtk_types::{
-    DelegateClass, DurationMs, HasOutcome, PrincipalId, SecretHandleId, SpaceId, ThreadId,
-};
+use rtk_types::{DelegateClass, DurationMs, HasOutcome, PrincipalId, SpaceId, ThreadId};
 use std::time::Duration;
 
 #[derive(Subcommand, Debug)]
@@ -56,10 +54,7 @@ pub struct ScopeArgs {
     /// A right it gets there, such as read, send or claim. Repeat for more.
     #[arg(long, required_unless_present = "args")]
     allow: Vec<String>,
-    /// A secret handle it may have used for it, with `--allow secret:use`. Repeat for more.
-    #[arg(long)]
-    secret: Vec<SecretHandleId>,
-    /// How long it lasts: a number with s, m, h or d.
+    /// How long it lasts: a number with s, m, h or d, at most 24 hours.
     #[arg(long, default_value = "1h", value_parser = duration)]
     expires: DurationMs,
     /// Ask for a class. The answer states the one it got.
@@ -138,10 +133,47 @@ impl ScopeArgs {
                     serde_json::from_value(right.into()).map_err(|_| SurfaceError::Malformed)
                 })
                 .collect::<Result<_, _>>()?,
-            secrets: self.secret,
+            secrets: Vec::new(),
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(self.expires),
             program: (!command.is_empty()).then_some(DelegateProgram { command, workspace }),
         })
+    }
+}
+
+/// What ends `rtk delegate run` from outside: Ctrl-C, a supervisor's SIGTERM, a closed terminal.
+/// Listening starts before the delegate exists, so none of them leaves one behind.
+pub(crate) struct Interrupts {
+    #[cfg(unix)]
+    signals: [tokio::signal::unix::Signal; 3],
+}
+impl Interrupts {
+    pub(crate) fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            signals: {
+                use tokio::signal::unix::{SignalKind, signal};
+                [
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::hangup())?,
+                ]
+            },
+        })
+    }
+    async fn received(&mut self) {
+        #[cfg(unix)]
+        {
+            let [interrupt, terminate, hangup] = &mut self.signals;
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -151,6 +183,7 @@ pub(crate) async fn attend(
     client: &SurfaceClient,
     created: DelegateView,
     program: &[String],
+    interrupts: &mut Interrupts,
     json: bool,
     timeout: Duration,
 ) -> (serde_json::Value, i32) {
@@ -162,9 +195,9 @@ pub(crate) async fn attend(
         eprintln!("it is not isolated: {reason}");
     }
     let ended = if created.started {
-        follow(client, &created, timeout).await
+        follow(client, &created, interrupts, timeout).await
     } else {
-        run_here(client, &created, program, json, timeout).await
+        run_here(client, &created, program, interrupts, json, timeout).await
     };
     match ended {
         Ok(view) => {
@@ -200,6 +233,7 @@ fn failed(error: SurfaceError) -> (serde_json::Value, i32) {
 async fn follow(
     client: &SurfaceClient,
     created: &DelegateView,
+    interrupts: &mut Interrupts,
     timeout: Duration,
 ) -> Result<DelegateView, SurfaceError> {
     let ended = async {
@@ -219,7 +253,7 @@ async fn follow(
     };
     tokio::select! {
         ended = ended => ended,
-        _ = tokio::signal::ctrl_c() => end(client, created.principal, false, timeout).await,
+        () = interrupts.received() => end(client, created.principal, false, timeout).await,
     }
 }
 
@@ -229,6 +263,7 @@ async fn run_here(
     client: &SurfaceClient,
     created: &DelegateView,
     program: &[String],
+    interrupts: &mut Interrupts,
     json: bool,
     timeout: Duration,
 ) -> Result<DelegateView, SurfaceError> {
@@ -252,7 +287,7 @@ async fn run_here(
         let child = command.spawn().map_err(|_| SurfaceError::TargetUnavailable)?;
         tokio::select! {
             output = child.wait_with_output() => output.map(Some).map_err(|_| SurfaceError::OutcomeUnknown),
-            _ = tokio::signal::ctrl_c() => Ok(None),
+            () = interrupts.received() => Ok(None),
         }
     }
     .await;

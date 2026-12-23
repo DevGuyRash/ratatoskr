@@ -1827,6 +1827,21 @@ async fn operation<E: ApiExecutor>(
         }
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    // An outside MCP client holds a scope for this tool, which does not say that it starts
+    // programs here. Like a page in a browser, it may not.
+    if grant_expires.is_some()
+        && matches!(&request, rtk_api::Request::DelegateCreate(input) if input.program.is_some())
+    {
+        return match reported(
+            spec.id,
+            Outcome::PolicyDenied,
+            None,
+            Some("a remote MCP client starts no local program"),
+        ) {
+            Ok(value) => json_response(value),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
     // A token may have been revoked while a slow client was uploading its body.
     if !asking.active(&state) {
         return StatusCode::UNAUTHORIZED.into_response();
