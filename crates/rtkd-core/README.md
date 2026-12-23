@@ -54,6 +54,37 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 
 The controller class follows from signed evidence in the principal's identity journal. Each device states which controller keys it holds, whether it serves agents and marks of its machine (its machine ID and boot ID, hashed under the principal). A key that an agent's machine ever held stays reachable, two devices with one mark are one machine, and the organization's authority states where the keys of an org-managed set are. The identity authority declares the class from that for each of its members, renews it every three days and replaces it at once when the evidence changes; members of the principal's spaces read it in the same journal. `rtk controller get` shows each key's class and on whose word it rests. A person who runs a second machine for the agent and calls it their own is not detected; the label then names the device whose statement that was.
 
+## Recovering after losing every device
+
+A person who loses every device comes back with their recovery code (PRD §4.6). The code is shown and typed only in `rtkd recovery`, on a device of their own that hosts no agent. Do the first part while you still have your devices, because nothing can produce the code afterwards. It needs a [second device](#second-device).
+
+1. On the second device, run `rtkd recovery save --state-dir <dir>`. It prints a `recipient` and waits for a line at a time.
+2. On the daemon's machine, run `rtk enroll --recovery-setup <recipient>`. Paste what `rtk --json proposal get` prints for the proposal it names, compare what the second device shows, and type `CONFIRM` and the digest.
+3. Pass the `confirmation` it prints to `rtk --json enroll --recovery-code <confirmation>` and paste the answer back. The second device shows the code once.
+
+After the loss:
+
+1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm.
+2. On the new machine, run `rtk enroll --recovery-proof <handover>`. If an organization's own authority answers at the broker, the new device is enrolled. Otherwise it prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`.
+
+A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+
+An OpenPGP key or card, or an Ed25519 key in an HSM or a cloud KMS, can recover you beside the code. Run `rtkd recovery add-key --state-dir <dir> --openpgp <certificate>` or `--ed25519 <key>` on the second device, type the code, sign what it prints with the key, and give the result to `rtk enroll --recovery-key`. Then `rtkd recovery use` takes the same `--openpgp` or `--ed25519`. Use `remove-key` when the key is lost. A FIDO2 key does not sign a recovery: `rtkd recovery wrap` seals the code under the key's `hmac-secret`, and `rtkd recovery use --fido2` opens it. Signatures are made by the program you already use for the key, such as `gpg`; `rtkd` prints the bytes and reads the signature.
+
+## Changing an org's root
+
+An org's root key and the signers a change of it needs are made offline with `rtkd org-root create` (PRD §18.6). `certify` binds them to the org's online authority. Every step reads the text the step before it printed and shows what it signs.
+
+- **Rotate.** `rtkd org-root rotate` signs with the present root, and each signer adds their signature with `sign` until the threshold is met. The last one prints a `statement` and a `trust`. Give the statement to any member (`rtk org-root apply --args <statement>`); the broker passes it on to the others within a minute. Give the trust to the operator, who stops the authority, runs `rtkd org-root install`, and starts it again.
+- **Give up a stolen root.** `rtkd org-root compromise` declares it. From then on nothing new is admitted in the org's name, and no rotation is followed.
+- **Pin another root.** `rtkd org-root replace` makes one without the old root's signature. Because nothing vouches for it, each member runs `rtkd org-root repin` with a fingerprint they got from the operator in person or by phone.
+
+A root made by `rtk up` for one person's own org has no signers, so it can only be replaced.
+
+## Rotating the custodian key
+
+`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once.
+
 ## Bridge credentials
 
 A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian that is cut off from the feed stops within the hour of its last token.
