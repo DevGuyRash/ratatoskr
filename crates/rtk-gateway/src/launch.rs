@@ -448,7 +448,15 @@ async fn run_owned(
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
     let auth = AuthStore::new(store, pool.clone(), endpoint.clone());
     for path in &config.examinations {
-        examine(&auth, &config, public_file(path)?).await?;
+        let record: crate::classification::ExaminationRecord = public_file(path)?;
+        // A file may stay listed after a newer record was accepted, from a file or from
+        // `rtk gateway examine`.
+        if !auth
+            .superseded(&record.classification.assistant, &record.release)
+            .await?
+        {
+            examine(&auth, &config, record).await?;
+        }
     }
     for delegate in &config.delegates {
         let token = private_file(&delegate.token_file)?;
