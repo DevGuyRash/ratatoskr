@@ -729,32 +729,7 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
     )));
 
     // ---- The recipient's own rule decides, and nothing moves without it (§12.9) ----
-    c.endpoint()
-        .configure_consent(
-            Some(rtk_proto::ConsentManifest {
-                principal: who(&c),
-                version: 1,
-                base_version: None,
-                issued_at: c.endpoint().now(),
-                rules: vec![
-                    rtk_proto::ConsentRule::new(
-                        rtk_proto::ConsentSubject::Anyone,
-                        rtk_proto::ConsentAction::Secrets,
-                        rtk_proto::ConsentDecision::Deny,
-                        None,
-                        rtk_proto::ConsentScope::Global,
-                        None,
-                        false,
-                        None,
-                        None,
-                    )
-                    .unwrap(),
-                ],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    sdk::refuse_secrets(&world.pki, &c.member).await;
     assert_eq!(ask(who(&c)).await, Some(Outcome::DeclinedByRecipientPolicy));
 
     // ---- Revocation reaches every custodian that holds a share (§7.11 "Revoke and burn") ----

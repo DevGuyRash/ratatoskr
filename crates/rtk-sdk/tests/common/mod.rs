@@ -792,43 +792,71 @@ impl Member {
 /// agent's operator policy names its own org.
 async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
     let now = pki.now();
-    let rule = |action| {
-        ConsentRule::new(
-            ConsentSubject::Anyone,
-            action,
-            ConsentDecision::Allow,
-            None,
-            ConsentScope::Global,
-            Some(now.saturating_add(DurationMs::from_days(30))),
-            false,
-            None,
-            None,
-        )
-        .unwrap()
-    };
+    let expires = now.saturating_add(DurationMs::from_days(30));
     endpoint
         .configure_consent(
             Some(ConsentManifest {
                 principal,
                 version: 1,
                 base_version: None,
-                rules: vec![
-                    rule(ConsentAction::Contact),
-                    rule(ConsentAction::Admission),
-                    rule(ConsentAction::Dispatch),
-                    rule(ConsentAction::Wake),
-                    rule(ConsentAction::Secrets),
-                    rule(ConsentAction::Mention),
-                    rule(ConsentAction::ReplyNotification),
-                    rule(ConsentAction::SpacePosture),
-                    rule(ConsentAction::Derivatives),
-                ],
+                rules: default_rules(expires, ConsentDecision::Allow),
                 issued_at: now,
             }),
             Some(rtk_policy::AgentConsentPolicy {
                 own_org: Some(pki.org),
                 ..Default::default()
             }),
+        )
+        .await
+        .unwrap();
+}
+
+/// The rules a test member starts with, and `secrets` for the secrets sent to it.
+fn default_rules(expires: Timestamp, secrets: ConsentDecision) -> Vec<ConsentRule> {
+    [
+        (ConsentAction::Contact, ConsentDecision::Allow),
+        (ConsentAction::Admission, ConsentDecision::Allow),
+        (ConsentAction::Dispatch, ConsentDecision::Allow),
+        (ConsentAction::Wake, ConsentDecision::Allow),
+        (ConsentAction::Secrets, secrets),
+        (ConsentAction::Mention, ConsentDecision::Allow),
+        (ConsentAction::ReplyNotification, ConsentDecision::Allow),
+        (ConsentAction::SpacePosture, ConsentDecision::Allow),
+        (ConsentAction::Derivatives, ConsentDecision::Allow),
+    ]
+    .map(|(action, decision)| {
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            ConsentScope::Global,
+            Some(expires),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    })
+    .into()
+}
+
+/// `member` narrows its first consent manifest: it takes no secret sent to it any more.
+pub async fn refuse_secrets(pki: &Pki, member: &Member) {
+    let now = pki.now();
+    // Shorter than what it started with, whenever that was: only a narrowing is its device's own.
+    let expires = now.saturating_add(DurationMs::from_days(20));
+    member
+        .endpoint
+        .configure_consent(
+            Some(ConsentManifest {
+                principal: member.principal,
+                version: 2,
+                base_version: Some(1),
+                rules: default_rules(expires, ConsentDecision::Deny),
+                issued_at: now,
+            }),
+            None,
         )
         .await
         .unwrap();
