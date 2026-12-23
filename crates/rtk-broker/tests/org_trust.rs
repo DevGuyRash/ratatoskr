@@ -298,7 +298,14 @@ impl rtk_broker::DeviceCodeService for Beside {
     }
 }
 
-async fn with_authority(env: &Env) -> (rtk_broker::Launched, Arc<Beside>) {
+/// A broker beside `Beside`: its address, and what stops it.
+async fn with_authority(
+    env: &Env,
+) -> (
+    std::net::SocketAddr,
+    std::pin::Pin<Box<dyn Future<Output = ()>>>,
+    Arc<Beside>,
+) {
     let state = env.path("beside");
     let path = write_config(env, &state, "");
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
@@ -307,7 +314,8 @@ async fn with_authority(env: &Env) -> (rtk_broker::Launched, Arc<Beside>) {
     let broker = rtk_broker::launch_with_enrollment(&config, false, Some(beside.clone()))
         .await
         .unwrap();
-    (broker, beside)
+    let address = broker.local_addr;
+    (address, Box::pin(async { broker.shutdown().await }), beside)
 }
 
 /// The announcements in the journal of `client`'s principal, by device.
@@ -335,9 +343,9 @@ async fn announced(client: &mut Client) -> Vec<DeviceId> {
 /// §4.6: whatever its authority answers, the broker names no recovered device whose announcement
 /// is missing: not the one that connects, and not another one that comes along in the same entry.
 async fn announced_first(env: Env) {
-    let (broker, beside) = with_authority(&env).await;
+    let (address, stop, beside) = with_authority(&env).await;
     let connect = |id: Identity| {
-        let (addr, ca) = (broker.local_addr, &env.ca);
+        let (addr, ca) = (address, &env.ca);
         async move { Client::establish(addr, ca, &id, Binding::Exporter).await }
     };
     // Each time for somebody else, since what is journaled stays.
@@ -372,7 +380,7 @@ async fn announced_first(env: Env) {
     both.sort();
     assert_eq!(heard, both);
     drop(client);
-    broker.shutdown().await;
+    stop.await;
 }
 
 /// §4.6: the same for a daemon that is its org's authority and publishes for its members.
@@ -430,13 +438,13 @@ async fn published_after(env: Env) {
 /// The authority answers one question at a time, and anybody can make the broker ask. That it is
 /// busy says nothing about who is connected.
 async fn busy_authority(env: Env) {
-    let (broker, beside) = with_authority(&env).await;
+    let (address, stop, beside) = with_authority(&env).await;
     let alice = env.org.identity();
-    let mut client = Client::connect(broker.local_addr, &env.ca, &alice).await;
+    let mut client = Client::connect(address, &env.ca, &alice).await;
     beside.busy.store(true, Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     beside.busy.store(false, Ordering::SeqCst);
     assert_eq!(kept(&mut client, &env).await, []);
     drop(client);
-    broker.shutdown().await;
+    stop.await;
 }

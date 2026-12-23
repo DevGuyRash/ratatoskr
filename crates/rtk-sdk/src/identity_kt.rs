@@ -555,9 +555,11 @@ impl crate::Endpoint {
         source: Option<&crate::KtSource>,
     ) -> Result<KtEntry> {
         let read = match source {
-            Some(source) => crate::transparency::principal_lookup(source, principal)
-                .await
-                .ok(),
+            Some(source) => {
+                crate::transparency::fetch_proof(&source.network, &source.broker, principal)
+                    .await
+                    .ok()
+            }
             None => None,
         };
         // A lookup of a principal whose facts are held passes their fork checks and is kept.
