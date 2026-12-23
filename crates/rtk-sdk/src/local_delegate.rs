@@ -239,20 +239,18 @@ impl Endpoint {
     }
 }
 
-/// The operation a delegate reads under, through a gateway or on this machine.
-pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
-
 fn read_operation(space: SpaceId, thread: ThreadId) -> OperationRequest {
     OperationRequest {
         space: Some(space),
         thread: Some(thread),
-        ..OperationRequest::new(GATEWAY_READ, Vec::new())
+        ..OperationRequest::new(crate::GATEWAY_READ, Vec::new())
     }
 }
 
 impl DelegatedEndpoint {
     /// A message of a thread the delegate may read. Everything else is `not-found`, whether or
     /// not it exists.
+    #[cfg(feature = "surface")]
     pub async fn message_view(&self, message: MessageRef) -> Result<rtk_api::dto::MessageView> {
         let read = self
             .endpoint

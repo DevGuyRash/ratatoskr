@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-use crate::local_delegate::GATEWAY_READ;
+use crate::GATEWAY_READ;
 const READS: &str = "gateway-read-disclosures";
 
 /// Declaration supplied by the operator, never by the delegate request body.

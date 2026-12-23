@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::Ctx;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 
+/// The operation a delegate reads a space's messages by, at a gateway and on its parent's own
+/// machine. Every build registers it.
+pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
+
 pub(crate) const CONTROL: &str = "rtk-sdk.on-behalf-of";
 const ATTRIBUTION: &str = "delegate-attribution";
 const RETRY: &str = "delegate-idempotency";
