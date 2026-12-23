@@ -1792,8 +1792,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let reconciler = record.statement.reconciler;
     let principal = crate::facts::principal_of(ctx.tx, reconciler)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
-    record.verify(&key)?;
+    crate::facts::sent(ctx, principal, reconciler, &record)?;
     let held = space::load(ctx.tx, space)?;
     if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -1845,13 +1844,7 @@ pub(crate) fn receive_attempt_copy(
     }
     let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    attempt.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        principal,
-        sender,
-    )?)?;
+    crate::facts::sent(ctx, principal, sender, attempt)?;
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
     if let Some(id) = record.disclosure_ref {
         let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
@@ -2895,13 +2888,7 @@ pub(crate) fn receive_disclosure(
     if intent.statement.space != space || intent.statement.time > ctx.now {
         return Err(Outcome::PolicyDenied.into());
     }
-    intent.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        intent.statement.actor,
-    )?)?;
+    crate::facts::sent(ctx, sender, intent.statement.actor, &intent)?;
     record_disclosure(ctx, &intent)
 }
 

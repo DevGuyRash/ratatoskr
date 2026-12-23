@@ -949,6 +949,20 @@ fn held_certificate(
         })
 }
 
+/// The statement of `signed`, if `device` of `principal`, active at `ctx.now`, signed it: with any key
+/// it ever held, because a member that reads an item late knows of later rotations already.
+pub(crate) fn sent<'a, T: rtk_proto::Statement + Serialize>(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    signed: &'a Signed<T>,
+) -> Result<&'a T> {
+    let keys = device_keys_at(ctx.tx, ctx.now, &ctx.inner.trust, principal, device)?;
+    let mut made = keys.iter().filter_map(|key| signed.verify(key).ok());
+    made.next()
+        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))
+}
+
 /// Every key `device` ever held, the latest first, if it was active at `at`: one of them signed
 /// what it sent then (§4.5), wherever that stands to the commit that installed a new key, and
 /// whichever clock dated the rotation.
