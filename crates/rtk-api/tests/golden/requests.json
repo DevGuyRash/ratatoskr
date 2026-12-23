@@ -131,17 +131,6 @@
       "upload": "01010101010101010101010101010101"
     }
   },
-  "availability.declare": {
-    "dormant_capable": true,
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "quiet_hours": {
-      "from": 22,
-      "until": 7
-    }
-  },
-  "availability.list": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
   "blob.read": {
     "length": 1,
     "offset": 0,
