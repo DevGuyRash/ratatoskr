@@ -393,19 +393,18 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
         }
         // The parent's gate under the parent's custodian; the delegate never receives a value.
         Request::Run(input) => {
-            if input.budget.is_some()
-                || input
-                    .secrets
-                    .iter()
-                    .any(|mount| !scope.secrets.contains(&mount.handle))
-            {
-                return Err(Error::denied("a secret outside the delegate's scope"));
+            if input.budget.is_some() || input.secrets.is_empty() {
+                return Err(Error::denied("a run outside the delegate's scope"));
             }
             for mount in &input.secrets {
-                let record = crate::secret_state::load(&context.state_dir, mount.handle)?;
-                may_use_secrets(live, record.space).await?;
+                may_use(live, mount.handle).await?;
             }
-            crate::secret_run::run(input, context.clone()).await
+            super::secret::dispatch(operation, Request::Run(input), context.clone()).await
+        }
+        Request::SecretUse(input) => {
+            space(input.space)?;
+            may_use(live, input.handle).await?;
+            super::secret::dispatch(operation, Request::SecretUse(input), context.clone()).await
         }
         _ => Err(Error::denied("an operation outside a delegate's reach")),
     }
@@ -427,12 +426,22 @@ async fn acting(live: &Live, request: RequestId) -> Result<rtk_sdk::DelegatedEnd
         .map_err(domain)
 }
 
-async fn may_use_secrets(live: &Live, space: rtk_types::SpaceId) -> Result<()> {
-    let delegated = acting(live, random_request()).await?;
+/// Whether the delegate may have this handle used now: its parent named it, it is a secret of the
+/// delegate's space, and `secret:use` still holds.
+async fn may_use(live: &Live, handle: rtk_types::SecretHandleId) -> Result<()> {
+    let scope = &live.delegate.scope;
+    if !scope.secrets.contains(&handle) {
+        return Err(Error::denied("a secret outside the delegate's scope"));
+    }
+    let record = crate::secret_state::load(&live.parent.state_dir, handle)?;
     let mut operation = rtk_policy::OperationRequest::new("secret.use", Vec::new());
-    operation.space = Some(space);
-    operation.thread = live.delegate.scope.threads.iter().copied().next();
-    delegated.authorize(operation).await.map_err(domain)
+    operation.space = Some(record.space);
+    operation.thread = scope.threads.iter().copied().next();
+    acting(live, random_request())
+        .await?
+        .authorize(operation)
+        .await
+        .map_err(domain)
 }
 
 async fn accepted(live: &Live, id: rtk_sdk::OutboxId) -> Result<Seq> {

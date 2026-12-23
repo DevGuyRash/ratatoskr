@@ -181,6 +181,14 @@ impl SurfaceClient {
         }
     }
 
+    /// The daemon's socket and the user that serves it, for what only its own clients may ask.
+    pub(crate) fn socket(&self) -> Result<(&Path, u32), SurfaceError> {
+        match &self.route {
+            Route::Socket { path, uid } => Ok((path, *uid)),
+            Route::Loopback(_) => Err(SurfaceError::Authentication),
+        }
+    }
+
     /// The client of the delegate whose credential is in the private file at `path`.
     pub fn for_delegate(path: &Path) -> Result<Self, SurfaceError> {
         let credential =
