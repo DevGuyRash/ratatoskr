@@ -239,6 +239,7 @@ pub(crate) fn bounced(ctx: &mut Ctx<'_>, message: MessageRef, outcome: &Outcome)
             | Outcome::PolicyDenied
             | Outcome::BudgetDenied
             | Outcome::DeclinedByRecipientPolicy
+            | Outcome::DeclinedByExecutor
     ) {
         return Ok(());
     }
@@ -285,7 +286,7 @@ pub(crate) fn quarantined(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<()> 
 /// This endpoint, a declared moderator, opened a franked report and verified it.
 #[expect(
     dead_code,
-    reason = "the report intake of feat/w2-surfaces calls it once a report verifies"
+    reason = "the moderator's report intake calls it once it is on this branch"
 )]
 pub(crate) fn report_verified(
     ctx: &mut Ctx<'_>,
