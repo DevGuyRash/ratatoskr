@@ -257,3 +257,11 @@ impl Machine {
         );
     }
 }
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(guest) = self.guest.take() {
+            let _ = std::fs::write(self.path(guest::ABANDONED), b"");
+            let _ = guest.join();
+        }
+    }
+}

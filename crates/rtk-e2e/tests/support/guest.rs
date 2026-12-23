@@ -29,6 +29,8 @@ const TOOLS: &[&str] = &[
     "switch_root",
 ];
 const MODULES: &[&str] = &["9pnet_virtio", "9p"];
+/// A file in the shared directory by which a test that failed ends its guest.
+pub const ABANDONED: &str = "abandoned";
 
 const INIT: &str = r#"#!/usr/bin/bash
 export PATH=/usr/bin
@@ -270,7 +272,7 @@ pub fn boot_with_network(directory: &Path, limit: Duration, nic: &str) -> String
         let _ = fs::File::open(&console).and_then(|mut file| file.read_to_end(&mut text));
         String::from_utf8_lossy(&text).into_owned()
     };
-    while guest.0.try_wait().unwrap().is_none() {
+    while guest.0.try_wait().unwrap().is_none() && !directory.join(ABANDONED).exists() {
         assert!(
             Instant::now() < deadline,
             "the guest did not finish in {limit:?}; its console ends:\n{}",
