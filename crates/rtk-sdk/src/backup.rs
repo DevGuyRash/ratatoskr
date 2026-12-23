@@ -93,6 +93,9 @@ pub struct RestoredMessage {
     pub kind: Kind,
     pub at: Timestamp,
     pub expires: Timestamp,
+    /// Whether the host could read it where it was sent (§6.2); unknown for a space this endpoint
+    /// has not joined again.
+    pub host_readable: Option<bool>,
     pub body: crate::SealedBodyView,
 }
 impl RestoredBackup {
@@ -364,6 +367,9 @@ impl Endpoint {
                     kind: statement.kind.clone(),
                     at: annotation.statement.delivered_at,
                     expires,
+                    host_readable: crate::space::find(ctx.tx, statement.space)?
+                        .map(|space| crate::transparent::travels(&space, &statement.kind))
+                        .transpose()?,
                     body: crate::SealedBodyView::of(
                         &crate::store::stored_body(&bytes)?,
                         None,

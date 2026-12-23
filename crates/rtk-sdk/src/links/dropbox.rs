@@ -45,6 +45,8 @@ const FACTOR: &str = "link-drop-factor";
 /// How long one pass waits for the messages it sent to be sequenced, so that a poster still
 /// there is told soon. A later pass reports what took longer.
 const LANDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a redeemed deposit whose message the outbox gave up on waits before it is sent again.
+const RESEND: DurationMs = DurationMs::from_mins(1);
 /// Plain deposits, and secret ones, that one endpoint takes at once.
 const MAX_TAKING: usize = 256;
 /// The most ciphertext one deposit carries.
@@ -57,6 +59,9 @@ enum Stage {
     Importing,
     /// Screened (and, if secret, held by the custodian): the broker is asked to redeem the link.
     Accepting,
+    /// Redeemed, so it has to reach the space; the space takes no message of this endpoint before
+    /// `retry`, or did not when it was last tried.
+    Redeemed { retry: Timestamp },
     /// Redeemed, and the message is in the outbox.
     Sending(crate::OutboxId),
     /// Nothing was or will be redeemed for this secret deposit; what the custodian may hold of
@@ -70,8 +75,6 @@ struct Taking {
     link: LinkId,
     level: LinkLevel,
     secret: bool,
-    /// When the link ends by itself.
-    expiry: Timestamp,
     digest: [u8; 32],
     acceptance: Signed<DepositAcceptance>,
     stage: Stage,
@@ -220,6 +223,46 @@ fn depositor(ctx: &Ctx<'_>, task: &DepositTask) -> Result<DeviceCertificate> {
     Ok(certificate)
 }
 
+/// What a deposit says in the space.
+fn payload(link: LinkId, digest: &[u8; 32], content: Vec<u8>, at: Timestamp) -> Payload {
+    Payload::External(rtk_proto::ExternalPayload {
+        source: poster(link),
+        event_id: data_encoding::HEXLOWER.encode(digest),
+        content,
+        received_at: at,
+    })
+}
+
+/// A deposit's message as this endpoint sends it.
+fn compose(ctx: &Ctx<'_>, space: SpaceId, id: [u8; 32], payload: Payload) -> Result<Compose> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let mut compose = Compose::new(space, record.main_thread, payload);
+    compose.wake = WakeLevel::None;
+    compose.request = Some(crate::outbox::RequestHeader {
+        request_id: deposits::request_of(id),
+        parent: None,
+        op_class: OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    Ok(compose)
+}
+
+/// Whether the space takes a deposit's message from this endpoint now: the outbox's own gates
+/// (a growth of members or destinations that waits for its human, a paused space, the right to
+/// send), asked without queuing anything. A box takes nothing while it could not deliver it.
+fn deliverable(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.raw().execute_batch("SAVEPOINT deposit_probe")?;
+    let probe = payload(LinkId::from_bytes([0; 16]), &[0; 32], vec![0], ctx.now);
+    let queued =
+        compose(ctx, space, [0; 32], probe).and_then(|probe| crate::outbox::queue(ctx, probe));
+    ctx.tx
+        .raw()
+        .execute_batch("ROLLBACK TO deposit_probe; RELEASE deposit_probe")?;
+    Ok(crate::receive::verdict(queued)?.is_ok())
+}
+
 /// Begin taking `task`, unless it is being taken already.
 fn begin(ctx: &mut Ctx<'_>, task: &DepositTask, stage: Stage) -> Result<()> {
     if ctx.tx.exists(TAKING, &task.id)? {
@@ -244,7 +287,6 @@ fn begin(ctx: &mut Ctx<'_>, task: &DepositTask, stage: Stage) -> Result<()> {
             link: d.link,
             level: d.level,
             secret,
-            expiry: d.expiry,
             digest: task.deposit.digest().map_err(mapped)?,
             acceptance,
             stage,
@@ -252,14 +294,10 @@ fn begin(ctx: &mut Ctx<'_>, task: &DepositTask, stage: Stage) -> Result<()> {
     )
 }
 
-/// Keep what the deposit will say in the space until the link is redeemed for it.
+/// Keep what the deposit will say in the space until it is there.
 fn keep_content(ctx: &mut Ctx<'_>, task: &DepositTask, content: Vec<u8>) -> Result<()> {
-    let payload = Payload::External(rtk_proto::ExternalPayload {
-        source: poster(task.deposit.link),
-        event_id: data_encoding::HEXLOWER.encode(&task.deposit.digest().map_err(mapped)?),
-        content,
-        received_at: ctx.now,
-    });
+    let digest = task.deposit.digest().map_err(mapped)?;
+    let payload = payload(task.deposit.link, &digest, content, ctx.now);
     let bytes = Zeroizing::new(rtk_codec::to_vec(&payload)?);
     let sealed = seal_local(
         ctx.inner.keystore.as_ref(),
@@ -276,39 +314,40 @@ fn forget(ctx: &Ctx<'_>, id: &[u8]) -> Result<()> {
     ctx.tx.delete(TAKING, id)
 }
 
-/// The link was redeemed: send the deposit's message like any other of this endpoint.
-fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<crate::OutboxId> {
+fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()> {
+    let taking = Taking {
+        stage,
+        ..taking.clone()
+    };
+    ctx.tx.put(TAKING, &id, &taking)
+}
+
+/// The link was redeemed: send the deposit's message like any other of this endpoint. While the
+/// space takes none, the content stays, however long ago the link ended.
+fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
+    let record: Option<crate::space::SpaceRecord> = ctx
+        .tx
+        .get(crate::store::kind::SPACE, taking.space.as_bytes())?;
+    if record.is_none_or(|record| record.state == crate::space::SpaceState::Removed) {
+        // This endpoint is no member any more: there is nowhere to send it.
+        forget(ctx, &id)?;
+        return Ok(None);
+    }
+    if !deliverable(ctx, taking.space)? {
+        if !matches!(taking.stage, Stage::Redeemed { .. }) {
+            put(ctx, id, taking, Stage::Redeemed { retry: ctx.now })?;
+        }
+        return Ok(None);
+    }
     let sealed: SealedLocal = ctx
         .tx
         .get(CONTENT, &id)?
         .ok_or_else(|| crate::store::missing("deposit content"))?;
     let bytes = open_local(ctx.inner.keystore.as_ref(), &sealed, WRAP_INFO, &id)?;
-    let record = crate::space::load(ctx.tx, taking.space)?;
-    let mut compose = Compose::new(
-        taking.space,
-        record.main_thread,
-        rtk_codec::from_slice(&bytes)?,
-    );
-    compose.wake = WakeLevel::None;
-    compose.request = Some(crate::outbox::RequestHeader {
-        request_id: deposits::request_of(id),
-        parent: None,
-        op_class: OpClass::Inform,
-        effect_class: None,
-        capability: None,
-        effect_key: None,
-    });
-    let outbox = crate::outbox::queue(ctx, compose)?;
-    ctx.tx.delete(CONTENT, &id)?;
-    ctx.tx.put(
-        TAKING,
-        &id,
-        &Taking {
-            stage: Stage::Sending(outbox),
-            ..taking.clone()
-        },
-    )?;
-    Ok(outbox)
+    let message = compose(ctx, taking.space, id, rtk_codec::from_slice(&bytes)?)?;
+    let outbox = crate::outbox::queue(ctx, message)?;
+    put(ctx, id, taking, Stage::Sending(outbox))?;
+    Ok(Some(outbox))
 }
 
 impl BrokerClient {
@@ -326,6 +365,7 @@ impl BrokerClient {
     /// What waits on this endpoint's boxes of one kind and is not being taken yet. Each space with
     /// such a box is asked once; one that cannot be asked keeps none of the others. A box is asked
     /// after for a day beyond its expiry, because the broker deletes what lapsed when it is asked.
+    /// What waits in a space that takes no message of this endpoint now goes on waiting.
     async fn waiting(&self, secret: bool) -> Result<Vec<(Declaration, DepositHead)>> {
         let boxes: BTreeMap<LinkId, Declaration> = self
             .endpoint
@@ -362,9 +402,21 @@ impl BrokerClient {
         self.endpoint
             .run(move |ctx| {
                 let mut fresh = Vec::new();
+                let mut deliver = BTreeMap::new();
                 for (d, head) in waiting {
                     let taking = ctx.tx.get::<Taking>(TAKING, &head.id)?;
-                    if taking.is_none_or(|taking| taking.stage == Stage::Importing) {
+                    if taking.is_some_and(|taking| taking.stage != Stage::Importing) {
+                        continue;
+                    }
+                    let open = match deliver.get(&d.space) {
+                        Some(open) => *open,
+                        None => {
+                            let open = deliverable(ctx, d.space)?;
+                            deliver.insert(d.space, open);
+                            open
+                        }
+                    };
+                    if open {
                         fresh.push((d, head));
                     }
                 }
@@ -427,7 +479,13 @@ impl BrokerClient {
             },
         )
         .await?;
-        self.endpoint.run_changed(move |ctx| forget(ctx, &id)).await
+        self.endpoint
+            .run(move |ctx| match ctx.tx.get::<Taking>(TAKING, &id)? {
+                // The custodian was asked to import it, and may hold it.
+                Some(taking) if taking.secret => put(ctx, id, &taking, Stage::Abandoned),
+                _ => forget(ctx, &id),
+            })
+            .await
     }
 
     /// Screen one plain deposit: open it, check the creator's authority and consent, and keep
@@ -440,7 +498,7 @@ impl BrokerClient {
         let screened = task.clone();
         let verdict = self
             .endpoint
-            .run_changed(move |ctx| {
+            .run(move |ctx| {
                 if let Err(outcome) = admits(ctx, &screened, false)? {
                     return Ok(Err(outcome));
                 }
@@ -469,20 +527,26 @@ impl BrokerClient {
         for (id, taking) in self.taking().await? {
             let result = match taking.stage {
                 Stage::Importing | Stage::Abandoned => continue,
-                Stage::Accepting => self.redeem(id, taking).await.map(|taking| {
-                    sent.extend(taking.map(|taking| (id, taking)));
-                }),
-                Stage::Sending(outbox) => self.report_landing(id, &taking, outbox).await,
+                Stage::Accepting => self.redeem(id, &taking).await,
+                Stage::Redeemed { retry } => self.send_redeemed(id, &taking, retry).await,
+                Stage::Sending(outbox) => self
+                    .report_landing(id, &taking, outbox)
+                    .await
+                    .map(|()| None),
             };
-            if let Err(error) = result {
-                tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+            match result {
+                Ok(outbox) => sent.extend(outbox.map(|outbox| (id, taking, outbox))),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+                }
             }
         }
+        if !sent.is_empty() {
+            self.endpoint.notify();
+            self.flush();
+        }
         let deadline = tokio::time::Instant::now() + LANDING_WAIT;
-        for (id, taking) in sent {
-            let Stage::Sending(outbox) = taking.stage else {
-                continue;
-            };
+        for (id, taking, outbox) in sent {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let _ = self.wait_accepted(outbox, left).await;
             if let Err(error) = self.report_landing(id, &taking, outbox).await {
@@ -511,15 +575,31 @@ impl BrokerClient {
     }
 
     /// Ask for the redemption of one screened deposit, and send its message once the broker
-    /// committed it.
-    async fn redeem(&self, id: [u8; 32], taking: Taking) -> Result<Option<Taking>> {
+    /// committed it. Nothing is asked for while the message could not be sent.
+    async fn redeem(&self, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
+        let (space, link) = (taking.space, taking.link);
+        let hold = self
+            .endpoint
+            .run(move |ctx| {
+                let over = ctx
+                    .tx
+                    .get::<Saved>(RECORD, link.as_bytes())?
+                    .is_none_or(|saved| saved.over(ctx.now));
+                // The end of a link is asked about all the same: the broker says that nothing was
+                // or will be redeemed.
+                Ok(!over && !deliverable(ctx, space)?)
+            })
+            .await?;
+        if hold {
+            return Ok(None);
+        }
         let frame = self
             .domain_request(
                 capability(taking.level)?,
                 deposits::ACCEPT.into(),
                 DepositAccept {
-                    space: taking.space,
-                    link: taking.link,
+                    space,
+                    link,
                     task: id,
                     acceptance: taking.acceptance.clone(),
                 },
@@ -527,22 +607,23 @@ impl BrokerClient {
             .await?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
-            .run_changed(move |ctx| {
+            .run(move |ctx| {
                 // Another pass may have been told the same meanwhile, and gone on.
-                let now: Option<Taking> = ctx.tx.get(TAKING, &id)?;
-                if now.is_none_or(|now| now.stage != Stage::Accepting) {
+                let Some(taking) = ctx
+                    .tx
+                    .get::<Taking>(TAKING, &id)?
+                    .filter(|taking| taking.stage == Stage::Accepting)
+                else {
                     return Ok(None);
-                }
+                };
                 let DepositResult::Redeemed { receipt, .. } = result else {
-                    if !taking.secret {
-                        return forget(ctx, &id).map(|()| None);
-                    }
                     ctx.tx.delete(CONTENT, &id)?;
-                    let abandoned = Taking {
-                        stage: Stage::Abandoned,
-                        ..taking
-                    };
-                    return ctx.tx.put(TAKING, &id, &abandoned).map(|()| None);
+                    if taking.secret {
+                        put(ctx, id, &taking, Stage::Abandoned)?;
+                    } else {
+                        forget(ctx, &id)?;
+                    }
+                    return Ok(None);
                 };
                 let receipt = receipt.verify(&ctx.inner.trust.broker)?;
                 if !matches!(
@@ -551,21 +632,32 @@ impl BrokerClient {
                 ) {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                match crate::receive::verdict(send(ctx, id, &taking))? {
-                    Ok(outbox) => Ok(Some(Taking {
-                        stage: Stage::Sending(outbox),
-                        ..taking
-                    })),
-                    // The space takes no message now. It may again while the box lives.
-                    Err(outcome) if ctx.now <= taking.expiry => Err(outcome.into()),
-                    Err(_) => forget(ctx, &id).map(|()| None),
+                send(ctx, id, &taking)
+            })
+            .await
+    }
+
+    /// Try again to send a message the link was redeemed for.
+    async fn send_redeemed(
+        &self,
+        id: [u8; 32],
+        taking: &Taking,
+        retry: Timestamp,
+    ) -> Result<Option<crate::OutboxId>> {
+        let taking = taking.clone();
+        self.endpoint
+            .run(move |ctx| {
+                let current = ctx.tx.get::<Taking>(TAKING, &id)?;
+                if ctx.now < retry || current.is_none_or(|now| now.stage != taking.stage) {
+                    return Ok(None);
                 }
+                send(ctx, id, &taking)
             })
             .await
     }
 
     /// Tell the broker where a deposit's message was sequenced, and be done with it. One whose
-    /// message this endpoint gave up on has nowhere to land.
+    /// message the outbox gave up on is sent again after a while: the link was redeemed for it.
     async fn report_landing(
         &self,
         id: [u8; 32],
@@ -601,10 +693,20 @@ impl BrokerClient {
                     return Err(error);
                 }
             }
-            None | Some(crate::outbox::EntryState::Failed(_)) => {}
+            None => {}
+            Some(crate::outbox::EntryState::Failed(_)) => {
+                let taking = taking.clone();
+                return self
+                    .endpoint
+                    .run(move |ctx| {
+                        let retry = ctx.now.saturating_add(RESEND);
+                        put(ctx, id, &taking, Stage::Redeemed { retry })
+                    })
+                    .await;
+            }
             Some(_) => return Ok(()),
         }
-        self.endpoint.run_changed(move |ctx| forget(ctx, &id)).await
+        self.endpoint.run(move |ctx| forget(ctx, &id)).await
     }
 }
 
@@ -644,7 +746,7 @@ impl BrokerClient {
         let checked = task.clone();
         let verdict = self
             .endpoint
-            .run_changed(move |ctx| {
+            .run(move |ctx| {
                 if let Err(outcome) = admits(ctx, &checked, true)? {
                     return Ok(Err(outcome));
                 }
@@ -674,7 +776,7 @@ impl BrokerClient {
     ) -> Result<()> {
         let SecretDeposit { task, certificate } = deposit;
         self.endpoint
-            .run_changed(move |ctx| {
+            .run(move |ctx| {
                 let taking: Taking = ctx.tx.get(TAKING, &task.id)?.ok_or(Outcome::NotFound)?;
                 if taking.stage != Stage::Importing {
                     return Ok(());
@@ -685,11 +787,7 @@ impl BrokerClient {
                     certificate.principal
                 );
                 keep_content(ctx, &task, text.into_bytes())?;
-                let accepting = Taking {
-                    stage: Stage::Accepting,
-                    ..taking
-                };
-                ctx.tx.put(TAKING, &task.id, &accepting)
+                put(ctx, task.id, &taking, Stage::Accepting)
             })
             .await?;
         self.advance_deposits().await
@@ -705,7 +803,7 @@ impl BrokerClient {
                     .fetch_deposit((taking.space, taking.link, taking.level), id)
                     .await
                     .is_err_and(|error| error.outcome() == Outcome::NotFound),
-                Stage::Accepting | Stage::Sending(_) => false,
+                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_) => false,
             };
             if gone {
                 abandoned.push(AbandonedDeposit {
@@ -720,9 +818,7 @@ impl BrokerClient {
 
     /// Nothing is left of an abandoned deposit.
     pub async fn forget_deposit(&self, deposit: AbandonedDeposit) -> Result<()> {
-        self.endpoint
-            .run_changed(move |ctx| forget(ctx, &deposit.id))
-            .await
+        self.endpoint.run(move |ctx| forget(ctx, &deposit.id)).await
     }
 }
 

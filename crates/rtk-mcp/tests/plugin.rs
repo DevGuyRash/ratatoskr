@@ -36,6 +36,7 @@ async fn local_plugin_reopens_the_cli_identity_and_reads_its_inbox() {
     let launch = |path: &std::path::Path| {
         let mut command = Command::new(path);
         command
+            .current_dir(state.path())
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTK_STATE_DIR", state.path())

@@ -43,7 +43,8 @@ impl Error {
             _ => None,
         }
     }
-    pub(crate) fn context(&self) -> Option<&'static str> {
+    /// Why, in words that name no input.
+    pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
             Self::Ceremony(_) | Self::Agents(_) | Self::Io(_) | Self::Ipc(_) => None,

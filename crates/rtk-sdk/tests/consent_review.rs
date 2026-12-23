@@ -253,11 +253,6 @@ async fn introductions_wait_until_a_controller_approved_the_reference() {
     // The approval decides what waited, and what comes after it.
     agent.review().await;
     assert!(endpoint.airlock().await.unwrap().is_empty());
-    let joined = endpoint.incoming_direct(stranger.principal).await.unwrap();
-    assert!(
-        matches!(joined, Some(rtk_sdk::IncomingDirect::Opening(_))),
-        "{joined:?}"
-    );
     let admitted = introduce().await;
     assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
 }

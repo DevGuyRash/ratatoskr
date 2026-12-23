@@ -32,6 +32,9 @@ pub const MAX_LINK_WAITING: usize = 8;
 /// The most of them one depositor of a secret box has, so that no single one fills the box while
 /// its receiver is away.
 pub const MAX_DEPOSITOR_WAITING: usize = 2;
+/// The most deposits waiting for one receiver in a space, so that no single member's boxes take
+/// every place there is.
+const MAX_RECEIVER_WAITING: usize = 256;
 /// The most deposits waiting in one space, which bounds its queue record.
 const MAX_SPACE_WAITING: usize = 1024;
 /// How long plain content waits for its receiver, which screens it while the poster waits. A
@@ -299,7 +302,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let on_link = queue
                 .values()
                 .filter(|waiting| waiting.link == deposit.link);
+            let for_receiver = queue
+                .values()
+                .filter(|waiting| waiting.receiver == deposit.receiver)
+                .count();
             if queue.len() >= MAX_SPACE_WAITING
+                || for_receiver >= MAX_RECEIVER_WAITING
                 || on_link.clone().count() >= MAX_LINK_WAITING
                 || (deposit.secret
                     && on_link
@@ -452,6 +460,18 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 expires: waiting.expires,
             })
             .collect())
+    }
+
+    /// Delete what lapsed, for a space whose boxes nobody asks about any more. Whether anything
+    /// still waits.
+    pub async fn drop_lapsed(&self) -> Result<bool> {
+        let mut tx = self.current().await?;
+        let (queue, lapsed) = self.queue(&mut tx).await?;
+        if lapsed {
+            save_queue(&mut tx, self.space, &queue).await?;
+            tx.commit().await?;
+        }
+        Ok(!queue.is_empty())
     }
 
     /// The waiting deposit `id` for its receiver.

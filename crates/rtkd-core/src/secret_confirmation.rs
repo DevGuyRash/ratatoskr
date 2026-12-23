@@ -1,6 +1,6 @@
 //! Separate-device ceremonies (§20.1; §7.11 CI-3′ and `reveal` for secrets). This role runs on an
-//! already enrolled confirming device. It renders first, waits for an explicit digest-matching
-//! human decision on that device's private channel, then returns signed metadata only. A reveal
+//! already enrolled confirming device. It renders first, waits for the person to type
+//! back the code it shows under the decision, a decision on that device's private channel, then returns signed metadata only. A reveal
 //! also generates the key the value is sealed to, and shows the value only here.
 //!
 //! It is the ceremony client for every proposal a daemon makes ([`render`]): each is shown in the
@@ -164,15 +164,25 @@ impl DeviceInput {
             self.fill(self.buffered.len() + 1, deadline, WHAT).await?;
         }
     }
-    /// The human types back the code this device rendered; anything else declines.
+    /// Show the person a decision with `show`, and wait until they type back the code that goes
+    /// with it; anything else declines. The code is made here and now: whoever wrote what was
+    /// carried to this device cannot know it, and whatever came in before it is shown is dropped,
+    /// so only somebody who reads this device's display answers (§20.1 conditions 1 and 3).
     pub(crate) async fn confirmed_by_human(
         &mut self,
-        digest: &str,
         deadline: tokio::time::Instant,
+        show: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        const WHAT: &str = "confirm the rendered digest on this device";
+        const WHAT: &str = "type the code this device shows under the decision";
+        let mut random = [0u8; 5];
+        rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut random)
+            .map_err(|_| Error::refused(Outcome::Failed, "confirmation code entropy"))?;
+        let code = crate::ceremony::code(&random);
+        self.buffered.clear();
+        while self.chunks.try_recv().is_ok() {}
+        show(&code)?;
         let line = self.line(deadline).await?;
-        if String::from_utf8_lossy(&line).trim_end() != format!("CONFIRM {digest}") {
+        if String::from_utf8_lossy(&line).trim_end() != format!("CONFIRM {code}") {
             return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
         }
         Ok(())
@@ -308,7 +318,11 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         .collect();
     if !pass_through.is_empty() {
         let controllers = controller_keys(endpoint, keys.as_ref()).await?;
-        for clause in pass_through {
+        let recipients = crate::ops::secret::pass_through_grantees(&policy);
+        for (clause, recipient) in pass_through
+            .into_iter()
+            .flat_map(|clause| recipients.iter().map(move |recipient| (clause, *recipient)))
+        {
             for controller in &controllers {
                 grants.push(
                     Signed::sign(
@@ -317,7 +331,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
                             creator: policy.creator,
                             handle: policy.handle,
                             generation: policy.generation,
-                            recipient: endpoint.principal(),
+                            recipient,
                             destination: clause.destination.clone(),
                             use_name: clause.name.clone(),
                             expires: policy.expires,
@@ -400,17 +414,16 @@ async fn confirmed(
     digest: rtk_proto::RenderedDigest,
 ) -> Result<Signed<CeremonyConfirmation>> {
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
-    {
-        let mut output = std::io::stdout().lock();
-        writeln!(
-            output,
-            "{}",
-            serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
-        )?;
-        output.flush()?;
-    }
+    let mut output = std::io::stdout().lock();
     input
-        .confirmed_by_human(&digest_text, decision_deadline(endpoint, proposal))
+        .confirmed_by_human(decision_deadline(endpoint, proposal), |code| {
+            writeln!(
+                output,
+                "{}",
+                serde_json::json!({ "rendered": text, "digest": digest_text, "code": code, "device": endpoint.device() })
+            )?;
+            Ok(output.flush()?)
+        })
         .await?;
     Signed::sign(
         CeremonyConfirmation {
@@ -520,14 +533,15 @@ async fn confirm_reveal(
     }
     let (text, digest) = crate::ops::secret::render_reveal(&proposal, endpoint.device(), &grants)?;
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
-    )?;
-    output.flush()?;
     input
-        .confirmed_by_human(&digest_text, decision_deadline(endpoint, &proposal))
+        .confirmed_by_human(decision_deadline(endpoint, &proposal), |code| {
+            writeln!(
+                output,
+                "{}",
+                serde_json::json!({ "rendered": text, "digest": digest_text, "code": code, "device": endpoint.device() })
+            )?;
+            Ok(output.flush()?)
+        })
         .await?;
     let confirmation = Signed::sign(
         CeremonyConfirmation {

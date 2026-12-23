@@ -409,6 +409,80 @@ async fn an_unlinked_accounts_operation_journey() {
     }
 }
 
+/// A bridge that stops after it asked and before it knows that it did asks again. Two approvers who
+/// confirm all they are shown then still run one operation.
+#[test]
+fn an_operation_asked_again_after_a_stop_still_runs_once() {
+    world::on_large_stack(an_operation_asked_again_journey);
+}
+async fn an_operation_asked_again_journey() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let bridge = s.member.principal;
+    // Slack delivers the command again, byte for byte.
+    let command = s.slack_command("U-eve", "/deploy", "prod").await;
+    let again = s.slack_command("U-eve", "/deploy", "prod").await;
+    assert_eq!(command.event_id(), again.event_id());
+    rtk_env::failpoints::set("bridge.operation.said", rtk_env::failpoints::Action::Error);
+    let stopped = s
+        .bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await;
+    rtk_env::failpoints::remove("bridge.operation.said");
+    assert!(stopped.is_err());
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(again), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let mut ran = Vec::new();
+    for (who, client) in [(&s.bob, &s.b), (&s.carol, &s.c)] {
+        // Both times the bridge asked have reached this member.
+        until(&who.endpoint, || async {
+            let said = rtk_bridges::dialogue::read_all(&who.endpoint, s.space, rtk_types::Seq(0))
+                .await
+                .unwrap();
+            let asked = said
+                .iter()
+                .filter(|(_, dialogue)| {
+                    matches!(
+                        dialogue,
+                        Some(rtk_bridges::dialogue::Dialogue::OperationProposal { .. })
+                    )
+                })
+                .count();
+            (asked == 2).then_some(())
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = rtk_bridges::store::BridgeStore::new(
+            rtk_store::EndpointStore::open(dir.path().join("principal.db")).unwrap(),
+            s.world.pki.pool.clone(),
+        );
+        let shown = principal::operation_proposals(&who.endpoint, &store, s.space, bridge)
+            .await
+            .unwrap();
+        for (proposal, _) in shown {
+            let signed = world::confirmation_of(who, &proposal, CeremonyChannel::SeparateDevice);
+            if let Ok(confirmed) = principal::confirm_operation(
+                &who.endpoint,
+                client,
+                &store,
+                s.space,
+                bridge,
+                proposal.id,
+                Some(&signed),
+                who.endpoint.now(),
+            )
+            .await
+            {
+                ran.push(confirmed.principal());
+            }
+        }
+    }
+    assert_eq!(ran, [s.bob.principal], "whoever confirmed first, once");
+}
+
 /// More dialogue than any one read returns: records of other attachments, from other members.
 async fn crowd(s: &Scenario) {
     for n in 0..260u32 {

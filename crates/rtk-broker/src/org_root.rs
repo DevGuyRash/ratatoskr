@@ -159,7 +159,12 @@ where
     }
     let statement = submit.statement.clone();
     let now = shared.now();
-    let changes = move || live.clone().apply(&statement, now);
+    // A broker pinned to the new root before it saw the rotation still hands it on: the members
+    // pin the root before.
+    let changes = move || {
+        let known = live.root.ends_here(&statement);
+        Ok(known || live.clone().apply(&statement, now)?)
+    };
     if !crate::space::run_compute(shared, changes).await? {
         // The root is past it already.
         return Err(BrokerError::refused(Outcome::CasConflict));

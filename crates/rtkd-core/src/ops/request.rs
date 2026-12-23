@@ -615,6 +615,26 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::ConsentPublish, Request::ConsentPublish(input)) => {
+            let id = endpoint
+                .endpoint()
+                .publish_contact_consent(input.space)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
         (OperationId::Floor, Request::Floor(input)) => {
             let action = input
                 .action
@@ -839,6 +859,13 @@ pub(super) async fn dispatch(
                 .reconcile(&client, space, input.request, input.resolution)
                 .await
                 .map_err(domain)?;
+            if !input.note.trim().is_empty() {
+                endpoint
+                    .endpoint()
+                    .note_reconciliation(space, input.request, input.note)
+                    .await
+                    .map_err(domain)?;
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         _ => unavailable(operation, "request operation is not assembled"),

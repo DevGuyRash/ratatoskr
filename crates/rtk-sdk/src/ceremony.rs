@@ -79,13 +79,45 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
+    /// CER-7d: what is recorded about a request whose evidence has a gap.
+    ReconcileEvidenceGap(GapResolution),
     /// Local enrollment recovery handoff. Only the public recovery verifier and, when the code
     /// is released through an API, the key of the native client it is sealed to are rendered.
     RecoverySetup(RecoverySetupDecision),
     /// A human's first-device enrollment (§4.2, §20.1).
     FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+    /// CER-3: admitting one device after comparing codes with it over a channel the host does not
+    /// control: a redeemed link's (§13.5, §13.8), or a join request's (§13.9). `rtk-links` owns
+    /// what is compared and its rendering, and every member checks the confirmation there.
+    Admission(rtk_links::admission::AdmissionContext),
     /// CER-7a: taking a restored broker's loss as it is (§4.6, §19).
     AcknowledgeRegression(crate::Regression),
+}
+
+/// A completed admission ceremony as the members who check the Add receive it: what was shown,
+/// and the committer's confirmation of exactly that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionApproval {
+    pub proposal: Proposal,
+    pub confirmation: Signed<CeremonyConfirmation>,
+}
+impl AdmissionApproval {
+    /// The ceremony this proves, for `context` and a human whose devices are `devices`.
+    pub(crate) fn verify(
+        &self,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        now: Timestamp,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        rtk_links::admission::verify_ceremony(
+            &self.proposal,
+            Some(&self.confirmation),
+            devices,
+            context,
+            now,
+        )
+        .map_err(|_| Outcome::NotAdmitted.into())
+    }
 }
 
 /// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
@@ -141,9 +173,44 @@ impl TypedDecision {
             TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
                 CeremonyClass::AcknowledgeContradiction
             }
-            TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
+                CeremonyClass::AcknowledgeEvidenceGap
+            }
+            TypedDecision::Admission(context) => match context {
+                rtk_links::admission::AdmissionContext::Ticket { .. } => {
+                    CeremonyClass::ApproveOnRedeem
+                }
+                rtk_links::admission::AdmissionContext::Request { .. } => {
+                    CeremonyClass::HostConfidentialJoin
+                }
+            },
             TypedDecision::AcknowledgeRegression(_) => CeremonyClass::AcknowledgeRecovery,
         }
+    }
+
+    /// The bytes a proposal carries. An admission's are its context alone, which is what
+    /// `rtk-links` checks a confirmation against.
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            TypedDecision::Admission(context) => rtk_codec::to_vec(context)?,
+            _ => rtk_codec::to_vec(self)?,
+        })
+    }
+
+    fn decode(proposal: &Proposal) -> Result<Self> {
+        let limits = rtk_codec::Limits {
+            max_size: 1 << 20,
+            max_depth: 16,
+            max_seq_len: 4096,
+        };
+        let bytes = &proposal.decision;
+        match proposal.class {
+            CeremonyClass::ApproveOnRedeem | CeremonyClass::HostConfidentialJoin => {
+                rtk_codec::from_slice_with_limits(bytes, limits).map(TypedDecision::Admission)
+            }
+            _ => rtk_codec::from_slice_with_limits(bytes, limits),
+        }
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))
     }
 }
 
@@ -217,6 +284,8 @@ pub struct ContradictionDecision {
     pub space: SpaceId,
     /// The kind of conflicting evidence.
     pub evidence: String,
+    /// Its digest: evidence found later is another decision.
+    pub digest: [u8; 32],
 }
 
 /// Acknowledging an `outcome-unknown: evidence-gap` decision.
@@ -226,6 +295,17 @@ pub struct EvidenceGapDecision {
     pub space: SpaceId,
     /// The request.
     pub request: RequestId,
+}
+
+/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapResolution {
+    /// The space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+    /// What is recorded about it.
+    pub resolution: rtk_proto::Resolution,
 }
 
 /// A proposal with its rendering: exactly the text a conforming client shows and the digest its
@@ -271,6 +351,11 @@ fn render_key(key: &rtk_proto::KeyMaterial) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        // Whole, without this module's ending: the members compare exactly this text.
+        TypedDecision::Admission(context) => {
+            return rtk_links::admission::render_ceremony(context)
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error).into());
+        }
         #[cfg(feature = "calls")]
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
@@ -293,6 +378,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::OutgoingInvitation { invitation } => {
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
+            text.push_str(&transparent_notice(&i.policy));
         }
         TypedDecision::SpaceFork {
             sources,
@@ -303,17 +389,18 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
+            text.push_str(&transparent_notice(policy));
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
-            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes())));
+            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. {} The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes()), rtk_labels::ux::recovery_loss("this code")));
             text.push_str(&match recipient {
                 Some(recipient) => format!("It is released once, only to the native client whose key is {}, sealed to that key, and never through an agent's API answer.\n", hex(&recipient.to_bytes())),
                 None => "It is released once, only to the native client on this device that confirms this, and never through an agent's API answer.\n".to_owned(),
             });
         }
         TypedDecision::FirstDeviceEnrollment(decision) => {
-            text.push_str(&format!("Enroll device {} (key {}) as the first device of human principal {} with the invitation {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on this device: the second controller key and the recovery signer are part of this enrollment. The recovery code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. Losing every device and the recovery code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The recovery code is released once, only to the native client whose key is {}, sealed to that key.\n",
+            text.push_str(&format!("Enroll device {} (key {}) as the first device of human principal {} with the invitation {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on this device: the second controller key and the recovery signer are part of this enrollment. The recovery code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. {} The recovery code is released once, only to the native client whose key is {}, sealed to that key.\n",
                 decision.device,
                 hex(&decision.device_key.to_bytes()),
                 proposal.principal,
@@ -321,6 +408,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 decision.controllers.keys().first().map_or_else(String::new, render_key),
                 decision.controllers.keys().get(1).map_or_else(String::new, render_key),
                 hex(&decision.recovery_key.to_bytes()),
+                rtk_labels::ux::recovery_loss("the recovery code"),
                 hex(&decision.recipient.to_bytes()),
             ));
         }
@@ -401,6 +489,20 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     airlock.inviter, airlock.space
                 ));
             }
+            text.push_str(&format!(
+                "The space is meant to be {}. {}\n",
+                airlock.policy.label,
+                if airlock.policy.policy.history_none {
+                    "You will see nothing sent before you join."
+                } else {
+                    "Messages sent before you join may be shown to you, and later members may be shown yours."
+                }
+            ));
+            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+                text.push_str(crate::space::WITHOUT_SEPARATION);
+                text.push('\n');
+            }
+            text.push_str(&transparent_notice(&airlock.policy));
             text.push_str("Accept?\n");
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
@@ -418,9 +520,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
             text.push_str(&format!("Go on from the contradicted space {} in a new space {}, without principal {}, whose own signatures show that it conflicted (evidence {}).\n", plan.source, plan.destination, recovery.excluded, hex(&recovery.evidence)));
-            text.push_str("Members who go on:\n");
+            text.push_str(&format!("Principal {} creates the new space and owns it: they alone administer it at first, whoever administered the old one.\nMembers who go on:\n", recovery.owner));
             for member in &plan.survivors {
                 text.push_str(&format!("  {member}\n"));
+            }
+            if !recovery.left_out.is_empty() {
+                text.push_str("Members who are left out although no evidence names them:\n");
+                for member in &recovery.left_out {
+                    text.push_str(&format!("  {member}\n"));
+                }
             }
             text.push_str(&format!("They agree on everything up to sequence {} (epoch {}). Nothing after it carries over. Messages that carry over as history:\n", agreed.position.0, agreed.epoch));
             text.push_str(&render_sources(&plan.carry));
@@ -428,28 +536,47 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("  none\n");
             }
             let policy = &plan.template.policy;
-            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its creator joins as an ordinary member.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
             text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
-                "Space {} is contradicted: {}.\nSending and agent automation there stay stopped. \
+                "Space {} is contradicted: {} (evidence {}).\nSending and agent automation there stay stopped. \
                  Acknowledge the contradiction?\n",
-                contradiction.space, contradiction.evidence
+                contradiction.space,
+                contradiction.evidence,
+                hex(&contradiction.digest)
             ));
         }
         TypedDecision::AcknowledgeRegression(lost) => {
+            let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device sent nothing through it and started no work with outside effects.";
             text.push_str(&match lost.space {
-                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. ", lost.broker, lost.held),
-                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. ", lost.broker, lost.held),
+                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. {since}\nWork through this broker again in the other spaces? This space can't go on here: the broker would give whatever is sent next a position this device already holds. What you send in it waits on this device, and goes out only if the broker gets its record back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
+                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. {since}\nWork through this broker again? It is told of this device's present state. A space the broker lost part of asks on its own.\n", lost.broker, lost.held),
             });
-            text.push_str("The broker was restored from an older state, or withholds part of its record. Since then this device sent nothing through it and started no work with outside effects.\nWork through this broker again? What the broker lost is not sent again; this device keeps its own copy. If the broker gives a lost position to another message, this device treats that space as contradicted.\n");
         }
         TypedDecision::AcknowledgeEvidenceGap(gap) => {
             text.push_str(&format!(
                 "Request {} in space {} is outcome-unknown: evidence-gap. It will not be run \
                  again. Acknowledge?\n",
                 gap.request, gap.space
+            ));
+        }
+        TypedDecision::ReconcileEvidenceGap(gap) => {
+            text.push_str(&format!(
+                "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
+                 attempted for it is incomplete, so nobody can tell from it whether its effect \
+                 happened.\n{}\n",
+                gap.request,
+                gap.space,
+                match gap.resolution {
+                    rtk_proto::Resolution::ConfirmedDone =>
+                        "Record that it happened? It will not be run again.",
+                    rtk_proto::Resolution::ConfirmedNotDone =>
+                        "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
+                    rtk_proto::Resolution::Abandoned =>
+                        "Abandon it? It will not be run again, and whether it happened stays unknown.",
+                }
             ));
         }
     }
@@ -462,16 +589,8 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
 }
 
 /// Decode a proposal's typed decision; the class must agree.
-pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
-    let decision: TypedDecision = rtk_codec::from_slice_with_limits(
-        &proposal.decision,
-        rtk_codec::Limits {
-            max_size: 1 << 20,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )
-    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+pub fn decision(proposal: &Proposal) -> Result<TypedDecision> {
+    let decision = TypedDecision::decode(proposal)?;
     if let TypedDecision::HumanApproval(value) = &decision
         && (value.args.len() > crate::receive::rtk_policy_args_limit()
             || rtk_proto::args_digest(&value.args)? != value.approval.args_digest
@@ -507,7 +626,7 @@ pub fn proposal(
     created_at: Timestamp,
     expiry: Timestamp,
 ) -> Result<Proposal> {
-    let bytes = rtk_codec::to_vec(decision)?;
+    let bytes = decision.encode()?;
     let id = rtk_policy::proposal_id(&rtk_codec::to_vec(&(decision.class(), &bytes))?);
     Ok(Proposal {
         id,
@@ -720,6 +839,16 @@ impl Endpoint {
     }
 }
 
+/// What a person deciding about a transparent space is told first (§3.5, §6.2).
+fn transparent_notice(policy: &crate::SpacePolicy) -> String {
+    match policy.policy.confidentiality {
+        rtk_types::Confidentiality::Transparent => {
+            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+        }
+        rtk_types::Confidentiality::Sealed => String::new(),
+    }
+}
+
 fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
     sources
         .iter()
@@ -843,6 +972,10 @@ pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Propo
     Ok(result)
 }
 
+/// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root
+/// says so of the device itself. What an identity authority declares follows from where the
+/// controllers are, and once they were moved they are elsewhere for the agents' own machine too:
+/// there a device that serves agents, or ever did, may have its key in their hands.
 pub(crate) fn separated_device(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
@@ -851,7 +984,15 @@ pub(crate) fn separated_device(
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
-    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    let served_agents = posture.issued.is_some()
+        && records
+            .standings
+            .get(&device)
+            .is_some_and(|standings| standings.iter().any(|standing| standing.serves_agents));
+    if served_agents
+        || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
+    {
         return Err(Outcome::SeparationRequired.into());
     }
     Ok(())

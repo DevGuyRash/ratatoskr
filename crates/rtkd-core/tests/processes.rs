@@ -504,6 +504,7 @@ fn kernel_confinement() {
             .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
+    request.tools = [("helper".into(), "/usr/bin/true".into())].into();
     let (mut gate, inside) = UnixStream::pair().unwrap();
     gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let launch = launcher.launch(request, inside);
@@ -576,6 +577,7 @@ fn kernel_confinement() {
             .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
+    request.tools = [("helper".into(), "/usr/bin/true".into())].into();
     let mut child = launcher.launch(request, inside).unwrap();
     gate.read_exact(&mut data).unwrap();
     let pid = child.id();
@@ -726,6 +728,25 @@ fn agent(args: &[String]) {
         Some(nix::libc::EPERM),
         "new UNIX sockets must not bypass the inherited gate"
     );
+    // A connected stream pair has no address; a datagram end could be aimed at a host path.
+    let (mut one, mut other) = std::os::unix::net::UnixStream::pair().unwrap();
+    one.write_all(b"x").unwrap();
+    other.read_exact(&mut [0]).unwrap();
+    assert_eq!(
+        std::os::unix::net::UnixDatagram::pair()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(nix::libc::EPERM)
+    );
+    // The extra executables run from /tools and cannot be replaced there.
+    assert!(
+        std::process::Command::new("/tools/helper")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(std::fs::write("/tools/helper", b"x").is_err());
+    assert!(std::fs::write("/tools/other", b"x").is_err());
     assert_eq!(ptrace::traceme(), Err(nix::errno::Errno::EPERM));
     let mut bytes = [0u8; 1];
     let mut local = [IoSliceMut::new(&mut bytes)];

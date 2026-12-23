@@ -12,7 +12,8 @@ pub struct SpaceRecoveryView {
     pub space: SpaceId,
     pub contradiction: Option<ContradictionView>,
     /// Where the broker's record is older than what this device holds. While one is not
-    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work.
+    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work. In the
+    /// space itself that stays so until the broker has its record again.
     pub broker_regressions: Vec<BrokerRegressionView>,
     /// Requests that are `outcome-unknown: evidence-gap`. They are never run again.
     pub evidence_gaps: Vec<EvidenceGapView>,
@@ -65,11 +66,13 @@ pub enum RegressionScope {
     Device,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BrokerRegressionView {
     pub scope: RegressionScope,
     pub held: u64,
     pub broker: u64,
+    /// What this means for work here, in words.
+    pub guidance: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub acknowledged_at: Option<Timestamp>,
 }
@@ -117,7 +120,7 @@ pub enum SpaceRecoverRequest {
         request: RequestId,
     },
     /// Take the broker's loss as it is and work through it again: of the space's log, or, without
-    /// a space, of its record of this device.
+    /// a space, of its record of this device. The space itself stays held.
     AcknowledgeRegression {
         #[schemars(with = "Option<Via<SpaceId>>")]
         #[serde(default)]

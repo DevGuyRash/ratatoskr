@@ -134,24 +134,25 @@ pub struct MailKey {
 /// (PRD §17.6 inbound flow, "inside its replay window"; the window is
 /// [`rtk_types::defaults::MAIL_SIGNATURE_WINDOW`]). A signature proves who wrote a mail, not that it was
 /// written for this bridge or recently, so whoever ever received one could send it again.
-/// Deduplication stops only a second copy.
+/// Deduplication stops only a second copy. Whether the signature names the bridge as a recipient:
+/// one that names nobody proves who wrote the mail and not for whom, and is accepted as that.
 #[cfg(any(feature = "openpgp", feature = "smime"))]
-fn refusal(
+fn addressed(
     entity: &[u8],
     signed_at: Option<rtk_types::Timestamp>,
     bridge: &str,
     now: rtk_types::Timestamp,
-) -> Result<Option<SignatureRefusal>> {
+) -> Result<std::result::Result<bool, SignatureRefusal>> {
     use mailparse::MailHeaderMap;
     use rtk_types::defaults::{MAIL_SIGNATURE_WINDOW, SIGNATURE_FRESHNESS};
     let Some(signed_at) = signed_at else {
-        return Ok(Some(SignatureRefusal::Undated));
+        return Ok(Err(SignatureRefusal::Undated));
     };
     // A sender's clock may run a little ahead.
     if signed_at > now.saturating_add(SIGNATURE_FRESHNESS)
         || now > signed_at.saturating_add(MAIL_SIGNATURE_WINDOW)
     {
-        return Ok(Some(SignatureRefusal::OutsideWindow));
+        return Ok(Err(SignatureRefusal::OutsideWindow));
     }
     // A client that protects its headers signs the recipients too (RFC 9788).
     let (headers, _) = mailparse::parse_headers(entity).map_err(malformed)?;
@@ -167,11 +168,15 @@ fn refusal(
                 mailparse::MailAddr::Single(single) => here(single),
                 mailparse::MailAddr::Group(group) => group.addrs.iter().any(here),
             } {
-                return Ok(None);
+                return Ok(Ok(true));
             }
         }
     }
-    Ok(named.then_some(SignatureRefusal::OtherRecipients))
+    Ok(if named {
+        Err(SignatureRefusal::OtherRecipients)
+    } else {
+        Ok(false)
+    })
 }
 /// When an OpenPGP signature says it was made. The caller has verified it, and the time is part of
 /// what is signed.
@@ -738,6 +743,9 @@ pub struct ReceivedMail {
     pub trust: crate::ingest::Trust,
     /// Why a member's valid signature did not make this mail that member's words.
     pub refused_signature: Option<SignatureRefusal>,
+    /// A member's signature covers this mail and names no recipient. The words are the member's; a
+    /// command in them is not the member's command to this bridge.
+    pub recipients_unsigned: bool,
 }
 impl ReceivedMail {
     pub fn parse(mime: &[u8]) -> Result<Self> {
@@ -776,6 +784,7 @@ impl ReceivedMail {
             operation: None,
             trust: crate::ingest::Trust::BridgeAsserted,
             refused_signature: None,
+            recipients_unsigned: false,
         };
         let subject = parsed
             .headers
@@ -804,9 +813,12 @@ impl ReceivedMail {
         let bytes = mime
             .get(signed.entity.clone())
             .ok_or(Error(Outcome::Malformed))?;
-        self.refused_signature = refusal(bytes, signed_at, bridge, now)?;
-        if self.refused_signature.is_some() {
-            return Ok(self);
+        match addressed(bytes, signed_at, bridge, now)? {
+            Ok(addressed) => self.recipients_unsigned = !addressed,
+            Err(refusal) => {
+                self.refused_signature = Some(refusal);
+                return Ok(self);
+            }
         }
         let entity = mailparse::parse_mail(bytes).map_err(malformed)?;
         self.trust = crate::ingest::Trust::MemberVerified { principal };
@@ -841,14 +853,17 @@ impl ReceivedMail {
         }
         let signature = parsed.subparts[1].get_body().map_err(malformed)?;
         let trust = signer.verify_mime(parsed.subparts[0].raw_bytes, &signature, now)?;
-        self.refused_signature = refusal(
+        match addressed(
             parsed.subparts[0].raw_bytes,
             openpgp_signed_at(&signature),
             bridge,
             now,
-        )?;
-        if self.refused_signature.is_some() {
-            return Ok(self);
+        )? {
+            Ok(addressed) => self.recipients_unsigned = !addressed,
+            Err(refusal) => {
+                self.refused_signature = Some(refusal);
+                return Ok(self);
+            }
         }
         self.trust = trust;
         self.signed_digest = Some(rtk_crypto::sha256(parsed.subparts[0].raw_bytes));

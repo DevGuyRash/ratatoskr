@@ -326,6 +326,21 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .record_controller_grant(*call)
             .await
             .map_or_else(refused, GateAnswer::Grant),
+        GateCall::ReserveRelay(call) => custodian
+            .reserve_relay(&call)
+            .await
+            .map_or_else(refused, |proposal| {
+                proposal.map_or(GateAnswer::Done, GateAnswer::ReserveProposal)
+            }),
+        GateCall::ReplayRelay {
+            handle,
+            child,
+            terminal,
+            items,
+        } => custodian
+            .replay_relay(handle, child, terminal, &items)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProgress),
         GateCall::Relay(call) => {
             custodian
                 .relay(*call)

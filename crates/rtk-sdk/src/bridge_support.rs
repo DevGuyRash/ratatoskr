@@ -434,6 +434,17 @@ impl Endpoint {
         .await
     }
 
+    /// The devices in `space` now. One that joined after something was said there cannot read it.
+    pub async fn member_devices(&self, space: SpaceId) -> Result<BTreeSet<rtk_types::DeviceId>> {
+        self.run(move |ctx| {
+            Ok(crate::space::roster(ctx, space)?
+                .into_iter()
+                .map(|certificate| certificate.device)
+                .collect())
+        })
+        .await
+    }
+
     /// Whether the space's policy allows webhooks (PRD §17.3 "Who can register").
     pub async fn webhooks_allowed(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| {

@@ -8,7 +8,7 @@ use rtk_proto::{
     ControllerSet, ControllerSignature, DeviceCertificate, KeyMaterial, Proposal, Signed,
     Statement, rendered_digest,
 };
-use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, KeyCustody, OperatingParty, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -68,6 +68,8 @@ pub struct EnrollmentTicket {
     pub principal: Option<PrincipalId>,
     /// Ticket mode.
     pub mode: EnrollmentMode,
+    /// Who holds the first device's keys. Its certificate must say the same.
+    pub custody: KeyCustody,
     /// Issue time.
     pub issued_at: Timestamp,
     /// Expiry time.
@@ -230,6 +232,27 @@ pub struct EnrollmentAuthentication {
     pub key: KeyMaterial,
     /// Its assertion over the [`FirstDeviceAuthentication`] of the enrollment.
     pub assertion: ControllerSignature,
+}
+
+impl EnrollmentAuthentication {
+    /// Check that a passkey signed exactly `enrollment`, with user verification.
+    pub fn verify(
+        &self,
+        enrollment: &FirstDeviceAuthentication,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
+        if !matches!(self.key, KeyMaterial::Passkey { .. }) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        crate::external::verify_webauthn(
+            verifier.ok_or(IdentityError::WebAuthnUnavailable)?,
+            &self.key,
+            FIRST_DEVICE_AUTHENTICATION,
+            enrollment,
+            &self.assertion,
+        )
+        .map_err(|_| IdentityError::SignatureInvalid)
+    }
 }
 
 /// What a human's authenticator signs to enroll a first device: the invitation, the keys the
@@ -402,6 +425,10 @@ pub struct LinkApproval {
 /// signed by the recovery signer a native client derived locally from the code, and the new
 /// device's own signature over the rotation. The code is consumed: once the rotation is
 /// recorded, the old code admits nothing.
+///
+/// It carries the announcement that opens the objection window, signed by the new device. The
+/// authority journals it before anyone can meet the device, so a thief who typed a stolen code
+/// cannot leave it out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryAdmission {
     /// The new device's certificate, admitted by the recovery signer.
@@ -410,6 +437,29 @@ pub struct RecoveryAdmission {
     pub rotation: Signed<crate::core::RecoveryKeyRotation>,
     /// The new device's signature over the rotation.
     pub device_signature: Signature,
+    /// The new device's announcement of the recovery.
+    pub announcement: Signed<crate::journal::RecoveryAnnouncement>,
+}
+
+impl RecoveryAdmission {
+    /// The journal record that opens the objection window for this admission (§4.6), refused
+    /// unless the announcement is the admitted device's own and dated like its certificate, which
+    /// must not be later than `now`: one from the future would never open a window.
+    pub fn announced(
+        &self,
+        now: Timestamp,
+    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+        let certificate = &self.certificate.statement;
+        crate::journal::RecoveryAnnouncement::of_recovered(&self.announcement, certificate)?;
+        if certificate.issued_at > now {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(crate::journal::IdentityRecord::Recovery {
+            announcement: self.announcement.clone(),
+            authority: None,
+            certificate: Some(self.certificate.clone()),
+        })
+    }
 }
 
 /// What a new device asks a person's recovery client for (§4.6): to certify it for `principal`.
@@ -560,12 +610,23 @@ impl EnrollmentTicket {
             org,
             principal,
             mode,
+            custody: KeyCustody::PrincipalHeld,
             issued_at: now,
             expiry,
             token_digest: token.digest(),
             used: false,
         };
         Ok((ticket, token))
+    }
+
+    /// The same ticket for a service whose keys `operator` holds (§4.1), such as a gateway. The
+    /// device must declare that custody, so every member learns who operates it.
+    pub fn operated_by(mut self, operator: OperatingParty) -> Result<Self, IdentityError> {
+        if self.mode != EnrollmentMode::AgentTicket {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.custody = KeyCustody::OperatedBy(operator);
+        Ok(self)
     }
 
     /// The default C1 ticket lifetime (24 hours).
@@ -622,10 +683,10 @@ impl EnrollmentTicket {
     /// Redeems the ticket exactly once with an enrolling device's presentation (§4.2): unexpired,
     /// unused, with its bearer token and a valid proof of possession, for a device whose
     /// self-signed certificate starts the device set of exactly the principal the ticket names,
-    /// as a native client holding its own keys. The device key, the controller keys and the
-    /// recovery signer are all distinct. A human's first device brings the recovery signer it
-    /// generated and a second controller key, so that no one key changes the set (§4.5, §4.6,
-    /// §12.9). Nothing is consumed when a check fails.
+    /// as a native client whose keys are held by whom the ticket names. The device key, the
+    /// controller keys and the recovery signer are all distinct. A human's first device brings the
+    /// recovery signer it generated and a second controller key, so that no one key changes the
+    /// set (§4.5, §4.6, §12.9). Nothing is consumed when a check fails.
     ///
     /// A human's first device must also bring its enrollment ceremony, confirmed on a separated
     /// channel over `rendering` (the caller's rendering of the ceremony's proposal, which it has
@@ -656,7 +717,7 @@ impl EnrollmentTicket {
             principal,
             device_key: proof.device_key,
             client_class: rtk_types::ClientClass::Native,
-            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            key_custody: self.custody.clone(),
             admitted_by: Admitter::Device(proof.device),
             issued_at: certificate.issued_at,
         };
@@ -705,14 +766,7 @@ impl EnrollmentTicket {
                 .authentication
                 .as_ref()
                 .ok_or(IdentityError::PolicyDenied)?;
-            if !matches!(authentication.key, KeyMaterial::Passkey { .. }) {
-                return Err(IdentityError::PolicyDenied);
-            }
-            let verifier = verifier.ok_or(IdentityError::WebAuthnUnavailable)?;
-            crate::external::verify_webauthn(
-                verifier,
-                &authentication.key,
-                FIRST_DEVICE_AUTHENTICATION,
+            authentication.verify(
                 &FirstDeviceAuthentication {
                     ticket: self.id,
                     principal,
@@ -722,9 +776,8 @@ impl EnrollmentTicket {
                     recovery_key: recovery.key,
                     proposal: ceremony.proposal.id,
                 },
-                &authentication.assertion,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+                verifier,
+            )?;
         }
         self.redeem(token, proof, now)
     }

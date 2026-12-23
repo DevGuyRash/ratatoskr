@@ -225,6 +225,7 @@ fn the_broker_reads_real_openmls_framing() {
                 key_package_ref: package.reference(),
                 inviter_principal: alice.certificate.principal,
                 expiry: world.now.saturating_add(DurationMs::from_hours(1)),
+                redemption: None,
             })
             .unwrap(),
         &package,

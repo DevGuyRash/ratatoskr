@@ -118,8 +118,11 @@ pub(super) async fn dispatch(
                     .wait_accepted(*id, std::time::Duration::from_secs(10))
                     .await
                 {
-                    Ok(_) if input.wake == rtk_types::WakeLevel::None => {
-                        let message = endpoint.endpoint().sent_ref(*id).await.map_err(domain)?;
+                    Ok(_) => {
+                        let sent = endpoint.endpoint();
+                        let message = sent.sent_ref(*id).await.map_err(domain)?;
+                        let granted = sent.wake_granted(*id).await.map_err(domain)?;
+                        let wake_outcome = sent.wake_outcome(*id).await.map_err(domain)?;
                         context
                             .changes
                             .send_modify(|value| *value = value.wrapping_add(1));
@@ -128,8 +131,8 @@ pub(super) async fn dispatch(
                             rtk_api::dto::SendResult {
                                 message,
                                 requested: input.wake,
-                                granted: input.wake,
-                                wake_outcome: None,
+                                granted,
+                                wake_outcome,
                             },
                         );
                     }
@@ -206,6 +209,15 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
             search(operation, &endpoint, input).await
+        }
+        (OperationId::MessageModerate, Request::MessageModerate(input)) => {
+            endpoint
+                .sequencer()
+                .await?
+                .moderate_post(input.message, input.hidden)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::Inbox, Request::Inbox(input))
         | (OperationId::InboxWatch, Request::InboxWatch(input)) => {
@@ -690,7 +702,7 @@ pub(super) async fn queued_changes(
 }
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
-const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
     their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
     (`rtk send --directed`)";
 
@@ -713,7 +725,7 @@ pub(super) async fn read(
     read_endpoint(endpoint.endpoint(), message).await
 }
 
-pub(super) async fn read_endpoint(
+pub(crate) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
@@ -765,7 +777,7 @@ async fn inbox_page(
     })
 }
 
-pub(super) fn hidden(outcome: &Outcome) -> bool {
+pub(crate) fn hidden(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery

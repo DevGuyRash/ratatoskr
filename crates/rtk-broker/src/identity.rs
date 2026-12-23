@@ -105,7 +105,7 @@ where
 /// Check an identity authority's access to `principal`'s journal: signed, within the replay
 /// window, for exactly this principal, by an identity-authority key that the pinned root of the
 /// org certifies now, where the KT entry the org's authority published names the principal.
-async fn authority_access<P, J>(
+pub(crate) async fn authority_access<P, J>(
     shared: &Arc<Shared<P, J>>,
     access: &AuthorityAccess,
     principal: rtk_types::PrincipalId,
@@ -150,9 +150,10 @@ where
 /// Whether `event` is one of the records the identity authority of `access` journals for
 /// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
 /// re-establishment it announced, each about `principal` and signed by the access's authority
-/// key; or its declaration of one of the principal's devices (§12.1), whose signature every
-/// reader checks. Anything a device or the recovery signer signs goes in only through the principal's
-/// own sessions.
+/// key; its declaration of one of the principal's devices (§12.1), whose signature every
+/// reader checks; or the announcement of a device it admitted on the recovery signer's word, which
+/// that device signed and cannot be trusted to send. Anything else a device or the recovery signer
+/// signs goes in only through the principal's own sessions.
 fn authority_record(
     event: &AuthorityEvent,
     principal: rtk_types::PrincipalId,
@@ -184,12 +185,60 @@ fn authority_record(
                 && authority == access.authority
                 && announcement.verify(&authority.key).is_ok()
         }
+        Ok(IdentityRecord::Recovery {
+            announcement,
+            authority: None,
+            certificate: Some(certificate),
+        }) => announces_recovery(&announcement, &certificate, principal),
         Ok(IdentityRecord::Posture {
             principal: declared,
             ..
         }) => declared == principal,
         _ => false,
     }
+}
+
+/// Whether `announcement` is what the device `certificate` admits says of its own recovery.
+fn announces_recovery(
+    announcement: &rtk_proto::Signed<rtk_identity::RecoveryAnnouncement>,
+    certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+    principal: rtk_types::PrincipalId,
+) -> bool {
+    certificate.statement.principal == principal
+        && rtk_identity::RecoveryAnnouncement::of_recovered(announcement, &certificate.statement)
+            .is_ok()
+}
+
+/// Journal the announcement of a recovery this broker's own authority admitted (§4.6).
+pub(crate) async fn announce<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    record: rtk_identity::IdentityRecord,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::PolicyDenied);
+    let rtk_identity::IdentityRecord::Recovery {
+        announcement,
+        authority: None,
+        certificate: Some(certificate),
+    } = &record
+    else {
+        return Err(refused());
+    };
+    // One dated after this broker's clock would be refused by every reader and open no window.
+    if !announces_recovery(announcement, certificate, principal)
+        || announcement.statement.proposed_at > shared.now()
+    {
+        return Err(refused());
+    }
+    let event = rtk_identity::IdentityEvent::Record(record)
+        .to_authority()
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    shared.journals.require_not_fail_closed()?;
+    journal(shared, principal, &event).await.map(|_| ())
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -223,7 +272,21 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     }
-    if encode(&submit.event)?.len() > MAX_EVENT_BYTES {
+    journal(shared, principal, &submit.event).await
+}
+
+/// Journal `event`, which the caller checked, in `principal`'s scope. The same event again keeps
+/// its first position and time.
+pub(crate) async fn journal<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    event: &AuthorityEvent,
+) -> BrokerResult<IdentityReceipt>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if encode(event)?.len() > MAX_EVENT_BYTES {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let scope = Scope::Principal(principal);
@@ -235,8 +298,8 @@ where
         .journals
         .commit_authority_data(
             lease,
-            &submit.event,
-            submit.event.dedup_key()?,
+            event,
+            event.dedup_key()?,
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 ..Default::default()
@@ -258,7 +321,7 @@ where
     };
     tracing::info!(%principal, position, "identity event journaled");
     Ok(IdentityReceipt {
-        receipt: receipt(shared, principal, position, &submit.event, sequenced_at)?,
+        receipt: receipt(shared, principal, position, event, sequenced_at)?,
     })
 }
 

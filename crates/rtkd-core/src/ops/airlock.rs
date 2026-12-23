@@ -2,7 +2,7 @@
 //! fill it. A held invitation is accepted through `confirm` with a ceremony over its proposal.
 use super::*;
 use rtk_api::dto::{AirlockItemView, AirlockView, Empty, SentIntroductionView};
-use rtk_sdk::IntroductionStatus;
+use rtk_sdk::{IntroductionStatus, SentIntroduction};
 use std::time::Duration;
 
 pub(super) async fn dispatch(
@@ -27,24 +27,17 @@ pub(super) async fn dispatch(
                             org: item.org,
                             introduction: item.introduction,
                             direct: item.direct,
+                            name: item.name,
+                            label: item.label,
+                            history: super::space::history_choice(&item.history),
+                            without_separation: item.without_separation,
+                            confidentiality: item.confidentiality,
                             note: item.note,
                             until: item.until,
                             proposal: item.proposal,
                         })
                         .collect(),
-                    sent: sent
-                        .into_iter()
-                        .map(|item| SentIntroductionView {
-                            space: item.space,
-                            recipient: item.recipient,
-                            until: item.until,
-                            accepted: item.status == IntroductionStatus::Accepted,
-                            outcome: match item.status {
-                                IntroductionStatus::Ended(outcome) => Some(outcome),
-                                _ => None,
-                            },
-                        })
-                        .collect(),
+                    sent: sent.into_iter().map(sent_view).collect(),
                 },
             )
         }
@@ -58,46 +51,67 @@ pub(super) async fn dispatch(
     }
 }
 
+pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
+    SentIntroductionView {
+        space: sent.space,
+        recipient: sent.recipient,
+        until: sent.until,
+        accepted: sent.status == IntroductionStatus::Accepted,
+        outcome: match sent.status {
+            IntroductionStatus::Ended(outcome) => Some(outcome),
+            _ => None,
+        },
+    }
+}
+
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
-    /// The direct space an introduction opened, for a caller that waits a moment: `None` when it
-    /// waits for a controller, was declined, or took longer than a caller should be kept. When
-    /// this daemon serves both sides, what the peer's consent decides is known at once; another
-    /// machine takes a few seconds, and nothing tells its silence from a person who thinks.
-    pub(super) async fn introduced(
+    /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
+    /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
+    /// its controller, or takes longer than a caller should be kept. Another machine takes a few
+    /// seconds, and nothing tells its silence from a person who thinks: it is given `elsewhere`.
+    pub(super) async fn decided(
         &self,
         endpoint: &EndpointRuntime,
         peer: rtk_types::PrincipalId,
         space: rtk_types::SpaceId,
-    ) -> Option<rtk_sdk::SpaceInfo> {
-        let peer = self.agents.local(peer).await;
-        let (look, limit) = match &peer {
+        elsewhere: Duration,
+    ) -> Result<SentIntroduction> {
+        let look = async || {
+            let sent = endpoint.endpoint().sent_introductions().await;
+            sent.map_err(domain)?
+                .into_iter()
+                .find(|sent| sent.space == space && sent.recipient == peer)
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "invitation"))
+        };
+        self.lifecycle.introductions.notify_one();
+        let local = self.agents.local(peer).await;
+        let (pause, limit) = match &local {
             Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
-            None => (Duration::from_secs(1), Duration::from_secs(10)),
+            None => (Duration::from_secs(1), elsewhere),
         };
         let decided = async {
             loop {
+                let sent = look().await?;
+                let held = match &local {
+                    Some(local) => local.endpoint().airlock().await.map_err(domain)?,
+                    None => Vec::new(),
+                };
+                if sent.status != IntroductionStatus::Pending
+                    || held.iter().any(|item| item.space == space)
+                {
+                    return Ok(sent);
+                }
+                tokio::time::sleep(pause).await;
                 self.lifecycle.introductions.notify_one();
-                tokio::time::sleep(look).await;
-                let sent = endpoint.endpoint().sent_introductions().await.ok()?;
-                match sent.into_iter().find(|sent| sent.space == space)?.status {
-                    IntroductionStatus::Accepted => {
-                        return endpoint.endpoint().space_info(space).await.ok();
-                    }
-                    IntroductionStatus::Ended(_) => return None,
-                    IntroductionStatus::Pending => {}
-                }
-                if let Some(peer) = &peer {
-                    let held = peer.endpoint().airlock().await.ok()?;
-                    if held.iter().any(|item| item.space == space) {
-                        return None;
-                    }
-                }
             }
         };
-        tokio::time::timeout(limit, decided).await.ok()?
+        match tokio::time::timeout(limit, decided).await {
+            Ok(sent) => sent,
+            Err(_) => look().await,
+        }
     }
 
     /// Wait for the conversation `peer` started and this principal accepted to open here.
