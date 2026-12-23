@@ -509,6 +509,7 @@ async fn a_recovery_that_is_refused_for_good_holds_up_nothing_else() {
         rotated_at: home.clock.now(),
     };
     let admission = RecoveryAdmission {
+        controllers: None,
         announcement: Signed::sign(RecoveryAnnouncement::recovered(&recovered), &key).unwrap(),
         device_signature: key
             .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
