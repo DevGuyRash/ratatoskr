@@ -135,7 +135,10 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    Error::refused(error.outcome(), "daemon operation")
+    match error.proposal() {
+        Some(proposal) => Error::Ceremony(proposal),
+        None => Error::refused(error.outcome(), "daemon operation"),
+    }
 }
 
 /// Route an exhaustive typed request to exactly one family module.

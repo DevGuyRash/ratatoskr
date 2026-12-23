@@ -836,12 +836,24 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match call_media_note(result) {
+            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
                 Some(note) => format!("{note}\n{text}"),
                 None => text,
             }
         },
     )
+}
+
+/// PRD §20.1: a proposal is shown in the fixed wording of its decision, which the confirming
+/// device renders again and signs. A secret's decision is rendered on that device only.
+fn proposal_text(result: &serde_json::Value) -> Option<String> {
+    let proposal = serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Proposal>>(
+        result.get("proposal")?.clone(),
+    )
+    .ok()?
+    .decode()
+    .ok()?;
+    Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
