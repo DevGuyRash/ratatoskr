@@ -439,7 +439,7 @@ pub(crate) fn shared_secret(
     handle: SecretHandleId,
 ) -> Result<()> {
     use rtk_secrets::policy::{Destination, ParameterRule, Reveal};
-    let record = crate::secret_state::load(&context.state_dir, handle)?;
+    let record = crate::bound_use::usable(context, handle)?;
     let clause =
         crate::notify_worker::permitted(&record, "webhook-v1", delivery_use(&config.stance))?;
     let sink = rtk_net::Destination::parse(&config.sink_url).map_err(domain)?;
