@@ -34,8 +34,10 @@ pub fn provision_broker_policy(
     wasm: Vec<u8>,
     policy: BrokerPolicy,
 ) -> Result<[u8; 32]> {
-    let signer =
-        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner);
+    let signer = rtk_crypto::SigningKey::generate(
+        &mut rand_core::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
     let pin = rtk_crypto::sha256(&wasm);
     let provision = BrokerProvision {
         signer: signer.verifying_key(),

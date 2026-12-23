@@ -259,9 +259,13 @@ pub(crate) fn evidence_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Vec<Stri
             .unwrap_or(false)
     {
         if record.message() == message {
-            lines.push(format!("the text of request {request}, which needs evidence"));
+            lines.push(format!(
+                "the text of request {request}, which needs evidence"
+            ));
         } else if record.result.is_some_and(|(_, result)| result == message) {
-            lines.push(format!("the result of request {request}, which needs evidence"));
+            lines.push(format!(
+                "the result of request {request}, which needs evidence"
+            ));
         }
     }
     Ok(lines)

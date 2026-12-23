@@ -370,9 +370,7 @@ impl Endpoint {
                             *principal,
                             RecipientPolicy {
                                 kind,
-                                published: crate::consent::published_rules(
-                                    ctx, space, *principal,
-                                )?,
+                                published: crate::consent::published_rules(ctx, space, *principal)?,
                                 quiet_hours_ceiling: WakeLevel::Interrupt,
                                 local_policy_ceiling: WakeLevel::Interrupt,
                             },

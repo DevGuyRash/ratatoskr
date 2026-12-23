@@ -2062,7 +2062,6 @@ fn normative_catalogs_and_status_registries_are_complete() {
     );
 }
 
-
 #[test]
 fn coalesced_ranges_keep_the_latest_sequence_generation_and_time() {
     let mut history = LabelHistory::new();

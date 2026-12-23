@@ -755,8 +755,12 @@ fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Outco
     if let OperatorCommand::Write { from, .. } = command {
         let mut text = Vec::new();
         match from {
-            Some(from) => std::fs::File::open(from).and_then(|f| f.take(MAX_OPERATOR_JSON).read_to_end(&mut text)),
-            None => io::stdin().lock().take(MAX_OPERATOR_JSON).read_to_end(&mut text),
+            Some(from) => std::fs::File::open(from)
+                .and_then(|f| f.take(MAX_OPERATOR_JSON).read_to_end(&mut text)),
+            None => io::stdin()
+                .lock()
+                .take(MAX_OPERATOR_JSON)
+                .read_to_end(&mut text),
         }
         .map_err(|_| Outcome::TargetUnavailable)?;
         let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
@@ -2208,7 +2212,9 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reminder { command } => generic(operation, command.request().1).map(Some),
         Command::Andon { args, command } => generic(
             operation,
-            command.as_ref().map_or(&args, |command| command.request().1),
+            command
+                .as_ref()
+                .map_or(&args, |command| command.request().1),
         )
         .map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),

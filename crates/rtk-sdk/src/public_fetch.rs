@@ -72,11 +72,7 @@ impl PublicFetcher {
         #[cfg(not(feature = "ohttp"))]
         self.pool
             .submit(move || {
-                if state
-                    .join(FILE)
-                    .try_exists()
-                    .map_err(file_error)?
-                {
+                if state.join(FILE).try_exists().map_err(file_error)? {
                     return Err(crate::SdkError::from(rtk_types::Outcome::CapabilityAbsent));
                 }
                 Ok(())

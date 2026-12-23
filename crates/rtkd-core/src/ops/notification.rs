@@ -50,7 +50,14 @@ pub(super) async fn dispatch(
         }
         (OperationId::DefectReport, Request::DefectReport(input)) => {
             let intent = super::message::intent_digest(operation, &input)?;
-            let report = defect_report(input.target, input.steps, input.observed, input.expected, input.severity, input.fingerprint)?;
+            let report = defect_report(
+                input.target,
+                input.steps,
+                input.observed,
+                input.expected,
+                input.severity,
+                input.fingerprint,
+            )?;
             queued(
                 operation,
                 endpoint
@@ -148,7 +155,9 @@ fn defect_report(
         || !named(&expected)
         || steps.len() > 64
         || !steps.iter().all(|step| named(step))
-        || fingerprint.as_ref().is_some_and(|value| !named(value) || value.len() > 128)
+        || fingerprint
+            .as_ref()
+            .is_some_and(|value| !named(value) || value.len() > 128)
     {
         return Err(Error::malformed("defect report"));
     }

@@ -46,6 +46,8 @@ pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
+pub mod operator_files;
+#[cfg(any(unix, windows))]
 pub mod ops;
 pub mod platform;
 pub mod process;
@@ -62,8 +64,6 @@ pub(crate) mod secret_proxy;
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
-#[cfg(any(unix, windows))]
-pub mod operator_files;
 pub mod service;
 pub mod supervisor;
 #[cfg(all(any(unix, windows), feature = "notify"))]

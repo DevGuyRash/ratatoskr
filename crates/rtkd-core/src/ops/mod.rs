@@ -409,9 +409,8 @@ pub async fn dispatch_with_caller(
             Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
-        NoticePost | NoticeList | DefectReport | SubscriptionRequest | ReputationInspect | ReputationRespond => {
-            notification::dispatch(operation, request, context).await
-        }
+        NoticePost | NoticeList | DefectReport | SubscriptionRequest | ReputationInspect
+        | ReputationRespond => notification::dispatch(operation, request, context).await,
         BudgetApply
         | BudgetGet
         | BudgetBinding

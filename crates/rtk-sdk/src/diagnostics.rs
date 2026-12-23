@@ -19,8 +19,8 @@ pub(crate) fn visible_device(
     device: rtk_types::DeviceId,
 ) -> Result<rtk_types::PrincipalId> {
     let me = ctx.principal()?;
-    let principal = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let principal =
+        crate::facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     if principal == me {
         return Ok(principal);
     }

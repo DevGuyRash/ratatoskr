@@ -653,7 +653,10 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
     // The daemon would not start on a quorum of one, nor on a value of another shape.
     let mut weak = monitoring.clone();
     weak["kt"]["witnesses"]["k"] = 1.into();
-    for refused in [weak, serde_json::json!({"broker": "https://broker.example"})] {
+    for refused in [
+        weak,
+        serde_json::json!({"broker": "https://broker.example"}),
+    ] {
         assert!(!run(&["write", "monitoring"], Some(&refused)).await.0);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }

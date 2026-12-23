@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const DESTINATION: &str = "defect-report";
 /// The namespace of the error-watcher template.
 pub const ERROR_WATCHER: &str = "ratatoskr.error-watcher";
-/// Assembled from `extensions/error-watcher.wat`; `rtk-e2e` checks that it still is.
+/// Assembled from `extensions/error-watcher.wat`; the `error_watcher` test of `rtk-wasm` checks that it
+/// still is.
 pub const ERROR_WATCHER_MODULE: &[u8] = include_bytes!("../../extensions/error-watcher.wasm");
 
 /// The arguments of the watch operation: one observed error.

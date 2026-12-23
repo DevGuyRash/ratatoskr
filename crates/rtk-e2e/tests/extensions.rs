@@ -217,7 +217,10 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
         path.to_str().unwrap().to_owned()
     };
     let module = file("policy.wasm", policy.wasm.clone());
-    let manifest = file("manifest.json", serde_json::to_vec(&policy.manifest).unwrap());
+    let manifest = file(
+        "manifest.json",
+        serde_json::to_vec(&policy.manifest).unwrap(),
+    );
     let rules = file(
         "policy.json",
         serde_json::to_vec(&BrokerPolicy {
@@ -2085,7 +2088,10 @@ async fn an_e2_operation_looks_up_an_effect_whose_answer_was_lost() {
             .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
             .await,
     );
-    assert_eq!(answer.text(), "No effect with an unknown outcome is recorded here.");
+    assert_eq!(
+        answer.text(),
+        "No effect with an unknown outcome is recorded here."
+    );
 }
 
 /// The contract is the operator's to state in full: a system that forgets keys before the last
@@ -2114,7 +2120,10 @@ async fn an_e2_operation_without_a_sufficient_contract_is_refused_when_the_catal
     for (package, expected) in [
         (build(None, month), Outcome::Malformed),
         (
-            build(Some("https://example.com/outcome/"), DurationMs::from_days(7)),
+            build(
+                Some("https://example.com/outcome/"),
+                DurationMs::from_days(7),
+            ),
             Outcome::BoundViolated {
                 parameter: rtk_types::Param::DedupRetention,
             },
@@ -2205,11 +2214,10 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
         "note": "the sink shows the delivery",
     })
     .to_string();
-    let (_, settled) = n
-        .e
-        .daemon
-        .cli(&["reconcile", "--args", &resolution], None)
-        .await;
+    let (_, settled) =
+        n.e.daemon
+            .cli(&["reconcile", "--args", &resolution], None)
+            .await;
     assert_eq!(settled["reply"]["outcome"], "durably-queued", "{settled}");
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
 }
@@ -2224,7 +2232,14 @@ async fn the_error_watcher_reports_a_new_error_and_escalates_one_that_recurs() {
     let state = daemon.state.path().to_str().unwrap().to_owned();
     let (status, provisioned) = daemon
         .cli(
-            &["--state-dir", &state, "ext", "provision", "--template", "error-watcher"],
+            &[
+                "--state-dir",
+                &state,
+                "ext",
+                "provision",
+                "--template",
+                "error-watcher",
+            ],
             None,
         )
         .await;
@@ -2277,7 +2292,9 @@ async fn the_error_watcher_reports_a_new_error_and_escalates_one_that_recurs() {
             .await;
         match e.invoke(request, grants.clone()).await {
             Reply::Completed { result } => result.value,
-            Reply::Reported { outcome, reason, .. } => panic!("{outcome}: {reason:?}"),
+            Reply::Reported {
+                outcome, reason, ..
+            } => panic!("{outcome}: {reason:?}"),
         }
     };
     // The same error at other lines and times is one fingerprint; another code is another.

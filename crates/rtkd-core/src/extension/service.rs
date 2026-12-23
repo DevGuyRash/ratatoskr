@@ -942,15 +942,9 @@ impl Extensions {
             .output_destinations
             .contains(super::defects::DESTINATION)
         {
-            for sent in super::defects::dispatch(
-                endpoint,
-                &operation,
-                space,
-                held.thread,
-                request,
-                &result,
-            )
-            .await?
+            for sent in
+                super::defects::dispatch(endpoint, &operation, space, held.thread, request, &result)
+                    .await?
             {
                 client
                     .wait_accepted(sent, BROKER_WAIT)

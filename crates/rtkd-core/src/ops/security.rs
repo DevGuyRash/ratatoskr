@@ -64,12 +64,9 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         SecurityQuestion::Verification { space } => {
             SecurityAnswer::verification(endpoint.verification_answer(space).await.map_err(domain)?)
         }
-        SecurityQuestion::Burn { message } => SecurityAnswer::burn(
-            endpoint
-                .burn_consequences(message)
-                .await
-                .map_err(domain)?,
-        ),
+        SecurityQuestion::Burn { message } => {
+            SecurityAnswer::burn(endpoint.burn_consequences(message).await.map_err(domain)?)
+        }
         SecurityQuestion::Revocation { revocation } => {
             self::revocation(context, &runtime, revocation.into()).await?
         }
@@ -83,10 +80,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
                 None => endpoint.spaces().await.map_err(domain)?,
             };
             let missing = synchronize(&runtime, &spaces).await;
-            SecurityAnswer::outcome_unknown(
-                endpoint.unknown_effects(space).await.map_err(domain)?,
-            )
-            .without(missing)
+            SecurityAnswer::outcome_unknown(endpoint.unknown_effects(space).await.map_err(domain)?)
+                .without(missing)
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             guarantees(&runtime, space, guarantee).await?
@@ -175,32 +170,21 @@ async fn visibility(
             .map_err(domain)?
         {
             HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
-            HeldVisibility::Listed(card) => {
-                SecurityAnswer::visibility(ux::Visibility::Listed {
-                    card: ux::PublicCard {
-                        name: card.name,
-                        description: card.description,
-                        capabilities: card
-                            .capabilities
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        label: card.label,
-                        label_history: card.label_history,
-                        join_mode: card
-                            .join_mode
-                            .map(|mode| kebab(&mode))
-                            .transpose()?,
-                        owner: card.owner,
-                        issued_at: card.issued_at,
-                    },
-                })
-            }
+            HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
+                card: ux::PublicCard {
+                    name: card.name,
+                    description: card.description,
+                    capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
+                    label: card.label,
+                    label_history: card.label_history,
+                    join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
+                    owner: card.owner,
+                    issued_at: card.issued_at,
+                },
+            }),
             held => {
                 let (handles, mut unknown) = live_handles(runtime, space).await;
-                unknown.push(
-                    "who holds a handle: whoever was given one can pass it on".to_owned(),
-                );
+                unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
                 if held == HeldVisibility::ListingPending {
                     unknown.push(
                         "the public card: this space is to be listed and none is published yet"
@@ -267,10 +251,7 @@ fn kebab(value: &impl serde::Serialize) -> Result<String> {
     }
 }
 
-async fn link_panel(
-    runtime: &EndpointRuntime,
-    link: rtk_types::LinkId,
-) -> Result<SecurityAnswer> {
+async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Result<SecurityAnswer> {
     let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
     // §13.5: a fragment is safe only where no page or redirect of an operator can read it.
     let native = match declaration.level {
@@ -634,10 +615,7 @@ async fn revocation(
         (effects.revoke_custodian, "uses through its custodian"),
         (effects.end_links, "links it created"),
         (effects.remove_registrations, "registrations it created"),
-        (
-            effects.fence_secret_policies,
-            "secret policies it created",
-        ),
+        (effects.fence_secret_policies, "secret policies it created"),
     ]
     .into_iter()
     .filter(|(applies, _)| *applies)
@@ -663,8 +641,7 @@ async fn revocation(
                         escaped.push(format!("{used} uses already performed with it here"));
                     }
                     let contained = panel.handle.uses().iter().any(|entry| {
-                        entry.class
-                            == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                        entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
                     });
                     let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
                     if contained || echoed {
@@ -736,7 +713,8 @@ async fn revocation(
             if disclosed > 0 {
                 escaped.push(format!("{disclosed} disclosures it made out of the group"));
             }
-            escaped.push("everything it already received, and the secrets its custodian held".into());
+            escaped
+                .push("everything it already received, and the secrets its custodian held".into());
             unknown.push("which epochs it read before it left a space".into());
             unknown.push("which secrets its custodian held".into());
         }
@@ -758,9 +736,8 @@ async fn recovery_loss(
     runtime: &EndpointRuntime,
 ) -> Result<SecurityAnswer> {
     let mut answer = runtime.endpoint().recovery_loss().await.map_err(domain)?;
-    let mut unknown = vec![
-        "whether a backup, an archive or another member still holds any of this".to_owned(),
-    ];
+    let mut unknown =
+        vec!["whether a backup, an archive or another member still holds any of this".to_owned()];
     let held = match &context.custodian {
         Some(custodian) => {
             match custodian

@@ -224,7 +224,10 @@ impl Visibility {
                 if handles.len() == 1 { "" } else { "s" }
             ),
             Self::Listed { card } => {
-                format!("Listed: anyone can find the card {:?} in the directory.", card.name)
+                format!(
+                    "Listed: anyone can find the card {:?} in the directory.",
+                    card.name
+                )
             }
         }
     }
@@ -258,10 +261,7 @@ pub struct DisclosureAnswer {
 impl DisclosureAnswer {
     /// Supply only entries authorized by the per-object visibility gate. Observations are
     /// filtered to those entries, so a message-scoped answer cannot reveal unrelated receipts.
-    pub fn new(
-        entries: &[DisclosureEntryView],
-        observations: Vec<BrokerObservationView>,
-    ) -> Self {
+    pub fn new(entries: &[DisclosureEntryView], observations: Vec<BrokerObservationView>) -> Self {
         let observed_by_broker = observations
             .into_iter()
             .filter(|observation| {
@@ -296,7 +296,9 @@ impl DisclosureLine {
         Self {
             ledger: hex(intent.ledger_id.as_bytes()),
             object: match &intent.object {
-                rtk_proto::DisclosedObject::Message(message) => format!("message {}", message.seq.0),
+                rtk_proto::DisclosedObject::Message(message) => {
+                    format!("message {}", message.seq.0)
+                }
                 rtk_proto::DisclosedObject::ThreadRange { from, to, .. } => {
                     format!("messages {} to {} of a thread", from.0, to.0)
                 }
@@ -840,7 +842,11 @@ impl SecurityAnswer {
             "{} {} link, {}. Read by: {}. Host-proof on: {}.{}",
             answer.level,
             answer.verb,
-            if answer.live { "live" } else { "no longer served" },
+            if answer.live {
+                "live"
+            } else {
+                "no longer served"
+            },
             answer.readers,
             if answer.host_proof_paths.is_empty() {
                 "no opening path".into()
@@ -1057,7 +1063,9 @@ impl SecurityAnswer {
                 None => format!(
                     "{}: {}{}",
                     line.id,
-                    line.assurance.as_deref().unwrap_or("unproven in this build"),
+                    line.assurance
+                        .as_deref()
+                        .unwrap_or("unproven in this build"),
                     if line.unchecked.is_empty() {
                         String::new()
                     } else {

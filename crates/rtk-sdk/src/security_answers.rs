@@ -44,12 +44,12 @@ impl Endpoint {
                 ctx.now,
                 principal,
             )?
-                .iter()
-                .any(|record| {
-                    let announced = &record.announcement.statement;
-                    announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
-                        && announced.device == Some(device)
-                });
+            .iter()
+            .any(|record| {
+                let announced = &record.announcement.statement;
+                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                    && announced.device == Some(device)
+            });
             let event = match certificate.admitted_by {
                 _ if reissued => MembershipEvent::IdentityReissued {
                     org: facts.credential.statement.org,
@@ -220,7 +220,12 @@ impl Endpoint {
     /// without a controller set.
     pub async fn controller_separation(
         &self,
-    ) -> Result<Vec<(rtk_proto::KeyMaterial, Option<rtk_types::ControllerSeparation>)>> {
+    ) -> Result<
+        Vec<(
+            rtk_proto::KeyMaterial,
+            Option<rtk_types::ControllerSeparation>,
+        )>,
+    > {
         self.run(|ctx| {
             let set = crate::identity_journal::settle(ctx)?.controller_set;
             let posture =

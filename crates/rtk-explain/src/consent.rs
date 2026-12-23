@@ -88,8 +88,7 @@ pub fn list(
                 oldest = previous;
             }
             introduced |= oldest.base_version.is_none();
-            let old =
-                now.saturating_since(oldest.issued_at) > rtk_types::DurationMs::from_days(30);
+            let old = now.saturating_since(oldest.issued_at) > rtk_types::DurationMs::from_days(30);
             StandingAllowance {
                 index,
                 rule: rule.clone(),

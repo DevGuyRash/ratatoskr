@@ -5,9 +5,9 @@
 //! a byte string is `base64:…`. A file replaces the one in use only after the program that reads
 //! it has loaded it and accepted what it says.
 use crate::{Error, Result};
+use rtk_types::HasOutcome;
 #[cfg(not(feature = "ohttp"))]
 use rtk_types::Outcome;
-use rtk_types::HasOutcome;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::path::Path;
@@ -81,9 +81,7 @@ impl OperatorFile {
             Self::Extensions => decoded::<crate::extension::EndpointProvision>(&bytes),
             Self::MetadataExtension => decoded::<crate::extension::BrokerProvision>(&bytes),
             Self::CustodianNetwork => decoded::<crate::custody::NetworkProvision>(&bytes),
-            Self::JournalWitnessing => {
-                decoded::<rtk_broker::witnessing::JournalWitnessing>(&bytes)
-            }
+            Self::JournalWitnessing => decoded::<rtk_broker::witnessing::JournalWitnessing>(&bytes),
         }?;
         bytes_to_text(&mut value);
         Ok(value)
@@ -105,9 +103,7 @@ impl OperatorFile {
             Self::Extensions => encoded::<crate::extension::EndpointProvision>(value),
             Self::MetadataExtension => encoded::<crate::extension::BrokerProvision>(value),
             Self::CustodianNetwork => encoded::<crate::custody::NetworkProvision>(value),
-            Self::JournalWitnessing => {
-                encoded::<rtk_broker::witnessing::JournalWitnessing>(value)
-            }
+            Self::JournalWitnessing => encoded::<rtk_broker::witnessing::JournalWitnessing>(value),
         }?;
         self.replace(path, &bytes)
     }

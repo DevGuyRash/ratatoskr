@@ -30,8 +30,8 @@ mod protocol;
 mod verifier;
 pub use verifier::{VerifierProvisioning, VerifierRequest, VerifierResponse, verifier_declaration};
 
-pub(crate) use monitor::{FILE as MONITOR_NETWORK_FILE, network as monitor_network};
 pub use monitor::{AuthorityMonitorNetwork, InternalSource};
+pub(crate) use monitor::{FILE as MONITOR_NETWORK_FILE, network as monitor_network};
 pub use opaque::{OpaqueLoginId, OpaqueOperation};
 pub use protocol::{
     AuthorityFailure as AuthorityRefusal, AuthorityRequest, AuthorityResponse,

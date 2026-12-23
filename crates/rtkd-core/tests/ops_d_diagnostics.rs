@@ -644,7 +644,12 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     let rtk_labels::TypedAnswer::Revocation(revoked) = answer.answer() else {
         panic!("UX-15")
     };
-    assert!(revoked.stopped_now.iter().any(|item| item == "its sessions"));
+    assert!(
+        revoked
+            .stopped_now
+            .iter()
+            .any(|item| item == "its sessions")
+    );
     // No capability token outlives a day (§3.9), so nothing it held does.
     assert_eq!(
         revoked.stops_at,

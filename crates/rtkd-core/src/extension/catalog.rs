@@ -230,7 +230,11 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
             );
             (held.runtime, held.budgets, held.network)
         }
-        None => (Runtime::Wasmi, Budgets::default(), NetworkProvision::default()),
+        None => (
+            Runtime::Wasmi,
+            Budgets::default(),
+            NetworkProvision::default(),
+        ),
     };
     if !modules
         .iter()

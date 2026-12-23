@@ -94,7 +94,12 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             })
             .await,
     );
-    let device = devices.items[0].certificate.decode().unwrap().statement.device;
+    let device = devices.items[0]
+        .certificate
+        .decode()
+        .unwrap()
+        .statement
+        .device;
     let mut asked = Asked {
         daemon,
         seen: Vec::new(),
@@ -251,7 +256,9 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     ));
 
     // `rtk device` alone answers what losing the recovery code costs; nobody saved it yet.
-    let loss = asked.ask(&["device"], SecurityQuestion::RecoveryLoss {}).await;
+    let loss = asked
+        .ask(&["device"], SecurityQuestion::RecoveryLoss {})
+        .await;
     let TypedAnswer::Loss(answer) = loss.answer() else {
         panic!("UX-16")
     };
@@ -279,7 +286,13 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
 
     let guarantee = asked
         .ask(
-            &["security", "guarantee", &space_id, "--guarantee", "burn-and-expiry"],
+            &[
+                "security",
+                "guarantee",
+                &space_id,
+                "--guarantee",
+                "burn-and-expiry",
+            ],
             SecurityQuestion::Guarantee {
                 space,
                 guarantee: Some("burn-and-expiry".into()),

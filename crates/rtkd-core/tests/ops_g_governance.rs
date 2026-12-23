@@ -1583,11 +1583,7 @@ async fn a_defect_report_goes_to_whoever_holds_the_owner_role() {
     // Once the role names somebody else, the next report goes there.
     f.members[0]
         .endpoint()
-        .publish_role(
-            f.space,
-            "owner".into(),
-            [f.members[1].principal()].into(),
-        )
+        .publish_role(f.space, "owner".into(), [f.members[1].principal()].into())
         .await
         .unwrap();
     until(async || {
@@ -1640,8 +1636,10 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         Outcome::NotFound,
     );
 
-    let TypedAnswer::Conversation(conversation) =
-        ask(SecurityQuestion::TwoPerson { space }).await.answer().clone()
+    let TypedAnswer::Conversation(conversation) = ask(SecurityQuestion::TwoPerson { space })
+        .await
+        .answer()
+        .clone()
     else {
         panic!("UX-4")
     };
@@ -1706,7 +1704,12 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         answer.lost[0].contains("reissued — no continuity"),
         "{answer:?}"
     );
-    assert!(answer.lost.iter().any(|line| line.contains("1 other space")));
+    assert!(
+        answer
+            .lost
+            .iter()
+            .any(|line| line.contains("1 other space"))
+    );
 
     let guarantee = ask(SecurityQuestion::Guarantee {
         space,
