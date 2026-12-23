@@ -1,12 +1,28 @@
 use super::*;
 
+/// The principal a target names.
+pub(super) async fn target(
+    context: &DispatchContext,
+    runtime: &Arc<EndpointRuntime>,
+    target: rtk_api::dto::PrincipalTarget,
+) -> Result<rtk_types::PrincipalId> {
+    Ok(match target {
+        rtk_api::dto::PrincipalTarget::Id { principal } => principal,
+        rtk_api::dto::PrincipalTarget::Handle { handle } => {
+            let canonical = rtk_identity::normalize_handle(&handle)
+                .map_err(domain)?
+                .as_str();
+            resolve(runtime, &context.state_dir, &canonical).await?
+        }
+    })
+}
+
 pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let runtime = context.endpoint()?;
-    let endpoint = runtime.endpoint();
     match (operation, request) {
         (OperationId::HandleResolve, Request::HandleResolve(input)) => {
             let canonical = rtk_identity::normalize_handle(&input.handle)
@@ -56,7 +72,7 @@ pub(super) async fn dispatch(
                     "handle rename namespace",
                 ));
             }
-            let now = endpoint.now();
+            let now = runtime.endpoint().now();
             if input.forward_until.is_some_and(|until| {
                 until <= now || until > now.saturating_add(rtk_types::DurationMs::from_days(90))
             }) {
@@ -90,8 +106,8 @@ pub(super) async fn dispatch(
     }
 }
 
-/// The principal a normalized handle names: from the KT facts held here, or for a name of the
-/// org this daemon is the authority of, from that authority.
+/// The principal a normalized handle names: from the KT facts held here, for a name of the org this
+/// daemon is the authority of from that authority, and for anybody else's from the log (§13.9).
 pub(super) async fn resolve(
     runtime: &Arc<EndpointRuntime>,
     state_dir: &std::path::Path,
@@ -124,6 +140,22 @@ pub(super) async fn resolve(
                     Err(Error::refused(Outcome::TargetUnavailable, "unknown handle"))
                 }
             }
+        }
+        Err(error)
+            if matches!(
+                error.outcome(),
+                Outcome::TargetUnavailable | Outcome::PolicyInputStale
+            ) =>
+        {
+            let (Ok(client), Some(kt)) = (runtime.sequencer().await, runtime.kt_source().await)
+            else {
+                return Err(domain(error));
+            };
+            runtime
+                .endpoint()
+                .resolve_handle(&client, &kt, canonical.to_owned())
+                .await
+                .map_err(domain)
         }
         Err(error) => Err(domain(error)),
     }

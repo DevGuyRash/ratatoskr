@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activation;
+pub mod briefing;
 mod error;
 pub mod file_drop;
 pub mod hooks;

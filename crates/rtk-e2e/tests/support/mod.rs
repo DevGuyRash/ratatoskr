@@ -319,8 +319,10 @@ impl Daemon {
         if json {
             command.arg("--json");
         }
+        // `up` binds the folder it runs in to its device (§4.4), so each daemon has its own.
         command
             .args(args)
+            .current_dir(self.state.path())
             .env_clear()
             .env("RTK_API_SOCKET", self.state.path().join("api/rtkd.sock"))
             .env("RTK_API_TOKEN", self.authorization.as_str());

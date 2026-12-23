@@ -1000,7 +1000,7 @@ async fn drive<C: Connector>(
     }
 }
 
-struct Session<T: FrameTransport> {
+pub(crate) struct Session<T: FrameTransport> {
     transport: T,
     key: SigningKey,
     session: SessionId,
@@ -1009,13 +1009,13 @@ struct Session<T: FrameTransport> {
 }
 
 impl<T: FrameTransport> Session<T> {
-    fn corr(&mut self) -> u64 {
+    pub(crate) fn corr(&mut self) -> u64 {
         self.corr = self.corr.wrapping_add(1).max(1);
         self.corr
     }
 
     /// Send frames as one session-signed batch.
-    async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
+    pub(crate) async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1125,6 +1125,8 @@ struct Inflight {
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     domains: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
+    /// The pending quorum wakes this session asked about (§6.6).
+    quorums: BTreeMap<u64, rtk_types::RequestId>,
     /// Release these in-flight IDs at the next maintenance tick. Their actual retry due
     /// times and attempt budgets are persisted by `transmission` (§10.1).
     retry: BTreeSet<OutboxId>,
@@ -1143,6 +1145,7 @@ struct Inflight {
     /// Where the last read of each space still catching up began.
     read_after: BTreeMap<SpaceId, Seq>,
     read_next: BTreeMap<SpaceId, Seq>,
+    push: crate::push::Presented,
 }
 
 impl Inflight {
@@ -1228,6 +1231,7 @@ async fn run_session<T: FrameTransport>(
         if std::mem::take(&mut due) {
             last_pass = tokio::time::Instant::now();
             changes.mark_unchanged();
+            inflight.push.present(endpoint, &mut session).await?;
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
                 steps
@@ -1251,7 +1255,10 @@ async fn run_session<T: FrameTransport>(
                 .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
                 .await?;
             steps
-                .take(SessionStep::Reports, read_quorums(endpoint, &mut session))
+                .take(
+                    SessionStep::Reports,
+                    read_quorums(endpoint, &mut session, &mut inflight),
+                )
                 .await?;
         }
         let mut reads = Vec::new();
@@ -1558,13 +1565,18 @@ async fn send_frame(
 async fn read_quorums<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
+    inflight: &mut Inflight,
 ) -> Result<()> {
     if !endpoint.quorums_due() {
         return Ok(());
     }
     let mut frames = Vec::new();
+    // Each is asked about anew, so an answer that never came is not waited for.
+    inflight.quorums.clear();
     for watch in endpoint.run(crate::quorum::due).await? {
-        frames.push(Frame::wrap(session.corr(), &watch)?);
+        let corr = session.corr();
+        inflight.quorums.insert(corr, watch.id);
+        frames.push(Frame::wrap(corr, &watch)?);
     }
     if !frames.is_empty() {
         session.send(frames).await?;
@@ -1633,6 +1645,17 @@ async fn handle_frame(
             Ok(frame)
         };
         let _ = reply.send(result);
+        return Ok(None);
+    }
+    if inflight.push.answers(frame.corr) {
+        let answer = if frame.is::<Refused>() {
+            Err(frame.open::<Refused>()?.outcome)
+        } else if frame.is::<Overloaded>() {
+            Err(Outcome::Overloaded)
+        } else {
+            Ok(())
+        };
+        inflight.push.answered(endpoint, answer).await?;
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
@@ -1729,6 +1752,10 @@ async fn handle_frame(
             if let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
+        } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
+            endpoint
+                .run_changed(move |ctx| crate::quorum::refused(ctx, id, outcome))
+                .await?;
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;
@@ -1776,7 +1803,11 @@ async fn handle_frame(
             return Ok(Some(SessionEnd::Lost(None)));
         }
     } else if frame.is::<Receipts>() {
-        endpoint.quorum_receipts(&frame.open()?).await?;
+        let receipts: Receipts = frame.open()?;
+        endpoint.quorum_receipts(&receipts).await?;
+        endpoint
+            .run_changed(move |ctx| crate::activation::receive_receipts(ctx, receipts.receipts))
+            .await?;
     } else if frame.is::<rtk_broker::quorum::QuorumState>() {
         let state: rtk_broker::quorum::QuorumState = frame.open()?;
         endpoint

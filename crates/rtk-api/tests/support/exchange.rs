@@ -8,6 +8,8 @@ pub fn exchange(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + '_>> {
     match request {
         Request::InterruptReports(args) => Box::pin(unary::<ops::InterruptReports>(client, args)),
+        Request::SpaceSearch(args) => Box::pin(unary::<ops::SpaceSearch>(client, args)),
+        Request::MessageModerate(args) => Box::pin(unary::<ops::MessageModerate>(client, args)),
         Request::MessageLineage(args) => Box::pin(unary::<ops::MessageLineage>(client, args)),
         Request::BudgetApply(args) => Box::pin(unary::<ops::BudgetApply>(client, args)),
         Request::BudgetGet(args) => Box::pin(unary::<ops::BudgetGet>(client, args)),
@@ -41,6 +43,7 @@ pub fn exchange(
         Request::ExtInstall(args) => Box::pin(unary::<ops::ExtInstall>(client, args)),
         Request::ExtGrant(args) => Box::pin(unary::<ops::ExtGrant>(client, args)),
         Request::ExtInvoke(args) => Box::pin(unary::<ops::ExtInvoke>(client, args)),
+        Request::ExtRemove(args) => Box::pin(unary::<ops::ExtRemove>(client, args)),
         Request::ExtSwap(args) => Box::pin(unary::<ops::ExtSwap>(client, args)),
         Request::SpaceInventory(args) => Box::pin(unary::<ops::SpaceInventory>(client, args)),
         Request::SpaceLabelsSet(args) => Box::pin(unary::<ops::SpaceLabelsSet>(client, args)),
@@ -94,6 +97,9 @@ pub fn exchange(
         Request::SpaceUpdate(args) => Box::pin(unary::<ops::SpaceUpdate>(client, args)),
         Request::SpaceLeave(args) => Box::pin(unary::<ops::SpaceLeave>(client, args)),
         Request::SpaceInvite(args) => Box::pin(unary::<ops::SpaceInvite>(client, args)),
+        Request::SpaceInviteWithdraw(args) => {
+            Box::pin(unary::<ops::SpaceInviteWithdraw>(client, args))
+        }
         Request::SpaceRemove(args) => Box::pin(unary::<ops::SpaceRemove>(client, args)),
         Request::SpaceFork(args) => Box::pin(unary::<ops::SpaceFork>(client, args)),
         Request::SpaceRecovery(args) => Box::pin(unary::<ops::SpaceRecovery>(client, args)),
@@ -111,6 +117,10 @@ pub fn exchange(
         Request::TemplateList(args) => Box::pin(unary::<ops::TemplateList>(client, args)),
         Request::TemplateGet(args) => Box::pin(unary::<ops::TemplateGet>(client, args)),
         Request::TemplateApply(args) => Box::pin(unary::<ops::TemplateApply>(client, args)),
+        Request::AdapterStatus(args) => Box::pin(unary::<ops::AdapterStatus>(client, args)),
+        Request::AdapterHooks(args) => Box::pin(unary::<ops::AdapterHooks>(client, args)),
+        Request::InboxHook(args) => Box::pin(unary::<ops::InboxHook>(client, args)),
+        Request::InboxPresented(args) => Box::pin(unary::<ops::InboxPresented>(client, args)),
         Request::Dm(args) => Box::pin(unary::<ops::Dm>(client, args)),
         Request::Pair(args) => Box::pin(unary::<ops::Pair>(client, args)),
         Request::Join(args) => Box::pin(unary::<ops::Join>(client, args)),
@@ -140,9 +150,11 @@ pub fn exchange(
         Request::Confirm(args) => Box::pin(unary::<ops::Confirm>(client, args)),
         Request::ProposalGet(args) => Box::pin(unary::<ops::ProposalGet>(client, args)),
         Request::Reconcile(args) => Box::pin(unary::<ops::Reconcile>(client, args)),
+        Request::DefectReport(args) => Box::pin(unary::<ops::DefectReport>(client, args)),
         Request::ReactionSend(args) => Box::pin(unary::<ops::ReactionSend>(client, args)),
         Request::ProgressSend(args) => Box::pin(unary::<ops::ProgressSend>(client, args)),
         Request::Explain(args) => Box::pin(unary::<ops::Explain>(client, args)),
+        Request::SecurityAnswer(args) => Box::pin(unary::<ops::SecurityAnswer>(client, args)),
         Request::Preflight(args) => Box::pin(unary::<ops::Preflight>(client, args)),
         Request::Rehearse(args) => Box::pin(unary::<ops::Rehearse>(client, args)),
         Request::RoleList(args) => Box::pin(unary::<ops::RoleList>(client, args)),
@@ -228,10 +240,13 @@ pub fn exchange(
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),
+        Request::GatewayInstall(args) => Box::pin(unary::<ops::GatewayInstall>(client, args)),
+        Request::GatewayExamine(args) => Box::pin(unary::<ops::GatewayExamine>(client, args)),
         Request::GatewayStart(args) => Box::pin(unary::<ops::GatewayStart>(client, args)),
         Request::GatewayStatus(args) => Box::pin(unary::<ops::GatewayStatus>(client, args)),
         Request::GatewayStop(args) => Box::pin(unary::<ops::GatewayStop>(client, args)),
         Request::DelegateCreate(args) => Box::pin(unary::<ops::DelegateCreate>(client, args)),
+        Request::DelegateList(args) => Box::pin(unary::<ops::DelegateList>(client, args)),
         Request::DelegateRevoke(args) => Box::pin(unary::<ops::DelegateRevoke>(client, args)),
         Request::CallList(args) => Box::pin(unary::<ops::CallList>(client, args)),
         Request::CallStart(args) => Box::pin(unary::<ops::CallStart>(client, args)),
@@ -260,6 +275,12 @@ pub fn exchange(
         Request::DeviceList(args) => Box::pin(unary::<ops::DeviceList>(client, args)),
         Request::DeviceGet(args) => Box::pin(unary::<ops::DeviceGet>(client, args)),
         Request::DeviceRevoke(args) => Box::pin(unary::<ops::DeviceRevoke>(client, args)),
+        Request::AndonList(args) => Box::pin(unary::<ops::AndonList>(client, args)),
+        Request::ConsentPublish(args) => Box::pin(unary::<ops::ConsentPublish>(client, args)),
+        Request::DeviceAlerts(args) => Box::pin(unary::<ops::DeviceAlerts>(client, args)),
+        Request::DeviceAcceptAlerts(args) => {
+            Box::pin(unary::<ops::DeviceAcceptAlerts>(client, args))
+        }
         Request::DeviceRotate(args) => Box::pin(unary::<ops::DeviceRotate>(client, args)),
         Request::KeyList(args) => Box::pin(unary::<ops::KeyList>(client, args)),
         Request::KeyBind(args) => Box::pin(unary::<ops::KeyBind>(client, args)),

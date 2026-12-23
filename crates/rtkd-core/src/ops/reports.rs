@@ -176,6 +176,7 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                                 thread: proved.entry.thread,
                                 kind: proved.entry.kind,
                                 at: proved.entry.at,
+                                host_readable: Some(proved.entry.host_readable),
                                 body,
                             })
                         })

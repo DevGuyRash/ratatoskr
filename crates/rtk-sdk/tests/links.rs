@@ -190,6 +190,8 @@ fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &Wor
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -699,6 +701,8 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
             secret_receiver: None,
         }),
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -1967,6 +1971,86 @@ async fn revoking_a_box_ends_what_waits_on_it() {
     shutdown(world).await;
 }
 
+/// §13.5, §4.3: while a space takes no message of the creator, its boxes redeem nothing: what a
+/// deposit would say has to reach the space before its use of the link counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_redeems_nothing_its_space_could_not_take() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (secrets, custodian) = secret_box(&world, space, 2).await;
+    let plain = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let descriptor = world.descriptor(&plain).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let sealed = age::encrypt(&custodian, b"in between").unwrap();
+    assert_eq!(post_and_leave(&world, secrets.link, &sealed).await, None);
+    let importing = world.client.secret_deposits().await.unwrap().remove(0);
+    // Somebody joins. The creator is a human, who is asked before anything new reaches them.
+    let (_bob, bob_client) = second_member(&world, space, 317).await;
+    let changes = world.alice.endpoint.membership_changes(space).await;
+    assert!(changes.unwrap().proposal.is_some());
+
+    let proposal = rtk_types::ProposalId::from_bytes([1; 16]);
+    world
+        .client
+        .take_secret_deposit(importing, "token".into(), proposal)
+        .await
+        .unwrap();
+    let later = descriptor.seal_external(b"meanwhile").unwrap().ciphertext;
+    let early = world
+        .deposit(plain.link, Some(bearer.as_str()), later.clone())
+        .await;
+    assert_eq!(early.status, 404);
+    for boxed in [&secrets, &plain] {
+        assert_eq!(world.redemptions(boxed).await, 0);
+    }
+    // A pass that can do nothing wakes nobody, so the driver does not run in circles.
+    let mut signal = world.alice.endpoint.changes();
+    let mut quiet = 0;
+    for _ in 0..5 {
+        signal.mark_unchanged();
+        world.client.drive_deposits().await.unwrap();
+        quiet += u32::from(!signal.has_changed().unwrap());
+    }
+    assert!(quiet > 0);
+
+    common::confirm_growth(&world.alice, space).await;
+    world.client.drive_deposits().await.unwrap();
+    assert_eq!(world.redemptions(&secrets).await, 1);
+    let answer = world
+        .deposit(plain.link, Some(bearer.as_str()), later)
+        .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(world.redemptions(&plain).await, 1);
+    assert_eq!(world.externals(space).await, 2);
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// A broker that stops under a waiting poster has not refused its deposit: the receiver may still
+/// take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poster_is_not_refused_by_a_broker_that_stops() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (boxed, custodian) = secret_box(&world, space, 2).await;
+    let sealed = age::encrypt(&custodian, b"still waiting").unwrap();
+    let (endpoint, network) = (world.alice.endpoint.clone(), world.holder());
+    let ciphertext = sealed.clone();
+    let post = tokio::spawn(async move {
+        endpoint
+            .post_deposit(boxed.link, ciphertext, &network)
+            .await
+    });
+    while !waiting(&world, &sealed).await {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    shutdown(world).await;
+    assert!(matches!(
+        post.await.unwrap().unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { .. }
+    ));
+}
+
 /// §13.5: two honest posters at one box at the same time both get their receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn posters_at_the_same_time_are_all_served() {
@@ -2062,6 +2146,8 @@ fn handle_input(space: SpaceId, world: &World) -> LinkCreate {
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -2541,6 +2627,7 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
     enum Overtaken {
         RuleEnded,
         ApprovalWithdrawn,
+        MadeInviteOnly,
         MadeHostConfidential,
     }
     let world = world().await;
@@ -2561,6 +2648,8 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
     for (seed, overtaken) in [
         (7421, Overtaken::RuleEnded),
         (7422, Overtaken::ApprovalWithdrawn),
+        (7424, Overtaken::MadeInviteOnly),
+        (7425, Overtaken::RuleEnded),
         (7423, Overtaken::MadeHostConfidential),
     ] {
         if matches!(overtaken, Overtaken::RuleEnded) {
@@ -2610,6 +2699,7 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
                 alice.queue_join_decision(request, false).await.unwrap();
                 assert_eq!(approved().await, None);
             }
+            Overtaken::MadeInviteOnly => policy.join_mode = rtk_proto::JoinMode::InviteOnly,
             Overtaken::MadeHostConfidential => policy.min_label = Label::HostConfidential,
             Overtaken::RuleEnded => {}
         }
@@ -2641,8 +2731,220 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
             [world.alice.principal].into(),
             "{overtaken:?}"
         );
+        // It failed for the reason it should.
+        let why = match overtaken {
+            Overtaken::MadeHostConfidential => Outcome::CapabilityAbsent,
+            _ => Outcome::NotAdmitted,
+        };
+        common::eventually(alice, || async {
+            alice.drive_pending_joins(&world.client).await.unwrap();
+            let ended = alice.join_progress(request).await.unwrap().unwrap().status;
+            ended == rtk_sdk::JoinStatus::Failed(why.clone())
+        })
+        .await;
         client.close().await;
     }
+    shutdown(world).await;
+}
+
+/// Whoever was removed comes back by nothing from before: not by an approval it holds, not by a
+/// request that still waits, and not by an invitation nobody asked for (§13.9 step 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let carol = Member::enroll(&world.pki, 7431, PrincipalKind::Human).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
+    common::introduce(&world.alice, &carol).await;
+    let requests = [31, 32].map(|byte| rtk_types::RequestId::from_bytes([byte; 16]));
+    for request in requests {
+        let key = alice.admission_public_key(space).await.unwrap();
+        let sealed = carol
+            .endpoint
+            .prepare_join_request_with_key(space, request, key, "please".into())
+            .await
+            .unwrap();
+        carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    }
+    carol.endpoint.drive_pending_joins(&c).await.unwrap();
+    common::eventually(alice, || async {
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        alice.join_requests(space).await.unwrap().len() == 2
+    })
+    .await;
+    // The first is approved, and its invitation waits for Carol.
+    let [approved, waiting] = requests;
+    alice.queue_join_decision(approved, true).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let older = alice.invite(space, carol.principal).await.unwrap();
+    let members = async || alice.space_info(space).await.unwrap().members;
+
+    // She comes in by another invitation, and is removed.
+    common::join(&world.pki, &world.alice, &world.client, &carol, space).await;
+    assert!(members().await.contains(&carol.principal));
+    assert_eq!(
+        alice
+            .queue_join_decision(waiting, true)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted,
+        "she is in already"
+    );
+    let removal = alice.remove_device(space, carol.device).await.unwrap();
+    world.client.wait_accepted(removal, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        !members().await.contains(&carol.principal)
+    })
+    .await;
+    common::eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+
+    let rtk_sdk::JoinDecision::Offer(offer) =
+        carol.endpoint.consider_invitation(older).await.unwrap()
+    else {
+        panic!("Carol's manifest allows it");
+    };
+    assert_eq!(
+        alice.admit(*offer).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    assert!(alice.join_requests(space).await.unwrap().is_empty());
+    let again = alice.queue_join_decision(waiting, true).await;
+    assert!(again.is_err(), "it ended with her removal");
+    common::eventually(&carol.endpoint, || async {
+        carol.endpoint.drive_pending_joins(&c).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+        let progress = carol.endpoint.join_progress(approved).await.unwrap();
+        progress.unwrap().status == rtk_sdk::JoinStatus::NotAdmitted
+    })
+    .await;
+    assert_eq!(members().await, [world.alice.principal].into());
+    c.close().await;
+    shutdown(world).await;
+}
+
+/// One person with two computers: the second asks to come in, and the first lets it in. The
+/// exchange is between devices, so the first does not take its own invitation for the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_second_device_is_let_in_by_the_first() {
+    let mut world = world().await;
+    let space = listed_community(&world).await;
+    let second = world.alice.link_device(&world.pki, 7441).await;
+    let identity = second.endpoint.identity().await.unwrap();
+    let chain = &world.alice.facts.chain;
+    let devices = chain
+        .iter()
+        .map(|entry| entry.certificate.statement.clone())
+        .collect();
+    world
+        .broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(second.principal),
+            rtk_kt::KtEntry {
+                principal: second.principal,
+                devices,
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            world.pki.now(),
+        )
+        .unwrap();
+    let client = connect(&world, &second);
+    client.connected(WAIT).await.unwrap();
+    client.register_endpoint_state().await.unwrap();
+    let first = &world.alice.endpoint;
+    let request = rtk_types::RequestId::from_bytes([34; 16]);
+    let key = first.admission_public_key(space).await.unwrap();
+    let sealed = second
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "my laptop".into())
+        .await
+        .unwrap();
+    second.endpoint.queue_join_submission(sealed).await.unwrap();
+    second.endpoint.drive_pending_joins(&client).await.unwrap();
+    common::eventually(first, || async {
+        !first.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    first.queue_join_decision(request, true).await.unwrap();
+    // The approver sends its invitation, and polls before the other device has answered.
+    for _ in 0..3 {
+        first.drive_pending_joins(&world.client).await.unwrap();
+        let progress = first.join_progress(request).await.unwrap().unwrap();
+        assert_eq!(progress.status, rtk_sdk::JoinStatus::Pending);
+    }
+    common::eventually(&second.endpoint, || async {
+        second.endpoint.drive_pending_joins(&client).await.unwrap();
+        first.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+        let progress = second.endpoint.join_progress(request).await.unwrap();
+        progress.unwrap().status == rtk_sdk::JoinStatus::Admitted
+    })
+    .await;
+    let devices = first
+        .managed_member_devices(space, second.principal, false)
+        .await
+        .unwrap();
+    assert!(devices.contains(&second.device), "{devices:?}");
+    client.close().await;
+    shutdown(world).await;
+}
+
+/// A change of the policy counts from when its author makes it: until it is applied, that device
+/// lets nobody in by what it is about to replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_approved_while_a_policy_change_is_on_its_way() {
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let carol = Member::enroll(&world.pki, 7432, PrincipalKind::Human).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
+    common::introduce(&world.alice, &carol).await;
+    let request = rtk_types::RequestId::from_bytes([33; 16]);
+    let key = alice.admission_public_key(space).await.unwrap();
+    let sealed = carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "please".into())
+        .await
+        .unwrap();
+    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    carol.endpoint.drive_pending_joins(&c).await.unwrap();
+    common::eventually(alice, || async {
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    // Offline, the change stays on its way.
+    world.client.stop().await.unwrap();
+    let mut policy = alice.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::InviteOnly;
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    let change = rtk_sdk::space_management::PolicyChange {
+        policy: Some(policy),
+        ..Default::default()
+    };
+    alice
+        .change_space_policy(space, base, change)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .queue_join_decision(request, true)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    c.close().await;
     shutdown(world).await;
 }
 
@@ -3568,6 +3870,8 @@ mod shortener {
         // A link made without a shortener cannot be shortened later, and nothing reached one.
         let plain = LinkCreate {
             shortener: None,
+            join: None,
+            enroll: None,
             ..shop.input(LinkLevel::L1)
         };
         let created = shop.created(plain).await;

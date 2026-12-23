@@ -16,6 +16,11 @@ pub struct MessageView {
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
+    /// The author's delegate that wrote it under its own capability (§10.6, §12.5). The author
+    /// vouches for this name; it is no member of the space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub on_behalf_of: Option<PrincipalId>,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     #[schemars(with = "Via<Kind>")]
@@ -43,7 +48,8 @@ pub struct MessageView {
     )]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
     pub attachments: Vec<AttachmentInfo>,
-    /// The earlier message of the same author this one replaces (an edit, §6.10).
+    /// The earlier text of the same author that this one replaces (an edit, §6.10). Absent where
+    /// this endpoint does not hold that text as this author's own.
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub supersedes: Option<MessageRef>,
     /// The later message that replaced this one. This text is then history, not current.
@@ -51,6 +57,10 @@ pub struct MessageView {
     pub superseded_by: Option<MessageRef>,
     #[schemars(with = "Via<Timestamp>")]
     pub at: Timestamp,
+    /// Whether the space's host can read this message, because it was sent in a transparent space
+    /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
+    /// restored message of a space it has not joined again.
+    pub host_readable: Option<bool>,
 }
 
 /// What this endpoint established about the message.
@@ -148,12 +158,13 @@ pub enum MessageContent {
         possible_duplicates: u64,
         output: ValueView,
     },
-    /// Partial work on a claimed request; the note is the message's text.
+    /// What its author says of work on a request; the note is the message's text.
     Progress {
         #[schemars(with = "Via<RequestId>")]
         request: RequestId,
     },
-    /// Where and until when the notice applies; the notice is the message's text.
+    /// Where and until when the notice applies; the notice is the message's text. Its author had
+    /// the right to post it, or to cancel the notice it names.
     Notice {
         scope: String,
         #[schemars(with = "Via<Timestamp>")]
@@ -203,9 +214,10 @@ pub enum MessageContent {
         #[schemars(with = "Via<rtk_proto::ReactionToken>")]
         token: rtk_proto::ReactionToken,
     },
-    /// Exactly what an approval would sign (§6.9). Judge the operation from these fields, never
-    /// from prose about it.
+    /// What its author asks to have approved (§6.9). Judge the operation from these fields, never
+    /// from prose about it, and only where `check` says that they are the request's own.
     ApprovalRequest {
+        check: ApprovalRequestCheck,
         #[schemars(with = "Via<RequestId>")]
         request: RequestId,
         #[schemars(with = "Via<Generation>")]
@@ -214,7 +226,8 @@ pub enum MessageContent {
         arguments: ValueView,
         scope: ApprovalScopeView,
     },
-    /// A signed decision on one request. It satisfies an approval requirement and grants nothing.
+    /// A decision on one request, signed by its author's device for this space. It satisfies an
+    /// approval requirement, if the policy still counts it, and grants nothing.
     Approval {
         #[schemars(with = "Via<RequestId>")]
         request: RequestId,
@@ -229,14 +242,13 @@ pub enum MessageContent {
         #[schemars(with = "Via<Timestamp>")]
         expiry: Timestamp,
     },
-    /// Airlock content (§12.9). The note is the message's text where a human's endpoint reads it;
-    /// an agent's endpoint withholds it, because it never enters a model context.
+    /// Airlock content (§12.9). Its note is not shown here, because a read can end in a model
+    /// context; the controller reads it in the airlock.
     Introduction {
         #[schemars(with = "Via<PrincipalId>")]
         subject: PrincipalId,
         #[schemars(with = "Via<SpaceId>")]
         proposed_space: SpaceId,
-        note_withheld: bool,
     },
     /// Sealed to the space's admission key and decided through the join operations (§13.9).
     JoinRequest,
@@ -270,6 +282,22 @@ pub enum MessageContent {
     },
     /// Content of this kind that does not decode as the kind declares.
     Malformed,
+    /// It claims what this endpoint could not establish: an approval its author did not sign for
+    /// this space, a notice or a control its author had no right to, or a copy of one. It took no
+    /// effect, and nothing it claims is shown.
+    Unverified,
+}
+
+/// Whether the operation, arguments and scope of an approval request are those of the request it
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalRequestCheck {
+    MatchesRequest,
+    /// They differ: approving these would approve something else.
+    DiffersFromRequest,
+    /// This endpoint does not hold that request, or no longer its content.
+    RequestNotHeld,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -291,13 +319,14 @@ impl From<rtk_proto::Severity> for SeverityView {
     }
 }
 
-/// A control the endpoint applies itself.
+/// A control the endpoint applied itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlView {
     Cancel {
         #[schemars(with = "Via<RequestId>")]
         request: RequestId,
+        reason: String,
     },
     Andon {
         #[schemars(with = "Via<rtk_proto::AndonScope>")]
@@ -306,19 +335,20 @@ pub enum ControlView {
         control: rtk_proto::AndonControl,
         raised: bool,
     },
-    /// The executor's sealed copy of an attempt record (§10.3).
+    /// A sealed copy of an attempt record (§10.3).
     #[schemars(
         description = "Canonical RCE artifact: Signed<AttemptRecord>. Signatures and authority are verified by the executor."
     )]
     Attempt {
         record: Rce<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
     },
+    /// What its author reports of an attempt's outcome.
     OutcomeDetails {
         #[schemars(with = "Via<AttemptId>")]
         attempt: AttemptId,
         details: ValueView,
     },
-    /// A member's summary of other messages; the summary is the message's text (§6.6).
+    /// Its author's summary of the messages it names; the summary is the message's text (§6.6).
     Summary {
         #[schemars(with = "Vec<Via<MessageRef>>")]
         sources: Vec<MessageRef>,

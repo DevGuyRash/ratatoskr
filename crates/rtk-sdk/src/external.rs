@@ -6,7 +6,7 @@
 //! a bridge the space was told of and approved, and a webhook's provenance only from the member
 //! that declared the webhook. The same bytes from anyone else are that member's own claim.
 use rtk_proto::ExternalPayload;
-use rtk_types::{PrincipalId, RegistrationId, SpaceId};
+use rtk_types::{PrincipalId, RegistrationId, SpaceId, Timestamp};
 use rtk_webhooks::ingest::{Forgeability, Provenance, Sealed, Sender};
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,8 @@ struct Said {
     trust: Trust,
     #[serde(default)]
     refused_signature: Option<SignatureRefusal>,
+    #[serde(default)]
+    recipients_unsigned: bool,
 }
 #[derive(Deserialize)]
 struct Account {
@@ -84,7 +86,12 @@ pub enum Voucher {
         user: String,
     },
     /// An attached bridge checked `principal`'s own signature over the words.
-    MemberSignature { principal: PrincipalId },
+    MemberSignature {
+        principal: PrincipalId,
+        /// The signature names this bridge as a recipient. Most mail clients sign no recipient,
+        /// and then it proves who wrote the mail and not for whom.
+        addressed: bool,
+    },
     /// The member that declared this ingest webhook, or its host.
     Webhook {
         host: bool,
@@ -107,7 +114,8 @@ pub struct External {
     pub voucher: Voucher,
 }
 impl External {
-    /// The voucher in words. What a platform or a provider chose is quoted.
+    /// The voucher in words. What someone outside chose, such as a user's name on a platform, is
+    /// quoted and escaped, so that it cannot add to them.
     pub fn statement(&self) -> String {
         let source = &self.source;
         match &self.voucher {
@@ -115,7 +123,7 @@ impl External {
                 user,
                 refused_signature,
             } => {
-                let mut text = format!("asserted by its bridge: {user} on {source}");
+                let mut text = format!("asserted by its bridge: {user:?} on {source:?}");
                 if let Some(refusal) = refused_signature {
                     text.push_str(&format!(
                         "; a member's signature on it was not accepted, because {}",
@@ -125,10 +133,18 @@ impl External {
                 text
             }
             Voucher::LinkedAccount { principal, user } => {
-                format!("{principal} via bridge: linked account {user} on {source}")
+                format!("{principal} via bridge: linked account {user:?} on {source:?}")
             }
-            Voucher::MemberSignature { principal } => format!(
-                "member-verified: signed by {principal}, as its bridge checked, on {source}"
+            Voucher::MemberSignature {
+                principal,
+                addressed,
+            } => format!(
+                "member-verified: signed by {principal}, as its bridge checked, on {source:?}{}",
+                if *addressed {
+                    ""
+                } else {
+                    "; the signature does not say for whom, so anyone who received this mail could have sent it here"
+                }
             ),
             Voucher::Webhook { host, forgeability } => format!(
                 "{}; {}",
@@ -177,18 +193,22 @@ fn claimed(payload: &ExternalPayload) -> (Vec<u8>, Voucher) {
                 refused_signature: said.refused_signature,
             },
             Trust::Linked { principal, .. } => Voucher::LinkedAccount { principal, user },
-            Trust::MemberVerified { principal } => Voucher::MemberSignature { principal },
+            Trust::MemberVerified { principal } => Voucher::MemberSignature {
+                principal,
+                addressed: !said.recipients_unsigned,
+            },
         };
         return (said.text.into_bytes(), voucher);
     }
     (payload.content.clone(), Voucher::Sender)
 }
 
-/// An external message this endpoint holds, sealed by `author` in `space`.
+/// An external message this endpoint holds, sealed by `author` in `space` and sequenced `at`.
 pub(crate) fn read(
     ctx: &Ctx<'_>,
     space: SpaceId,
     author: PrincipalId,
+    at: Timestamp,
     payload: &ExternalPayload,
 ) -> Result<External> {
     let (body, voucher) = claimed(payload);
@@ -208,7 +228,7 @@ pub(crate) fn read(
                 .source
                 .split_once('/')
                 .map_or(payload.source.as_str(), |(platform, _)| platform);
-            crate::bridge_approval::is_bridge(ctx, space, author, platform)?
+            crate::bridge_approval::is_bridge(ctx, space, author, platform, at)?
         }
         Voucher::Deposit | Voucher::Sender | Voucher::Copy => true,
     };
@@ -233,14 +253,16 @@ pub fn copied(payload: &ExternalPayload) -> External {
 }
 
 impl Endpoint {
-    /// Who vouches for an external message `author` sealed in `space`, and what it says.
+    /// Who vouches for an external message `author` sealed in `space`, sequenced `at`, and what it
+    /// says.
     pub async fn external(
         &self,
         space: SpaceId,
         author: PrincipalId,
+        at: Timestamp,
         payload: ExternalPayload,
     ) -> Result<External> {
-        self.run(move |ctx| read(ctx, space, author, &payload))
+        self.run(move |ctx| read(ctx, space, author, at, &payload))
             .await
     }
 }
