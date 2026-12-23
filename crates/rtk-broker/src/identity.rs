@@ -124,10 +124,7 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let org = statement.org;
-    let anchor = shared
-        .anchor(org)
-        .cloned()
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, org).await?;
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
@@ -140,8 +137,8 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-        if access.authority.org != org || access.authority.verify(&root, now).is_err() {
+        let (root, _) = trust.current()?;
+        if access.authority.org != org || access.authority.verify(root, now).is_err() {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
         access.access.verify(&access.authority.key)?;
@@ -152,8 +149,10 @@ where
 
 /// Whether `event` is one of the records the identity authority of `access` journals for
 /// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
-/// re-establishment it announced, or a renewed credential, each about `principal` and signed by the access's authority
-/// key. Anything a device or the recovery signer signs goes in only through the principal's
+/// re-establishment it announced, or a renewed credential, each about `principal` and signed by
+/// the access's authority key; or its declaration of one of the principal's devices (§12.1), whose
+/// signature every reader checks. Anything a device or the recovery signer signs goes in only
+/// through the principal's
 /// own sessions.
 fn authority_record(
     event: &AuthorityEvent,
@@ -191,6 +190,10 @@ fn authority_record(
                 && renewal.authority == access.authority
                 && renewal.credential.verify(&access.authority.key).is_ok()
         }
+        Ok(IdentityRecord::Posture {
+            principal: declared,
+            ..
+        }) => declared == principal,
         _ => false,
     }
 }
@@ -508,11 +511,9 @@ where
                 break;
             }
             through = entry.position();
-            // Certified enrollment status records are a different journal payload.
-            if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+            let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                 continue;
-            }
-            let (event, data) = crate::journal::authority_record(entry.body())?;
+            };
             if !matches!(
                 event,
                 AuthorityEvent::ControllerSetChange(_)
@@ -576,16 +577,12 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let anchor = shared
-        .anchor(publication.org)
-        .cloned()
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-    let authorities = shared.authorities(publication.org);
+    let trust = crate::org_root::trust(shared, publication.org).await?;
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
-        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
+        let (root, authorities) = trust.current()?;
         if authorities.iter().any(|authority| {
-            authority.verify(&root, now).is_ok() && signed.verify(&authority.key).is_ok()
+            authority.verify(root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {
             Ok(())
         } else {

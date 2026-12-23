@@ -42,6 +42,7 @@ const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 const SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
 const CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03];
 const MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
+const SIGNING_TIME: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05];
 const SHA_256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const ECDSA_SHA_256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
@@ -78,13 +79,19 @@ impl MailKey {
     }
     /// A detached signature over `content`, carrying the certificate.
     pub fn sign(&self, content: &[u8]) -> Vec<u8> {
-        self.signed(content, false)
+        self.signed(content, false, Some(time::OffsetDateTime::now_utc()))
     }
     /// The same signature with the indefinite lengths streaming mail clients write.
     pub fn sign_streaming(&self, content: &[u8]) -> Vec<u8> {
-        self.signed(content, true)
+        self.signed(content, true, Some(time::OffsetDateTime::now_utc()))
     }
-    fn signed(&self, content: &[u8], streaming: bool) -> Vec<u8> {
+    /// The same as made `seconds` after the epoch, or with no time in it at all.
+    pub fn sign_streaming_at(&self, content: &[u8], seconds: Option<i64>) -> Vec<u8> {
+        let at = seconds
+            .map(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).expect("a time"));
+        self.signed(content, true, at)
+    }
+    fn signed(&self, content: &[u8], streaming: bool, at: Option<time::OffsetDateTime>) -> Vec<u8> {
         // The certificate names its issuer and serial number for the signer's reference to it.
         let mut certificate = self.certificate.as_slice();
         let mut fields = element(&mut certificate).1;
@@ -97,8 +104,22 @@ impl MailKey {
         let digest = tlv(0x30, &tlv(0x06, SHA_256));
         let attribute =
             |name: &[u8], value: Vec<u8>| tlv(0x30, &[tlv(0x06, name), tlv(0x31, &value)].concat());
+        let signing_time = at.map(|at| {
+            let text = format!(
+                "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+                at.year() % 100,
+                u8::from(at.month()),
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second()
+            );
+            attribute(SIGNING_TIME, tlv(0x17, text.as_bytes()))
+        });
+        // In the order DER gives a set: by encoding, so the shorter elements first.
         let attributes = [
             attribute(CONTENT_TYPE, tlv(0x06, DATA)),
+            signing_time.unwrap_or_default(),
             attribute(MESSAGE_DIGEST, tlv(0x04, &rtk_crypto::sha256(content))),
         ]
         .concat();

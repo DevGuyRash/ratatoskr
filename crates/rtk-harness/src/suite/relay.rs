@@ -111,6 +111,7 @@ pub(super) fn run(
         custody: path.custody,
         enforcement: path.enforcement,
         custodian: source.custodian,
+        ledger_owner: source.custodian,
         destination: &policy.uses[0].destination,
         network_policy_allowed: true,
         adapter: Some(&adapter),
@@ -297,6 +298,7 @@ pub(super) fn run(
         observed_capabilities: &policy.evidence,
         leakage: LeakTransfer {
             source: source.id,
+            owner: source.custodian,
             child: grant.id,
             bits: 12,
         },
@@ -441,6 +443,7 @@ pub(super) fn run(
         source_slice: other_slice,
         leakage: LeakTransfer {
             source: other_slice,
+            owner: other,
             ..alternate_input.leakage
         },
         ..alternate_input

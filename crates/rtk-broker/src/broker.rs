@@ -344,7 +344,10 @@ where
             self.keys.kt_vrf(),
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?;
+        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            self.witnessing.as_ref(),
+            &self.state_dir,
+        )?)?;
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -404,8 +407,9 @@ where
         #[cfg(feature = "gateway-links")]
         let (routes, gateway, link_service) = {
             let mut routes = routes;
-            let gateway = crate::gateway::register::<P, J>(&mut routes)?;
-            let link_service = crate::links::register::<P, J>(&mut routes)?;
+            let posters = Arc::<crate::links::deposits::Posters>::default();
+            let gateway = crate::gateway::register::<P, J>(&mut routes, posters.clone())?;
+            let link_service = crate::links::register::<P, J>(&mut routes, posters)?;
             (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
@@ -462,6 +466,7 @@ where
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
+            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),

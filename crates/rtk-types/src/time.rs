@@ -125,4 +125,32 @@ impl Timestamp {
     pub const fn saturating_since(self, earlier: Self) -> DurationMs {
         DurationMs(self.0.saturating_sub(earlier.0))
     }
+
+    /// The time as an RFC 3339 UTC timestamp with milliseconds, for a person or a feed to read.
+    pub fn rfc3339(self) -> String {
+        let secs = self.0 / 1_000;
+        let rem = secs % 86_400;
+        let (year, month, day) = civil_from_days(secs / 86_400);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+            rem / 3_600,
+            (rem % 3_600) / 60,
+            rem % 60,
+            self.0 % 1_000,
+        )
+    }
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Hinnant's `civil_from_days`).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
 }

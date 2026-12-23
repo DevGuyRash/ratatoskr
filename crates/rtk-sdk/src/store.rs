@@ -150,8 +150,10 @@ pub(crate) mod kind {
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
-    /// Attachments members asked the space to approve, by space and request.
-    pub const BRIDGE_ASK: &str = "bridge-ask";
+    /// Decisions members asked the space's approvers for, by space and request.
+    pub const APPROVAL_ASK: &str = "approval-ask";
+    /// What this endpoint's owner calls the principals they know, by principal.
+    pub const CONTACT_ALIAS: &str = "contact-alias";
     pub const RECONCILIATION: &str = "reconciliation";
     pub const CONTRADICTION: &str = "contradiction";
     pub const REGISTER_INDEX: &str = "register-index";
@@ -459,6 +461,19 @@ impl Tx<'_> {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Whether any record of `kind` has a key that starts with `prefix`.
+    pub(crate) fn any_with_prefix(&self, kind: &str, prefix: &[u8]) -> Result<bool> {
+        let first: Option<Vec<u8>> = self
+            .tx
+            .query_row(
+                "SELECT key FROM sdk_records WHERE kind=?1 AND key>=?2 ORDER BY key LIMIT 1",
+                params![kind, prefix],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(first.is_some_and(|key| key.starts_with(prefix)))
     }
 
     pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {

@@ -40,6 +40,7 @@ use crate::recovery::{
     RecoveryAuthority, RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase,
     authorize_recovery, evaluate_recovery, recovery_device_replacement_event, recovery_event,
 };
+use crate::separation::{CustodyRecords, DeviceCustodian, DeviceStanding, SignedOrgCustody};
 
 /// Bounds for decoding an identity record received from a sequencer or a peer.
 const RECORD_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
@@ -297,6 +298,23 @@ pub enum IdentityRecord {
     /// so every device of the principal and its identity authority apply the same changes in
     /// journal order.
     DeviceSet(DeviceSetChange),
+    /// What a device states about the controller keys it holds and the machine it runs on
+    /// (§12.9), which its org's identity authority and every peer decide a class from.
+    DeviceStanding(Signed<DeviceStanding>),
+    /// The identity authority's statement of the controller keys its services hold (§25 F1).
+    OrgCustody(SignedOrgCustody),
+    /// The custodian of one of the principal's devices, for the principal's identity authority to
+    /// publish in KT (§7.11, §25 F2).
+    Custodian(Signed<DeviceCustodian>),
+    /// The declaration the principal's org signed about one of its devices (§12.1, §12.6). Its
+    /// terms are policy's; this crate carries the bytes, and their reader checks the signature.
+    Posture {
+        /// The principal.
+        principal: PrincipalId,
+        /// The signed declaration.
+        #[serde(with = "serde_bytes")]
+        declaration: Vec<u8>,
+    },
     /// The identity authority renewed the principal's credential (§4.1). It changes nothing but
     /// how long the principal stays certified, so it bears on no statement and no window.
     Renewal(crate::renewal::CredentialRenewal),
@@ -386,6 +404,10 @@ impl IdentityRecord {
             Self::BindingEvidence { principal, .. } => *principal,
             Self::BindingRevocation { revocation, .. } => revocation.principal,
             Self::DeviceSet(change) => change.principal(),
+            Self::DeviceStanding(standing) => standing.statement.principal,
+            Self::OrgCustody(custody) => custody.custody.statement.principal,
+            Self::Custodian(custodian) => custodian.statement.principal,
+            Self::Posture { principal, .. } => *principal,
             Self::Renewal(renewal) => renewal.credential.statement.principal_id,
         }
     }
@@ -400,6 +422,10 @@ impl IdentityRecord {
             | Self::BindingEvidence { .. }
             | Self::BindingRevocation { .. }
             | Self::DeviceSet(_)
+            | Self::DeviceStanding(_)
+            | Self::OrgCustody(_)
+            | Self::Custodian(_)
+            | Self::Posture { .. }
             | Self::Renewal(_) => None,
         }
     }
@@ -1432,11 +1458,72 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
                 | IdentityRecord::BindingEvidence { .. }
                 | IdentityRecord::BindingRevocation { .. }
                 | IdentityRecord::DeviceSet(_)
+                | IdentityRecord::DeviceStanding(_)
+                | IdentityRecord::OrgCustody(_)
+                | IdentityRecord::Custodian(_)
+                | IdentityRecord::Posture { .. }
                 | IdentityRecord::Renewal(_),
             ) => {}
         }
     }
     vetoes
+}
+
+/// What `owner`'s journal says about where its controller keys and custodians are, each statement
+/// checked with the key its signer held where it was journaled. One that does not check says
+/// nothing: its submitter's broker session is no proof of what it states.
+pub fn replay_custody(
+    entries: &[JournaledIdentity],
+    owner: PrincipalId,
+    device_set: &DeviceSet,
+    root: Option<&OrgRoot>,
+    now: Timestamp,
+) -> Result<CustodyRecords, IdentityError> {
+    if device_set.principal() != owner {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let ordered = in_effect(entries, now)?;
+    let device_set = sequenced_device_set(device_set, &ordered);
+    let mut records = CustodyRecords::default();
+    for entry in ordered {
+        let IdentityEvent::Record(record) = &entry.event else {
+            continue;
+        };
+        match record {
+            IdentityRecord::DeviceStanding(signed) => {
+                let device = signed.statement.device;
+                if let Some(key) = device_set.device_key_at(device, entry.point())
+                    && let Ok(standing) = DeviceStanding::verify(signed, owner, &key)
+                {
+                    records
+                        .standings
+                        .entry(device)
+                        .or_default()
+                        .push(standing.clone());
+                }
+            }
+            IdentityRecord::OrgCustody(custody) => {
+                if let Some(root) = root
+                    && let Ok(custody) = custody.verify(owner, root)
+                {
+                    records.org = Some(custody.clone());
+                }
+            }
+            IdentityRecord::Custodian(signed) => {
+                let certificate = &signed.statement.certificate;
+                let device = certificate.statement.device;
+                if signed.statement.principal == owner
+                    && let Some(key) = device_set.device_key_at(device, entry.point())
+                    && signed.verify(&key).is_ok()
+                    && certificate.verify(&key).is_ok()
+                {
+                    records.custodians.insert(device, signed.statement.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(records)
 }
 
 /// The recovery and re-issuance events of `owner`'s journal at `now`, decided exactly as

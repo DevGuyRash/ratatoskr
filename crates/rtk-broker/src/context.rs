@@ -68,6 +68,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
+    pub(crate) quiet_hours: Mutex<HashMap<PrincipalId, Option<rtk_types::QuietHours>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
@@ -196,57 +197,73 @@ where
         Ok(filter)
     }
 
+    /// The highest wake the principal's quiet hours let through at `now` (§11.2).
+    pub(crate) async fn quiet_hours_ceiling(
+        &self,
+        principal: PrincipalId,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<rtk_types::WakeLevel> {
+        let cache = || self.quiet_hours.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache().get(&principal).copied();
+        let hours = match cached {
+            Some(hours) => hours,
+            None => {
+                let hours = self
+                    .journals
+                    .quiet_hours(principal)
+                    .await?
+                    .and_then(|(_, hours)| hours);
+                // A choice made meanwhile is newer than what was read here.
+                *cache().entry(principal).or_insert(hours)
+            }
+        };
+        Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), now))
+    }
+
     /// The trust anchor of `org`, if pinned.
     pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
         self.trust.iter().find(|anchor| anchor.org == org)
     }
 
-    /// The certificates of `org`'s identity-authority keys: those pinned, and what the org root
-    /// renewed of them since. Each is still to be verified for the time it is used at.
-    pub(crate) fn authorities(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
-        let Some(anchor) = self.anchor(org) else {
-            return Vec::new();
-        };
+    /// The renewals of `org`'s identity-authority certificates this broker was shown. Which of them
+    /// count is for [`crate::org_root::trust`] to say.
+    pub(crate) fn renewals(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
         let renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
-        anchor
-            .authorities
-            .iter()
-            .flat_map(|pinned| {
-                let later = renewed
-                    .get(&pinned.key.to_bytes())
-                    .filter(|later| later.renews(pinned));
-                [Some(pinned), later].into_iter().flatten().cloned()
-            })
+        renewed
+            .values()
+            .filter(|certificate| certificate.org == org)
+            .cloned()
             .collect()
     }
 
-    /// Take a presented certificate that renews a pinned one: the same key, certified by the same
-    /// pinned root for longer. Any other changes nothing, so a key the operator did not pin, or
-    /// took out of the pinned trust, never comes in this way.
+    /// Take a presented certificate that renews one in force: the same key, certified by the root
+    /// in force for longer. Any other changes nothing, so a key the operator did not pin, or took
+    /// out of the pinned trust, never comes in this way, and neither does anything while the root
+    /// is declared compromised.
     pub(crate) async fn renew_authority(
         &self,
         presented: IdentityAuthorityKeyCertificate,
     ) -> BrokerResult<()> {
-        let Some(anchor) = self.anchor(presented.org) else {
+        let Ok(trust) = crate::org_root::trust(self, presented.org).await else {
             return Ok(());
         };
-        let known = self.authorities(presented.org);
-        if known.contains(&presented) || !known.iter().any(|held| presented.renews(held)) {
-            return Ok(());
-        }
-        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
         let now = self.now();
         let checked = presented.clone();
-        let valid =
-            crate::space::run_compute(self, move || Ok(checked.verify(&root, now).is_ok())).await?;
-        if valid {
-            let mut renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
-            let held = renewed
-                .entry(presented.key.to_bytes())
-                .or_insert_with(|| presented.clone());
-            if presented.expiry > held.expiry {
-                *held = presented;
-            }
+        let renews = crate::space::run_compute(self, move || {
+            let Ok((root, authorities)) = trust.current() else {
+                return Ok(false);
+            };
+            Ok(!authorities.contains(&checked)
+                && authorities.iter().any(|held| checked.renews(held))
+                && checked.verify(root, now).is_ok())
+        })
+        .await?;
+        if renews {
+            // One certificate per key: a later one, or one a changed root signed, takes its place.
+            self.renewed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(presented.key.to_bytes(), presented);
         }
         Ok(())
     }

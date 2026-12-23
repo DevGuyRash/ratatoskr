@@ -805,7 +805,9 @@ pub struct IpcListener {
 #[cfg(any(unix, windows))]
 pub struct PeerListener {
     listener: Listener,
-    expected_uid: u32,
+    /// The one user a listener admits, or the several of a listener bound for a system
+    /// install's service identities.
+    expected_uids: Vec<u32>,
 }
 
 #[cfg(any(unix, windows))]
@@ -818,7 +820,25 @@ impl PeerListener {
     pub async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Self, IpcError> {
         Ok(Self {
             listener: bind_transport(path, expected_uid).await?,
-            expected_uid,
+            expected_uids: vec![expected_uid],
+        })
+    }
+
+    /// As [`Self::bind`], admitting any of `expected_uids`: a system install's custodian
+    /// listens for its gate, another service identity, and for the local creator who streams a
+    /// value to it (PRD §17.5). [`Self::accept`] names the peer, so the caller can still hold
+    /// each user to its own requests.
+    #[cfg(unix)]
+    pub async fn bind_for(path: impl AsRef<Path>, expected_uids: &[u32]) -> Result<Self, IpcError> {
+        let own = current_user_id();
+        let widest = expected_uids
+            .iter()
+            .copied()
+            .find(|uid| *uid != own)
+            .unwrap_or(own);
+        Ok(Self {
+            listener: bind_transport(path, widest).await?,
+            expected_uids: expected_uids.to_vec(),
         })
     }
 
@@ -830,9 +850,9 @@ impl PeerListener {
     pub async fn accept(&self) -> Result<(LocalStream, PeerCredentials), IpcError> {
         let stream = accept_transport(&self.listener).await?;
         let peer = peer_credentials(&stream)?;
-        if peer.uid != self.expected_uid {
+        if !self.expected_uids.contains(&peer.uid) {
             return Err(IpcError::PeerUidMismatch {
-                expected: self.expected_uid,
+                expected: self.expected_uids.first().copied().unwrap_or(u32::MAX),
                 actual: peer.uid,
             });
         }

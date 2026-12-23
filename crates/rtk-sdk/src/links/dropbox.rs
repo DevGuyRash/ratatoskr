@@ -1,53 +1,99 @@
 //! Drop boxes on the endpoint (PRD §13.5, §13.8): the receiver that screens deposits into its
 //! space as `external` messages, the hand-off for secret deposits, and the poster's side.
 //!
-//! The receiving endpoint is the link's creator. It polls the broker for deposits waiting on
-//! its boxes ([`rtk_links::deposits`]), opens a plain deposit with the receiver key it kept,
-//! applies the creator's own authority and consent, and answers with a message already sealed
-//! to the space's group. That message is held in the outbox until the broker reports the
-//! redemption committed (so a deposit never reaches the space without its receipt), then sent
-//! and reported back as landed. A secret deposit is never opened here: [`BrokerClient::
-//! pending_secret_deposits`] hands the task to the endpoint's custodian, and [`BrokerClient::
-//! hold_secret_deposit`] screens the notice of what the custodian now holds.
+//! The receiving endpoint is the link's creator. It asks the broker what waits on its boxes
+//! ([`rtk_links::deposits`]), opens a plain deposit with the receiver key it kept, applies the
+//! creator's own authority and consent, and accepts it. Once the broker answers that the link was
+//! redeemed (so a deposit never reaches the space without its receipt), the message is an
+//! ordinary send of this endpoint, reported back when it is sequenced. Until then the deposit has
+//! no place in the outbox, so nothing about it can keep the creator's own sends waiting.
+//!
+//! A secret deposit is never opened here: [`BrokerClient::secret_deposits`] hands it to the
+//! endpoint's custodian, and [`BrokerClient::take_secret_deposit`] accepts it once the custodian
+//! holds it.
 use super::{
-    Saved, mapped, open::DropBoxInfo, private_get, private_put, saved, semantic_declaration,
-    serving_cause,
+    RECORD, Saved, WRAP_INFO, mapped, open::DropBoxInfo, private_get, private_put, saved,
+    semantic_declaration, serving_cause,
 };
 use crate::endpoint::Ctx;
-use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
+use crate::keys::{SealedLocal, open_local, seal_local};
+use crate::{BrokerClient, Compose, Endpoint, IdentityCard, Result, SdkError};
 use rtk_links::{
     LinkVerb,
     deposits::{
-        self, DepositLanded, DepositPoll, DepositReject, DepositResult, DepositScreen,
-        DepositStatus,
+        self, DepositAccept, DepositFetch, DepositHead, DepositLanded, DepositPoll, DepositReject,
+        DepositResult, DepositTask,
     },
-    dropbox::{Deposit, DepositScreen as Receipt, DepositorAuthorization, ScreenedDeposit},
+    dropbox::{Deposit, DepositAcceptance, DepositorAuthorization, poster},
     machine::{Declaration, DropReceiver},
 };
-use rtk_proto::{Payload, Signed};
+use rtk_proto::{DeviceCertificate, Payload, Signed};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 /// The private receiver key of a plain drop box (an `age` identity), kept sealed locally.
 const RECEIVER_KEY: &str = "link-receiver-key";
-/// A screened deposit held for the broker's receipt.
-const LANDING: &str = "link-deposit-landing";
+/// A deposit this endpoint is taking.
+const TAKING: &str = "link-deposit-taking";
+/// What a deposit being taken will say in the space, kept sealed locally.
+const CONTENT: &str = "link-deposit-content";
 /// The verified descriptor of a drop box this endpoint opened, and the bearer factor in it.
 pub(super) const DESCRIPTOR: &str = "link-drop-descriptor";
 const FACTOR: &str = "link-drop-factor";
-const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Landings one endpoint holds at once.
-const MAX_LANDINGS: usize = 128;
+/// How long one pass waits for the messages it sent to be sequenced, so that a poster still
+/// there is told soon. A later pass reports what took longer.
+const LANDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a redeemed deposit whose message the outbox gave up on waits before it is sent again.
+const RESEND: DurationMs = DurationMs::from_mins(1);
+/// Plain deposits, and secret ones, that one endpoint takes at once.
+const MAX_TAKING: usize = 256;
 /// The most ciphertext one deposit carries.
 pub const MAX_CIPHERTEXT: usize = 700 * 1024;
 
+/// How far this endpoint is with a deposit it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Stage {
+    /// The custodian is being asked to import a secret deposit. It may hold the value.
+    Importing,
+    /// Screened (and, if secret, held by the custodian): the broker is asked to redeem the link.
+    Accepting,
+    /// Redeemed, so it has to reach the space; the space takes no message of this endpoint before
+    /// `retry`, or did not when it was last tried.
+    Redeemed { retry: Timestamp },
+    /// Redeemed, and the message is in the outbox.
+    Sending(crate::OutboxId),
+    /// Nothing was or will be redeemed for this secret deposit; what the custodian may hold of
+    /// it has to go.
+    Abandoned,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct Landing {
-    task: deposits::DepositTask,
-    outbox: crate::OutboxId,
-    screened: ScreenedDeposit,
-    released: bool,
+struct Taking {
+    space: SpaceId,
+    link: LinkId,
+    level: LinkLevel,
+    secret: bool,
+    digest: [u8; 32],
+    acceptance: Signed<DepositAcceptance>,
+    stage: Stage,
+}
+
+/// A secret deposit for the custodian to import.
+pub struct SecretDeposit {
+    pub task: DepositTask,
+    /// The depositor's device, authenticated by this endpoint's own trust anchors.
+    pub certificate: DeviceCertificate,
+}
+
+/// A secret deposit that will never be the receiver's: whatever the custodian holds of it is
+/// nobody's, and is to be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbandonedDeposit {
+    pub id: [u8; 32],
+    pub link: LinkId,
+    pub digest: [u8; 32],
 }
 
 /// A plain drop box's fresh receiver, kept for opening deposits later.
@@ -61,23 +107,6 @@ pub(super) fn new_receiver(ctx: &mut Ctx<'_>, link: LinkId) -> Result<DropReceiv
     })
 }
 
-/// Whether the ordinary outbox must keep `outbox` back: it is a screened deposit the broker has
-/// not yet receipted.
-pub(crate) fn holds_send(ctx: &Ctx<'_>, outbox: crate::OutboxId) -> Result<bool> {
-    Ok(ctx
-        .tx
-        .scan::<Landing>(LANDING, &[])?
-        .into_iter()
-        .any(|(_, landing)| landing.outbox == outbox && !landing.released))
-}
-
-fn poster(link: LinkId) -> String {
-    format!(
-        "link:{}",
-        data_encoding::BASE32_NOPAD.encode(link.as_bytes())
-    )
-}
-
 fn capability(level: LinkLevel) -> Result<CapabilityId> {
     rtk_links::endpoint::capability(level)
         .parse()
@@ -85,22 +114,21 @@ fn capability(level: LinkLevel) -> Result<CapabilityId> {
 }
 
 /// The task is for a box this endpoint created and may still serve.
-fn creator_task(ctx: &Ctx<'_>, task: &deposits::DepositTask) -> Result<Saved> {
+fn creator_task(ctx: &Ctx<'_>, task: &DepositTask, secret: bool) -> Result<()> {
     let d = &task.declaration;
-    let state = saved(ctx, d.link)?;
+    let state: Saved = saved(ctx, d.link)?;
     let me = ctx.principal()?;
     if semantic_declaration(d) != state.draft
         || d.verb != LinkVerb::Post
-        || d.receiver.as_ref().is_none_or(|r| r.principal != me)
+        || d.receiver
+            .as_ref()
+            .is_none_or(|r| r.principal != me || r.secret != secret)
         || task.deposit.link != d.link
-        || task.deposit.receiver != d.creator
+        || serving_cause(ctx, d)?.is_some()
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if serving_cause(ctx, d)?.is_some() {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    Ok(state)
+    task.deposit.check(d).map_err(mapped)
 }
 
 /// The creator's consent to receive from a stranger through its own box. Creating the box
@@ -141,128 +169,261 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
     Ok(())
 }
 
-/// Seal `payload` as the deposit's message, prepared but held, with the signed receipt the
-/// broker verifies.
-fn hold_message(
-    ctx: &mut Ctx<'_>,
-    task: deposits::DepositTask,
-    payload: Payload,
-    importer: Option<PrincipalId>,
-) -> Result<Landing> {
-    let d = task.declaration.clone();
-    let record = crate::space::load(ctx.tx, d.space)?;
-    let mut compose = Compose::new(d.space, record.main_thread, payload);
+/// Whether the creator takes this deposit at all: `Ok(Err(_))` when its authority or its rules
+/// refuse, for good.
+fn admits(
+    ctx: &Ctx<'_>,
+    task: &DepositTask,
+    secret: bool,
+) -> Result<std::result::Result<(), Outcome>> {
+    match creator_task(ctx, task, secret).and_then(|()| consents(ctx, &task.declaration, secret)) {
+        Ok(()) => Ok(Ok(())),
+        Err(error) => match error.outcome() {
+            outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
+                Ok(Err(outcome))
+            }
+            // What this endpoint cannot know now decides nothing.
+            _ => Err(error),
+        },
+    }
+}
+
+/// The depositor's certificate, by which its authorization of exactly this sealed ciphertext
+/// verifies. A depositor this endpoint never met introduces itself with the deposit. Its card
+/// counts only as far as this endpoint's own trust anchors bear it out; without one that does, the
+/// endpoint judges by what it knew before.
+fn depositor(ctx: &Ctx<'_>, task: &DepositTask) -> Result<DeviceCertificate> {
+    let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
+    let DepositorAuthorization {
+        depositor, device, ..
+    } = authorization.statement;
+    if let Some(card) = &task.introduction
+        && let Ok(card) = rtk_codec::from_slice::<IdentityCard>(card)
+        && card.principal() == depositor
+    {
+        card.take(ctx)?;
+    }
+    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, depositor, device)?;
+    let certificate = crate::facts::load(ctx.tx, depositor)?
+        .and_then(|facts| Some(facts.entry(device)?.certificate.statement.clone()))
+        .map(|certificate| DeviceCertificate {
+            device_key: key,
+            ..certificate
+        })
+        .ok_or(Outcome::NotAdmitted)?;
+    let a = authorization.verify(&certificate.device_key)?;
+    if Some(a.depositor) != task.deposit.depositor
+        || a.link != task.deposit.link
+        || a.digest != task.deposit.digest().map_err(mapped)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(certificate)
+}
+
+/// What a deposit says in the space.
+fn payload(link: LinkId, digest: &[u8; 32], content: Vec<u8>, at: Timestamp) -> Payload {
+    Payload::External(rtk_proto::ExternalPayload {
+        source: poster(link),
+        event_id: data_encoding::HEXLOWER.encode(digest),
+        content,
+        received_at: at,
+    })
+}
+
+/// A deposit's message as this endpoint sends it.
+fn compose(ctx: &Ctx<'_>, space: SpaceId, id: [u8; 32], payload: Payload) -> Result<Compose> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let mut compose = Compose::new(space, record.main_thread, payload);
     compose.wake = WakeLevel::None;
     compose.request = Some(crate::outbox::RequestHeader {
-        request_id: task.request,
+        request_id: deposits::request_of(id),
         parent: None,
         op_class: OpClass::Inform,
         effect_class: None,
         capability: None,
         effect_key: None,
     });
-    let outbox = crate::outbox::queue(ctx, compose)?;
-    crate::outbox::prepare_space(ctx, d.space)?;
-    let entry = crate::outbox::load(ctx.tx, outbox)?.ok_or(Outcome::JournalUnavailable)?;
-    let crate::outbox::EntryState::Prepared { header, mls, .. } = entry.state else {
-        return Err(Outcome::Overloaded.into());
-    };
-    let receipt = Signed::sign(
-        Receipt {
-            link: d.link,
-            deposit_digest: task.deposit.digest().map_err(mapped)?,
-            receiver: ctx.principal()?,
-            device: ctx.inner.device,
-            poster: poster(d.link),
-            importer,
-            origin: importer.map(|_| rtk_proto::IngestOrigin::Import),
-            trust_floor: "external".into(),
-            message_digest: rtk_proto::tagged_digest(
-                "ratatoskr.dropbox.message/1",
-                &(&header, &mls),
-            )?,
-        },
-        ctx.inner.keys().signing(),
-    )?;
-    let screened = ScreenedDeposit {
-        receipt,
-        header,
-        ciphertext: mls,
-    };
-    screened
-        .verify(&d, &task.deposit, &ctx.identity()?.certificate.statement)
-        .map_err(mapped)?;
-    let landing = Landing {
-        task,
-        outbox,
-        screened,
-        released: false,
-    };
-    ctx.tx.put(LANDING, &landing.task.id, &landing)?;
-    Ok(landing)
+    Ok(compose)
 }
 
-/// Verify a depositor's authorization of exactly this sealed ciphertext against the certificate
-/// this endpoint holds for it; nothing the poster supplied is trusted.
-fn verify_depositor(
-    deposit: &Deposit,
-    authorization: &Signed<DepositorAuthorization>,
-    certificate: &rtk_proto::DeviceCertificate,
-) -> Result<()> {
-    let a = authorization.verify(&certificate.device_key)?;
-    if !deposit.secret
-        || Some(a.depositor) != deposit.depositor
-        || a.depositor != certificate.principal
-        || a.device != certificate.device
-        || a.link != deposit.link
-        || a.digest != deposit.digest().map_err(mapped)?
-    {
-        return Err(Outcome::PolicyDenied.into());
+/// Whether the space takes a deposit's message from this endpoint now: the outbox's own gates
+/// (a growth of members or destinations that waits for its human, a paused space, the right to
+/// send), asked without queuing anything. A box takes nothing while it could not deliver it.
+fn deliverable(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.raw().execute_batch("SAVEPOINT deposit_probe")?;
+    let probe = payload(LinkId::from_bytes([0; 16]), &[0; 32], vec![0], ctx.now);
+    let queued =
+        compose(ctx, space, [0; 32], probe).and_then(|probe| crate::outbox::queue(ctx, probe));
+    ctx.tx
+        .raw()
+        .execute_batch("ROLLBACK TO deposit_probe; RELEASE deposit_probe")?;
+    Ok(crate::receive::verdict(queued)?.is_ok())
+}
+
+/// Begin taking `task`, unless it is being taken already.
+fn begin(ctx: &mut Ctx<'_>, task: &DepositTask, stage: Stage) -> Result<()> {
+    if ctx.tx.exists(TAKING, &task.id)? {
+        return Ok(());
     }
-    Ok(())
+    let secret = task.deposit.secret;
+    let taking = ctx.tx.scan::<Taking>(TAKING, &[])?;
+    if taking.iter().filter(|(_, t)| t.secret == secret).count() >= MAX_TAKING {
+        return Err(Outcome::Overloaded.into());
+    }
+    let certificate = ctx.identity()?.certificate.statement.clone();
+    let acceptance = Signed::sign(
+        DepositAcceptance::of(&task.deposit, &certificate).map_err(mapped)?,
+        ctx.inner.keys().signing(),
+    )?;
+    let d = &task.declaration;
+    ctx.tx.put(
+        TAKING,
+        &task.id,
+        &Taking {
+            space: d.space,
+            link: d.link,
+            level: d.level,
+            secret,
+            digest: task.deposit.digest().map_err(mapped)?,
+            acceptance,
+            stage,
+        },
+    )
+}
+
+/// Keep what the deposit will say in the space until it is there.
+fn keep_content(ctx: &mut Ctx<'_>, task: &DepositTask, content: Vec<u8>) -> Result<()> {
+    let digest = task.deposit.digest().map_err(mapped)?;
+    let payload = payload(task.deposit.link, &digest, content, ctx.now);
+    let bytes = Zeroizing::new(rtk_codec::to_vec(&payload)?);
+    let sealed = seal_local(
+        ctx.inner.keystore.as_ref(),
+        ctx.rng,
+        WRAP_INFO,
+        &task.id,
+        &bytes,
+    )?;
+    ctx.tx.put(CONTENT, &task.id, &sealed)
+}
+
+fn forget(ctx: &Ctx<'_>, id: &[u8]) -> Result<()> {
+    ctx.tx.delete(CONTENT, id)?;
+    ctx.tx.delete(TAKING, id)
+}
+
+fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()> {
+    let taking = Taking {
+        stage,
+        ..taking.clone()
+    };
+    ctx.tx.put(TAKING, &id, &taking)
+}
+
+/// The link was redeemed: send the deposit's message like any other of this endpoint. While the
+/// space takes none, the content stays, however long ago the link ended.
+fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
+    let record: Option<crate::space::SpaceRecord> = ctx
+        .tx
+        .get(crate::store::kind::SPACE, taking.space.as_bytes())?;
+    if record.is_none_or(|record| record.state == crate::space::SpaceState::Removed) {
+        // This endpoint is no member any more: there is nowhere to send it.
+        forget(ctx, &id)?;
+        return Ok(None);
+    }
+    if !deliverable(ctx, taking.space)? {
+        if !matches!(taking.stage, Stage::Redeemed { .. }) {
+            put(ctx, id, taking, Stage::Redeemed { retry: ctx.now })?;
+        }
+        return Ok(None);
+    }
+    let sealed: SealedLocal = ctx
+        .tx
+        .get(CONTENT, &id)?
+        .ok_or_else(|| crate::store::missing("deposit content"))?;
+    let bytes = open_local(ctx.inner.keystore.as_ref(), &sealed, WRAP_INFO, &id)?;
+    let message = compose(ctx, taking.space, id, rtk_codec::from_slice(&bytes)?)?;
+    let outbox = crate::outbox::queue(ctx, message)?;
+    put(ctx, id, taking, Stage::Sending(outbox))?;
+    Ok(Some(outbox))
 }
 
 impl BrokerClient {
-    /// One pass over the deposits waiting on this endpoint's plain drop boxes, and over the
-    /// landings in flight. A fault in one deposit never stops the pass.
+    /// One pass over the deposits waiting on this endpoint's plain drop boxes, and over those of
+    /// either kind that it is taking. A fault in one deposit never stops the pass.
     pub async fn drive_deposits(&self) -> Result<()> {
-        // A fault in releasing the screened deposits never keeps the next ones from screening.
-        let released = self.release_deposits().await.map(drop);
-        let screened = self.screen_deposits().await;
-        released.and(screened)
+        for (d, head) in self.waiting(false).await? {
+            if let Err(error) = self.screen(d, head).await {
+                tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+            }
+        }
+        self.advance_deposits().await
     }
 
-    /// Screen the plain deposits waiting in this endpoint's spaces: open each, check the
-    /// creator's authority and consent, hold the resulting message and offer it to the broker.
-    /// The message is sent only by [`BrokerClient::release_deposits`], once the broker commits.
-    pub async fn screen_deposits(&self) -> Result<()> {
-        // Poll each space with a live plain drop box once, regardless of the number
-        // of unrelated spaces the creator belongs to.
-        let spaces: std::collections::BTreeSet<_> = self
-            .live_links()
-            .await?
-            .into_iter()
-            .filter(|d| d.verb == LinkVerb::Post && d.receiver.as_ref().is_some_and(|r| !r.secret))
-            .map(|d| d.space)
-            .collect();
+    /// What waits on this endpoint's boxes of one kind and is not being taken yet. Each space with
+    /// such a box is asked once; one that cannot be asked keeps none of the others. A box is asked
+    /// after for a day beyond its expiry, because the broker deletes what lapsed when it is asked.
+    /// What waits in a space that takes no message of this endpoint now goes on waiting.
+    async fn waiting(&self, secret: bool) -> Result<Vec<(Declaration, DepositHead)>> {
+        let boxes: BTreeMap<LinkId, Declaration> = self
+            .endpoint
+            .run(move |ctx| {
+                Ok(ctx
+                    .tx
+                    .scan::<Saved>(RECORD, &[])?
+                    .into_iter()
+                    .filter(|(_, saved)| saved.committed && saved.ended.is_none())
+                    .map(|(_, saved)| saved.draft)
+                    .filter(|d| {
+                        d.verb == LinkVerb::Post
+                            && d.receiver.as_ref().is_some_and(|r| r.secret == secret)
+                            && d.expiry.saturating_add(DurationMs::from_days(1)) > ctx.now
+                    })
+                    .map(|d| (d.link, d))
+                    .collect())
+            })
+            .await?;
+        let spaces: BTreeSet<_> = boxes.values().map(|d| d.space).collect();
+        let mut waiting = Vec::new();
         for space in spaces {
-            let tasks = match self.poll_deposits(space).await {
-                Ok(tasks) => tasks,
+            match self.poll_deposits(space).await {
+                Ok(heads) => waiting.extend(
+                    heads
+                        .into_iter()
+                        .filter_map(|head| Some((boxes.get(&head.link)?.clone(), head))),
+                ),
                 Err(error) => {
                     tracing::debug!(outcome = %error.outcome(), "drop box poll deferred");
-                    continue;
-                }
-            };
-            for task in tasks.into_iter().filter(|task| !task.deposit.secret) {
-                if let Err(error) = self.screen_plain(task).await {
-                    tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
                 }
             }
         }
-        Ok(())
+        self.endpoint
+            .run(move |ctx| {
+                let mut fresh = Vec::new();
+                let mut deliver = BTreeMap::new();
+                for (d, head) in waiting {
+                    let taking = ctx.tx.get::<Taking>(TAKING, &head.id)?;
+                    if taking.is_some_and(|taking| taking.stage != Stage::Importing) {
+                        continue;
+                    }
+                    let open = match deliver.get(&d.space) {
+                        Some(open) => *open,
+                        None => {
+                            let open = deliverable(ctx, d.space)?;
+                            deliver.insert(d.space, open);
+                            open
+                        }
+                    };
+                    if open {
+                        fresh.push((d, head));
+                    }
+                }
+                Ok(fresh)
+            })
+            .await
     }
 
-    async fn poll_deposits(&self, space: SpaceId) -> Result<Vec<deposits::DepositTask>> {
+    async fn poll_deposits(&self, space: SpaceId) -> Result<Vec<DepositHead>> {
         let frame = self
             .domain_request(
                 // Every level's handler serves the same ops; L1 carries them.
@@ -271,359 +432,391 @@ impl BrokerClient {
                 DepositPoll { space },
             )
             .await?;
-        let tasks: Vec<deposits::DepositTask> = rtk_codec::from_slice(&frame.body)?;
-        if tasks.len() > deposits::MAX_TASKS || tasks.iter().any(|t| t.declaration.space != space) {
+        let heads: Vec<DepositHead> = rtk_codec::from_slice(&frame.body)?;
+        if heads.len() > deposits::MAX_TASKS {
             return Err(Outcome::Malformed.into());
         }
-        Ok(tasks)
+        Ok(heads)
+    }
+
+    async fn fetch_deposit(
+        &self,
+        (space, link, level): (SpaceId, LinkId, LinkLevel),
+        id: [u8; 32],
+    ) -> Result<DepositTask> {
+        let frame = self
+            .domain_request(
+                capability(level)?,
+                deposits::FETCH.into(),
+                DepositFetch {
+                    space,
+                    link,
+                    task: id,
+                },
+            )
+            .await?;
+        let task: DepositTask = rtk_codec::from_slice(&frame.body)?;
+        if task.id != id || task.declaration.space != space || task.declaration.link != link {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(task)
     }
 
     /// Refuse one waiting deposit for good: a plain one this endpoint cannot accept, or a secret
     /// one its custodian would not import. Nothing is redeemed, and a waiting poster is told.
-    pub async fn reject_deposit(
-        &self,
-        task: &deposits::DepositTask,
-        outcome: Outcome,
-    ) -> Result<()> {
+    pub async fn reject_deposit(&self, task: &DepositTask, outcome: Outcome) -> Result<()> {
+        let id = task.id;
         self.domain_request(
             capability(task.declaration.level)?,
             deposits::REJECT.into(),
             DepositReject {
                 space: task.declaration.space,
                 link: task.declaration.link,
-                task: task.id,
+                task: id,
                 outcome,
             },
         )
         .await?;
-        Ok(())
+        self.endpoint
+            .run(move |ctx| match ctx.tx.get::<Taking>(TAKING, &id)? {
+                // The custodian was asked to import it, and may hold it.
+                Some(taking) if taking.secret => put(ctx, id, &taking, Stage::Abandoned),
+                _ => forget(ctx, &id),
+            })
+            .await
     }
 
-    /// Screen one plain deposit: open it, check the creator's authority and consent, hold the
-    /// resulting message and send it to the broker for the poster's open request. A deposit the
-    /// creator's rules refuse, or that does not open, is rejected; a fault here or in what this
-    /// endpoint knows leaves it waiting.
-    async fn screen_plain(&self, task: deposits::DepositTask) -> Result<()> {
-        let refused = task.clone();
-        let screened = self
+    /// Screen one plain deposit: open it, check the creator's authority and consent, and keep
+    /// what it says until the link is redeemed. A deposit the creator's rules refuse, or that
+    /// does not open, is rejected; a fault here or in what this endpoint knows leaves it waiting.
+    async fn screen(&self, d: Declaration, head: DepositHead) -> Result<()> {
+        let task = self
+            .fetch_deposit((d.space, d.link, d.level), head.id)
+            .await?;
+        let screened = task.clone();
+        let verdict = self
             .endpoint
-            .run_changed(move |ctx| {
-                if let Some(existing) = ctx.tx.get::<Landing>(LANDING, &task.id)? {
-                    return Ok(Ok(existing));
+            .run(move |ctx| {
+                if let Err(outcome) = admits(ctx, &screened, false)? {
+                    return Ok(Err(outcome));
                 }
-                if ctx.tx.scan::<Landing>(LANDING, &[])?.len() >= MAX_LANDINGS {
-                    return Err(Outcome::Overloaded.into());
-                }
-                let d = task.declaration.clone();
-                creator_task(ctx, &task)?;
-                if d.receiver.as_ref().is_none_or(|r| r.secret) {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                if let Err(error) = consents(ctx, &d, false) {
-                    return match error.outcome() {
-                        outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
-                            Ok(Err(outcome))
-                        }
-                        _ => Err(error),
-                    };
-                }
+                let d = &screened.declaration;
                 let key = private_get(ctx, RECEIVER_KEY, d.link)?.ok_or(Outcome::PolicyDenied)?;
                 let receiver = deposits::ReceiverIdentity::parse(&key).map_err(mapped)?;
-                let content = match receiver.open(&d, &task.deposit) {
+                let content = match receiver.open(d, &screened.deposit) {
                     Ok(content) => content,
                     Err(error) => return Ok(Err(error.outcome())),
                 };
-                let digest = task.deposit.digest().map_err(mapped)?;
-                let payload = Payload::External(rtk_proto::ExternalPayload {
-                    source: poster(d.link),
-                    event_id: data_encoding::HEXLOWER.encode(&digest),
-                    content: content.to_vec(),
-                    received_at: ctx.now,
-                });
-                hold_message(ctx, task, payload, None).map(Ok)
+                begin(ctx, &screened, Stage::Accepting)?;
+                keep_content(ctx, &screened, content.to_vec())?;
+                Ok(Ok(()))
             })
             .await?;
-        match screened {
-            Ok(landing) => self.send_screened(&landing).await,
-            Err(outcome) => self.reject_deposit(&refused, outcome).await,
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(outcome) => self.reject_deposit(&task, outcome).await,
         }
     }
 
-    async fn send_screened(&self, landing: &Landing) -> Result<()> {
-        self.domain_request(
-            capability(landing.task.declaration.level)?,
-            deposits::SCREEN.into(),
-            DepositScreen {
-                space: landing.task.declaration.space,
-                link: landing.task.declaration.link,
-                task: landing.task.id,
-                screened: landing.screened.clone(),
-            },
-        )
-        .await?;
+    /// Take every screened deposit as far as it goes: have the broker redeem the link for it,
+    /// send its message, and report where that was sequenced.
+    pub async fn advance_deposits(&self) -> Result<()> {
+        let mut sent = Vec::new();
+        for (id, taking) in self.taking().await? {
+            let result = match taking.stage {
+                Stage::Importing | Stage::Abandoned => continue,
+                Stage::Accepting => self.redeem(id, &taking).await,
+                Stage::Redeemed { retry } => self.send_redeemed(id, &taking, retry).await,
+                Stage::Sending(outbox) => self
+                    .report_landing(id, &taking, outbox)
+                    .await
+                    .map(|()| None),
+            };
+            match result {
+                Ok(outbox) => sent.extend(outbox.map(|outbox| (id, taking, outbox))),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+                }
+            }
+        }
+        if !sent.is_empty() {
+            self.endpoint.notify();
+            self.flush();
+        }
+        let deadline = tokio::time::Instant::now() + LANDING_WAIT;
+        for (id, taking, outbox) in sent {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = self.wait_accepted(outbox, left).await;
+            if let Err(error) = self.report_landing(id, &taking, outbox).await {
+                tracing::debug!(outcome = %error.outcome(), "deposit landing deferred");
+            }
+        }
         Ok(())
     }
 
-    /// Release or retire each landing according to the broker's word: the held message is sent
-    /// only after the redemption is committed, and dropped if the deposit failed or the send was
-    /// given up on. Returns how many screened deposits still wait.
-    pub async fn release_deposits(&self) -> Result<usize> {
-        let landings = self
+    async fn taking(&self) -> Result<Vec<([u8; 32], Taking)>> {
+        self.endpoint
+            .run(|ctx| {
+                ctx.tx
+                    .scan::<Taking>(TAKING, &[])?
+                    .into_iter()
+                    .map(|(key, taking)| {
+                        let id = key
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| crate::store::corrupt("deposit"))?;
+                        Ok((id, taking))
+                    })
+                    .collect()
+            })
+            .await
+    }
+
+    /// Ask for the redemption of one screened deposit, and send its message once the broker
+    /// committed it. Nothing is asked for while the message could not be sent.
+    async fn redeem(&self, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
+        let (space, link) = (taking.space, taking.link);
+        let hold = self
             .endpoint
-            .run(|ctx| ctx.tx.scan::<Landing>(LANDING, &[]))
+            .run(move |ctx| {
+                let over = ctx
+                    .tx
+                    .get::<Saved>(RECORD, link.as_bytes())?
+                    .is_none_or(|saved| saved.over(ctx.now));
+                // The end of a link is asked about all the same: the broker says that nothing was
+                // or will be redeemed.
+                Ok(!over && !deliverable(ctx, space)?)
+            })
             .await?;
-        for (key, mut landing) in landings {
-            let result: Result<()> = async {
-                let task = &landing.task;
-                let frame = self
+        if hold {
+            return Ok(None);
+        }
+        let frame = self
+            .domain_request(
+                capability(taking.level)?,
+                deposits::ACCEPT.into(),
+                DepositAccept {
+                    space,
+                    link,
+                    task: id,
+                    acceptance: taking.acceptance.clone(),
+                },
+            )
+            .await?;
+        let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
+        self.endpoint
+            .run(move |ctx| {
+                // Another pass may have been told the same meanwhile, and gone on.
+                let Some(taking) = ctx
+                    .tx
+                    .get::<Taking>(TAKING, &id)?
+                    .filter(|taking| taking.stage == Stage::Accepting)
+                else {
+                    return Ok(None);
+                };
+                let DepositResult::Redeemed { receipt, .. } = result else {
+                    ctx.tx.delete(CONTENT, &id)?;
+                    if taking.secret {
+                        put(ctx, id, &taking, Stage::Abandoned)?;
+                    } else {
+                        forget(ctx, &id)?;
+                    }
+                    return Ok(None);
+                };
+                let receipt = receipt.verify(&ctx.inner.trust.broker)?;
+                if !matches!(
+                    receipt.subject(),
+                    rtk_proto::ReceiptSubject::Link { link, .. } if *link == taking.link
+                ) {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                send(ctx, id, &taking)
+            })
+            .await
+    }
+
+    /// Try again to send a message the link was redeemed for.
+    async fn send_redeemed(
+        &self,
+        id: [u8; 32],
+        taking: &Taking,
+        retry: Timestamp,
+    ) -> Result<Option<crate::OutboxId>> {
+        let taking = taking.clone();
+        self.endpoint
+            .run(move |ctx| {
+                let current = ctx.tx.get::<Taking>(TAKING, &id)?;
+                if ctx.now < retry || current.is_none_or(|now| now.stage != taking.stage) {
+                    return Ok(None);
+                }
+                send(ctx, id, &taking)
+            })
+            .await
+    }
+
+    /// Tell the broker where a deposit's message was sequenced, and be done with it. One whose
+    /// message the outbox gave up on is sent again after a while: the link was redeemed for it.
+    async fn report_landing(
+        &self,
+        id: [u8; 32],
+        taking: &Taking,
+        outbox: crate::OutboxId,
+    ) -> Result<()> {
+        let entry = self
+            .endpoint
+            .run(move |ctx| crate::outbox::load(ctx.tx, outbox))
+            .await?;
+        match entry.map(|entry| entry.state) {
+            Some(crate::outbox::EntryState::Accepted {
+                header, annotation, ..
+            }) => {
+                let reported = self
                     .domain_request(
-                        capability(task.declaration.level)?,
-                        deposits::STATUS.into(),
-                        DepositStatus {
-                            space: task.declaration.space,
-                            link: task.declaration.link,
-                            task: task.id,
+                        capability(taking.level)?,
+                        deposits::LANDED.into(),
+                        DepositLanded {
+                            space: taking.space,
+                            link: taking.link,
+                            task: id,
+                            header,
+                            annotation,
                         },
                     )
-                    .await?;
-                match rtk_codec::from_slice::<DepositResult>(&frame.body)? {
-                    DepositResult::Pending => {
-                        // The poster's request may have been restored after a disconnect;
-                        // the exact prepared bytes are offered again, never a second message.
-                        let _ = self.send_screened(&landing).await;
-                    }
-                    DepositResult::Failed(outcome) => {
-                        if landing.released {
-                            return Err(Outcome::OutcomeUnknown { reason: None }.into());
-                        }
-                        let outbox = landing.outbox;
-                        self.endpoint
-                            .run_changed(move |ctx| {
-                                let mut entry = crate::outbox::load(ctx.tx, outbox)?
-                                    .ok_or(Outcome::JournalUnavailable)?;
-                                match entry.state {
-                                    crate::outbox::EntryState::Accepted { .. } => {
-                                        return Err(Outcome::OutcomeUnknown { reason: None }.into());
-                                    }
-                                    crate::outbox::EntryState::Failed(_) => {}
-                                    _ => {
-                                        crate::outbox::unlink_refused(ctx, &entry)?;
-                                        entry.state = crate::outbox::EntryState::Failed(outcome);
-                                        crate::outbox::store(ctx.tx, &entry)?;
-                                        crate::outbox::forget_body(ctx.tx, entry.id.key())?;
-                                    }
-                                }
-                                ctx.tx.delete(LANDING, &key)
-                            })
-                            .await?;
-                    }
-                    DepositResult::Committed { receipt, .. } => {
-                        let verified = receipt.clone();
-                        self.endpoint
-                            .run(move |ctx| {
-                                verified.verify(&ctx.inner.trust.broker)?;
-                                Ok(())
-                            })
-                            .await?;
-                        landing.released = true;
-                        let copy = landing.clone();
-                        let store_key = key.clone();
-                        self.endpoint
-                            .run_changed(move |ctx| ctx.tx.put(LANDING, &store_key, &copy))
-                            .await?;
-                        self.flush();
-                        if let Err(error) = self.wait_accepted(landing.outbox, WAIT).await {
-                            // A send this endpoint has given up on is never landed.
-                            if matches!(
-                                self.endpoint.outbox_status(landing.outbox).await?,
-                                crate::OutboxStatus::Failed(_)
-                            ) {
-                                let done = key.clone();
-                                self.endpoint
-                                    .run_changed(move |ctx| ctx.tx.delete(LANDING, &done))
-                                    .await?;
-                            }
-                            return Err(error);
-                        }
-                        let outbox = landing.outbox;
-                        let annotation = self
-                            .endpoint
-                            .run(move |ctx| {
-                                match crate::outbox::load(ctx.tx, outbox)?
-                                    .ok_or(Outcome::JournalUnavailable)?
-                                    .state
-                                {
-                                    crate::outbox::EntryState::Accepted { annotation, .. } => {
-                                        Ok(annotation)
-                                    }
-                                    _ => Err(Outcome::JournalUnavailable.into()),
-                                }
-                            })
-                            .await?;
-                        if let Err(error) = self
-                            .domain_request(
-                                capability(task.declaration.level)?,
-                                deposits::LANDED.into(),
-                                DepositLanded {
-                                    space: task.declaration.space,
-                                    link: task.declaration.link,
-                                    task: task.id,
-                                    annotation,
-                                },
-                            )
-                            .await
-                            // The message is in the space; a job the broker will never
-                            // record it against is nothing to keep retrying.
-                            && error.outcome() != Outcome::NotFound
-                        {
-                            return Err(error);
-                        }
-                        let done = key.clone();
-                        self.endpoint
-                            .run_changed(move |ctx| ctx.tx.delete(LANDING, &done))
-                            .await?;
-                    }
+                    .await;
+                // The message is in the space; a redemption the broker will not record it
+                // against is nothing to keep asking about.
+                if let Err(error) = reported
+                    && error.outcome() != Outcome::NotFound
+                {
+                    return Err(error);
                 }
-                Ok(())
             }
-            .await;
-            if let Err(error) = result {
-                tracing::debug!(outcome = %error.outcome(), "link deposit landing deferred");
+            None => {}
+            Some(crate::outbox::EntryState::Failed(_)) => {
+                let taking = taking.clone();
+                return self
+                    .endpoint
+                    .run(move |ctx| {
+                        let retry = ctx.now.saturating_add(RESEND);
+                        put(ctx, id, &taking, Stage::Redeemed { retry })
+                    })
+                    .await;
             }
+            Some(_) => return Ok(()),
         }
-        self.endpoint
-            .run(|ctx| Ok(ctx.tx.scan::<Landing>(LANDING, &[])?.len()))
-            .await
+        self.endpoint.run(move |ctx| forget(ctx, &id)).await
     }
 }
 
 // The hand-off for secret deposits (PRD §13.5, §7.11). The endpoint never holds the value: it
 // is sealed to the receiver's custodian key and imported by the custodian. An import is usable
 // only after its creator's activation, so a deposit becomes the receiver's when the custodian
-// holds it: the room then gets a notice naming the pending activation, the poster gets the
-// redemption receipt, and the sealed secret itself follows from the activation. The steps, in
-// order, are what a custodian drives:
+// holds it: the link is redeemed for it whether or not its poster is still there, the room then
+// gets a notice naming the pending activation, and the sealed secret itself follows from the
+// activation. The steps, in order, are what a custodian drives:
 //
-//   1. `pending_secret_deposits()`      the tasks waiting, each carrying the sealed deposit and
-//                                       the depositor's signed authorization;
-//   2. `secret_depositor(&task)`        the depositor's current device certificate from this
-//                                       endpoint's own authenticated facts, for the custodian's
-//                                       import policy (never a certificate the poster sent);
-//   3. `hold_secret_deposit(task, ..)`  once the custodian holds the import, screen the notice
-//                                       and offer it to the broker; or `reject_deposit`.
+//   1. `secret_deposits()`              the deposits to import, each already checked against the
+//                                       creator's rules, with its depositor authenticated;
+//   2. `take_secret_deposit(task, ..)`  once the custodian holds the import; or `reject_deposit`;
+//   3. `abandoned_deposits()`           those whose link ended before it was redeemed for them:
+//                                       what the custodian holds of them goes, and then
+//                                       `forget_deposit`.
 impl BrokerClient {
-    /// The secret deposits waiting on this endpoint's live secret boxes (at most
-    /// [`deposits::MAX_TASKS`] in each space).
-    pub async fn pending_secret_deposits(&self) -> Result<Vec<deposits::DepositTask>> {
-        let spaces: std::collections::BTreeSet<_> = self
-            .live_links()
-            .await?
-            .into_iter()
-            .filter(|d| d.verb == LinkVerb::Post && d.receiver.as_ref().is_some_and(|r| r.secret))
-            .map(|d| d.space)
-            .collect();
-        let mut tasks = Vec::new();
-        for space in spaces {
-            tasks.extend(
-                self.poll_deposits(space)
-                    .await?
-                    .into_iter()
-                    .filter(|task| task.deposit.secret),
-            );
-        }
-        Ok(tasks)
-    }
-
-    /// The depositor's certificate, resolved from this endpoint's own facts: the task is for a
-    /// secret box this endpoint created and may serve, and the depositor's authorization
-    /// verifies against a device the endpoint knows to be the depositor's.
-    pub async fn secret_depositor(
-        &self,
-        task: &deposits::DepositTask,
-    ) -> Result<rtk_proto::DeviceCertificate> {
-        let task = task.clone();
-        self.endpoint
-            .run(move |ctx| {
-                creator_task(ctx, &task)?;
-                let d = &task.declaration;
-                if d.receiver.as_ref().is_none_or(|r| !r.secret) {
-                    return Err(Outcome::PolicyDenied.into());
+    /// The secret deposits waiting on this endpoint's live secret boxes that its custodian has
+    /// yet to import. One the creator's rules refuse, or whose depositor this endpoint cannot
+    /// authenticate, is refused here for good: no custodian sees it, and no place of the box
+    /// stays taken by it.
+    pub async fn secret_deposits(&self) -> Result<Vec<SecretDeposit>> {
+        let mut found = Vec::new();
+        for (d, head) in self.waiting(true).await? {
+            match self.check_secret(&d, head.id).await {
+                Ok(deposit) => found.extend(deposit),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
                 }
-                let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
-                let facts = crate::facts::load(ctx.tx, authorization.statement.depositor)?
-                    .ok_or(Outcome::PolicyInputStale)?;
-                let certificate = facts
-                    .chain
-                    .iter()
-                    .map(|entry| entry.certificate.statement.clone())
-                    .find(|certificate| certificate.device == authorization.statement.device)
-                    .ok_or(Outcome::PolicyInputStale)?;
-                crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    &ctx.inner.trust,
-                    certificate.principal,
-                    certificate.device,
-                )?;
-                task.deposit.check(d).map_err(mapped)?;
-                verify_depositor(&task.deposit, authorization, &certificate)?;
-                Ok(certificate)
-            })
-            .await
+            }
+        }
+        Ok(found)
     }
 
-    /// Screen a secret deposit the custodian now holds pending activation. The room's notice
-    /// names the depositor, the handle and the activation `proposal`, never the value; it is
-    /// sent once the broker commits the redemption, which `drive_deposits` completes.
-    pub async fn hold_secret_deposit(
+    async fn check_secret(&self, d: &Declaration, id: [u8; 32]) -> Result<Option<SecretDeposit>> {
+        let task = self.fetch_deposit((d.space, d.link, d.level), id).await?;
+        let checked = task.clone();
+        let verdict = self
+            .endpoint
+            .run(move |ctx| {
+                if let Err(outcome) = admits(ctx, &checked, true)? {
+                    return Ok(Err(outcome));
+                }
+                let certificate = match crate::receive::verdict(depositor(ctx, &checked))? {
+                    Ok(certificate) => certificate,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
+                // Noted before the custodian sees the value, so that a crash, or the link's end,
+                // between the two leaves nothing behind.
+                begin(ctx, &checked, Stage::Importing)?;
+                Ok(Ok(certificate))
+            })
+            .await?;
+        match verdict {
+            Ok(certificate) => Ok(Some(SecretDeposit { task, certificate })),
+            Err(outcome) => self.reject_deposit(&task, outcome).await.map(|()| None),
+        }
+    }
+
+    /// The custodian holds `deposit`, pending activation: accept it. The room's notice names the
+    /// depositor, the secret and the activation `proposal`, never the value.
+    pub async fn take_secret_deposit(
         &self,
-        task: deposits::DepositTask,
-        certificate: rtk_proto::DeviceCertificate,
+        deposit: SecretDeposit,
         name: String,
         proposal: rtk_types::ProposalId,
     ) -> Result<()> {
-        let refused = task.clone();
-        let landing = self
-            .endpoint
-            .run_changed(move |ctx| {
-                if let Some(existing) = ctx.tx.get::<Landing>(LANDING, &task.id)? {
-                    return Ok(Ok(existing));
+        let SecretDeposit { task, certificate } = deposit;
+        self.endpoint
+            .run(move |ctx| {
+                let taking: Taking = ctx.tx.get(TAKING, &task.id)?.ok_or(Outcome::NotFound)?;
+                if taking.stage != Stage::Importing {
+                    return Ok(());
                 }
-                if ctx.tx.scan::<Landing>(LANDING, &[])?.len() >= MAX_LANDINGS {
-                    return Err(Outcome::Overloaded.into());
-                }
-                let d = task.declaration.clone();
-                creator_task(ctx, &task)?;
-                let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
-                verify_depositor(&task.deposit, authorization, &certificate)?;
-                if let Err(error) = consents(ctx, &d, true) {
-                    return match error.outcome() {
-                        outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
-                            Ok(Err(outcome))
-                        }
-                        _ => Err(error),
-                    };
-                }
-                let importer = task.deposit.depositor;
-                let digest = task.deposit.digest().map_err(mapped)?;
                 let text = format!(
                     "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
                      It is not usable until its creator activates {proposal}",
                     certificate.principal
                 );
-                let payload = Payload::External(rtk_proto::ExternalPayload {
-                    source: poster(d.link),
-                    event_id: data_encoding::HEXLOWER.encode(&digest),
-                    content: text.into_bytes(),
-                    received_at: ctx.now,
-                });
-                hold_message(ctx, task, payload, importer).map(Ok)
+                keep_content(ctx, &task, text.into_bytes())?;
+                put(ctx, task.id, &taking, Stage::Accepting)
             })
             .await?;
-        match landing {
-            Ok(landing) => self.send_screened(&landing).await,
-            Err(outcome) => self.reject_deposit(&refused, outcome).await,
+        self.advance_deposits().await
+    }
+
+    /// The secret deposits whose link ended, or was used up, before it was redeemed for them.
+    pub async fn abandoned_deposits(&self) -> Result<Vec<AbandonedDeposit>> {
+        let mut abandoned = Vec::new();
+        for (id, taking) in self.taking().await? {
+            let gone = match taking.stage {
+                Stage::Abandoned => true,
+                Stage::Importing => self
+                    .fetch_deposit((taking.space, taking.link, taking.level), id)
+                    .await
+                    .is_err_and(|error| error.outcome() == Outcome::NotFound),
+                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_) => false,
+            };
+            if gone {
+                abandoned.push(AbandonedDeposit {
+                    id,
+                    link: taking.link,
+                    digest: taking.digest,
+                });
+            }
         }
+        Ok(abandoned)
+    }
+
+    /// Nothing is left of an abandoned deposit.
+    pub async fn forget_deposit(&self, deposit: AbandonedDeposit) -> Result<()> {
+        self.endpoint.run(move |ctx| forget(ctx, &deposit.id)).await
     }
 }
 
@@ -631,13 +824,12 @@ impl Endpoint {
     /// Post a deposit to a drop box this endpoint opened ([`BrokerClient::open_drop_box`]),
     /// authenticated by the box's bearer factor and, for a secret box, by this device's
     /// signature over the sealed ciphertext. `ciphertext` is the age file sealed to the box's
-    /// receiver key (for a secret box, the receiver's custodian key). Returns where the broker
-    /// sequenced the deposit.
+    /// receiver key (for a secret box, the receiver's custodian key). Posting the same ciphertext
+    /// again is the same deposit. Returns where the broker sequenced it.
     pub async fn post_deposit(
         &self,
         link: LinkId,
         ciphertext: Vec<u8>,
-        request_id: RequestId,
         network: &rtk_net::Network,
     ) -> Result<rtk_proto::SignedAnnotation> {
         if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT {
@@ -664,9 +856,12 @@ impl Endpoint {
                             ctx.inner.keys().signing(),
                         )
                         .map_err(mapped)?;
+                    let card = IdentityCard::of(ctx, ctx.principal()?)?
+                        .ok_or(Outcome::PolicyInputStale)?;
                     rtk_codec::to_vec(&deposits::SecretDepositSubmission {
                         deposit,
                         authorization,
+                        introduction: rtk_codec::to_vec(&card)?.into(),
                     })?
                 } else {
                     deposit.ciphertext
@@ -695,11 +890,6 @@ impl Endpoint {
         header.set_sensitive(true);
         request.headers.insert(http::header::AUTHORIZATION, header);
         request.headers.insert(
-            "x-rtk-request-id",
-            http::HeaderValue::from_str(&request_id.to_string())
-                .map_err(|_| SdkError::from(Outcome::Malformed))?,
-        );
-        request.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static(if secret {
                 "application/vnd.ratatoskr.secret-deposit"
@@ -723,6 +913,14 @@ impl Endpoint {
         // or full, or the receiver did not take the deposit.
         if answer.status == http::StatusCode::NOT_FOUND {
             return Err(Outcome::NotFound.into());
+        }
+        // Too many deposits wait on the box, or too many requests came from here: nothing was
+        // taken, and it may be tried again.
+        if matches!(
+            answer.status,
+            http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::TOO_MANY_REQUESTS
+        ) {
+            return Err(Outcome::Overloaded.into());
         }
         if !answer.status.is_success()
             || answer

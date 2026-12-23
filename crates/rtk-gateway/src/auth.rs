@@ -165,6 +165,10 @@ fn credential_key(bytes: &[u8]) -> Vec<u8> {
 fn class_key(assistant: &Assistant) -> Vec<u8> {
     format!("assistant/{assistant:?}").into_bytes()
 }
+/// The signed record an assistant's classification was last taken from.
+fn accepted_key(assistant: &Assistant) -> Vec<u8> {
+    format!("examination/{assistant:?}").into_bytes()
+}
 fn classification(
     tx: &rusqlite::Transaction<'_>,
     assistant: &Assistant,
@@ -316,12 +320,12 @@ impl AuthStore {
     }
     /// The trusted release/evidence importer records the examined result; this method is
     /// deliberately absent from REST/MCP. Failed checks preserve the construction floor.
+    /// Presenting the accepted record again changes nothing, a demotion since then included.
     pub async fn record_classification(
         &self,
         mut record: Classification,
-        trust: rtk_sdk::ReleaseTrust,
+        trust: rtk_sdk::services::kt::ReleaseTrust,
         release: rtk_sdk::services::kt::ReleaseUpdate,
-        installed: u64,
     ) -> Result<()> {
         let _transition = self.transitions.lock().await;
         let clock = self.endpoint.clock();
@@ -335,9 +339,24 @@ impl AuthStore {
                 if release.artifact.digest != digest {
                     return Err(Error::from(Outcome::SignatureInvalid));
                 }
+                let accepted_key = accepted_key(&record.assistant);
+                let accepted: Option<rtk_sdk::services::kt::ReleaseArtifact> =
+                    private.with_txn(|tx| get(tx, &accepted_key))?;
+                if accepted.as_ref() == Some(&release.artifact) {
+                    return Ok(Default::default());
+                }
+                if accepted
+                    .as_ref()
+                    .is_some_and(|old| old.version == release.artifact.version)
+                {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "a different examination record already has this version",
+                    ));
+                }
                 rtk_sdk::services::kt::verify_release_update(
                     &release,
-                    installed,
+                    accepted.map_or(0, |old| old.version),
                     &trust.signers,
                     &trust.witnesses,
                     None,
@@ -376,6 +395,7 @@ impl AuthStore {
                             }
                         }
                         put(tx, &class_key(&record.assistant), &record)?;
+                        put(tx, &accepted_key, &release.artifact)?;
                         Ok(qualified)
                     })
                     .map_err(Error::from)
@@ -388,6 +408,8 @@ impl AuthStore {
         }
         Ok(())
     }
+    /// An operator's own failed check (A1: "not shown (date)"). It needs no signature, because
+    /// it can only close what a signed record opened.
     pub async fn record_failed_examination(&self, assistant: Assistant) -> Result<()> {
         let _transition = self.transitions.lock().await;
         let at = self.endpoint.now();

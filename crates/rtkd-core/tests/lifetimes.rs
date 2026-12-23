@@ -8,7 +8,7 @@ use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_sdk::local_broker::{self, LocalSequencer};
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
 use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
-use rtkd_core::identity::maintenance_round;
+use rtkd_core::config::ConsentConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,11 @@ const WAIT: Duration = Duration::from_secs(60);
 
 fn days(days: u64) -> DurationMs {
     DurationMs::from_days(days)
+}
+
+/// One maintenance round of `runtime`, as `rtkd run` makes them.
+async fn maintain(runtime: &EndpointRuntime, founder: &EndpointRuntime) -> rtkd_core::Result<()> {
+    rtkd_core::identity::maintenance_round(runtime, founder, &ConsentConfig::default()).await
 }
 
 async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
@@ -116,7 +121,7 @@ impl Installation {
     async fn round(&self) {
         for runtime in [&self.founder, &self.agent, &self.founder, &self.agent] {
             until("a maintenance round", async || {
-                maintenance_round(runtime).await.is_ok()
+                maintain(runtime, &self.founder).await.is_ok()
             })
             .await;
         }
@@ -236,7 +241,7 @@ async fn a_week_without_the_authority_breaks_nothing_and_a_longer_absence_heals(
     for _ in 0..8 {
         home.clock.advance(days(1));
         until("the agent goes on without the authority", async || {
-            maintenance_round(&home.agent).await.is_ok()
+            maintain(&home.agent, &home.founder).await.is_ok()
         })
         .await;
         home.works().await;
@@ -246,7 +251,7 @@ async fn a_week_without_the_authority_breaks_nothing_and_a_longer_absence_heals(
     home.clock.advance(days(14));
     let lapsed = home.agent.endpoint().credential_expiry().await.unwrap();
     assert!(lapsed < home.clock.now());
-    assert!(maintenance_round(&home.agent).await.is_err());
+    assert!(maintain(&home.agent, &home.founder).await.is_err());
     home.round().await;
     home.works().await;
     home.close().await;
@@ -272,13 +277,13 @@ async fn a_revoked_principal_is_left_to_lapse() {
         .unwrap();
     home.clock.advance(days(21));
     until("the founder's round", async || {
-        maintenance_round(&home.founder).await.is_ok()
+        maintain(&home.founder, &home.founder).await.is_ok()
     })
     .await;
     assert_eq!(home.expiry_of(revoked).await, before);
     assert!(home.expiry_of(home.founder.principal()).await > before);
     // The device still holds its key and an unexpired credential, and gets nothing for them.
-    assert!(maintenance_round(&home.agent).await.is_err());
+    assert!(maintain(&home.agent, &home.founder).await.is_err());
     assert_eq!(
         home.agent.endpoint().credential_expiry().await.unwrap(),
         before

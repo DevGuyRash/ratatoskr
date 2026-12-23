@@ -33,8 +33,7 @@ mod dropbox;
 mod open;
 mod shortener;
 
-pub use dropbox::MAX_CIPHERTEXT;
-pub(crate) use dropbox::holds_send as holds_deposit;
+pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -307,6 +306,13 @@ struct Saved {
     /// The cause serving was ended for, once this endpoint did so, and when.
     ended: Option<EndedBy>,
     ended_at: Option<Timestamp>,
+}
+
+impl Saved {
+    /// Whether the link serves no more, as far as its creator knows.
+    fn over(&self, now: Timestamp) -> bool {
+        self.ended.is_some() || self.draft.expiry <= now
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -920,6 +926,17 @@ impl Endpoint {
                 .tx
                 .get::<Declared>(DECLARED, link.as_bytes())?
                 .map(|declared| declared.space))
+        })
+        .await
+    }
+
+    /// Whether a link this endpoint created serves no more. False for one it does not know (yet).
+    pub async fn link_over(&self, link: LinkId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .get::<Saved>(RECORD, link.as_bytes())?
+                .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }

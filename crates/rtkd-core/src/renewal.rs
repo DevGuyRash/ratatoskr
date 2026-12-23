@@ -66,14 +66,12 @@ const MEMBER_OVERDUE: &str = "the identity authority of its organization has not
 
 /// Whether the authority key that certifies this daemon's principal is kept here.
 async fn founded_here(runtime: &EndpointRuntime) -> bool {
-    let (Ok(keys), Ok(identity)) = (runtime.identity_keys(), runtime.endpoint().identity().await)
-    else {
+    let Ok(identity) = runtime.endpoint().identity().await else {
         return false;
     };
-    matches!(
-        keys.signing_key(crate::endpoint::AUTHORITY_KEY),
-        Ok(Some(key)) if key.verifying_key() == identity.authority.key
-    )
+    crate::identity::founded_org(runtime, identity.credential.statement.org)
+        .await
+        .unwrap_or(false)
 }
 
 const REVIEW: &str = "it accepts no new conversations, invitations or requests by itself after that, until a person reviews what it accepts: `rtk consent review`, with `--agent NAME` for a further agent";
