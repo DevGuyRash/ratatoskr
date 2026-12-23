@@ -2026,15 +2026,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     // The daemon's controllers are destroyed by now. A spoiled or withheld result leaves nobody
     // without control: the device keeps to its answer, whatever else it is asked, and the same
     // admission gives the result again.
-    assert_eq!(
-        second_device::answer(&person, later, elsewhere(principal))
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
-    let genuine = second_device::invitation(&shown).unwrap();
-    let again = second_device::answer(&person, genuine, elsewhere(principal))
+    let again = second_device::answer(&person, later, elsewhere(principal))
         .await
         .unwrap();
     assert_eq!(again, (answered.clone(), code.clone()));
@@ -2050,7 +2042,10 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
             .outcome(),
         Outcome::PolicyDenied
     );
-    second_device::take_on(&person, &handover).await.unwrap();
+    // A device that was cut off while it took the result on takes it on again.
+    for _ in 0..2 {
+        second_device::take_on(&person, &handover).await.unwrap();
+    }
     assert_eq!(person.endpoint().controller_set().await.unwrap(), after.0);
 }
 

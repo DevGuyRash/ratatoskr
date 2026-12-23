@@ -298,11 +298,14 @@ fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
 /// On the second device: make its keys and answer the daemon's invitation. Prints the answer to
 /// carry back and the code the person types on the daemon's machine.
 pub async fn join(state: &Path) -> Result<()> {
-    let invitation = invitation(&read().await?)?;
     if let Some(answered) = answered(state)? {
-        let (answer, code) = again(&answered, &invitation)?;
+        eprintln!(
+            "rtkd: this device answered an invitation before, and this is that answer again; to answer another one, use a new --state-dir"
+        );
+        let (answer, code) = again(&answered)?;
         return print(&serde_json::json!({ "handover": answer, "code": code }));
     }
+    let invitation = invitation(&read().await?)?;
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -332,15 +335,10 @@ fn answered(state: &Path) -> Result<Option<Answer>> {
     }
 }
 
-/// The answer given before, for the same invitation. It is never replaced: the daemon may have
-/// made the keys in it the controllers already, and what comes back belongs to it alone.
-fn again(answered: &Answer, invitation: &Signed<Invitation>) -> Result<(String, String)> {
-    if answered.invitation != *invitation {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "this device answered another invitation. If the daemon admitted it, repeat that admission with the same answer and code and carry the result here; to start over, use a new --state-dir",
-        ));
-    }
+/// The answer given before, whatever this device is asked now. It is never replaced: the daemon may
+/// have made the keys in it the controllers already, and what comes back belongs to it alone. The
+/// daemon takes it only as the answer to its own invitation, so nothing is won by asking twice.
+fn again(answered: &Answer) -> Result<(String, String)> {
     Ok((text(answered)?, answered.code()?))
 }
 
@@ -352,7 +350,7 @@ pub async fn answer(
     host: HostMark,
 ) -> Result<(String, String)> {
     if let Some(answered) = answered(runtime.state_directory())? {
-        return again(&answered, &invitation);
+        return again(&answered);
     }
     let endpoint = runtime.endpoint();
     let shown = &invitation.statement;
@@ -718,10 +716,14 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         ));
     }
     let endpoint = runtime.endpoint();
-    let identity = endpoint
-        .install_link(handover.approval)
-        .await
-        .map_err(domain)?;
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == handover.approval.certificate => identity,
+        _ => endpoint
+            .install_link(handover.approval)
+            .await
+            .map_err(domain)?,
+    };
     runtime.save_bootstrap(identity)?;
     endpoint
         .take_identity_notices(handover.journal)
