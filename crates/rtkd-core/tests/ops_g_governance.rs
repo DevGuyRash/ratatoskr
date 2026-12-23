@@ -1300,10 +1300,10 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
             )
             .status;
             assert!(
-                progress.status.outcome.is_none(),
+                progress.outcome.is_none(),
                 "join validation failed: {progress:?}"
             );
-            if progress.status.accepted {
+            if progress.accepted {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

@@ -282,6 +282,11 @@ pub(crate) fn held_view(
     })
 }
 
+/// Bytes whose operation or kind names no schema here.
+fn untyped(bytes: &[u8]) -> ValueView {
+    arguments::decode_untyped(bytes).into()
+}
+
 /// What came from outside the space, as `told` says who vouches for it (§17.3, §17.6).
 fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Content {
     let provenance = Some(told.statement());
@@ -521,7 +526,6 @@ fn content(
     #[cfg(not(feature = "calls"))]
     let announced = None;
     let arguments = |op: &str, bytes: &[u8]| arguments::decode(registry, op, bytes).into();
-    let untyped = |bytes: &[u8]| ValueView::from(arguments::decode_untyped(bytes));
     Ok(match payload {
         Payload::Text(text) => Content {
             text: Some(text.text),
@@ -676,7 +680,7 @@ fn controlled(control: ControlPayload) -> Result<Content> {
             details,
         } => ControlView::OutcomeDetails {
             attempt: attempt_id,
-            details: arguments::decode_untyped(&details).into(),
+            details: untyped(&details),
         },
         ControlPayload::Domain { name, body } => match name.as_str() {
             crate::SUMMARY_CONTROL => {

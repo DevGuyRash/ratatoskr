@@ -374,6 +374,7 @@ fn preserved(ctx: &Ctx<'_>, source: MessageRef) -> Result<Option<EncryptedReport
         .get::<EncryptedReport>(PRESERVED, &crate::store::seq_key(source.space, source.seq))?
         .filter(|packet| packet.source == source && packet.expires > ctx.now))
 }
+/// Open a packet sealed to this device's moderator key.
 fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
         return Err(Outcome::NotVisible.into());
@@ -664,27 +665,6 @@ impl Endpoint {
     }
 }
 
-/// Open a packet sealed to this device's moderator key.
-pub(crate) fn open(
-    ctx: &Ctx<'_>,
-    packet: &EncryptedReport,
-) -> Result<rtk_retention::report::FrankedReport> {
-    if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
-        return Err(Outcome::NotVisible.into());
-    }
-    let key = ctx
-        .inner
-        .keystore
-        .agreement_key(KEY)?
-        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let aad = rtk_codec::to_vec(&(packet.source, packet.recipient, packet.expires))?;
-    let bytes = rtk_crypto::hpke_open(&key, b"ratatoskr.report", &aad, &packet.envelope)?;
-    let report = rtk_retention::report::FrankedReport::decode(&bytes)?;
-    if report.annotation().statement.message_ref() != packet.source {
-        return Err(Outcome::TargetMismatch.into());
-    }
-    Ok(report)
-}
 pub struct ReportSystem {
     endpoint: Endpoint,
     plan: ReportPlan,
