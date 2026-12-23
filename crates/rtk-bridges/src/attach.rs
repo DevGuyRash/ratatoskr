@@ -498,7 +498,18 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
-    // The bridge is still a member: whoever reads it is told that it speaks for the platform no
+    // Nothing the bridge still answers lets it in. Should it be coming in right now, it becomes the
+    // member an attached bridge stays after this.
+    if let Some(bridge) = registration.bridge().await? {
+        match endpoint
+            .end_invitations(registration.config().space, bridge)
+            .await
+        {
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CasConflict => {}
+            ended => ended.map_err(mapped)?,
+        }
+    }
+    // An attached bridge is still a member: whoever reads it is told that it speaks for the platform no
     // more. Detaching again says so again, should this not have been queued.
     endpoint
         .announce_detached(registration.config().space, registration.config().id)

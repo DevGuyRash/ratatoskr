@@ -459,8 +459,9 @@ pub(crate) fn epoch_started(
         &mut open,
     );
     put_admissions(ctx, space, &open)?;
-    crate::governance::follow_roster(ctx, space, &mut record.policy, &group.members, removes, at)?;
+    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
+    crate::permission::follow_roster(ctx, space, committer.device, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
     let digest = capture(ctx, space)?.digest()?;

@@ -381,12 +381,7 @@ impl Endpoint {
     pub async fn approve_join_request(&self, request: RequestId) -> Result<JoinHandoff> {
         self.run(move |ctx| {
             let pending = pending_request(ctx, None, request)?;
-            let invitation = crate::space::invite_requested(
-                ctx,
-                pending.space,
-                pending.requester,
-                pending.intent,
-            )?;
+            let invitation = crate::space::invite_requested(ctx, pending)?;
             let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })

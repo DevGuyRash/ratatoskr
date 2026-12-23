@@ -214,6 +214,7 @@ pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
+mod permission;
 mod posts;
 mod posture;
 mod preflight;
