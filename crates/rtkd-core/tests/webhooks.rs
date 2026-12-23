@@ -192,6 +192,7 @@ struct Running {
     bob: Daemon,
     custody: Custody,
     _state: tempfile::TempDir,
+    _fresh: world::Fresh,
 }
 impl Running {
     async fn start(webhooks: &str, custody: Option<Custody>) -> Self {
@@ -289,6 +290,7 @@ impl Running {
         let bob = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
         let running = Self {
             url: format!("{origin}/hook"),
+            _fresh: base.stay_fresh(),
             base,
             clock,
             sink,
@@ -462,6 +464,24 @@ impl Running {
             .await
             .reply;
         assert_eq!(outcome(reply), Outcome::DurablyQueued);
+    }
+    /// Wait until the sink has received `count` deliveries, of which the last is `message`'s.
+    async fn sent_again(
+        &self,
+        id: RegistrationId,
+        message: MessageRef,
+        count: usize,
+    ) -> Vec<Delivery> {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while self.sink.deliveries().len() < count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "not sent again: {:?}",
+                self.undelivered(id, message).await
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        self.sink.deliveries()
     }
     /// Whether Alice's endpoint still keeps `words` with its webhooks.
     fn keeps(&self, words: &str) -> bool {
@@ -1736,7 +1756,7 @@ async fn egress() {
         ),
         Outcome::DurablyQueued
     );
-    let seen = r.sink.wait_for(4, PATIENCE).await;
+    let seen = r.sent_again(id, lost, 4).await;
     assert_eq!(
         header(&seen[2], "webhook-id"),
         header(&seen[3], "webhook-id")
@@ -1876,7 +1896,7 @@ async fn severed() {
     let not = r.undelivered(id, messages[1]).await.unwrap();
     r.reconciles(&not, rtk_proto::Resolution::ConfirmedNotDone)
         .await;
-    let seen = r.sink.wait_for(3, PATIENCE).await;
+    let seen = r.sent_again(id, messages[1], 3).await;
     assert_eq!(
         header(&seen[1], "webhook-id"),
         header(&seen[2], "webhook-id")
