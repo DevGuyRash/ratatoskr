@@ -903,7 +903,7 @@ impl Endpoint {
                     .run(move |ctx| crate::link_join::waiting(ctx, link, request))
                     .await?;
                 match client
-                    .refuse_ticket(source, level, (*redemption).clone(), !lapsed)
+                    .refuse_ticket(source, level, (**redemption).clone(), !lapsed)
                     .await
                 {
                     // The link ended, or its ticket was used up: there is nothing to free.
