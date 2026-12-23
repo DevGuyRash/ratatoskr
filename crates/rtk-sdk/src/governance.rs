@@ -1625,8 +1625,9 @@ impl SpacePolicy {
 /// Follow the roster after a commit that took out the leaves in `removes` (§12.2). A device whose
 /// leaf is gone certifies no key any more, and the grants it issued under that key end with it;
 /// one readmitted with a fresh leaf (§4.6) certifies a key anew. A principal that lost its last
-/// device leaves the table of members, the grants to it and every way back in that this device
-/// held open for it end, and what roles and an authority snapshot conferred on it by name lapses.
+/// device leaves the table of members, the grants to it end, and what roles and an authority
+/// snapshot conferred on it by name lapses. Whoever lost a device loses every way in that this
+/// device held open for it.
 pub(crate) fn follow_roster(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -1648,8 +1649,15 @@ pub(crate) fn follow_roster(
     for principal in &left {
         lapse(policy, *principal);
         policy.rights.remove(principal);
-        // Nor does it come back by an invitation or an approval from before.
-        space::end_admissions(ctx, space, Some(*principal))?;
+    }
+    // No device that was taken out comes back by an invitation or an approval from before.
+    let gone: BTreeSet<_> = removes
+        .iter()
+        .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .map(|removed| removed.principal)
+        .collect();
+    for principal in gone {
+        space::end_admissions(ctx, space, Some(principal))?;
     }
     let creator = policy.creator;
     let issuers = &policy.issuers;

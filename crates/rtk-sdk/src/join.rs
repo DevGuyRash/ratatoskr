@@ -450,7 +450,7 @@ pub(crate) fn receive_join_notice(
     let record = crate::space::load(ctx.tx, space)?;
     let holder = record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
         || record.policy.holds_at(ctx.principal()?, "admit", ctx.now);
-    if !holder || requester == record.policy.creator {
+    if !holder {
         return Ok(());
     }
     // Rejected airlock items do not hold the ordered cursor. The shared notice handler
@@ -462,6 +462,10 @@ pub(crate) fn receive_join_notice(
         || sealed_request.sealed.requester != requester
     {
         return Err(Outcome::Malformed.into());
+    }
+    // This device's own request, from before it came in.
+    if sealed_request.sealed.device == ctx.inner.device {
+        return Ok(());
     }
     open_and_store_join_request(ctx, sealed_request)
 }

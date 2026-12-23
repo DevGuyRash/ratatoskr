@@ -90,10 +90,12 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
 /// An approval can wait at its requester for two weeks. It lets somebody in only if it could be
 /// given again now. This is everything that ends one, and where that is asked at admission:
 ///
-/// - The requester is removed or leaves: `governance::follow_roster` ends its requests and every
-///   invitation to it at each member that applies the commit, and `space::accept_welcome` ends
-///   all of them at a device that was away. There is no ban that outlasts a removal.
-/// - The requester came in another way: here.
+/// - The requester is removed or leaves, with one device or with all: `governance::follow_roster`
+///   ends its requests and every invitation to it at each member that applies the commit, and
+///   `space::accept_welcome` ends all of them at a device that was away. An invitation names a
+///   principal, so a removed device would otherwise return by one meant for another. There is no
+///   ban that outlasts a removal.
+/// - The requesting device came in another way: here.
 /// - The approver takes it back: here. Only the device that approved can, because it alone holds
 ///   the invitation.
 /// - A rule ends, names another agent, or no longer covers the requester's org: here.
@@ -122,9 +124,10 @@ pub(crate) fn judge_request(
     }
     let me = ctx.principal()?;
     let requester = intent.requester;
+    // Another device of a member may ask to come in as well.
     let inside = space::roster(ctx, record.space)?
         .iter()
-        .any(|member| member.principal == requester);
+        .any(|member| member.device == intent.device);
     if inside
         || crate::join_flow::withdrawn(ctx, intent.request)?
         || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly

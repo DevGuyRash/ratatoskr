@@ -2744,6 +2744,75 @@ async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
     shutdown(world).await;
 }
 
+/// One person with two computers: the second asks to come in, and the first lets it in. The
+/// exchange is between devices, so the first does not take its own invitation for the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_second_device_is_let_in_by_the_first() {
+    let mut world = world().await;
+    let space = listed_community(&world).await;
+    let second = world.alice.link_device(&world.pki, 7441).await;
+    let identity = second.endpoint.identity().await.unwrap();
+    let chain = &world.alice.facts.chain;
+    let devices = chain
+        .iter()
+        .map(|entry| entry.certificate.statement.clone())
+        .collect();
+    world
+        .broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(second.principal),
+            rtk_kt::KtEntry {
+                principal: second.principal,
+                devices,
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            world.pki.now(),
+        )
+        .unwrap();
+    let client = connect(&world, &second);
+    client.connected(WAIT).await.unwrap();
+    client.register_endpoint_state().await.unwrap();
+    let first = &world.alice.endpoint;
+    let request = rtk_types::RequestId::from_bytes([34; 16]);
+    let key = first.admission_public_key(space).await.unwrap();
+    let sealed = second
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "my laptop".into())
+        .await
+        .unwrap();
+    second.endpoint.queue_join_submission(sealed).await.unwrap();
+    second.endpoint.drive_pending_joins(&client).await.unwrap();
+    common::eventually(first, || async {
+        !first.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    first.queue_join_decision(request, true).await.unwrap();
+    // The approver sends its invitation, and polls before the other device has answered.
+    for _ in 0..3 {
+        first.drive_pending_joins(&world.client).await.unwrap();
+        let progress = first.join_progress(request).await.unwrap().unwrap();
+        assert_eq!(progress.status, rtk_sdk::JoinStatus::Pending);
+    }
+    common::eventually(&second.endpoint, || async {
+        second.endpoint.drive_pending_joins(&client).await.unwrap();
+        first.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+        let progress = second.endpoint.join_progress(request).await.unwrap();
+        progress.unwrap().status == rtk_sdk::JoinStatus::Admitted
+    })
+    .await;
+    let devices = first
+        .managed_member_devices(space, second.principal, false)
+        .await
+        .unwrap();
+    assert!(devices.contains(&second.device), "{devices:?}");
+    client.close().await;
+    shutdown(world).await;
+}
+
 /// A change of the policy counts from when its author makes it: until it is applied, that device
 /// lets nobody in by what it is about to replace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

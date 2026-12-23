@@ -566,6 +566,10 @@ struct ClaimRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct JoinPending {
     requester: PrincipalId,
+    /// The device that asks. One person's second device may ask the first to let it in, so who
+    /// speaks in the exchange, and to whom, goes by device.
+    #[serde(default)]
+    requester_device: Option<DeviceId>,
     approver: Option<PrincipalId>,
     /// The device that approved: it alone holds the invitation, so it alone answers the offer.
     #[serde(default)]
@@ -573,14 +577,23 @@ struct JoinPending {
     expires: Timestamp,
     phase: JoinPhase,
     /// Handoffs are retained until expiry so a requester can reconnect after receiving a reply.
-    responses: BTreeMap<PrincipalId, Vec<u8>>,
+    responses: BTreeMap<DeviceId, Vec<u8>>,
     #[serde(default)]
-    handoffs: BTreeMap<PrincipalId, (PrincipalId, Vec<u8>)>,
+    handoffs: BTreeMap<DeviceId, (PrincipalId, Vec<u8>)>,
     #[serde(default)]
     sealed: Vec<u8>,
     /// Whether a member device asks to be readmitted (§4.6), rather than a stranger to join.
     #[serde(default)]
     readmission: bool,
+}
+
+impl JoinPending {
+    fn asked_by(&self, caller: &Caller) -> bool {
+        self.requester == caller.principal && self.requester_device == Some(caller.device)
+    }
+    fn approved_by(&self, caller: &Caller) -> bool {
+        self.approver == Some(caller.principal) && self.approver_device == Some(caller.device)
+    }
 }
 
 /// A member device's open request to be readmitted (§4.6).
@@ -4095,7 +4108,7 @@ where
         if hidden
             && open
                 .as_ref()
-                .is_none_or(|open| open.requester != caller.principal || open.expires <= now)
+                .is_none_or(|open| !open.asked_by(&caller) || open.expires <= now)
         {
             return Err(BrokerError::not_found());
         }
@@ -4113,12 +4126,12 @@ where
             if value.expires <= now {
                 return Err(BrokerError::not_found());
             }
-            if value.requester != caller.principal && value.approver != Some(caller.principal) {
+            if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             return Ok(Accepted {
                 seq: None,
-                data: value.responses.get(&caller.principal).cloned(),
+                data: value.responses.get(&caller.device).cloned(),
             });
         }
         let lease = self.writable().await?;
@@ -4148,7 +4161,7 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
-            if value.handoffs.get(&caller.principal) == Some(&(recipient, response.clone())) {
+            if value.handoffs.get(&caller.device) == Some(&(recipient, response.clone())) {
                 return Ok(Accepted {
                     seq: None,
                     data: None,
@@ -4157,7 +4170,8 @@ where
             let decline = response == b"ratatoskr.join.declined";
             value
                 .handoffs
-                .insert(caller.principal, (recipient, response.clone()));
+                .insert(caller.device, (recipient, response.clone()));
+            let requester_device = value.requester_device.ok_or_else(BrokerError::not_found)?;
             match value.phase {
                 JoinPhase::AwaitApproval => {
                     let held = self.policy.rights_of(caller.principal);
@@ -4179,14 +4193,17 @@ where
                     } else {
                         JoinPhase::AwaitOffer
                     };
-                    value.responses.insert(recipient, response);
+                    value.responses.insert(requester_device, response);
                 }
                 JoinPhase::AwaitOffer => {
-                    if caller.principal != value.requester || Some(recipient) != value.approver {
+                    let Some(approver_device) = value
+                        .approver_device
+                        .filter(|_| value.asked_by(&caller) && Some(recipient) == value.approver)
+                    else {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
-                    }
-                    value.responses.remove(&caller.principal);
-                    value.responses.insert(recipient, response);
+                    };
+                    value.responses.remove(&caller.device);
+                    value.responses.insert(approver_device, response);
                     value.phase = if decline {
                         JoinPhase::Declined
                     } else {
@@ -4194,15 +4211,10 @@ where
                     };
                 }
                 JoinPhase::AwaitWelcome => {
-                    if Some(caller.principal) != value.approver
-                        || value
-                            .approver_device
-                            .is_some_and(|device| device != caller.device)
-                        || recipient != value.requester
-                    {
+                    if !value.approved_by(&caller) || recipient != value.requester {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
-                    value.responses.insert(recipient, response);
+                    value.responses.insert(requester_device, response);
                     value.phase = if decline {
                         JoinPhase::Declined
                     } else {
@@ -4237,7 +4249,7 @@ where
             });
         }
         if let Some(value) = &pending {
-            if value.requester == caller.principal {
+            if value.asked_by(&caller) {
                 if !value.sealed.is_empty() && value.sealed != sealed {
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
@@ -4248,9 +4260,8 @@ where
             }
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
-        if (!rejoining
-            && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
-                || self.roster.principals().contains(&caller.principal)))
+        // A device the roster holds is `rejoining`; another device of a member asks like anybody.
+        if (!rejoining && self.policy.join_mode == rtk_proto::JoinMode::InviteOnly)
             || !if rejoining {
                 self.shared.limiter.allow_identity(
                     "readmission",
@@ -4310,6 +4321,7 @@ where
         let value = JoinPending {
             readmission: rejoining,
             requester: caller.principal,
+            requester_device: Some(caller.device),
             approver: None,
             approver_device: None,
             expires: now.saturating_add(DurationMs::from_days(14)),
