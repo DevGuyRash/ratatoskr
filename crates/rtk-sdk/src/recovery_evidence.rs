@@ -167,7 +167,7 @@ impl Endpoint {
                 let space = crate::space::load(ctx.tx, p.space)?;
                 if p.device != ctx.inner.device
                     || p.observer == p.device
-                    || !space.policy.holds(principal, "read")
+                    || !space.policy.holds_at(principal, "read", ctx.now)
                 {
                     return Err(SdkError::Outcome(Outcome::NotAdmitted));
                 }

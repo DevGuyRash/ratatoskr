@@ -1,0 +1,698 @@
+//! Ping webhooks (PRD §17.3 "Ping webhook", §10.6, §25 C1): "something happened, up to here",
+//! to an HTTPS sink a member registered. The broker holds no content, so a ping carries none.
+//!
+//! One ping per registration is outstanding at a time and stands for everything sequenced since
+//! the last one the sink took, so a slow sink is told once and never flooded. It is stored before
+//! it is first sent and keeps its ID and bytes on every retry; only its timestamp and signature
+//! are fresh. The sink's keys are derived from the broker's own seed, one per generation.
+use crate::{
+    BrokerError, BrokerResult,
+    context::{Caller, Shared, authority},
+    keys::WebhookMacs,
+    member_hook::{Operation, denied, mapped},
+    wire::{self, PingHook, PingHookAction, PingHookStatus},
+};
+use rtk_crypto::OsRng;
+use rtk_proto::{DedupKey, RegistrationKind};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{
+    Generation, HasOutcome, Kind as MessageKind, Outcome, PrincipalId, RegistrationId, Seq,
+    SpaceId, Timestamp, WakeLevel, defaults,
+};
+use rtk_webhooks::{
+    WebhookSigner,
+    cloudevents::PingData,
+    event::{EventId, FrozenEvent},
+    records::DeadLettered,
+    registration::{Config, EffectScope, Kind, Registration, RegistrationChecks, Stance, State},
+    signing::SigningMode,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+/// Live ping registrations one member may hold in one space.
+pub(crate) const PER_REGISTRANT: usize = 16;
+/// Dead-letter records a registration keeps for its registrant.
+const DEAD_LETTERS: usize = 32;
+/// Log positions read at once while looking for activity.
+const PAGE: usize = 64;
+/// How long a round waits before it looks again.
+const ROUND: Duration = Duration::from_secs(5);
+
+/// Live registrations of one space: who holds each, and until when.
+pub(crate) type Index = BTreeMap<RegistrationId, (PrincipalId, Timestamp)>;
+
+pub(crate) fn key(id: RegistrationId) -> DedupKey {
+    wire::state_key("ping-hook", id.as_bytes())
+}
+pub(crate) fn index() -> DedupKey {
+    wire::state_key("ping-hook-index", &[])
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hook {
+    registration: Registration,
+    /// Who registered it: their current rights are read again on every round.
+    owner: Caller,
+    /// The generation that signs, and earlier ones a sink may still pin, with when they retired.
+    generation: Generation,
+    retired: Vec<(Generation, Timestamp)>,
+    /// Everything through here has been pinged about.
+    cursor: Seq,
+    pending: Option<Ping>,
+    dead: Vec<DeadLettered>,
+    /// What the registrant added to a ping (§17.3), which its sink then holds.
+    kind: bool,
+    wake_granted: bool,
+}
+/// The one outstanding ping.
+#[derive(Serialize, Deserialize)]
+struct Ping {
+    #[serde(with = "serde_bytes")]
+    event: Vec<u8>,
+    digest: [u8; 32],
+    created: Timestamp,
+    /// The activity it stands for: after `cursor`, through here.
+    through: Seq,
+    failures: u32,
+    due: Timestamp,
+}
+
+impl Hook {
+    async fn save<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        prior: Option<Vec<u8>>,
+        declare: bool,
+    ) -> BrokerResult<Vec<u8>>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let config = self.registration.config();
+        let updated = wire::encode(self)?;
+        Operation::Ping {
+            id: config.id,
+            registrant: config.registrant,
+            prior,
+            updated: updated.clone(),
+            live_until: (self.registration.state(shared.now()) != State::Removed)
+                .then_some(config.expires),
+            declare,
+        }
+        .submit(shared, config.space, config.device)
+        .await?;
+        Ok(updated)
+    }
+
+    fn signer<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        generation: Generation,
+    ) -> BrokerResult<WebhookSigner> {
+        let config = self.registration.config();
+        match config.signing_mode {
+            SigningMode::Ed25519 => shared.keys.webhook_signer(config.id, generation),
+            SigningMode::CompatHmac => {
+                Ok(WebhookSigner::CompatHmac(WebhookMacs::handle(generation)))
+            }
+        }
+    }
+    /// The status that answers a new key: the one time its shared secret is shown.
+    fn revealed<P, J>(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<PingHookStatus>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let mut status = self.status(shared)?;
+        let config = self.registration.config();
+        if config.signing_mode == SigningMode::CompatHmac {
+            status.secret = Some(
+                shared
+                    .keys
+                    .webhook_secret(config.id, self.generation)?
+                    .to_string(),
+            );
+        }
+        Ok(status)
+    }
+
+    fn status<P, J>(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<PingHookStatus>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let now = shared.now();
+        let registration = &self.registration;
+        let config = registration.config();
+        Ok(PingHookStatus {
+            registration: config.id,
+            sink_url: config.sink_url.clone(),
+            generation: self.generation,
+            expires: config.expires,
+            state: registration.state(now),
+            internal_exception: registration.internal_exception().map(str::to_owned),
+            challenge: registration
+                .pending_challenge(now)
+                .map(|challenge| wire::OriginChallenge {
+                    url: challenge.url(),
+                    token: challenge.token().to_owned(),
+                }),
+            // A shared secret has no public part to pin.
+            keys: std::iter::once(self.generation)
+                .chain(self.retired.iter().rev().map(|(generation, _)| *generation))
+                .filter_map(|generation| match self.signer(shared, generation) {
+                    Ok(WebhookSigner::Ed25519(key)) => Some(Ok(key.verifying_key().to_bytes())),
+                    Ok(WebhookSigner::CompatHmac(_)) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<BrokerResult<_>>()?,
+            secret: None,
+            retrying: self.pending.as_ref().map_or(0, |ping| ping.failures),
+            dead: self.dead.clone(),
+        })
+    }
+}
+
+/// The registration is still its owner's, in the journal and by their current rights.
+async fn live<P, J>(shared: &Arc<Shared<P, J>>, hook: &Hook) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    let config = hook.registration.config();
+    let authority = authority(shared);
+    if authority
+        .registration_owner(config.space, config.id)
+        .await?
+        != Some((config.registrant, RegistrationKind::Webhook))
+        || authority
+            .registration_removed(config.space, config.id)
+            .await?
+            .is_some()
+        || shared.is_revoked(config.registrant, config.device).await?
+    {
+        return Err(denied());
+    }
+    allowed(shared, &hook.owner, config.space).await
+}
+
+async fn allowed<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rights = crate::session::member_of(shared, caller, space).await?;
+    if crate::policy::holds(&rights, Kind::Ping.right()) {
+        Ok(())
+    } else {
+        Err(denied())
+    }
+}
+
+pub(crate) async fn request<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    input: PingHook,
+) -> BrokerResult<PingHookStatus>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    let PingHook { space, action } = input;
+    let network = || shared.member_hooks.network(shared.clock.clone());
+    let now = shared.now();
+    let id = match action {
+        PingHookAction::Declare {
+            registration: id,
+            sink_url,
+            expires,
+            signing,
+            kind,
+            wake_granted,
+        } => {
+            allowed(shared, caller, space).await?;
+            let config = Config {
+                id,
+                kind: Kind::Ping,
+                registrant: caller.principal,
+                device: caller.device,
+                space,
+                // Opaque to the sink: it names this registration and no space.
+                space_handle: id.to_string(),
+                sink_url,
+                sink_generation: Generation(1),
+                capability: rtk_proto::CapabilityRef(
+                    rtk_crypto::sha256(&wire::encode(&caller.certificate)?).to_vec(),
+                ),
+                scope: EffectScope::Notify,
+                stance: Stance::DuplicateTolerant,
+                selector: "all".into(),
+                expires,
+                signing_mode: signing,
+            };
+            let checks = RegistrationChecks {
+                right: Ok(()),
+                space_allows: Ok(()),
+                standing_approval: Err(Outcome::PolicyDenied),
+                scope_right_and_approval: Err(Outcome::PolicyDenied),
+                own_device: true,
+            };
+            let mut registration = Registration::propose(config, checks, network()?, now)
+                .await
+                .map_err(mapped)?;
+            registration.bind_ping(caller.device, now).map_err(mapped)?;
+            registration
+                .challenge(shared.keys.signing(), &mut OsRng, now)
+                .map_err(mapped)?;
+            let head = tail(shared, space, Seq(0)).await?;
+            let hook = Hook {
+                registration,
+                owner: caller.clone(),
+                generation: Generation(1),
+                retired: Vec::new(),
+                cursor: head,
+                pending: None,
+                dead: Vec::new(),
+                kind,
+                wake_granted,
+            };
+            hook.save(shared, None, true).await?;
+            activate(shared, space, id);
+            return hook.revealed(shared);
+        }
+        PingHookAction::Inspect(id) | PingHookAction::Verify(id) | PingHookAction::Rotate(id) => id,
+    };
+    let bytes = shared
+        .journals
+        .primary
+        .read_register(space, key(id))
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let mut hook: Hook = wire::decode(&bytes)?;
+    let config = hook.registration.config();
+    if config.registrant != caller.principal || config.space != space {
+        return Err(BrokerError::not_found());
+    }
+    if matches!(action, PingHookAction::Inspect(_)) {
+        let mut status = hook.status(shared)?;
+        if authority(shared)
+            .registration_removed(space, id)
+            .await?
+            .is_some()
+        {
+            status.state = State::Removed;
+            status.challenge = None;
+        }
+        return Ok(status);
+    }
+    live(shared, &hook).await?;
+    let rotated = matches!(action, PingHookAction::Rotate(_));
+    if rotated {
+        // The replaced key keeps signing beside the new one until the sink has proven the origin
+        // again and every ping that could be waiting under it is past its horizon.
+        if hook.retired.len() + 1 >= rtk_webhooks::signing::MAX_SIGNATURE_ENTRIES {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        hook.retired.push((hook.generation, now));
+        hook.generation = Generation(hook.generation.0 + 1);
+        hook.registration.signing_key_rotated();
+        hook.registration
+            .challenge(shared.keys.signing(), &mut OsRng, now)
+            .map_err(mapped)?;
+    } else if hook.registration.pending_challenge(now).is_some() {
+        hook.registration
+            .verify_challenge(
+                network()?,
+                shared.member_hooks.workers(),
+                shared.clock.as_ref(),
+            )
+            .await
+            .map_err(mapped)?;
+    } else if hook.registration.challenge_due(now) {
+        hook.registration
+            .challenge(shared.keys.signing(), &mut OsRng, now)
+            .map_err(mapped)?;
+    }
+    live(shared, &hook).await?;
+    hook.save(shared, Some(bytes), false).await?;
+    activate(shared, space, id);
+    if rotated {
+        hook.revealed(shared)
+    } else {
+        hook.status(shared)
+    }
+}
+
+pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, index())
+        .await?
+    {
+        for (id, (_, until)) in wire::decode::<Index>(&bytes)? {
+            if shared.now() < until {
+                activate(shared, space, id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Start the one worker of a registration, unless it runs. A failing sink holds only its own.
+fn activate<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, id: RegistrationId)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if !shared.member_hooks.begin_ping(space, id) {
+        return;
+    }
+    let broker = shared.clone();
+    shared.tracker.spawn(async move {
+        loop {
+            match round(&broker, space, id).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotFound | Outcome::PolicyDenied | Outcome::NotAdmitted
+                    ) =>
+                {
+                    tracing::debug!(%space, "ping registration no longer authorized");
+                    break;
+                }
+                Err(error) => tracing::warn!(%space, %error, "retrying ping round"),
+            }
+            tokio::select! {
+                () = broker.cancel.cancelled() => break,
+                () = tokio::time::sleep(ROUND) => {}
+            }
+        }
+        broker.member_hooks.end_ping(space, id);
+    });
+}
+
+/// The end of what there is to ping about after `after`.
+async fn tail<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, after: Seq) -> BrokerResult<Seq>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut last = after;
+    loop {
+        let page = shared
+            .journals
+            .primary
+            .read_space_from(space, Seq(last.0 + 1), PAGE)
+            .await?;
+        let Some(item) = page.last() else {
+            return Ok(last);
+        };
+        last = item.seq;
+    }
+}
+
+/// What a page of the log is, for a sink.
+struct Activity {
+    /// The kind of the last thing anyone said, if anyone said anything.
+    said: Option<MessageKind>,
+    /// Whether any of it is burn-classed.
+    burns: bool,
+    /// The highest wake granted for any of it.
+    wake: WakeLevel,
+    /// How far it goes.
+    last: Seq,
+}
+/// Read a page of the log after `after`.
+async fn activity<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    after: Seq,
+    through: Option<Seq>,
+) -> BrokerResult<Activity>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut activity = Activity {
+        said: None,
+        burns: false,
+        wake: WakeLevel::None,
+        last: after,
+    };
+    for item in shared
+        .journals
+        .primary
+        .read_space_from(space, Seq(after.0 + 1), PAGE)
+        .await?
+    {
+        if through.is_some_and(|through| item.seq > through) {
+            break;
+        }
+        activity.last = item.seq;
+        // A burned message has left the log, or is a tombstone that no longer decodes as one.
+        let Ok(wire::LogRecord::Message(message)) = wire::LogRecord::decode(&item.ciphertext)
+        else {
+            continue;
+        };
+        let header = &message.header.statement;
+        // Protocol traffic is not activity a person would be told of.
+        if header.kind != MessageKind::Control {
+            activity.said = Some(header.kind.clone());
+            activity.burns |= !header.burn_class.triggers.is_none();
+            let granted = message.grants.values().copied().max().unwrap_or_default();
+            activity.wake = activity.wake.max(granted);
+        }
+    }
+    Ok(activity)
+}
+
+async fn round<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    id: RegistrationId,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, key(id))
+        .await?
+    else {
+        return Ok(false);
+    };
+    let mut hook: Hook = wire::decode(&bytes)?;
+    live(shared, &hook).await?;
+    let now = shared.now();
+    let mut changed = false;
+    if hook.registration.challenge_due(now) && hook.registration.pending_challenge(now).is_none() {
+        // The owner sees the new token when they look; deliveries go on until the proof lapses.
+        hook.registration
+            .challenge(shared.keys.signing(), &mut OsRng, now)
+            .map_err(mapped)?;
+        changed = true;
+    }
+    if hook.registration.pending_challenge(now).is_none() && !hook.retired.is_empty() {
+        let pending = hook.pending.as_ref().map(|ping| ping.created);
+        let before = hook.retired.len();
+        hook.retired.retain(|(_, retired)| {
+            now < retired.saturating_add(defaults::RETRY_HORIZON)
+                || pending.is_some_and(|created| created < *retired)
+        });
+        changed |= hook.retired.len() != before;
+    }
+    match hook.registration.state(now) {
+        State::Removed => return Ok(false),
+        State::Verified => {}
+        // Paused until the origin is proven. What is sequenced meanwhile is pinged about after.
+        _ => {
+            if changed {
+                hook.save(shared, Some(bytes), false).await?;
+            }
+            return Ok(true);
+        }
+    }
+    let mut stored = bytes;
+    if hook.pending.is_none() {
+        let activity = activity(shared, space, hook.cursor, None).await?;
+        if activity.last == hook.cursor && !changed {
+            return Ok(true);
+        }
+        if activity.said.is_some() {
+            hook.pending = Some(ping(shared, &hook, &activity, now)?);
+        } else {
+            hook.cursor = activity.last;
+        }
+        // Stored before it is sent: a restart sends these bytes under this ID, or none.
+        stored = hook.save(shared, Some(stored), false).await?;
+    } else if changed {
+        stored = hook.save(shared, Some(stored), false).await?;
+    }
+    let Some(pending) = hook.pending.as_mut().filter(|ping| ping.due <= now) else {
+        return Ok(true);
+    };
+    // Everything it was about has burned: retrying it would only tell the sink of that.
+    let through = pending.through;
+    if pending.failures > 0
+        && activity(shared, space, hook.cursor, Some(through))
+            .await?
+            .said
+            .is_none()
+    {
+        hook.cursor = through;
+        hook.pending = None;
+        hook.save(shared, Some(stored), false).await?;
+        return Ok(true);
+    }
+    let event = FrozenEvent::restore(&pending.event, pending.digest).map_err(mapped)?;
+    let status = send(shared, &hook, &event).await;
+    let now = shared.now();
+    let Some(pending) = hook.pending.as_mut() else {
+        return Ok(true);
+    };
+    if status
+        .as_ref()
+        .is_ok_and(|status| (200..300).contains(status))
+    {
+        // §7.10: broker-observed. A 2xx says the sink took it, and nothing follows from that.
+        tracing::debug!(registration = %id, "webhook-delivered");
+        hook.cursor = through;
+        hook.pending = None;
+    } else {
+        pending.failures = pending.failures.saturating_add(1);
+        match rtk_delivery::retry_after(
+            hook.registration.retry_policy(),
+            pending.failures,
+            now,
+            pending.created,
+            &mut OsRng,
+        )
+        .map_err(|error| BrokerError::from_outcome(&error))?
+        {
+            rtk_delivery::RetryDecision::RetryAt(at) => pending.due = at,
+            _ => {
+                hook.dead.push(DeadLettered {
+                    registration: id,
+                    event: event.id().clone(),
+                    at: now,
+                    possible_duplicates: u64::from(pending.failures.saturating_sub(1)),
+                });
+                let excess = hook.dead.len().saturating_sub(DEAD_LETTERS);
+                hook.dead.drain(..excess);
+                hook.cursor = through;
+                hook.pending = None;
+            }
+        }
+    }
+    hook.save(shared, Some(stored), false).await?;
+    Ok(true)
+}
+
+/// A new ping for `activity`.
+fn ping<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    hook: &Hook,
+    activity: &Activity,
+    now: Timestamp,
+) -> BrokerResult<Ping> {
+    let last = activity.last;
+    let config = hook.registration.config();
+    let digest = rtk_crypto::sha256(&wire::encode(&(
+        "ratatoskr.ping",
+        config.id,
+        hook.cursor,
+        last,
+    ))?);
+    let event = FrozenEvent::ping(
+        EventId::new(data_encoding::HEXLOWER.encode(&digest)).map_err(mapped)?,
+        &format!(
+            "ratatoskr:broker/{}",
+            data_encoding::HEXLOWER.encode(&shared.keys.broker_id().0)
+        ),
+        now,
+        PingData {
+            subscription: config.id.to_string(),
+            space: config.space_handle.clone(),
+            cursor: Some(last.0),
+            kind: activity
+                .said
+                .as_ref()
+                .filter(|_| hook.kind)
+                .map(ToString::to_string),
+            wake_granted: hook.wake_granted.then_some(activity.wake),
+        },
+        activity.burns,
+    )
+    .map_err(mapped)?;
+    Ok(Ping {
+        event: event.snapshot().map_err(mapped)?.to_vec(),
+        digest: event.digest(),
+        created: now,
+        through: last,
+        failures: 0,
+        due: now,
+    })
+}
+
+async fn send<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    hook: &Hook,
+    event: &FrozenEvent,
+) -> BrokerResult<u16>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let service = &shared.member_hooks;
+    let config = hook.registration.config();
+    let permit = service
+        .workers()
+        .acquire(config.id, config.registrant, shared.now())
+        .map_err(mapped)?;
+    let signers = std::iter::once(hook.generation)
+        .chain(hook.retired.iter().map(|(generation, _)| *generation))
+        .map(|generation| hook.signer(shared, generation))
+        .collect::<BrokerResult<Vec<_>>>()?;
+    let progress = rtk_net::SendProgress::default();
+    let result = rtk_webhooks::send::Sender {
+        network: service.network(shared.clock.clone())?,
+        compute: shared.journals.compute(),
+        clock: shared.clock.as_ref(),
+        mac: &shared.keys.webhook_macs(config.id),
+    }
+    .post(
+        &hook.registration,
+        event,
+        &signers.iter().collect::<Vec<_>>(),
+        &progress,
+        async {
+            live(shared, hook)
+                .await
+                .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "ping authority"))
+        },
+    )
+    .await;
+    permit.complete(
+        result
+            .as_ref()
+            .is_ok_and(|status| (200..300).contains(status)),
+        shared.now(),
+    );
+    result.map_err(mapped)
+}

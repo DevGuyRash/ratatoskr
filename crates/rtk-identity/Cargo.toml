@@ -9,8 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["openpgp"]
+default = ["openpgp", "smime"]
 openpgp = ["rtk-crypto/openpgp"]
+# S/MIME keys whose signature authenticates inbound mail (§17.6).
+smime = ["rtk-crypto/smime"]
 
 [dependencies]
 rtk-types.workspace = true
@@ -30,3 +32,5 @@ workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rtk-env.workspace = true
+rtk-testkit.workspace = true

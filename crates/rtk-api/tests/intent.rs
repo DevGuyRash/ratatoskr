@@ -1,5 +1,7 @@
 use rtk_api::{OperationId, operation};
-use rtk_types::{HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId};
+use rtk_types::{
+    DeviceId, HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId, ThreadId,
+};
 use serde_json::{Value, json};
 
 fn check(id: &str, value: Value) {
@@ -390,7 +392,7 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     let principal = PrincipalId::from_bytes([2; 16]);
     check(
         "space.create",
-        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000}),
+        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000,"verified_within":{"within":600000}}),
     );
     check(
         "space.policy.set_envelope",
@@ -480,7 +482,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
 fn finite_values_rights_and_recipient_aliases_are_checked() {
     let space = SpaceId::from_bytes([1; 16]);
     let principal = PrincipalId::from_bytes([2; 16]);
-    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null,"request":null})).unwrap()).is_err());
+    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null})).unwrap()).is_err());
     assert!(
         serde_json::from_value::<rtk_api::dto::NotifySpace>(
             json!({"space":space,"space_alias":"a".repeat(33)})
@@ -553,7 +555,8 @@ fn messaging_defaults_and_attachment_ranges_are_usable() {
 
 #[test]
 fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
-    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"participants":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed"});
+    let device = DeviceId::from_bytes([3; 16]);
+    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"participants":[device],"muted":[device],"recorders":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"durably-queued"});
     let decoded: rtk_api::dto::CallView = serde_json::from_value(view.clone()).unwrap();
     assert_eq!(json!(decoded), view);
     let descriptions: std::collections::BTreeSet<_> = rtk_api::mcp_tools()
@@ -561,7 +564,7 @@ fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
         .filter(|t| t.name.starts_with("call_"))
         .map(|t| t.description)
         .collect();
-    assert_eq!(descriptions.len(), 7);
+    assert_eq!(descriptions.len(), 11);
 }
 
 #[test]
@@ -588,7 +591,13 @@ fn calls_cannot_claim_reviewed_media_in_this_build() {
         ] {
             let mut response = corpus[id].clone();
             response["schema"] = json!(spec.schema_id());
-            response["reply"]["result"]["assurance"] = json!(assurance);
+            // A start reports the call beside its wake result.
+            let path = if id == "call.start" {
+                "/reply/result/call"
+            } else {
+                "/reply/result"
+            };
+            response.pointer_mut(path).unwrap()["assurance"] = json!(assurance);
             assert_eq!(
                 spec.validate_response(&serde_json::to_vec(&response).unwrap())
                     .is_ok(),
@@ -598,7 +607,7 @@ fn calls_cannot_claim_reviewed_media_in_this_build() {
             assert_eq!(validator.is_valid(&response), valid, "{id}: {assurance}");
             assert_eq!(
                 serde_json::from_value::<rtk_api::dto::CallView>(
-                    response["reply"]["result"].clone()
+                    response.pointer(path).unwrap().clone()
                 )
                 .is_ok(),
                 valid

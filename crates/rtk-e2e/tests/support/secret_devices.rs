@@ -29,6 +29,14 @@ fn rtk_ipc_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+/// The deployment's release signer, which signs release templates and withdrawals of broken
+/// mechanisms (§23.4). Read only while no daemon holds the key store.
+pub fn release_signer(state: &Path) -> rtk_crypto::SigningKey {
+    keys(state)
+        .signing_key("daemon-release-signer")
+        .unwrap()
+        .unwrap()
+}
 /// The local org's root key, which signs its deployment declarations (postures). Read only
 /// while no daemon holds the key store.
 pub fn org_root(state: &Path) -> rtk_crypto::SigningKey {

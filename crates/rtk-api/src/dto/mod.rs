@@ -2,6 +2,7 @@
 //! come from the tier-0 contracts. Domain checks remain with their owning crates.
 mod common;
 mod diagnostics;
+mod directory;
 mod extensions;
 mod governance;
 mod history;
@@ -9,6 +10,7 @@ mod integrations;
 mod messaging;
 pub use common::*;
 pub use diagnostics::*;
+pub use directory::*;
 pub use extensions::*;
 pub use governance::*;
 pub use history::*;
@@ -25,3 +27,6 @@ mod coordination;
 pub use coordination::*;
 mod labels;
 pub use labels::*;
+
+mod calls;
+pub use calls::*;

@@ -49,6 +49,60 @@ impl OutboundEvent {
     }
 }
 
+impl crate::Endpoint {
+    /// Author, accept and claim the request of one outbound effect in `carrier`, a space this
+    /// endpoint created, under this endpoint's own authority (PRD §10.6). The operation's right is
+    /// added to the carrier's broker owner role first, so no other member's space carries a
+    /// request this executor could not authorize. The request is addressed to `executor`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_outbound(
+        &self,
+        client: &crate::BrokerClient,
+        carrier: SpaceId,
+        executor: rtk_types::PrincipalId,
+        op: String,
+        args: Vec<u8>,
+        request: RequestId,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let right =
+            rtk_policy::Right::new(&op).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        self.authorize_outbound_ops(client, carrier, vec![right.clone()])
+            .await?;
+        let info = self.space_info(carrier).await?;
+        let capability = self
+            .grant_capability(
+                carrier,
+                self.device_key(),
+                [right].into(),
+                rtk_types::DurationMs::from_mins(30),
+            )
+            .await?;
+        let (outbox, request) = self
+            .request_with_id(
+                crate::RequestSpec {
+                    space: carrier,
+                    thread: info.main_thread,
+                    op,
+                    args,
+                    capability,
+                    deadline: now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    parent: None,
+                    audience: rtk_proto::Audience::Principals([executor].into()),
+                    wake: rtk_types::WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                request,
+            )
+            .await?;
+        client.wait_accepted(outbox, WAIT).await?;
+        crate::EffectRunner::new(self.clone())
+            .claim(client, carrier, request, rtk_types::Generation(1))
+            .await
+    }
+}
+
 pub(crate) fn record(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,

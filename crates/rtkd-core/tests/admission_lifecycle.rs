@@ -81,6 +81,7 @@ async fn lifecycle(visibility: Discoverability) {
                 archive_custodians: None,
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     );

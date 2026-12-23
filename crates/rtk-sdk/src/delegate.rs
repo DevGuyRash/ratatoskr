@@ -482,9 +482,8 @@ pub(crate) fn record(
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let root = crate::space::load(ctx.tx, compose.space)?
-            .policy
-            .capability_root;
+        let record = crate::space::load(ctx.tx, compose.space)?;
+        let root = crate::capability::issuer(ctx, &record, &delegate.token)?.root;
         let sealed = delegate
             .token
             .sealed_bytes(root)

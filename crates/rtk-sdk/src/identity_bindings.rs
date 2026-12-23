@@ -374,7 +374,7 @@ fn grant(
             evidence.external_key_expiry,
             verifier,
         )?,
-        KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
+        KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. } => {
             let certificate = openpgp_certificate(evidence)?;
             let openpgp = match (&certificate, &binding.key) {
                 (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {

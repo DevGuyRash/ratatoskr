@@ -183,7 +183,7 @@ impl RegistrationJournal for BridgeJournal<'_> {
 async fn guards(
     endpoint: &rtk_sdk::Endpoint,
     plan: &AttachPlan,
-    kt: Option<&rtk_sdk::KtSource>,
+    #[cfg_attr(not(feature = "openpgp"), allow(unused_variables))] kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
     if plan.stance != plan.platform.outbound_kind().default_stance() {
@@ -242,7 +242,9 @@ async fn guards(
         approval: Ok(()),
         approved_text: Some(config.approval_text()),
         locked,
-        private_repository: false,
+        // Only the bridge's operator can see the repository: the bridge refuses to adopt an
+        // attachment to a public one (PRD §25 E3).
+        private_repository: true,
     };
     checks.authority.clone().map_err(Error)?;
     checks.space_policy.clone().map_err(Error)?;

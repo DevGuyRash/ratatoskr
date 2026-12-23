@@ -619,8 +619,7 @@ fn prepare(
     crate::space::require_sendable(&record)?;
     crate::space::require_sendable(&dest)?;
     let me = ctx.principal()?;
-    if record.policy.authority.get(&me).is_some_and(|snapshot| {
-        let rules = &snapshot.statement.rules;
+    if record.policy.rules(me).is_some_and(|rules| {
         rules.revoked
             || rules.restrictions.pause_dispatch
             || rules.restrictions.stop_execution
@@ -678,10 +677,8 @@ fn prepare(
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
         let permits = |right: &str| {
-            if record.policy.authority.get(&me).is_some_and(|snapshot| {
-                snapshot
-                    .statement
-                    .rules
+            if record.policy.rules(me).is_some_and(|rules| {
+                rules
                     .restrictions
                     .denied_rights
                     .iter()
@@ -689,11 +686,13 @@ fn prepare(
             }) {
                 return false;
             }
-            if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
+            if new_fork
+                && plan.audience == BTreeSet::from([me])
+                && record.policy.holds_at(me, right, ctx.now)
+            {
                 return true;
             }
-            record.policy.authority.get(&me).is_some_and(|snapshot| {
-                let rules = &snapshot.statement.rules;
+            record.policy.rules(me).is_some_and(|rules| {
                 !rules.revoked
                     && !rules.restrictions.pause_dispatch
                     && !rules.restrictions.stop_execution
