@@ -796,7 +796,9 @@ fn domain_text(name: &str, body: &[u8]) -> Option<String> {
         crate::effect::RECONCILIATION_NOTE_CONTROL => {
             rtk_codec::from_slice::<(rtk_types::RequestId, String)>(body)
                 .ok()
-                .map(|(request, note)| format!("Why {request} was reconciled: {note}"))
+                .map(|(request, note)| {
+                    format!("The reason given for reconciling {request}: {note}")
+                })
         }
         _ => None,
     }

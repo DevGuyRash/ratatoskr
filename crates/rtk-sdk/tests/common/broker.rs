@@ -221,6 +221,12 @@ where
         self.inner.gaps.lock().unwrap().insert(request);
     }
 
+    /// Journal `event` as the broker does for a client that dies before it sends anything else.
+    pub async fn journal_evidence(&self, space: SpaceId, event: EvidenceEvent) {
+        let reply = self.evidence(0, AttemptAppend { space, event }).await;
+        assert!(!reply.is::<Refused>(), "the journal takes the event");
+    }
+
     async fn evidence_page(
         &self,
         query: &rtk_broker::endpoint_evidence::SyncRequest,

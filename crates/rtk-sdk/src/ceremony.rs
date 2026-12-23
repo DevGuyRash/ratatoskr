@@ -735,17 +735,18 @@ pub(crate) fn require(
 }
 
 /// As [`require`], unless this decision waits already: asking again must not void a confirmation
-/// that is under way.
+/// that is under way. Says whether the proposal is a new one.
 pub(crate) fn require_once(
     ctx: &Ctx<'_>,
     decision: TypedDecision,
     lifetime: rtk_types::DurationMs,
-) -> Result<SdkError> {
+) -> Result<(ProposalId, bool)> {
     let asked = proposal(ctx.principal()?, &decision, ctx.now, ctx.now)?.id;
-    match pending(ctx.tx, asked)? {
-        Some(waiting) if ctx.now < waiting.expiry => Ok(SdkError::CeremonyRequired(asked)),
-        _ => require(ctx, decision, lifetime),
+    let waits = pending(ctx.tx, asked)?.is_some_and(|waiting| ctx.now < waiting.expiry);
+    if !waits {
+        require(ctx, decision, lifetime)?;
     }
+    Ok((asked, !waits))
 }
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
