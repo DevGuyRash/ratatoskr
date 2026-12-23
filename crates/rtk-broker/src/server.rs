@@ -1866,13 +1866,17 @@ where
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }
                 core_ops::SESSION_PROVE => {
-                    let prove = frame.open::<SessionProve>()?;
                     let liveness = Liveness::wss(probes.clone());
-                    match server
-                        .sessions
-                        .prove(&shared, prove, ip, binding, liveness)
-                        .await
-                    {
+                    let proved = match frame.open::<SessionProve>() {
+                        Ok(prove) => {
+                            server
+                                .sessions
+                                .prove(&shared, prove, ip, binding, liveness)
+                                .await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    match proved {
                         Ok(session) => {
                             let mut ready = ready_frame(&session)?;
                             ready.corr = frame.corr;
