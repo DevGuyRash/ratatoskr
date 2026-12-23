@@ -705,6 +705,20 @@ impl PrincipalFacts {
             .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
+    /// The handle the newest lookup gives this principal, and when witnesses signed that, unless it
+    /// is too long ago for an admission to rest on.
+    pub(crate) fn logged_handle(
+        &self,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Option<(&str, Option<Timestamp>)> {
+        let newest = self.kt.iter().max_by_key(|proof| proof.lookup.head.size)?;
+        let at = newest
+            .witnessed_at(&trust.kt, now)
+            .filter(|at| now.saturating_since(*at) <= rtk_types::defaults::KT_MAX_STALENESS);
+        Some((handles_of(&newest.lookup.entry).next()?, at))
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain

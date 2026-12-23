@@ -3,7 +3,7 @@
 //! their name is verified.
 
 use rtk_proto::{Admitter, PrincipalKind};
-use rtk_types::{OrgId, PrincipalId};
+use rtk_types::{OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -30,9 +30,10 @@ pub enum Name {
     OwnAgent(String),
     /// An agent whose first device one of the reader's own devices admitted.
     Admitted,
-    /// A handle the key-transparency log gives it.
-    Logged(String),
-    /// A handle only its credential carries: the log does not confirm it.
+    /// A handle of its org's domain that the key-transparency log gave it at that time.
+    Logged(String, Timestamp),
+    /// Any other handle: only its credential carries it, the log last did too long ago, or it
+    /// has a domain that is not its org's.
     Unverified(String),
     None,
 }
@@ -55,25 +56,34 @@ impl Who {
                 })
         });
         // Text that is no handle is not shown as one.
-        let handle = |raw: &str| {
-            rtk_identity::normalize_handle(raw)
+        let handle = |raw: &str| rtk_identity::normalize_handle(raw).ok();
+        // An org names its own people only: the part after the `@` is the domain pinned with its
+        // root (§13.9).
+        let domain = match credential {
+            Some(held) => crate::receive::verdict(crate::trust::root(ctx, held.org))?
                 .ok()
-                .map(|handle| handle.as_str())
+                .and_then(|root| root.namespace().map(str::to_owned)),
+            None => None,
         };
+        let logged = known
+            .as_ref()
+            .and_then(|facts| facts.logged_handle(ctx.now, &ctx.inner.trust))
+            .and_then(|(raw, at)| Some((handle(raw)?, at)));
         let name = if let Some(here) = here {
             Name::OwnAgent(here)
         } else if sponsored && credential.is_some_and(|held| held.kind == PrincipalKind::Agent) {
             Name::Admitted
-        } else if let Some(name) = known
-            .as_ref()
-            .and_then(|facts| facts.active_handles().find_map(handle))
-        {
-            Name::Logged(name)
         } else {
-            credential
-                .and_then(|held| held.handle.as_deref())
-                .and_then(handle)
-                .map_or(Name::None, Name::Unverified)
+            match logged {
+                Some((name, Some(at))) if domain.as_ref() == Some(&name.org) => {
+                    Name::Logged(name.as_str(), at)
+                }
+                Some((name, _)) => Name::Unverified(name.as_str()),
+                None => credential
+                    .and_then(|held| held.handle.as_deref())
+                    .and_then(handle)
+                    .map_or(Name::None, |name| Name::Unverified(name.as_str())),
+            }
         };
         Ok(Self {
             principal,
@@ -99,7 +109,7 @@ impl std::fmt::Display for Who {
                     "your own agent {principal}, which has no name on this device"
                 );
             }
-            Name::Logged(name) => write!(f, "`{name}` ({principal}), ")?,
+            Name::Logged(name, _) => write!(f, "`{name}` ({principal}), ")?,
             Name::Unverified(_) | Name::None => write!(f, "{principal}, ")?,
         }
         match self.credential {
@@ -119,10 +129,14 @@ impl std::fmt::Display for Who {
             None => f.write_str("of an organization this device does not know")?,
         }
         match &self.name {
-            Name::Logged(_) => f.write_str("; the key-transparency log confirms the name"),
+            Name::Logged(_, at) => write!(
+                f,
+                "; the key-transparency log confirmed the name at {}",
+                at.rfc3339()
+            ),
             Name::Unverified(name) => write!(
                 f,
-                "; unverified name: `{name}`, which the key-transparency log does not confirm"
+                "; unverified name: `{name}`, which the key-transparency log did not confirm for that organization"
             ),
             _ => f.write_str("; no verified name"),
         }

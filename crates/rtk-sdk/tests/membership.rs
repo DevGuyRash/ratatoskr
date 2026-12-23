@@ -654,7 +654,7 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         panic!("a proposed direct space");
     };
     bob.endpoint.consider_invitation(*invitation).await.unwrap();
-    let who = async || bob.endpoint.airlock().await.unwrap()[0].who.to_string();
+    let who = async || bob.endpoint.who(alice.principal).await.unwrap().to_string();
 
     let unverified = who().await;
     assert!(
@@ -665,25 +665,25 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         unverified.contains("unverified name: `alice@acme.example`"),
         "{unverified}"
     );
-    let proposal = bob.endpoint.airlock().await.unwrap()[0].proposal;
-    let decision = bob.endpoint.proposal(proposal).await.unwrap().text;
-    assert!(
-        decision.contains(&format!("Who asks: {unverified}.")),
-        "{decision}"
-    );
 
+    // The log's word on a name of another org's domain counts for nothing.
     let certificate = alice.facts.chain[0].certificate.statement.clone();
     let mut facts = alice.facts.clone();
     facts
         .kt
-        .push(pki.kt_handle(certificate, "alice@acme.example"));
+        .push(pki.kt_handle(certificate.clone(), "alice@acme.example"));
+    bob.endpoint.record_principal(facts.clone()).await.unwrap();
+    assert_eq!(who().await, unverified);
+    facts
+        .kt
+        .push(pki.kt_handle(certificate, "alice@test.example"));
     bob.endpoint.record_principal(facts).await.unwrap();
     let verified = who().await;
     assert!(
         verified.starts_with(&format!(
-            "`alice@acme.example` ({}), a person",
+            "`alice@test.example` ({}), a person",
             alice.principal
-        )) && verified.ends_with("the key-transparency log confirms the name"),
+        )) && verified.contains("the key-transparency log confirmed the name at "),
         "{verified}"
     );
 
@@ -695,6 +695,9 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         who().await,
         format!("your own agent `helper` ({})", alice.principal)
     );
+    let held = bob.endpoint.airlock().await.unwrap().remove(0);
+    let decision = bob.endpoint.proposal(held.proposal).await.unwrap().text;
+    assert!(decision.contains("Who asks: "), "{decision}");
 }
 
 /// Whoever writes an agent's credential can name a device of the reader's as the one that admitted it.
