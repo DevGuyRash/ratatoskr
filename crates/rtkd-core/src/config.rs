@@ -2,7 +2,7 @@
 //! same validator as file/API input. Bounds come only from rtk-types' registry (§3.9).
 use crate::{Error, Result, platform::InstallType};
 use rtk_types::{
-    DurationMs, Param, SecretHandleId, WakeLevel, WakeTier,
+    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
     defaults::{Unit, Value},
 };
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,13 @@ struct RawConfig {
     #[serde(deserialize_with = "operational_settings")]
     operational: rtk_types::OperationalDefaults,
     loopback: LoopbackConfig,
+    /// The daemon's own agent.
     agent: Option<AgentConfig>,
+    /// Further local agents, by principal or by the name `rtk up --agent` gave them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agents: BTreeMap<String, AgentConfig>,
+    #[serde(skip_serializing_if = "ActivationLimits::is_default")]
+    activation: ActivationLimits,
     #[serde(skip_serializing_if = "ConsentConfig::is_default")]
     consent: ConsentConfig,
     trust: TrustConfig,
@@ -362,11 +368,136 @@ impl CallConfig {
 struct TrustConfig {
     release_signers: Vec<rtk_crypto::VerifyingKey>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How wakes reach one local agent (PRD §11.7, §17.1). Only the operator writes it: the
+/// configuration is refused to an agent's own credential, and nothing in a message can name a
+/// command, an argument or a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AgentConfig {
-    wake_tier: WakeTier,
-    wake: WakeLevel,
+pub struct AgentConfig {
+    /// The tier the operator set up for this agent.
+    pub wake_tier: WakeTier,
+    /// The highest wake that may reach it: the recipient's local policy of §11.2.
+    pub wake: WakeLevel,
+    /// The headless command a wake starts, as a program and its arguments. The briefing comes on
+    /// its standard input (`claude -p`, `codex exec`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<rtk_adapters::activation::ActivationCommand>,
+    /// The directory the command works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Run the command inside the platform's confinement (X2), and not at all where it cannot
+    /// be built. `false` runs it directly as this user, which is reported as X0.
+    #[serde(default = "confined")]
+    pub confined: bool,
+    /// How long one run may take.
+    #[serde(default = "run_limit", with = "duration_text")]
+    pub run_limit: DurationMs,
+    /// How long wakes are collected before a run starts, so that a burst makes one run (§11.5).
+    #[serde(default = "wake_window", with = "duration_text")]
+    pub wake_window: DurationMs,
+    /// Variables of the daemon's environment the command also gets, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_environment: Vec<String>,
+    /// A directory verified messages are written to, for agents that can only read files (§11.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_drop: Option<PathBuf>,
+}
+fn confined() -> bool {
+    true
+}
+fn run_limit() -> DurationMs {
+    DurationMs::from_mins(30)
+}
+fn wake_window() -> DurationMs {
+    DurationMs::from_secs(2)
+}
+mod duration_text {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &DurationMs,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{}ms", value.as_millis()))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<DurationMs, D::Error> {
+        duration(&String::deserialize(deserializer)?)
+            .map_err(|_| serde::de::Error::custom("duration"))
+    }
+}
+impl AgentConfig {
+    fn validate(&self) -> Result<()> {
+        if self.wake_tier == WakeTier::G {
+            return Err(Error::malformed("tier G is not an agent's adapter"));
+        }
+        if self.wake_tier == WakeTier::D && self.command.is_none() {
+            return Err(Error::malformed("tier D needs a command"));
+        }
+        if self.wake_tier == WakeTier::F && self.file_drop.is_none() {
+            return Err(Error::malformed("tier F needs a file_drop directory"));
+        }
+        if self.command.is_some() && self.workspace.is_none() {
+            return Err(Error::malformed("an agent command needs a workspace"));
+        }
+        for path in [&self.workspace, &self.file_drop].into_iter().flatten() {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(Error::malformed("agent directory"));
+            }
+        }
+        if !(DurationMs::from_secs(1)..=DurationMs::from_hours(24)).contains(&self.run_limit)
+            || self.wake_window > DurationMs::from_hours(1)
+        {
+            return Err(Error::malformed("agent run_limit or wake_window"));
+        }
+        if self.pass_environment.len() > 64
+            || self.pass_environment.iter().any(|name| {
+                name.len() > 64
+                    || name.starts_with("RTK_")
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || name.bytes().next().is_none_or(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(Error::malformed("agent pass_environment"));
+        }
+        // PRD §14.6, §23.3: a tier C member cannot be interrupted.
+        let facts = rtk_labels::ConfigFacts {
+            tier_c_interrupt: self.wake_tier == WakeTier::C && self.wake == WakeLevel::Interrupt,
+            ..Default::default()
+        };
+        match rtk_labels::combinations::validate(&facts)
+            .prohibited
+            .first()
+        {
+            Some(violation) => Err(Error::refused(
+                violation.outcome.clone(),
+                "prohibited agent configuration",
+            )),
+            None => Ok(()),
+        }
+    }
+}
+/// The bound on agent runs across every local agent (PRD §15.3 W4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ActivationLimits {
+    concurrency: u32,
+}
+impl Default for ActivationLimits {
+    fn default() -> Self {
+        Self { concurrency: 4 }
+    }
+}
+impl ActivationLimits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl<'de> Deserialize<'de> for DaemonConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -488,11 +619,23 @@ impl DaemonConfig {
     pub fn socket_directory(&self) -> Option<&Path> {
         self.0.socket_directory.as_deref()
     }
-    pub fn agent_wake(&self) -> Option<(WakeTier, WakeLevel)> {
-        self.0
-            .agent
-            .as_ref()
-            .map(|agent| (agent.wake_tier, agent.wake))
+    /// The local API's socket for a daemon in `state_dir`.
+    pub fn api_socket(&self, state_dir: &Path) -> PathBuf {
+        self.socket_directory()
+            .map_or_else(|| state_dir.join("api"), PathBuf::from)
+            .join("rtkd.sock")
+    }
+    /// The adapter of the daemon's own agent, when the operator configured one.
+    pub fn agent(&self) -> Option<&AgentConfig> {
+        self.0.agent.as_ref()
+    }
+    /// The adapters of further local agents.
+    pub fn agents(&self) -> &BTreeMap<String, AgentConfig> {
+        &self.0.agents
+    }
+    /// How many agent runs may be in progress at once.
+    pub fn activation_concurrency(&self) -> usize {
+        self.0.activation.concurrency as usize
     }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
@@ -654,22 +797,16 @@ impl DaemonConfig {
                 .check(value)
                 .map_err(|outcome| Error::refused(outcome, "configured bound"))?;
         }
-        let facts = rtk_labels::ConfigFacts {
-            tier_c_interrupt: self
-                .0
-                .agent
-                .as_ref()
-                .is_some_and(|a| a.wake_tier == WakeTier::C && a.wake == WakeLevel::Interrupt),
-            ..Default::default()
-        };
-        if let Some(v) = rtk_labels::combinations::validate(&facts)
-            .prohibited
-            .first()
-        {
-            return Err(Error::refused(
-                v.outcome.clone(),
-                "prohibited agent configuration",
-            ));
+        if self.0.agents.len() > 64 || !(1..=256).contains(&self.0.activation.concurrency) {
+            return Err(Error::malformed("agent count or activation concurrency"));
+        }
+        if self.0.agents.keys().any(|agent| {
+            agent.parse::<PrincipalId>().is_err() && !crate::api::valid_agent_name(agent)
+        }) {
+            return Err(Error::malformed("agent name"));
+        }
+        for agent in self.0.agent.iter().chain(self.0.agents.values()) {
+            agent.validate()?;
         }
         Ok(())
     }
@@ -853,6 +990,10 @@ impl ConfigStore {
             pool,
         })
     }
+    /// The configuration this daemon runs with. A replacement waits for the next start.
+    pub fn active(&self) -> Result<DaemonConfig> {
+        DaemonConfig::from_toml(&self.active)
+    }
     /// The webhook settings as last written. A new listener starts with the next daemon.
     #[cfg(all(any(unix, windows), feature = "notify"))]
     pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
@@ -865,7 +1006,7 @@ impl ConfigStore {
             .clone())
     }
     pub fn active_calls(&self) -> Result<CallConfig> {
-        Ok(DaemonConfig::from_toml(&self.active)?.calls().clone())
+        Ok(self.active()?.calls().clone())
     }
     /// The deployment values in force for this running daemon, including newly minted agents.
     /// A pending replacement becomes active only after the advertised restart.

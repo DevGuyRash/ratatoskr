@@ -230,7 +230,6 @@ Source: the test-robustness worker's original audit, preserved in `.git/worktree
 | `rtk-store-pg/transaction_cleanup.rs:31` | 2 s outer timeout with a 1 s PostgreSQL lock timeout; high sensitivity to delayed rollback/lock cleanup. |
 | `rtk-adapters/pty_runtime/mod.rs:72,86,209` | 5 s connection/read waits and a less-than-2 s drop assertion; process scheduling can cause false failures. |
 | `rtk-adapters/pty_safety.rs:20` | 3 s adversarial matcher budget; CPU contention can resemble an algorithmic regression. |
-| `rtk-adapters/activation.rs:306,395,399` | 5 s child exit, less-than-1 s polling, and 2 s completion bounds; the short bounds are scheduling-sensitive. |
 | `rtk-net/transports.rs:471,482` | Exact five-second equality with paused time; low host sensitivity, but susceptible to timer-rounding assumptions. |
 | `rtk-net/transports.rs:513,518,531,533` | Real I/O followed by 12 s + 8 s advances and a 20–21 s assertion; mixed-clock setup and automatic advancement can distort the budget. |
 | `rtk-net/transports.rs:736` | 3 s advance before resuming real time for address fallback; remaining connection time can race scheduling. |

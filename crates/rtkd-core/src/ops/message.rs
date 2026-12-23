@@ -702,7 +702,7 @@ pub(super) async fn queued_changes(
 }
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
-const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
     their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
     (`rtk send --directed`)";
 
@@ -725,7 +725,7 @@ pub(super) async fn read(
     read_endpoint(endpoint.endpoint(), message).await
 }
 
-pub(super) async fn read_endpoint(
+pub(crate) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
@@ -777,7 +777,7 @@ async fn inbox_page(
     })
 }
 
-pub(super) fn hidden(outcome: &Outcome) -> bool {
+pub(crate) fn hidden(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery

@@ -117,6 +117,15 @@ struct AgentState {
             PathBuf,
         ),
     >,
+    /// Credentials lent to agent runs in progress. They live in memory and end with the run.
+    runs: std::collections::BTreeMap<TokenId, RunBinding>,
+}
+/// The endpoint an activated run acts for, and the class the run really has (PRD §12.6).
+#[derive(Clone)]
+pub(crate) struct RunBinding {
+    pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
+    pub state_dir: PathBuf,
+    pub class: rtk_adapters::activation::RunClass,
 }
 
 /// The most agents one installation holds.
@@ -177,7 +186,7 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 const AGENT_NAME: &str = "name";
 /// In the directory of an agent whose organization has not answered its enrollment yet.
 const ENROLLING: &str = "enrolling";
-fn agent_name(directory: &FsPath) -> Option<String> {
+pub(crate) fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
 /// The local names of the agents of the installation in `state`.
@@ -225,6 +234,43 @@ impl AgentDirectory {
             owner: Some(owner),
             ..Default::default()
         })))
+    }
+    /// Lend an agent run its own credential for `binding`'s endpoint (PRD §4.9: each agent gets
+    /// its own token). It administers nothing, and [`Self::withdraw_run`] ends it.
+    pub(crate) async fn lend_run(
+        &self,
+        tokens: &TokenRegistry,
+        binding: RunBinding,
+    ) -> Result<rtk_ipc::ClientToken> {
+        let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
+        self.0.lock().await.runs.insert(token.id(), binding);
+        Ok(token)
+    }
+    pub(crate) async fn classify_run(
+        &self,
+        token: TokenId,
+        class: rtk_adapters::activation::RunClass,
+    ) {
+        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
+            binding.class = class;
+        }
+    }
+    pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
+        self.0.lock().await.runs.remove(&token);
+        revoke_agent_token(tokens, token);
+    }
+    pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
+        self.0.lock().await.runs.get(&token).cloned()
+    }
+    /// The endpoint and state directory of every local agent.
+    pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
+            .collect()
     }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
