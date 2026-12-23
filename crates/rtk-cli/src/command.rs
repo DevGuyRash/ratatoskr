@@ -4918,6 +4918,12 @@ async fn run_daemon(cli: &Cli) -> i32 {
 mod tests {
     use super::*;
 
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        Cli::command().debug_assert();
+    }
+
     #[cfg(feature = "rehearse")]
     #[test]
     fn failed_surface_check_names_the_scenario_seed_and_reason() {
