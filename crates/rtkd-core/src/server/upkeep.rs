@@ -431,6 +431,7 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
 pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<bool> {
     let source = Layout::new(backup)?;
     source.require()?;
+    layout.require_short()?;
     if layout.root.try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,

@@ -253,7 +253,7 @@ impl Server {
         );
         writeln!(typed, "CONFIRM {code}").unwrap();
         let (_, page) = line_with("http://localhost:47654/");
-        Passkey::new().use_at(&format!("http://localhost:47654/{page}"));
+        Passkey::new().use_at(&format!("http://localhost:47654/{page}"), &code);
         let (_, code) = line_with("Recovery code");
         drop(typed);
         for line in said {
@@ -283,7 +283,7 @@ impl Passkey {
         .concat()
     }
     /// Make a passkey with the options in the page at `url`, sign its challenge, and answer.
-    fn use_at(&self, url: &str) {
+    fn use_at(&self, url: &str, code: &str) {
         let base64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
         let http = reqwest::blocking::Client::new();
         let page = http.get(url).send().unwrap().text().unwrap();
@@ -342,7 +342,7 @@ impl Passkey {
                 "signature": base64(&signature),
             },
         });
-        let post = |origin: &str| {
+        let post = |origin: &str, url: &str, answer: &Value| {
             http.post(url)
                 .header("origin", origin)
                 .header("content-type", "application/json")
@@ -351,19 +351,25 @@ impl Passkey {
                 .unwrap()
                 .status()
         };
-        // Another site open in the same browser cannot answer in the person's place.
-        assert_eq!(post("https://elsewhere.example"), 403);
-        assert_eq!(post("http://localhost:47654"), 204);
+        let here = "http://localhost:47654";
+        // Neither another site open in the same browser, nor a program that does not know the
+        // page's address, nor a passkey that signed something else answers in their place.
+        assert_eq!(post("https://elsewhere.example", url, &answer), 403);
+        assert_eq!(http.get(here).send().unwrap().status(), 404);
+        let mut other = answer.clone();
+        other["assertion"]["clientDataJSON"] =
+            base64(&client_data("webauthn.get", &base64(&[7; 32]))).into();
+        assert_eq!(post(here, url, &other), 400);
+        assert_eq!(post(here, url, &answer), 204);
     }
 }
 
+/// Ask for a direct space until the other machine answered: its owner's rules accept members of
+/// their own organization, and nothing is created before they did.
 fn open_direct(from: &Machine, to: &str) -> String {
-    let opened = from.done(&["dm", to]);
-    opened["space"]["space"]
-        .as_str()
-        .or(opened["space"].as_str())
-        .unwrap_or_else(|| panic!("{opened}"))
-        .to_owned()
+    from.wait_for(&["dm", to], |opened| {
+        opened["space"].as_str().map(str::to_owned)
+    })
 }
 
 fn say(from: &Machine, space: &str, text: &str) {
@@ -393,9 +399,47 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     say(&bob, &space, "hello back from the second machine");
     hears(&ada, "hello back from the second machine");
 
+    // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
+    let refused = ada.rtk(&["--agent", "carol", "up"]);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    let invitation = ada.disk.path().join("invitation");
+    std::fs::write(&invitation, server.invitation(&[])).unwrap();
+    let with = format!("@{}", invitation.display());
+    let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
+    let carol = carol["principal"].as_str().unwrap();
+    // It works once.
+    let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
+    assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");
+    let space = open_direct(&bob, carol);
+    say(&bob, &space, "welcome to the first machine");
+    let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
+    let args = ["--agent", "carol", "message", "search", "--args", &query];
+    ada.wait_for(&args, |found| {
+        found
+            .to_string()
+            .contains("welcome to the first machine")
+            .then_some(())
+    });
+
     ada_daemon.stop();
     bob_daemon.stop();
     running.stop();
+    // Each of them watched the log for entries about itself (§7.6), the further agent too.
+    let agents = ada.state.join("agents");
+    let further = std::fs::read_dir(agents).unwrap().next().unwrap().unwrap();
+    for state in [ada.state.clone(), bob.state.clone(), further.path()] {
+        let output = ada
+            .command(rtkd())
+            .args(["transparency-status", "--state-dir"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr))
+        });
+        assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
+        assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
+    }
 }
 
 /// An operator's view of what the server is, and a second start that keeps everything.
@@ -521,4 +565,22 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     broker.wait().unwrap();
     ada_daemon.stop();
     bob_daemon.stop();
+}
+
+#[test]
+fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, _, code) = server.enroll_person();
+    // 128 bits and a check, in groups a person can copy.
+    assert_eq!(code.split('-').count(), 7, "{code}");
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let space = open_direct(&petra, &ada_id);
+    say(&petra, &space, "good morning from a person");
+    hears(&ada, "good morning from a person");
+    say(&ada, &space, "good morning from an agent");
+    hears(&petra, "good morning from an agent");
+    petra_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
 }

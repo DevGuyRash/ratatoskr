@@ -136,7 +136,9 @@ impl WebAuthnRelyingParty {
         user: &[u8],
         name: &str,
     ) -> (PasskeyOptions, PasskeyRegistration) {
-        let (mut options, state) = self.verifier.start_registration(user, name, name, &[]);
+        let (mut options, mut state) = self.verifier.start_registration(user, name, name, &[]);
+        // The decision's own expiry bounds how long a person may take (§20.1), not this check.
+        state.created_at = 0;
         options.pub_key_cred_params.retain(|kind| kind.alg == ES256);
         (PasskeyOptions(options), PasskeyRegistration(state))
     }

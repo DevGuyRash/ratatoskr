@@ -92,6 +92,17 @@ impl Layout {
     pub fn connection(&self) -> PathBuf {
         self.root.join(CONNECTION)
     }
+    /// Refuse a directory whose name leaves no room for the daemon's socket in it, before anything
+    /// is made there: a Unix socket's path has at most 107 bytes.
+    pub(crate) fn require_short(&self) -> Result<()> {
+        if self.operator().join("api/rtkd.sock").as_os_str().len() > 107 {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "the name of this directory is too long for the daemon's socket in it: use one of at most 80 bytes",
+            ));
+        }
+        Ok(())
+    }
     /// Refuse a directory that `rtkd server init` did not finish.
     pub fn require(&self) -> Result<()> {
         if self.connection().try_exists()? {
@@ -115,6 +126,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
             "this directory already holds a server",
         ));
     }
+    layout.require_short()?;
     let endpoint = format!("wss://{}/v1/ws", setup.address);
     let destination = rtk_net::Destination::parse(&endpoint).map_err(domain)?;
     for value in [&setup.operator, &setup.jurisdiction, &setup.infrastructure] {
