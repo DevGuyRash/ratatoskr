@@ -51,8 +51,10 @@ pub(crate) async fn outbox_frame(
                     consent,
                     welcome,
                     candidate,
+                    replaces,
                     ..
                 } => {
+                    commit.removes.extend(replaces);
                     let facts =
                         crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
                     let certificate = facts

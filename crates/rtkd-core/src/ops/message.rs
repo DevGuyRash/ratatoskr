@@ -818,7 +818,17 @@ pub(super) async fn read_endpoint(
         ),
         _ => None,
     };
-    message_view(&entry, body, external)
+    view(
+        Shown {
+            message: entry.message,
+            author: entry.sender,
+            thread: entry.thread,
+            kind: entry.kind,
+            at: entry.at,
+        },
+        body,
+        external,
+    )
 }
 
 async fn inbox_page(
@@ -953,8 +963,19 @@ async fn search(
     )
 }
 
-fn message_view(
-    entry: &HistoryEntry,
+/// The public facts of a message a read shows beside its content.
+pub(super) struct Shown {
+    pub message: rtk_types::MessageRef,
+    pub author: rtk_types::PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub at: rtk_types::Timestamp,
+}
+
+/// `external` is this endpoint's own reading of who vouches for a message from outside. A copy has
+/// none, and claims nothing.
+pub(super) fn view(
+    shown: Shown,
     body: SealedBodyView,
     external: Option<rtk_sdk::external::External>,
 ) -> Result<rtk_api::dto::MessageView> {
@@ -975,12 +996,10 @@ fn message_view(
                 .map_err(|_| Error::malformed("derived content"))?;
             (content.text().map_err(domain)?, None)
         }
-        Payload::External(_) => {
-            let text = external.and_then(|external| {
-                provenance = Some(external.statement());
-                String::from_utf8(external.body).ok()
-            });
-            (text, None)
+        Payload::External(value) => {
+            let external = external.unwrap_or_else(|| rtk_sdk::external::copied(&value));
+            provenance = Some(external.statement());
+            (String::from_utf8(external.body).ok(), None)
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>
@@ -1026,10 +1045,10 @@ fn message_view(
         _ => (None, None),
     };
     Ok(rtk_api::dto::MessageView {
-        message: entry.message,
-        author: entry.sender,
-        thread: entry.thread,
-        kind: entry.kind.clone(),
+        message: shown.message,
+        author: shown.author,
+        thread: shown.thread,
+        kind: shown.kind,
         text,
         provenance,
         secret,
@@ -1050,6 +1069,6 @@ fn message_view(
                 size: attachment.size,
             })
             .collect(),
-        at: entry.at,
+        at: shown.at,
     })
 }

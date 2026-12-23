@@ -108,6 +108,7 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod consent_review;
 mod coordination;
 mod delegate;
 mod derivation;
@@ -126,6 +127,7 @@ pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
+pub use consent_review::ConsentReview;
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
@@ -142,13 +144,17 @@ mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
 pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
+mod contact;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod space_archive;
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 pub use introduction::Introduction;
+pub use space_archive::{ArchivedMessage, SpaceArchive};
 mod keys;
 mod label_state;
 mod ledger_retention;
@@ -216,7 +222,8 @@ pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
+    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};

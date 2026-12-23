@@ -79,6 +79,8 @@ pub(crate) struct Server<P, J> {
     pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
+    /// Whether this broker dates its KT checkpoints with its own co-signer (§5.1, §7.6).
+    pub(crate) member_operated_log: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
     /// The statement's inclusion in the release transparency log, when the operator gave it.
@@ -1595,7 +1597,18 @@ where
     let shared = server.shared.clone();
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
-    let note = crate::space::run_compute(&shared, move || kt.checkpoint(keys.kt_log())).await;
+    let member_operated = server.member_operated_log;
+    let now = shared.now();
+    let note = crate::space::run_compute(&shared, move || {
+        let note = kt.checkpoint(keys.kt_log())?;
+        if !member_operated {
+            return Ok(note);
+        }
+        let host = keys.kt_host();
+        let dated = rtk_kt::Cosignature::sign(host, &note, now)?;
+        Ok(note.with_signature(dated.to_note_signature(&host.public_key()))?)
+    })
+    .await;
     match note {
         Ok(note) => respond(
             StatusCode::OK,
