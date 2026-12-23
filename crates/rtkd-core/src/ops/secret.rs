@@ -2551,7 +2551,7 @@ async fn confirm_reveal(
                     relay_signers: record.signers.clone(),
                     activation: None,
                     recipient_root: None,
-                    held_before: false,
+                    held_before: record.held,
                 },
                 recipient: decision.recipient,
                 device: confirmed.device,
@@ -2585,6 +2585,8 @@ async fn confirm_reveal(
     };
     // The sealed value and the obligation to publish its ledger record are saved together.
     record.revealed = Some(envelope);
+    // The custodian took it in for the reveal, where no use had yet.
+    record.held = true;
     record.pending_ledger = Some(ledger);
     crate::secret_state::save(&context.state_dir, &record)?;
     rtk_env::failpoint!("secret.reveal.before_publication")

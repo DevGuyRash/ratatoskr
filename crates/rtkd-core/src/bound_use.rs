@@ -182,7 +182,10 @@ impl BoundUses {
             .ok_or_else(|| Error::denied("credential has no such use"))?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
         self.hold(gate, handle, &record).await?;
-        secret_state::note_held(&context.state_dir, handle, record.policy.generation).await?;
+        // Once: the lock it takes may be held while something waits for the broker.
+        if !record.facts.held_before {
+            secret_state::note_held(&context.state_dir, handle, record.policy.generation).await?;
+        }
         let state = endpoint
             .secret_use_state(record.gift)
             .await
