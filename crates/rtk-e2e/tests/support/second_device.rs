@@ -159,7 +159,7 @@ impl SecondDevice {
             );
         };
         let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
-        writeln!(stdin, "CONFIRM {}", shown["digest"].as_str().unwrap()).unwrap();
+        writeln!(stdin, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
         let answer = lines.next().unwrap().unwrap();
         assert!(child.wait().unwrap().success());
         (shown, answer)

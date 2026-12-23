@@ -481,6 +481,23 @@ pub fn guest_rights() -> BTreeSet<Right> {
     [Right::literal("send")].into_iter().collect()
 }
 
+/// Whether a guest whose join link names `threads` may send a message of `kind` in `thread`
+/// (§13.5): text in a named thread, and what a member's endpoint says for itself (its controls,
+/// receipts and checkpoints), each of which is judged where it applies. Every other kind needs a
+/// right no guest holds.
+pub fn guest_may_send(
+    threads: &BTreeSet<rtk_types::ThreadId>,
+    kind: &rtk_types::Kind,
+    thread: rtk_types::ThreadId,
+) -> bool {
+    use rtk_types::Kind;
+    match kind {
+        Kind::Text => threads.contains(&thread),
+        Kind::Control | Kind::Receipt | Kind::Checkpoint => true,
+        _ => false,
+    }
+}
+
 /// Join mode labels reuse the tier-0 confidentiality vocabulary.
 pub type JoinLabel = rtk_types::ConfidentialityLabel;
 

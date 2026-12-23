@@ -96,6 +96,12 @@ pub enum KtAttribute {
     CustodianConformance {
         /// The published custodian key the statement names.
         custodian_key: rtk_crypto::X25519Public,
+        /// The key that custodian signs its statements with: relay transfers, spend
+        /// reservations and use-ledger entries (§7.11).
+        statement_key: rtk_crypto::VerifyingKey,
+        /// Keys this custodian rotated away from, newest first. Policies and relay certificates
+        /// may still name them; nothing is sealed to one.
+        earlier: Vec<rtk_crypto::X25519Public>,
         /// The statement's digest.
         digest: [u8; 32],
     },

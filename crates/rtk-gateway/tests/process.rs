@@ -728,6 +728,8 @@ async fn scenario(mut env: Env) {
             },
             token_file: path("delegate.token"),
         }],
+        release_trust: None,
+        examinations: Vec::new(),
     };
     private(&path("bearer.token"), &bearer_token.0);
     let no_claim_token = member

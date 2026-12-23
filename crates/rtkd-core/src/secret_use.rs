@@ -66,7 +66,7 @@ pub(crate) async fn use_secret(
         crate::api::reported(
             OperationId::SecretUse,
             Outcome::CeremonyRequired,
-            Some(proposal),
+            proposal,
             Some(reason),
         )
     };
@@ -74,14 +74,18 @@ pub(crate) async fn use_secret(
     if classes.custodian == CustodianClass::Sc3 || classes.enforcement == EnforcementClass::X0 {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
-            "S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
+            context
+                .custodian
+                .as_ref()
+                .and_then(crate::custody::CustodianPeer::withheld)
+                .unwrap_or("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
         ));
     }
     let custodian = context
         .custodian
         .clone()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-    let record = crate::secret_state::load(&context.state_dir, input.handle)?;
+    let record = crate::bound_use::usable(&context, input.handle)?;
     if record.space != input.space {
         return Err(Error::refused(
             Outcome::NotFound,
@@ -89,7 +93,7 @@ pub(crate) async fn use_secret(
         ));
     }
     if record.payload.is_none() {
-        return ceremony(record.proposal.id, "secret activation");
+        return ceremony(record.proposal, "secret activation");
     }
     let clause = record
         .policy
@@ -120,13 +124,8 @@ pub(crate) async fn use_secret(
         ));
     }
     let reveal_equivalent = clause.class == UseClass::Mediated(MraClass::Mra4);
-    if reveal_equivalent
-        && !record
-            .grants
-            .iter()
-            .any(|grant| grant.grant.statement.use_name == clause.name)
-    {
-        return ceremony(record.proposal.id, "creator pass-through grant");
+    if reveal_equivalent && record.grant(&clause.name).is_none() {
+        return ceremony(record.proposal, "creator pass-through grant");
     }
     let arguments: Arguments = serde_json::from_value(input.args)
         .map_err(|_| Error::malformed("secret use parameters"))?;

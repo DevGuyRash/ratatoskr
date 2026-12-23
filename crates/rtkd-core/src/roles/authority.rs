@@ -363,6 +363,9 @@ async fn provisioned(
     .map_err(domain)?
 }
 
+/// How long before its certificate lapses the authority starts to warn.
+const RENEWAL_NOTICE: rtk_types::DurationMs = rtk_types::DurationMs::from_days(60);
+
 async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     mut context: RoleContext,
     primary: Arc<P>,
@@ -409,6 +412,17 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         Arc::new(network),
         context.cancellation.clone(),
     ));
+    let lapses = service.configuration().authority.expiry;
+    tasks.spawn(async move {
+        // Nothing renews the certificate by itself, and the org stops with it (§4.1).
+        loop {
+            let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+            if left <= RENEWAL_NOTICE {
+                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: rotate the org's root (`rtkd org-root rotate`)");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
     let mut sessions = opaque::Sessions::default();
     context.ready()?;
     let result = loop {
@@ -451,7 +465,14 @@ async fn answer<P: JournalApplier, J: JournalStore>(
 ) -> (Reply, Option<Secret>) {
     if let Some(query) = request.strip_prefix(&[enrollment::STANDING]) {
         let reply = match enrollment::standing(service, query).await {
-            Ok(()) => Reply::Completed(AuthorityResponse::Done),
+            Ok(_) => Reply::Completed(AuthorityResponse::Done),
+            Err(error) => Reply::Refused(error),
+        };
+        return (reply, None);
+    }
+    if let Some(query) = request.strip_prefix(&[enrollment::LISTING]) {
+        let reply = match enrollment::listing(service, query).await {
+            Ok(listing) => Reply::Completed(listing),
             Err(error) => Reply::Refused(error),
         };
         return (reply, None);

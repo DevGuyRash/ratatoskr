@@ -39,6 +39,13 @@ pub trait DeviceCodeService: Send + Sync {
         principal: rtk_types::PrincipalId,
         device: DeviceId,
     ) -> Pending<'_, BrokerResult<bool>>;
+    /// What the log is to say of `device`'s principal, when the authority enrolled the device and
+    /// the log does not list it yet; `None` for a device it does not know.
+    fn listing(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: DeviceId,
+    ) -> Pending<'_, BrokerResult<Option<Listing>>>;
     fn exchange(
         &self,
         address: std::net::IpAddr,
@@ -46,15 +53,23 @@ pub trait DeviceCodeService: Send + Sync {
     ) -> Pending<'_, BrokerResult<DeviceCodeReply>>;
 }
 
-/// Only an approved poll has an admission to publish. The authority supplies the
-/// current entry independently of the requesting device.
+/// Only an approved poll or a declaration has a principal to list.
 pub struct DeviceCodeReply {
     pub body: zeroize::Zeroizing<Vec<u8>>,
-    pub admission: Option<(
-        rtk_identity::IdentityAuthorityKeyCertificate,
-        rtk_types::DeviceId,
-        rtk_kt::KtEntry,
-    )>,
+    pub admission: Option<Listing>,
+}
+
+/// A principal as the org's authority lists it, supplied independently of the device that asks.
+pub struct Listing {
+    /// The authority's present certificate.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    /// The device it is about.
+    pub device: DeviceId,
+    /// What KT is to say of its principal.
+    pub entry: rtk_kt::KtEntry,
+    /// The announcement of the recovery that admitted the device, journaled before KT names it
+    /// (§4.6).
+    pub recovery: Option<rtk_identity::IdentityRecord>,
 }
 
 /// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
@@ -361,7 +376,12 @@ pub enum LinkAnswer {
     Busy,
     /// The answer depends on somebody else, who may take a while. The caller waits for it
     /// without holding a place among the workers that serve links.
-    Later(Pin<Box<dyn Future<Output = LinkAnswer> + Send>>),
+    Later {
+        /// The answer.
+        answer: Pin<Box<dyn Future<Output = LinkAnswer> + Send>>,
+        /// What is true meanwhile, for a caller that can wait no longer.
+        meanwhile: LinkResponse,
+    },
 }
 
 impl From<Option<LinkResponse>> for LinkAnswer {
