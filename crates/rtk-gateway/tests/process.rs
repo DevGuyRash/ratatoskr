@@ -530,6 +530,8 @@ async fn scenario(mut env: Env) {
     for (n, mode) in [
         (88, rtk_links::RetrievalMode::Repeatable),
         (89, rtk_links::RetrievalMode::Once),
+        // Never imported: ended by its creator below.
+        (90, rtk_links::RetrievalMode::Repeatable),
     ] {
         let pair = match env.backend {
             Backend::Sqlite => {
@@ -581,6 +583,12 @@ async fn scenario(mut env: Env) {
         created_links.push(pair);
     }
     client.register_gateway_state().await.unwrap();
+    // The creator inspects and ends an L3 link through the ordinary link operations.
+    let (spare, _) = created_links.pop().unwrap();
+    let ended = spare.statement.record.declaration().link;
+    client.revoke_link(space, ended).await.unwrap();
+    let summary = client.link_get(space, ended, origin.clone()).await.unwrap();
+    assert_eq!(summary.state, rtk_links::machine::State::Revoked);
     // A refused import must not turn a recorded disclosure into a live link.
     // Repeating a signed import after that refusal must count exactly one link.
     let (creation, header) = &created_links[0];

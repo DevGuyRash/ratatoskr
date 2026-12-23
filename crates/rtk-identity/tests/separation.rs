@@ -43,6 +43,7 @@ fn standing(
                 .unwrap()
             })
             .collect(),
+        classes: None,
         at: Timestamp::from_millis(1),
     }
 }

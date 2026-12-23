@@ -496,7 +496,10 @@ pub(crate) async fn enroll(
             ) => {
                 if result.certificate.statement.principal != principal
                     || result.credential.statement.org != provision.anchor.org
-                    || result.credential.statement.kind != rtk_proto::PrincipalKind::Agent
+                    || !runtime.enrolls_as().accepts(
+                        result.credential.statement.kind,
+                        &result.certificate.statement.key_custody,
+                    )
                     || !provision.anchor.authorities.contains(&authority)
                 {
                     return Err(denied().into());

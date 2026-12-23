@@ -115,9 +115,10 @@ pub use rotation::{
     revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use separation::{
-    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CUSTODIAN,
-    DEVICE_STANDING, DeviceCustodian, DeviceStanding, HostMark, KeyCustodyClass,
-    ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody, controller_custody,
+    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
+    DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
+    KeyCustodyClass, ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody,
+    controller_custody,
 };
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};

@@ -69,6 +69,14 @@ struct Answer {
     changes: Vec<SignedControllerStatement>,
 }
 
+/// What the daemon hands back once it admitted the device: the approval of its identity, and the
+/// principal's identity journal, from which the device knows that its keys are the controllers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Handover {
+    approval: LinkApproval,
+    journal: Vec<rtk_sdk::IdentityNotice>,
+}
+
 fn text<T: Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
 }
@@ -237,7 +245,7 @@ pub async fn answer(
 
 /// How the admission of a second device left the principal's controllers.
 pub(crate) struct Admitted {
-    /// The approval to carry back.
+    /// The [`Handover`] to carry back.
     pub handover: String,
     /// What the person is told about it.
     pub note: String,
@@ -283,7 +291,10 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         tracing::warn!(target: "rtk_service", %error, "the controllers' new class waits for the next maintenance round");
     }
     Ok(Admitted {
-        handover: text(&approval)?,
+        handover: text(&Handover {
+            approval,
+            journal: endpoint.identity_notices().await.map_err(domain)?,
+        })?,
         note,
     })
 }
@@ -397,25 +408,37 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     Ok(())
 }
 
-/// On the second device: take on the identity the daemon's approval admits it to.
+/// On the second device: take on the identity the daemon's approval admits it to, and print which
+/// of its keys are controllers in force.
 pub async fn finish(state: &Path) -> Result<()> {
-    let approval: LinkApproval = parse(&read().await?, "device approval")?;
+    let text = read().await?;
     let runtime = second_device(state).await?;
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
-    let principal = identity.certificate.statement.principal;
-    runtime.save_bootstrap(identity)?;
+    take_on(&runtime, &text).await?;
+    let set = runtime.endpoint().controller_set().await;
     print(&serde_json::json!({
-        "principal": principal,
+        "principal": runtime.endpoint().identity().await.map_err(domain)?.certificate.statement.principal,
         "device": runtime.device(),
         "controllers": held(&runtime)?
             .iter()
+            .filter(|key| set.as_ref().is_ok_and(|set| set.keys().contains(&material(key))))
             .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(id(key)?)))
             .collect::<Result<Vec<_>>>()?,
     }))
+}
+
+/// Take on the identity and the journal in `handover`, the text [`admit`] gave.
+pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
+    let handover: Handover = parse(handover, "device approval")?;
+    let endpoint = runtime.endpoint();
+    let identity = endpoint
+        .install_link(handover.approval)
+        .await
+        .map_err(domain)?;
+    runtime.save_bootstrap(identity)?;
+    endpoint
+        .take_identity_notices(handover.journal)
+        .await
+        .map_err(domain)
 }
 
 async fn second_device(state: &Path) -> Result<EndpointRuntime> {

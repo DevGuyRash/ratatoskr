@@ -1653,14 +1653,16 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
             .rights
             .contains(&rtk_policy::Right::new("space:admin").unwrap())
     );
-    // The second device takes on the identity it was given, and can be asked to decide.
-    let approval: rtk_identity::LinkApproval = rtk_codec::from_slice(
-        &data_encoding::BASE64
-            .decode(admitted.handover.unwrap().as_bytes())
-            .unwrap(),
-    )
-    .unwrap();
-    let identity = second.endpoint().install_link(approval).await.unwrap();
+    // The second device takes on the identity it was given, and knows its keys as the
+    // controllers, which it signs a secret's grants and controller statements with.
+    rtkd_core::second_device::take_on(&second, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    let identity = second.endpoint().identity().await.unwrap();
+    assert_eq!(
+        second.endpoint().controller_set().await.unwrap(),
+        runtime.endpoint().controller_set().await.unwrap()
+    );
     assert_eq!(identity.certificate.statement.principal, principal);
     // Declaring again what already stands adds nothing to the journal.
     let before = runtime.endpoint().identity_journal_through().await.unwrap();

@@ -192,7 +192,7 @@ pub fn verify_openpgp_binding_evidence(
     #[cfg(not(feature = "openpgp"))]
     {
         let _ = (cert, fingerprint, class, value, armored_signature);
-        Err(IdentityError::OpenPgpUnavailable)
+        Err(IdentityError::ExternalKeyUnavailable)
     }
     #[cfg(feature = "openpgp")]
     {

@@ -72,6 +72,7 @@ Wants=sockets.target
 [Service]
 Type=oneshot
 ExecStart=/proof/bin/program guest
+Environment=RTK_E2E_RTKD=/proof/bin/rtkd
 StandardOutput=file:/proof/log
 StandardError=inherit
 TimeoutStartSec=infinity

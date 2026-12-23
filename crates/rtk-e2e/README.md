@@ -13,6 +13,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [scenarios](tests/scenarios.rs) | CLI, API and MCP responses, enrollment, remote TLS attachment, message and reply delivery, request claims and results, burn, web locators, gateway access and revocation, broker journal crashes and recovery |
 | [authority](tests/authority.rs) | Ticket and device-code enrollment, organization-managed devices, binding status, OPAQUE sessions and backup retrieval, authority restart and fencing |
 | [boundaries](tests/boundaries.rs) | Custodian import, confirmation, use, output filtering, revocation, sequenced budgets, media review gates and restart at three bootstrap boundaries |
+| [calls](tests/calls.rs) | A call served by the shipped `rtkd` through its media processes against a standalone broker, withdrawal of a killed media process, and the end of a call whose daemon was killed |
 | [links](tests/links.rs) | One-use and passphrase-protected pastes, drop box creation and screening of deposits |
 | [delivery_coordination](tests/delivery_coordination.rs) | Durable decisions and disputes, commit and reveal, cancellation, claim fencing and summaries |
 | [fork_attachments](tests/fork_attachments.rs) | Fork creation, held attachment uploads and restart on both stores |
@@ -35,12 +36,14 @@ The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordere
 
 [system_install](tests/system_install.rs) needs root, distinct accounts and systemd, so it boots a disposable QEMU/KVM guest as an ordinary user. The guest runs the host's own kernel image and read-only `/usr` over 9p, keeps every write in memory, has no network, and is gone when the test ends. It needs `/dev/kvm`, `qemu-system-x86_64`, `cpio`, systemd and a readable `/usr/lib/modules/<version>/vmlinuz` with its 9p modules; `RTK_GUEST_KERNEL=<version>` picks one. Without them the test fails, unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 
-A passing run writes `target/system-install-proof.json`, which names the build it proved. The `release-records` tool turns that into the records an installation needs, signed by whoever ships the build:
+A base installs the services and brings them to SC-2. The parts `custody`, `upgrades`, `organization`, `workers` and `removal` then each start from what the base left, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
+
+A passing run of all of it writes `target/system-install-proof.json`, which names the build it proved. The `release-records` tool turns that into the records an installation needs, signed by whoever ships the build:
 
 ```sh
 cargo test --locked -p rtk-e2e --test system_install
-cargo run --locked -p rtk-e2e --example release-records -- key KEYS
-cargo run --locked -p rtk-e2e --example release-records -- sign KEYS target/debug/rtkd target/system-install-proof.json OUTPUT
+cargo run --locked -p rtk-e2e --example release-records -- trust DESK OUTPUT
+cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT CELL-INIT
 ```
 
 The proof covers only those exact bytes. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.

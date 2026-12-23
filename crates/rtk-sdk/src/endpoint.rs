@@ -274,6 +274,8 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "link.l0",
         "link.l1",
         "link.l2",
+        // Every member can inspect and end an L3 link; only a gateway serves one.
+        "link.l3",
     ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
@@ -281,8 +283,8 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
-    #[cfg(feature = "gateway")]
-    if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
+    #[cfg(feature = "calls")]
+    if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }
     ids
@@ -888,8 +890,9 @@ impl Endpoint {
             facts::put_marks(ctx.tx, &marks)?;
             ctx.tx
                 .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            ctx.tx
-                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+            crate::verification::keep_note(ctx.tx, &checkpoint)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))
         })

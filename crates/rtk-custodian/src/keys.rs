@@ -52,6 +52,10 @@ pub(crate) struct Seeds {
     /// The first of them, once there was a rotation.
     #[serde(default)]
     first: Option<X25519Public>,
+    /// What the drop boxes' identities are derived from, once a rotation replaced the seed it came
+    /// from: open boxes keep their recipient (§13.5).
+    #[serde(default)]
+    drop_box: Option<[u8; 32]>,
 }
 impl Drop for Seeds {
     fn drop(&mut self) {
@@ -60,6 +64,7 @@ impl Drop for Seeds {
         self.verifier.zeroize();
         self.fingerprint.zeroize();
         self.state.zeroize();
+        self.drop_box.zeroize();
     }
 }
 impl Seeds {
@@ -72,6 +77,7 @@ impl Seeds {
             state: [0; 32],
             earlier: Vec::new(),
             first: None,
+            drop_box: None,
         };
         for seed in [
             &mut seeds.hpke,
@@ -94,6 +100,8 @@ pub struct CustodianKeys {
     verifier: SigningKey,
     fingerprint: Zeroizing<[u8; 32]>,
     state: AeadKey,
+    /// The secret drop boxes' receiver identities are derived from this (§13.5).
+    drop_box: Zeroizing<[u8; 32]>,
 }
 
 /// The key envelopes are sealed to, and what a rotation replaces with it.
@@ -263,6 +271,7 @@ impl CustodianKeys {
             .checked_add(1)
             .ok_or_else(|| Error::failed("wrapping key index"))?;
         let mut seeds: Seeds = rtk_codec::from_slice(&current.seeds)?;
+        seeds.drop_box.get_or_insert(*self.drop_box);
         rng.fill_bytes(&mut seeds.hpke);
         seeds.earlier.insert(0, current.public);
         seeds.first.get_or_insert(current.public);
@@ -318,6 +327,10 @@ impl CustodianKeys {
             verifier,
             fingerprint: derive(&seeds.fingerprint, b"fingerprint")?,
             state: AeadKey::from_bytes(derive(&seeds.state, b"state")?),
+            drop_box: match seeds.drop_box {
+                Some(root) => Zeroizing::new(root),
+                None => derive(&seeds.hpke, b"drop-box")?,
+            },
         })
     }
 
@@ -443,6 +456,16 @@ impl CustodianKeys {
     }
 
     /// The keyed fingerprint fp(v) = HMAC(K_fp, v) (CI-3′). K_fp never leaves the custodian.
+    /// The receiver identity of one secret drop box.
+    pub(crate) fn drop_box(
+        &self,
+        drop_box: &[u8; 32],
+    ) -> Result<rtk_links::deposits::ReceiverIdentity> {
+        let seed = derive(&self.drop_box, drop_box)?;
+        rtk_links::deposits::ReceiverIdentity::from_secret(&seed)
+            .map_err(|_| Error::new(Outcome::Failed, "drop box identity"))
+    }
+
     pub(crate) fn fingerprint(&self, value: &[u8]) -> [u8; 32] {
         rtk_crypto::hmac_sha256(self.fingerprint.as_ref(), value)
     }

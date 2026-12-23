@@ -12,7 +12,9 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::posture::{ControllerLocation, MemberPosture, current, held, record};
 use crate::store::Tx;
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_identity::{CustodyBasis, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot};
+use rtk_identity::{
+    CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot,
+};
 use rtk_policy::MemberDeclaration;
 use rtk_proto::{ControllerSet, Signed};
 use rtk_types::{
@@ -44,6 +46,27 @@ pub struct IssuedPosture {
     pub controller_set: ControllerSet,
     /// On what the class of each key of `controllers` rests, in the same order.
     pub basis: Vec<CustodyBasis>,
+    /// The classes the device publishes itself (§12.6), under its own signature. The authority
+    /// cannot know them: its `declaration` names the weakest of each, and readers take these.
+    pub stated: Option<Signed<DeviceClasses>>,
+}
+/// `declaration` with the classes its device published, where they verify with `key`, the
+/// device's key now. Without them it keeps the weakest.
+pub(crate) fn with_stated(
+    mut declaration: MemberDeclaration,
+    issued: &IssuedPosture,
+    device: DeviceId,
+    key: &rtk_crypto::VerifyingKey,
+) -> MemberDeclaration {
+    if let Some(stated) = &issued.stated
+        && let Ok(classes) = stated.verify(key)
+        && classes.device == device
+    {
+        declaration.enforcement = classes.enforcement;
+        declaration.unmediated_paths = classes.unmediated_paths.clone();
+        declaration.wake_tier = classes.wake_tier;
+    }
+    declaration
 }
 impl MemberPosture {
     /// What the identity authority `authority` declares of `device` now, from what `records` hold
@@ -79,6 +102,9 @@ impl MemberPosture {
             authority: authority.clone(),
             controller_set: set.clone(),
             basis: custody.iter().map(|key| key.basis.clone()).collect(),
+            stated: records
+                .latest(device)
+                .and_then(|standing| standing.classes.clone()),
         };
         let controllers: Vec<_> = infos
             .into_iter()
@@ -92,7 +118,9 @@ impl MemberPosture {
             held.declaration == declaration
                 && held.controllers == controllers
                 && held.issued.as_ref().is_some_and(|held| {
-                    held.controller_set == issued.controller_set && held.basis == issued.basis
+                    held.controller_set == issued.controller_set
+                        && held.basis == issued.basis
+                        && held.stated == issued.stated
                 })
                 && now < held.at.saturating_add(RENEWAL)
         }) {

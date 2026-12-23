@@ -216,6 +216,10 @@ impl SystemInstall {
         .concat();
         let mut users =
             format!("u {CUSTODIAN_USER} - \"Ratatoskr custodian\" /var/lib/{CUSTODIAN_USER}\n");
+        if request.cells {
+            // Most distributions make it; whoever is in it may open `/dev/kvm`.
+            users.push_str("g kvm -\n");
+        }
         for service in &request.services {
             let (name, user) = (service.name(), service.user());
             users.push_str(&format!(

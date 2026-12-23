@@ -49,20 +49,49 @@ impl Daemon {
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().to_owned();
-        let mut daemon = Self::start_in(base, member, client, state, None, None).await;
+        let mut daemon = Self::start_in(base, member, client, state, false, None).await;
         daemon._directory = Some(directory);
         daemon
     }
-    /// The daemon of `member` in `state`, with `custodian` as its managed custodian role and
-    /// `keys` as the key store its bridge signer lives in, when it has them.
+    /// The daemon of `member` in `state`. One that is `separated` stands for a system install
+    /// under separate service identities (PRD §17.5), whose custodian the test runs beside it;
+    /// `keys` is the key store its bridge signer lives in, when it has one.
     pub async fn start_in(
         base: &Base,
         member: &sdk::Member,
         client: Arc<rtk_sdk::BrokerClient>,
         state: std::path::PathBuf,
+        separated: bool,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        Self::assemble(base, member, client, state, separated, None, keys).await
+    }
+    /// The daemon of `member` in `state`, beside `custodian`, the one a system install runs.
+    pub async fn start_installed(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        custodian: CustodianPeer,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        Self::assemble(base, member, client, state, false, Some(custodian), keys).await
+    }
+    async fn assemble(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        separated: bool,
         custodian: Option<CustodianPeer>,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        let installed = custodian.is_some();
+        // A failing test shows the daemon's log as `RUST_LOG` selects it.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let path = state.join("api.sock");
         let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
@@ -85,7 +114,7 @@ impl Daemon {
             runtime = runtime.with_installed_custodian(peer.clone());
         }
         let mut running = vec![DaemonRole::Endpoint];
-        if custodian.is_some() {
+        if separated || installed {
             running.push(DaemonRole::Custodian);
         }
         let context = Arc::new(DispatchContext {
@@ -98,15 +127,21 @@ impl Daemon {
             .unwrap(),
             // An installed custodian's class is read afresh from its construction
             // (`DispatchContext::current_classes`); the daemon's own paths are mediated, as in
-            // `rtkd run`. One without a custodian is the user install the other tests use.
+            // `rtkd run`.
             classes: ClassReport {
                 construction_id: None,
-                enforcement: if custodian.is_some() {
+                enforcement: if separated {
+                    rtk_types::EnforcementClass::X2
+                } else if installed {
                     rtk_types::EnforcementClass::X1
                 } else {
                     rtk_types::EnforcementClass::X0
                 },
-                custodian: rtk_types::CustodianClass::Sc3,
+                custodian: if separated {
+                    rtk_types::CustodianClass::Sc2
+                } else {
+                    rtk_types::CustodianClass::Sc3
+                },
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
@@ -152,7 +187,7 @@ impl Daemon {
         self.client
             .call::<O>(input, Duration::from_secs(90))
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("{:?}: {error:?}", O::ID))
     }
     /// One pass of the daemon's bridge worker, which `rtkd run` repeats every few seconds.
     pub async fn worker_pass(&self) {

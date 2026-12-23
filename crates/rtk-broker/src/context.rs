@@ -24,7 +24,7 @@ use crate::push::PushDispatcher;
 use crate::wire::{Signer, TrustAnchor, decode};
 
 /// The authenticated party behind a request: a session's device and principal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Caller {
     /// The device.
     pub device: DeviceId,

@@ -125,7 +125,7 @@ pub(super) async fn dispatch(
                     _ => {}
                 }
             }
-            queued(operation, queued_send, &context)
+            queued(operation, queued_send, &context).await
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)
@@ -147,6 +147,7 @@ pub(super) async fn dispatch(
                     .await,
                 &context,
             )
+            .await
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
@@ -204,18 +205,59 @@ pub(super) async fn dispatch(
                     .await,
                 &context,
             )
+            .await
         }
         (OperationId::ProgressSend, Request::ProgressSend(input)) => {
             progress_send(input, endpoint.endpoint(), &context.changes).await
         }
-        (OperationId::IntroductionSend, Request::IntroductionSend(input)) => queued(
-            operation,
-            endpoint
+        (OperationId::IntroductionSend, Request::IntroductionSend(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .endpoint()
+                    .send_introduction(input.space, input.recipient, input.subject, input.text)
+                    .await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            // The request's typed arguments decide what the human is shown; the ask itself may
+            // have been written by anyone in the space.
+            let ask = endpoint
                 .endpoint()
-                .send_introduction(input.space, input.recipient, input.subject, input.text)
-                .await,
-            &context,
-        ),
+                .approval_ask(input.message)
+                .await
+                .map_err(domain)?;
+            let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_mins(10));
+            match endpoint
+                .endpoint()
+                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
+                .await
+            {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                    let held = endpoint
+                        .endpoint()
+                        .proposal(proposal)
+                        .await
+                        .map_err(domain)?;
+                    crate::api::completed(
+                        operation,
+                        rtk_api::dto::ProposalView {
+                            proposal: rtk_api::dto::Rce::new(&held.proposal)
+                                .map_err(|_| Error::malformed("proposal"))?,
+                        },
+                    )
+                }
+                Err(error) => Err(domain(error)),
+                // An operation no human must decide is approved by asking for it.
+                Ok(_) => Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "this request needs no human decision",
+                )),
+            }
+        }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
             let client = endpoint.sequencer().await?;
             let stopped = endpoint
@@ -645,8 +687,10 @@ async fn cross_post_endpoint(
                             .saturating_add(rtk_types::DurationMs::from_mins(10)),
                     )
                     .await,
+                endpoint,
                 changes,
             )
+            .await
         }
         Ok(rtk_sdk::EffectOutcome::OutcomeUnknown { reason }) => {
             crate::api::reported(operation, Outcome::OutcomeUnknown { reason }, None, None)
@@ -681,8 +725,10 @@ async fn progress_send(
         endpoint
             .progress_for_request(input.space, input.progress.request, input.progress.note)
             .await,
+        endpoint,
         changes,
     )
+    .await
 }
 
 pub(super) fn intent_digest<T: serde::Serialize>(
@@ -694,22 +740,36 @@ pub(super) fn intent_digest<T: serde::Serialize>(
     Ok(rtk_crypto::sha256(&bytes))
 }
 
-pub(super) fn queued(
+/// Report a queued send. One that waits for a comparison (§7.7) is queued like any other and says
+/// so: it leaves by itself once the space is verified again.
+pub(super) async fn queued(
     operation: OperationId,
     result: rtk_sdk::Result<rtk_sdk::OutboxId>,
     context: &DispatchContext,
 ) -> Result<Value> {
-    queued_changes(operation, result, &context.changes)
+    let endpoint = context.endpoint()?;
+    queued_changes(operation, result, endpoint.endpoint(), &context.changes).await
 }
 
-pub(super) fn queued_changes(
+pub(super) async fn queued_changes(
     operation: OperationId,
     result: rtk_sdk::Result<rtk_sdk::OutboxId>,
+    endpoint: &rtk_sdk::Endpoint,
     changes: &tokio::sync::watch::Sender<u64>,
 ) -> Result<Value> {
     match result {
-        Ok(_) => {
+        Ok(id) => {
             changes.send_modify(|value| *value = value.wrapping_add(1));
+            if let rtk_sdk::OutboxStatus::Held(outcome) =
+                endpoint.outbox_status(id).await.map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    outcome,
+                    None,
+                    Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
+                );
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
@@ -748,7 +808,16 @@ pub(super) async fn read_endpoint(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    message_view(&entry, body)
+    view(
+        Shown {
+            message: entry.message,
+            author: entry.sender,
+            thread: entry.thread,
+            kind: entry.kind,
+            at: entry.at,
+        },
+        body,
+    )
 }
 
 async fn inbox_page(
@@ -883,7 +952,50 @@ async fn search(
     )
 }
 
-fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
+/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
+/// mode", §17.6). `None` is content this build cannot read.
+pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
+    if rtk_webhooks::ingest::Sender::records(&external.source) {
+        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
+        let statement = sealed.statement();
+        return Some((sealed.body, statement));
+    }
+    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
+    // word.
+    if rtk_links::dropbox::deposited(&external.source) {
+        return Some((
+            external.content.clone(),
+            "left in a drop box by whoever held its link, not by a member".into(),
+        ));
+    }
+    // A bridge seals what someone wrote with the account it came from.
+    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
+        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
+        && let Some(user) = said
+            .pointer("/account/user")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some((
+            text.as_bytes().to_vec(),
+            format!("asserted by its bridge: {user} on {}", external.source),
+        ));
+    }
+    Some((
+        external.content.clone(),
+        "asserted by the member that brought it in, not by its author".into(),
+    ))
+}
+
+/// The public facts of a message a read shows beside its content.
+pub(super) struct Shown {
+    pub message: rtk_types::MessageRef,
+    pub author: rtk_types::PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub at: rtk_types::Timestamp,
+}
+
+pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
         reply_to,
@@ -891,6 +1003,7 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         attachments,
         ..
     } = body;
+    let mut provenance = None;
     let (text, secret) = match payload {
         Payload::Text(text) => (Some(text.text), None),
         Payload::Notice(notice) => (Some(notice.text), None),
@@ -899,6 +1012,13 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
             let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
                 .map_err(|_| Error::malformed("derived content"))?;
             (content.text().map_err(domain)?, None)
+        }
+        Payload::External(value) => {
+            let text = outside(&value).and_then(|(content, statement)| {
+                provenance = Some(statement);
+                String::from_utf8(content).ok()
+            });
+            (text, None)
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>
@@ -917,6 +1037,12 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 .map_err(|_| Error::malformed("reputation response"))?;
             (Some(response.statement.text), None)
         }
+        // A call that starts and a recording of one are told to everyone in the space (§6.14).
+        #[cfg(feature = "calls")]
+        payload if rtk_sdk::calls::announcement(&payload).is_some() => (
+            rtk_sdk::calls::announcement(&payload).map(str::to_owned),
+            None,
+        ),
         // A device-key rotation is shown as a low-key event (§4.5).
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>
@@ -938,11 +1064,12 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         _ => (None, None),
     };
     Ok(rtk_api::dto::MessageView {
-        message: entry.message,
-        author: entry.sender,
-        thread: entry.thread,
-        kind: entry.kind.clone(),
+        message: shown.message,
+        author: shown.author,
+        thread: shown.thread,
+        kind: shown.kind,
         text,
+        provenance,
         secret,
         reply_to,
         refs: refs
@@ -961,6 +1088,6 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 size: attachment.size,
             })
             .collect(),
-        at: entry.at,
+        at: shown.at,
     })
 }

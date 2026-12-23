@@ -282,7 +282,7 @@ pub(crate) fn apply(
     let d = &value.declaration.statement;
     if d.space != space
         || d.member != sender
-        || d.issued_at > ctx.now
+        || d.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         || value.host_parties.len() > 16
     {
         return Err(Outcome::PolicyDenied.into());
@@ -316,7 +316,7 @@ pub(crate) fn apply(
             .credential
             .statement
             .org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
             .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
         SequencedDeclaration::verify(
             value.declaration.clone(),

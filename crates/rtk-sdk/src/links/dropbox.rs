@@ -7,8 +7,8 @@
 //! to the space's group. That message is held in the outbox until the broker reports the
 //! redemption committed (so a deposit never reaches the space without its receipt), then sent
 //! and reported back as landed. A secret deposit is never opened here: [`BrokerClient::
-//! poll_secret_deposits`] hands the task to the endpoint's custodian, whose result comes back
-//! through [`BrokerClient::land_secret_deposit`].
+//! pending_secret_deposits`] hands the task to the endpoint's custodian, and [`BrokerClient::
+//! hold_secret_deposit`] screens the notice of what the custodian now holds.
 use super::{
     Saved, mapped, open::DropBoxInfo, private_get, private_put, saved, semantic_declaration,
     serving_cause,
@@ -17,7 +17,10 @@ use crate::endpoint::Ctx;
 use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
     LinkVerb,
-    deposits::{self, DepositLanded, DepositPoll, DepositResult, DepositScreen, DepositStatus},
+    deposits::{
+        self, DepositLanded, DepositPoll, DepositReject, DepositResult, DepositScreen,
+        DepositStatus,
+    },
     dropbox::{Deposit, DepositScreen as Receipt, DepositorAuthorization, ScreenedDeposit},
     machine::{Declaration, DropReceiver},
 };
@@ -132,7 +135,7 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
-    if !record.policy.holds(ctx.principal()?, "send") {
+    if !record.policy.holds_at(ctx.principal()?, "send", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -224,7 +227,7 @@ impl BrokerClient {
     /// landings in flight. A fault in one deposit never stops the pass.
     pub async fn drive_deposits(&self) -> Result<()> {
         // A fault in releasing the screened deposits never keeps the next ones from screening.
-        let released = self.release_deposits().await;
+        let released = self.release_deposits().await.map(drop);
         let screened = self.screen_deposits().await;
         released.and(screened)
     }
@@ -275,14 +278,38 @@ impl BrokerClient {
         Ok(tasks)
     }
 
+    /// Refuse one waiting deposit for good: a plain one this endpoint cannot accept, or a secret
+    /// one its custodian would not import. Nothing is redeemed, and a waiting poster is told.
+    pub async fn reject_deposit(
+        &self,
+        task: &deposits::DepositTask,
+        outcome: Outcome,
+    ) -> Result<()> {
+        self.domain_request(
+            capability(task.declaration.level)?,
+            deposits::REJECT.into(),
+            DepositReject {
+                space: task.declaration.space,
+                link: task.declaration.link,
+                task: task.id,
+                outcome,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Screen one plain deposit: open it, check the creator's authority and consent, hold the
-    /// resulting message and send it to the broker for the poster's open request.
+    /// resulting message and send it to the broker for the poster's open request. A deposit the
+    /// creator's rules refuse, or that does not open, is rejected; a fault here or in what this
+    /// endpoint knows leaves it waiting.
     async fn screen_plain(&self, task: deposits::DepositTask) -> Result<()> {
-        let landing = self
+        let refused = task.clone();
+        let screened = self
             .endpoint
             .run_changed(move |ctx| {
                 if let Some(existing) = ctx.tx.get::<Landing>(LANDING, &task.id)? {
-                    return Ok(existing);
+                    return Ok(Ok(existing));
                 }
                 if ctx.tx.scan::<Landing>(LANDING, &[])?.len() >= MAX_LANDINGS {
                     return Err(Outcome::Overloaded.into());
@@ -292,12 +319,20 @@ impl BrokerClient {
                 if d.receiver.as_ref().is_none_or(|r| r.secret) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                consents(ctx, &d, false)?;
+                if let Err(error) = consents(ctx, &d, false) {
+                    return match error.outcome() {
+                        outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
+                            Ok(Err(outcome))
+                        }
+                        _ => Err(error),
+                    };
+                }
                 let key = private_get(ctx, RECEIVER_KEY, d.link)?.ok_or(Outcome::PolicyDenied)?;
-                let content = deposits::ReceiverIdentity::parse(&key)
-                    .map_err(mapped)?
-                    .open(&d, &task.deposit)
-                    .map_err(mapped)?;
+                let receiver = deposits::ReceiverIdentity::parse(&key).map_err(mapped)?;
+                let content = match receiver.open(&d, &task.deposit) {
+                    Ok(content) => content,
+                    Err(error) => return Ok(Err(error.outcome())),
+                };
                 let digest = task.deposit.digest().map_err(mapped)?;
                 let payload = Payload::External(rtk_proto::ExternalPayload {
                     source: poster(d.link),
@@ -305,10 +340,13 @@ impl BrokerClient {
                     content: content.to_vec(),
                     received_at: ctx.now,
                 });
-                hold_message(ctx, task, payload, None)
+                hold_message(ctx, task, payload, None).map(Ok)
             })
             .await?;
-        self.send_screened(&landing).await
+        match screened {
+            Ok(landing) => self.send_screened(&landing).await,
+            Err(outcome) => self.reject_deposit(&refused, outcome).await,
+        }
     }
 
     async fn send_screened(&self, landing: &Landing) -> Result<()> {
@@ -327,8 +365,9 @@ impl BrokerClient {
     }
 
     /// Release or retire each landing according to the broker's word: the held message is sent
-    /// only after the redemption is committed, and dropped if the deposit failed.
-    pub async fn release_deposits(&self) -> Result<()> {
+    /// only after the redemption is committed, and dropped if the deposit failed or the send was
+    /// given up on. Returns how many screened deposits still wait.
+    pub async fn release_deposits(&self) -> Result<usize> {
         let landings = self
             .endpoint
             .run(|ctx| ctx.tx.scan::<Landing>(LANDING, &[]))
@@ -362,14 +401,18 @@ impl BrokerClient {
                             .run_changed(move |ctx| {
                                 let mut entry = crate::outbox::load(ctx.tx, outbox)?
                                     .ok_or(Outcome::JournalUnavailable)?;
-                                if matches!(entry.state, crate::outbox::EntryState::Accepted { .. })
-                                {
-                                    return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                                match entry.state {
+                                    crate::outbox::EntryState::Accepted { .. } => {
+                                        return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                                    }
+                                    crate::outbox::EntryState::Failed(_) => {}
+                                    _ => {
+                                        crate::outbox::unlink_refused(ctx, &entry)?;
+                                        entry.state = crate::outbox::EntryState::Failed(outcome);
+                                        crate::outbox::store(ctx.tx, &entry)?;
+                                        crate::outbox::forget_body(ctx.tx, entry.id.key())?;
+                                    }
                                 }
-                                crate::outbox::unlink_refused(ctx, &entry)?;
-                                entry.state = crate::outbox::EntryState::Failed(outcome);
-                                crate::outbox::store(ctx.tx, &entry)?;
-                                crate::outbox::forget_body(ctx.tx, entry.id.key())?;
                                 ctx.tx.delete(LANDING, &key)
                             })
                             .await?;
@@ -389,7 +432,19 @@ impl BrokerClient {
                             .run_changed(move |ctx| ctx.tx.put(LANDING, &store_key, &copy))
                             .await?;
                         self.flush();
-                        self.wait_accepted(landing.outbox, WAIT).await?;
+                        if let Err(error) = self.wait_accepted(landing.outbox, WAIT).await {
+                            // A send this endpoint has given up on is never landed.
+                            if matches!(
+                                self.endpoint.outbox_status(landing.outbox).await?,
+                                crate::OutboxStatus::Failed(_)
+                            ) {
+                                let done = key.clone();
+                                self.endpoint
+                                    .run_changed(move |ctx| ctx.tx.delete(LANDING, &done))
+                                    .await?;
+                            }
+                            return Err(error);
+                        }
                         let outbox = landing.outbox;
                         let annotation = self
                             .endpoint
@@ -405,17 +460,24 @@ impl BrokerClient {
                                 }
                             })
                             .await?;
-                        self.domain_request(
-                            capability(task.declaration.level)?,
-                            deposits::LANDED.into(),
-                            DepositLanded {
-                                space: task.declaration.space,
-                                link: task.declaration.link,
-                                task: task.id,
-                                annotation,
-                            },
-                        )
-                        .await?;
+                        if let Err(error) = self
+                            .domain_request(
+                                capability(task.declaration.level)?,
+                                deposits::LANDED.into(),
+                                DepositLanded {
+                                    space: task.declaration.space,
+                                    link: task.declaration.link,
+                                    task: task.id,
+                                    annotation,
+                                },
+                            )
+                            .await
+                            // The message is in the space; a job the broker will never
+                            // record it against is nothing to keep retrying.
+                            && error.outcome() != Outcome::NotFound
+                        {
+                            return Err(error);
+                        }
                         let done = key.clone();
                         self.endpoint
                             .run_changed(move |ctx| ctx.tx.delete(LANDING, &done))
@@ -429,32 +491,47 @@ impl BrokerClient {
                 tracing::debug!(outcome = %error.outcome(), "link deposit landing deferred");
             }
         }
-        Ok(())
+        self.endpoint
+            .run(|ctx| Ok(ctx.tx.scan::<Landing>(LANDING, &[])?.len()))
+            .await
     }
 }
 
 // The hand-off for secret deposits (PRD §13.5, §7.11). The endpoint never holds the value: it
-// is sealed to the receiver's custodian key and imported by the custodian, whose answer is the
-// handle-bearing `SecretPayload` below. The three steps, in order, are what a custodian drives:
+// is sealed to the receiver's custodian key and imported by the custodian. An import is usable
+// only after its creator's activation, so a deposit becomes the receiver's when the custodian
+// holds it: the room then gets a notice naming the pending activation, the poster gets the
+// redemption receipt, and the sealed secret itself follows from the activation. The steps, in
+// order, are what a custodian drives:
 //
-//   1. `poll_secret_deposits(space)`    the tasks waiting, each carrying the sealed deposit and
+//   1. `pending_secret_deposits()`      the tasks waiting, each carrying the sealed deposit and
 //                                       the depositor's signed authorization;
 //   2. `secret_depositor(&task)`        the depositor's current device certificate from this
 //                                       endpoint's own authenticated facts, for the custodian's
 //                                       import policy (never a certificate the poster sent);
-//   3. `land_secret_deposit(task, ..)`  once the custodian has ingested the ciphertext with
-//                                       `origin = import, importer = depositor` and returned
-//                                       the payload, hold, screen and land it as kind `secret`.
+//   3. `hold_secret_deposit(task, ..)`  once the custodian holds the import, screen the notice
+//                                       and offer it to the broker; or `reject_deposit`.
 impl BrokerClient {
-    /// The secret deposits waiting on this endpoint's boxes in `space` (at most
-    /// [`deposits::MAX_TASKS`]).
-    pub async fn poll_secret_deposits(&self, space: SpaceId) -> Result<Vec<deposits::DepositTask>> {
-        Ok(self
-            .poll_deposits(space)
+    /// The secret deposits waiting on this endpoint's live secret boxes (at most
+    /// [`deposits::MAX_TASKS`] in each space).
+    pub async fn pending_secret_deposits(&self) -> Result<Vec<deposits::DepositTask>> {
+        let spaces: std::collections::BTreeSet<_> = self
+            .live_links()
             .await?
             .into_iter()
-            .filter(|task| task.deposit.secret)
-            .collect())
+            .filter(|d| d.verb == LinkVerb::Post && d.receiver.as_ref().is_some_and(|r| r.secret))
+            .map(|d| d.space)
+            .collect();
+        let mut tasks = Vec::new();
+        for space in spaces {
+            tasks.extend(
+                self.poll_deposits(space)
+                    .await?
+                    .into_iter()
+                    .filter(|task| task.deposit.secret),
+            );
+        }
+        Ok(tasks)
     }
 
     /// The depositor's certificate, resolved from this endpoint's own facts: the task is for a
@@ -495,20 +572,22 @@ impl BrokerClient {
             .await
     }
 
-    /// Land the custodian's import of a secret deposit: the payload names the handle and
-    /// carries sealed envelopes, never the value. The held message is sent once the broker
-    /// commits the redemption; `drive_deposits` completes that.
-    pub async fn land_secret_deposit(
+    /// Screen a secret deposit the custodian now holds pending activation. The room's notice
+    /// names the depositor, the handle and the activation `proposal`, never the value; it is
+    /// sent once the broker commits the redemption, which `drive_deposits` completes.
+    pub async fn hold_secret_deposit(
         &self,
         task: deposits::DepositTask,
         certificate: rtk_proto::DeviceCertificate,
-        payload: rtk_proto::SecretPayload,
+        name: String,
+        proposal: rtk_types::ProposalId,
     ) -> Result<()> {
+        let refused = task.clone();
         let landing = self
             .endpoint
             .run_changed(move |ctx| {
                 if let Some(existing) = ctx.tx.get::<Landing>(LANDING, &task.id)? {
-                    return Ok(existing);
+                    return Ok(Ok(existing));
                 }
                 if ctx.tx.scan::<Landing>(LANDING, &[])?.len() >= MAX_LANDINGS {
                     return Err(Outcome::Overloaded.into());
@@ -517,15 +596,34 @@ impl BrokerClient {
                 creator_task(ctx, &task)?;
                 let authorization = task.authorization.as_ref().ok_or(Outcome::PolicyDenied)?;
                 verify_depositor(&task.deposit, authorization, &certificate)?;
-                if payload.handle.expiry() <= ctx.now {
-                    return Err(Outcome::TargetMismatch.into());
+                if let Err(error) = consents(ctx, &d, true) {
+                    return match error.outcome() {
+                        outcome @ (Outcome::DeclinedByRecipientPolicy | Outcome::PolicyDenied) => {
+                            Ok(Err(outcome))
+                        }
+                        _ => Err(error),
+                    };
                 }
-                consents(ctx, &d, true)?;
                 let importer = task.deposit.depositor;
-                hold_message(ctx, task, Payload::Secret(payload), importer)
+                let digest = task.deposit.digest().map_err(mapped)?;
+                let text = format!(
+                    "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
+                     It is not usable until its creator activates {proposal}",
+                    certificate.principal
+                );
+                let payload = Payload::External(rtk_proto::ExternalPayload {
+                    source: poster(d.link),
+                    event_id: data_encoding::HEXLOWER.encode(&digest),
+                    content: text.into_bytes(),
+                    received_at: ctx.now,
+                });
+                hold_message(ctx, task, payload, importer).map(Ok)
             })
             .await?;
-        self.send_screened(&landing).await
+        match landing {
+            Ok(landing) => self.send_screened(&landing).await,
+            Err(outcome) => self.reject_deposit(&refused, outcome).await,
+        }
     }
 }
 
@@ -621,7 +719,17 @@ impl Endpoint {
                 rtk_net::SendProgress::default(),
             )
             .await?;
-        if !answer.status.is_success() {
+        // The uniform not-found says nothing was redeemed: the box is unknown, expired, revoked
+        // or full, or the receiver did not take the deposit.
+        if answer.status == http::StatusCode::NOT_FOUND {
+            return Err(Outcome::NotFound.into());
+        }
+        if !answer.status.is_success()
+            || answer
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|kind| kind.as_bytes() == deposits::PENDING_CONTENT.as_bytes())
+        {
             return Err(Outcome::OutcomeUnknown { reason: None }.into());
         }
         let committed: deposits::DepositCommitted = rtk_codec::from_slice(&answer.body)?;

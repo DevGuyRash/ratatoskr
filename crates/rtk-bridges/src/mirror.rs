@@ -653,7 +653,13 @@ impl<T: PlatformTransport> Bridge<T> {
             Err(error)
                 if !transient(&error.0) && !matches!(error.0, Outcome::OutcomeUnknown { .. }) =>
             {
-                // A definite refusal of this one delivery: past it.
+                // A definite refusal of this one delivery: past it. A deletion is of a message the
+                // cursor passed long ago, so only its watch ends.
+                if flight.deletion {
+                    self.retire(registration.config().id, flight.message)
+                        .await?;
+                    return Ok(true);
+                }
                 self.set_cursor(registration.config().id, flight.message.seq)
                     .await?;
                 report.deferred = Some(error.0);
@@ -684,6 +690,10 @@ impl<T: PlatformTransport> Bridge<T> {
                 continue;
             }
             self.burn_carried(&posted).await?;
+            if !registration.config().platform.deletes_posts() {
+                self.retire(id, posted.message).await?;
+                continue;
+            }
             let delivery = match Delivery::burn_delete(registration, posted.message, now).await {
                 Ok(delivery) => delivery.carried_in(self.carrier),
                 // Posted as a placeholder or never recorded by the platform: nothing to delete.
@@ -716,8 +726,19 @@ impl<T: PlatformTransport> Bridge<T> {
                 )
                 .await?;
             let outcome = self.run(registration, &delivery, request).await;
-            self.settle(registration, posted.message, true, outcome, report, None)
-                .await?;
+            match self
+                .settle(registration, posted.message, true, outcome, report, None)
+                .await
+            {
+                Ok(()) => {}
+                // The request was made and the platform refused it for good (the post is already
+                // gone, or it may not be deleted). Deletion is advisory: the obligation is met,
+                // and a refused one never holds up the thread.
+                Err(_) if self.flight(id).await?.is_none() => {
+                    self.retire(id, posted.message).await?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

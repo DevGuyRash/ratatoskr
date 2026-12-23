@@ -124,7 +124,9 @@ pub async fn save(state: &Path) -> Result<()> {
         "recipient": data_encoding::HEXLOWER.encode(&recipient.public_key().to_bytes()),
         "device": device.endpoint.device(),
     }))?;
-    let proposal = input.proposal("recovery proposal").await?;
+    let proposal = input
+        .artifact::<rtk_proto::Proposal>("proposal", "recovery proposal")
+        .await?;
     let TypedDecision::RecoverySetup(RecoverySetupDecision {
         key,
         recipient: Some(named),

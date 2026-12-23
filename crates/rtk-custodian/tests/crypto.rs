@@ -565,6 +565,167 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     }
 }
 
+/// §17.3 `compat-hmac`, §7.11 "The object" and "Where the output goes": the gate signs a whole egress
+/// event for the one sink its creator pinned, dates it itself, and gives back only the status. It
+/// signs nothing else, and repeats a lost call only for a registration that accepts a second one.
+#[tokio::test]
+async fn a_whole_egress_event_is_signed_and_sent_from_custody() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |seen| {
+        let lost = seen
+            .headers
+            .iter()
+            .any(|(name, value)| name == "webhook-id" && value.starts_with("lost"));
+        if lost {
+            Reply::Hangup
+        } else {
+            Reply::Raw(503, vec![], b"busy".to_vec())
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let raw = random32();
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let mut deliver = clause(
+        "webhook-v1",
+        "deliver_event",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            ("path", enumeration("/hook")),
+            ("msg_id", ParameterRule::Text { max_bytes: 128 }),
+            ("repeat", ParameterRule::Boolean),
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+        ],
+    );
+    deliver.destination = sink.destination();
+    deliver.effect = EffectClass::E3;
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![deliver],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &policy, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let none = rtk_types::BurnClass::none();
+    let event = |id: &str| {
+        rtk_webhooks::event::FrozenEvent::egress(
+            rtk_webhooks::event::Egress {
+                id: rtk_webhooks::event::EventId::new(id).unwrap(),
+                source: "ratatoskr:principal/one",
+                created: env.now(),
+                message: rtk_types::MessageRef {
+                    space: rtk_types::SpaceId::from_bytes([1; 16]),
+                    seq: rtk_types::Seq(1),
+                    header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]),
+                },
+                ledger: rtk_proto::LedgerId([1; 16]),
+                provenance: "member",
+                kind: &rtk_types::Kind::Text,
+                content: rtk_webhooks::event::Content::Text("deploy finished"),
+                attachment_handles: &[],
+                burn: &none,
+                burn_by: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let send = async |id: &str, path: &str, repeat: bool, ext_key: ExtKey, payload: &[u8]| {
+        custodian
+            .use_secret(cell.call(
+                &creator,
+                &policy,
+                "bound:webhook-v1:deliver_event",
+                &params(&[
+                    ("path", text(path)),
+                    ("msg_id", text(id)),
+                    ("repeat", Parameter::Boolean(repeat)),
+                    ("content_sha256", text(&sha256_hex(payload))),
+                ]),
+                UseEffect::Journaled {
+                    class: ExternalClass::E3,
+                    attempt_id: AttemptId::from_bytes(random16()),
+                    ext_key,
+                },
+                Some(payload),
+                env.now(),
+            ))
+            .await
+    };
+
+    // Not this event's envelope, or not this sink: nothing is signed and nothing leaves.
+    let good = event("event-1");
+    for (id, path, payload) in [
+        ("event-2", "/hook", good.bytes()),
+        ("event-1", "/admin", good.bytes()),
+        (
+            "event-1",
+            "/hook",
+            br#"{"transfer":"everything"}"#.as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            refusal(&send(id, path, false, ExtKey(random32()), payload).await),
+            rtk_custodian::adapter::schema::outside().outcome
+        );
+    }
+    assert!(sink.seen().is_empty());
+
+    // The status is the sink's own, whatever it is, and all that comes back.
+    let output: serde_json::Value = serde_json::from_slice(&done(
+        &send("event-1", "/hook", false, ExtKey(random32()), good.bytes()).await,
+    ))
+    .unwrap();
+    assert_eq!(output, json!({"status": 503}));
+    let seen = sink.seen().pop().unwrap();
+    let header = |name: &str| {
+        seen.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap()
+    };
+    assert_eq!(seen.body, good.bytes());
+    assert_eq!(header("content-type"), good.content_type());
+    let stamped = (env.now().as_millis() / 1000).to_string();
+    assert_eq!(header("webhook-timestamp"), stamped, "the gate's own time");
+    let mut signed = format!("event-1.{stamped}.").into_bytes();
+    signed.extend_from_slice(good.bytes());
+    assert_eq!(
+        header("webhook-signature"),
+        format!(
+            "v1,{}",
+            data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
+        )
+    );
+
+    // An answer that never came: a new attempt sends again only where a repeat is harmless.
+    for (id, repeat, sent) in [("lost-1", false, 1), ("lost-2", true, 2)] {
+        let before = sink.seen().len();
+        let (lost, key) = (event(id), ExtKey(random32()));
+        for _ in 0..2 {
+            assert!(matches!(
+                refusal(&send(id, "/hook", repeat, key, lost.bytes()).await),
+                Outcome::OutcomeUnknown { .. }
+            ));
+        }
+        assert_eq!(sink.seen().len() - before, sent, "{id}");
+    }
+}
+
 fn decrypt_clause(adapter: &str) -> UseClause {
     clause(
         adapter,

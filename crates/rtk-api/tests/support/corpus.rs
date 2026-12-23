@@ -117,6 +117,10 @@ pub fn responses() -> BTreeMap<String, Value> {
     }
     let module = data_encoding::BASE64.encode(&[7; 32]);
     let instance = rtk_types::RegistrationId::from_bytes([0; 16]);
+    let spec = rtk_api::operation("consent.broker-filter").unwrap();
+    rows.insert("consent.broker-filter".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"version":2,"manifest_version":3,"disclosed_to_host":[],"rate_limit":{"maximum":10,"window":60000}}}}));
+    let spec = rtk_api::operation("capability.withdraw").unwrap();
+    rows.insert("capability.withdraw".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"capability":"secret.adapter.jwt","newly_withdrawn":true}}}));
     for (name, result) in [
         ("ext.authorize", json!({"generation":1,"seq":7})),
         (
@@ -151,6 +155,19 @@ pub fn responses() -> BTreeMap<String, Value> {
         let spec = rtk_api::operation(name).unwrap();
         rows.insert(name.into(), json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
     }
+    for (name, result) in [
+        ("call.audio_write", json!({"voice":{"state":"muted"}})),
+        ("call.audio_read", json!({"frames":[]})),
+        (
+            "call.media_status",
+            json!({"call":rows["call.join"]["reply"]["result"],"connected":false,"held":"ceremony-required",
+                "voice":{"state":"held","outcome":"ceremony-required","proposal":rtk_types::ProposalId::from_bytes([0;16])},
+                "participant_cap":3,"speaking_policy_generation":0,"recording_directory":null,"recording_frames":0}),
+        ),
+    ] {
+        let spec = rtk_api::operation(name).unwrap();
+        rows.insert(name.into(),json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
+    }
     let spec = rtk_api::operation("interrupt.reports").unwrap();
     rows.insert("interrupt.reports".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":[]}}));
     rows
@@ -171,8 +188,31 @@ fn example_backup() -> rtk_proto::CustodyBackup {
 pub fn requests() -> BTreeMap<String, Value> {
     let mut requests: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../golden/requests.json")).unwrap();
+    requests.insert(
+        "call.audio_write".into(),
+        json!({"announcement":example_message(),"samples":vec![0;960]}),
+    );
+    for name in ["call.audio_read", "call.media_status"] {
+        requests.insert(name.into(), json!({"announcement":example_message()}));
+    }
     requests.get_mut("grant.revoke").unwrap()["capability_ref"] =
         json!(Rce::new(&rtk_proto::CapabilityRef(vec![1, 2, 3])).unwrap());
+    requests.insert(
+        "consent.broker-filter".into(),
+        json!({"rules": [0], "rate_limit": null}),
+    );
+    requests.insert(
+        "capability.withdraw".into(),
+        json!({"statement": Rce::new(&rtk_proto::Signed {
+            statement: rtk_policy::CapabilityWithdrawal {
+                capability: "secret.adapter.jwt".parse().unwrap(),
+                withdrawn_at: rtk_types::Timestamp::from_millis(1000),
+                reason: "reflects its key".into(),
+            },
+            signature: rtk_crypto::Signature::from_bytes(&[0; 64]),
+        })
+        .unwrap()}),
+    );
     requests.get_mut("locator.resolve").unwrap()["locator"] = json!(
         Rce::new(&rtk_proto::Locator {
             key_id: rtk_proto::LocatorKeyId([1; 16]),

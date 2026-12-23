@@ -341,6 +341,7 @@ async fn canonical(backend: super::common::Backend) {
             archive_custodians: Vec::new(),
             witnesses: None,
             kt_max_staleness: None,
+            verified_within: None,
         })
         .await,
     )

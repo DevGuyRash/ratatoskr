@@ -62,8 +62,8 @@ pub(crate) fn pending_request(ctx: &Ctx<'_>, request: RequestId) -> Result<Pendi
         .get(kind::JOIN_REQUEST, request.as_bytes())?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let record = crate::space::load(ctx.tx, pending.space)?;
-    if !record.policy.holds(ctx.principal()?, "admit")
-        && !record.policy.holds(ctx.principal()?, "invite")
+    if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
+        && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -287,8 +287,8 @@ pub(crate) fn store_join_request(
         return Err(Outcome::NotAdmitted.into());
     }
     let record = crate::space::load(ctx.tx, data.space)?;
-    if !record.policy.holds(ctx.principal()?, "admit")
-        && !record.policy.holds(ctx.principal()?, "invite")
+    if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
+        && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -322,9 +322,13 @@ pub(crate) fn receive_join_notice(
     request: RequestId,
     sealed: &[u8],
 ) -> Result<()> {
+    // A member device restored from a snapshot asks its readmitter for a fresh leaf (§4.6).
+    if crate::rejoin::receive_rejoin_notice(ctx, space, requester, request, sealed)? {
+        return Ok(());
+    }
     let record = crate::space::load(ctx.tx, space)?;
-    let holder = record.policy.holds(ctx.principal()?, "invite")
-        || record.policy.holds(ctx.principal()?, "admit");
+    let holder = record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
+        || record.policy.holds_at(ctx.principal()?, "admit", ctx.now);
     if !holder || requester == record.policy.creator {
         return Ok(());
     }
@@ -492,8 +496,8 @@ impl Endpoint {
     ) -> Result<Signed<rtk_proto::Card>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "invite")
-                && !record.policy.holds(ctx.principal()?, "admit")
+            if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
+                && !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -638,7 +642,7 @@ impl Endpoint {
                 let mut policy = ctx
                     .tx
                     .get::<rtk_broker::SpacePolicy>(BROKER_POLICY, space.as_bytes())?
-                    .unwrap_or(crate::local_broker::initial_policy(&record)?);
+                    .unwrap_or(crate::local_broker::initial_policy(ctx, &record)?);
                 policy.generation = rtk_types::Generation(
                     policy
                         .generation

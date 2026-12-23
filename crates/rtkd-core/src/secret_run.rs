@@ -153,6 +153,11 @@ mod implementation {
             model_reservation: Option<rtk_custodian::ModelReservation>,
         ) -> Result<UseCall> {
             let clause = self.clause(use_name)?;
+            // A withdrawn mechanism is refused at every use (§23.4).
+            self.endpoint
+                .require_mechanisms(crate::ops::withdrawal::use_mechanisms(&clause.form)?)
+                .await
+                .map_err(domain)?;
             let state = self
                 .endpoint
                 .secret_use_state(self.record.space, self.record.policy.handle)

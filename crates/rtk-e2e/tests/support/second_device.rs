@@ -36,6 +36,15 @@ pub fn device_key(state: &Path) -> SigningKey {
         .unwrap()
 }
 
+/// The deployment's release signer, which signs release templates and withdrawals of broken
+/// mechanisms (§23.4), in the stopped daemon's `state`.
+pub fn release_signer(state: &Path) -> SigningKey {
+    store(state, &MachineId::detect().unwrap())
+        .signing_key("daemon-release-signer")
+        .unwrap()
+        .unwrap()
+}
+
 /// A second device on its own machine.
 pub struct SecondDevice {
     pub state: PathBuf,

@@ -269,6 +269,26 @@ impl PlatformReport {
         }
     }
 }
+/// What a daemon publishes of itself (§12.6): its agents reach Ratatoskr through its gate and
+/// everything else around it. A tool `rtk run` confines earns X2 for its own use only, so the
+/// device never claims it.
+pub fn device_classes(device: rtk_types::DeviceId) -> rtk_identity::DeviceClasses {
+    let report = classify(
+        &HostProbe::unsupported(Platform::current()),
+        ClassContext::default(),
+    );
+    rtk_identity::DeviceClasses {
+        device,
+        enforcement: report.x.class,
+        unmediated_paths: report
+            .unmediated_paths
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect(),
+        // As its card says: the endpoint is this process, which wakes itself.
+        wake_tier: rtk_types::WakeTier::A,
+    }
+}
 /// `report` as the local API states it, with what S2 it leaves unavailable, and veiled use when
 /// the custodian has no T-CELL (§7.11).
 #[cfg(any(unix, windows))]

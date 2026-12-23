@@ -124,7 +124,7 @@ pub(crate) fn gate_state(
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
-    let authority_allowed = record.policy.holds(principal, right);
+    let authority_allowed = record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
@@ -348,11 +348,12 @@ pub(crate) async fn refresh_authority(
     for _ in 0..FEED_ROUNDS {
         let query = endpoint
             .run(|ctx| {
-                let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|space| space.state == crate::SpaceState::Active)
-                    .map(|space| space.space)
-                    .collect();
+                let mut spaces: Vec<SpaceId> = Vec::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if crate::rejoin::reads_feeds(ctx, &record)? {
+                        spaces.push(record.space);
+                    }
+                }
                 let cursors = ctx
                     .tx
                     .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
@@ -393,8 +394,11 @@ pub(crate) async fn refresh_authority(
     if !complete {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if endpoint.resync_pending().await? {
-        for space in endpoint.spaces().await? {
+    // The query above leaves out a space still waiting for its readmission: it has had none of
+    // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
+    // its fresh leaf (§4.6 step 5).
+    if endpoint.run(|ctx| crate::rejoin::resync_due(ctx)).await? {
+        for space in endpoint.run(|ctx| crate::rejoin::resynced(ctx.tx)).await? {
             client.synchronize_evidence(space).await?;
         }
         endpoint.complete_resync().await?;

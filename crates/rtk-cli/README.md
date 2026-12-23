@@ -10,7 +10,7 @@ Run `rtk --state-dir <state-dir> install --kt-trust <operator.rce>` to install p
 
 When `remote-broker.rce` is present, native box opening currently accepts only that provisioned origin and uses its private CA for every hop. A shortener must chain to that CA too; a shortener with a public CA cannot be combined with this private deployment. Use the original pinned link in that case. A state directory without remote provisioning uses public roots. This restriction fails closed with `policy-denied` for a different pinned origin; per-origin trust selection for mixed public/private hops remains an `rtk-net` integration dependency (PRD §§13.4 and 13.7).
 
-`rtk open <locator>` accepts the SDK's native `ratatoskr:loc/…` and web `https://<home-broker>/r#…` forms and sends the opaque locator to the authenticated local daemon for resolution (PRD §6.12). The `cli.json.locator.resolve/3` result identifies its target with `kind`. A message opens at its latest visible version, with `edited` naming the original when superseded. A thread opens with its title and parent space, and a space opens with its current metadata. Unknown and invisible targets receive the same `not-visible` response. A local tombstone returns `target-burned`. Locators use local membership state and do not need a link-box KT trust file.
+`rtk open <locator>` accepts the SDK's native `ratatoskr:loc/…` and web `https://<home-broker>/r#…` forms and sends the opaque locator to the authenticated local daemon for resolution (PRD §6.12). The `cli.json.locator.resolve/4` result identifies its target with `kind`. A message opens at its latest visible version, with `edited` naming the original when superseded. A thread opens with its title and parent space, and a space opens with its current metadata. Unknown and invisible targets receive the same `not-visible` response. A local tombstone returns `target-burned`. Locators use local membership state and do not need a link-box KT trust file.
 
 After decryption exposes only creator/device hints, the opener posts canonical RCE `LookupIdentifier::Principal` to `/v1/kt/lookup` and reads the signed note at `/v1/kt/checkpoint` on the pinned origin. It evaluates actual witness cosignatures against the provisioned policy, then calls `UnverifiedBox::verify_online`. Missing trust inputs or a stale/non-quorate head fail closed with `policy-input-stale` (PRD §4.11); no plaintext is released before authenticated provenance. A valid signature binds the link ID, creator, device, time, source label, level and content digest.
 
@@ -51,7 +51,7 @@ rtk --json webhook verify --args "$ref"
 rtk --json webhook get --args "$ref"
 ```
 
-Check that the state is verified. Registration alone leaves delivery pending. Run `rtk --json webhook remove --args "$ref"` to retire it. Expired or revoked registrations appear as removed. This profile carries encrypted member frames. Other registration kinds, rotation and redrive still return `target-unavailable` without their service.
+Check that the state is verified. Registration alone leaves delivery pending. Run `rtk --json webhook remove --args "$ref"` to retire it. Expired or revoked registrations appear as removed. This profile carries encrypted member frames. [The daemon's guide](../rtkd-core/README.md#webhooks) covers ping, egress and ingest webhooks, rotation and redrive.
 
 ## Requesting admission
 
@@ -68,6 +68,14 @@ The daemon seals the request to the space's admission key. A Listed space publis
 Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
 
 Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+
+## Introductions, archives and backups
+
+`rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
+
+`rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
+
+`rtk backup create --recovery-key HEX --output-dir DIR` writes a backup of contacts, consent and verification state, sealed to an X25519 public key you keep the seed of. `--with-history` also takes the space's plaintext history, and the space then shows that your device keeps a user backup. Messages with a burn class are never included. `rtk backup restore` never loosens consent. On a device that holds no consent manifest it brings back what the backed-up one refused, and none of what it allowed: anyone who knows the public key could have written the file, so allowances need your controller's signature again. Where a manifest is in force, it stays as it is. A restore never brings back a space: this device rejoins its spaces. `rtk backup read` shows the restored history, each message checked against its author's and the broker's signatures, until the backup expires or the message's own lifetime ends.
 
 ## Claims and reminders
 

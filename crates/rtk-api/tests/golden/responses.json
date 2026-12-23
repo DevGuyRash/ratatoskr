@@ -30,6 +30,17 @@
     },
     "schema": "cli.json.ack/2"
   },
+  "admission.reattest": {
+    "operation": "admission.reattest",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.admission.reattest/1"
+  },
   "andon": {
     "operation": "andon",
     "reply": {
@@ -40,6 +51,16 @@
       "status": "completed"
     },
     "schema": "cli.json.andon/2"
+  },
+  "approval.propose": {
+    "operation": "approval.propose",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.propose/1"
   },
   "approval.revoke": {
     "operation": "approval.revoke",
@@ -72,6 +93,46 @@
       "status": "completed"
     },
     "schema": "cli.json.attachment.read/3"
+  },
+  "authority.get": {
+    "operation": "authority.get",
+    "reply": {
+      "result": {
+        "authority_generation": 1,
+        "decision": {
+          "allowed": true,
+          "operation": "call:start",
+          "outcome": null,
+          "thread": null
+        },
+        "grants": [
+          {
+            "authority_generation": 1,
+            "expiry": 5000,
+            "issued_at": 1000,
+            "operation": null,
+            "right": "send",
+            "thread": null
+          }
+        ],
+        "policy_generation": 2,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rights": [
+          "call:join",
+          "call:start",
+          "read"
+        ],
+        "roles": [
+          {
+            "role": "caller",
+            "version": 1
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.authority.get/1"
   },
   "blob.read": {
     "operation": "blob.read",
@@ -230,14 +291,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/4"
+    "schema": "cli.json.call.end/6"
   },
   "call.join": {
     "operation": "call.join",
@@ -250,14 +316,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/4"
+    "schema": "cli.json.call.join/6"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -270,14 +341,49 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/4"
+    "schema": "cli.json.call.leave/6"
+  },
+  "call.list": {
+    "operation": "call.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "active": true,
+            "announcement": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "assurance": "unreviewed",
+            "awaiting": null,
+            "hidden_speaking": false,
+            "muted": [],
+            "participants": [
+              "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "recorders": [],
+            "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.call.list/1"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -290,14 +396,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/4"
+    "schema": "cli.json.call.mute/6"
   },
   "call.record": {
     "operation": "call.record",
@@ -307,7 +418,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.record/2"
+    "schema": "cli.json.call.record/3"
   },
   "call.set_speaking_mode": {
     "operation": "call.set_speaking_mode",
@@ -324,21 +435,29 @@
     "operation": "call.start",
     "reply": {
       "result": {
-        "active": true,
-        "announcement": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "call": {
+          "active": true,
+          "announcement": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "assurance": "unreviewed",
+          "awaiting": null,
+          "hidden_speaking": false,
+          "muted": [],
+          "participants": [
+            "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "recorders": [],
+          "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "assurance": "unreviewed",
-        "hidden_speaking": false,
-        "participants": [
-          "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        "wake_outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/4"
+    "schema": "cli.json.call.start/6"
   },
   "checkpoint": {
     "operation": "checkpoint",
@@ -742,6 +861,16 @@
     },
     "schema": "cli.json.directory.search/3"
   },
+  "disclosure.detail": {
+    "operation": "disclosure.detail",
+    "reply": {
+      "result": {
+        "detail": "B1JlZHVjZWQ="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.disclosure.detail/1"
+  },
   "dm": {
     "operation": "dm",
     "reply": {
@@ -755,11 +884,60 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/4"
+    "schema": "cli.json.dm/6"
+  },
+  "egress.acknowledge": {
+    "operation": "egress.acknowledge",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.acknowledge/1"
+  },
+  "egress.prepare_join": {
+    "operation": "egress.prepare_join",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.prepare_join/1"
+  },
+  "egress.publish": {
+    "operation": "egress.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.publish/1"
+  },
+  "egress.refresh": {
+    "operation": "egress.refresh",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.refresh/1"
   },
   "enroll": {
     "operation": "enroll",
@@ -7039,7 +7217,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.grant.issue/2"
+    "schema": "cli.json.grant.issue/3"
   },
   "grant.list": {
     "operation": "grant.list",
@@ -7158,7 +7336,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox/2"
+    "schema": "cli.json.inbox/3"
   },
   "inbox.watch": {
     "operation": "inbox.watch",
@@ -7199,7 +7377,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox.watch/2"
+    "schema": "cli.json.inbox.watch/3"
   },
   "install": {
     "operation": "install",
@@ -7324,7 +7502,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/3"
+    "schema": "cli.json.link.create/4"
   },
   "link.get": {
     "operation": "link.get",
@@ -7341,7 +7519,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/3"
+    "schema": "cli.json.link.get/4"
   },
   "link.list": {
     "operation": "link.list",
@@ -7363,7 +7541,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/3"
+    "schema": "cli.json.link.list/4"
   },
   "link.open": {
     "operation": "link.open",
@@ -7404,7 +7582,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.open/3"
+    "schema": "cli.json.link.open/4"
   },
   "link.post": {
     "operation": "link.post",
@@ -7456,7 +7634,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.redeem/3"
+    "schema": "cli.json.link.redeem/4"
   },
   "link.revoke": {
     "operation": "link.revoke",
@@ -7518,7 +7696,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.locator.resolve/3"
+    "schema": "cli.json.locator.resolve/4"
   },
   "message.cross-post": {
     "operation": "message.cross-post",
@@ -7596,11 +7774,12 @@
         },
         "secret": null,
         "text": "completed surface response",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.read/2"
+    "schema": "cli.json.message.read/3"
   },
   "message.search": {
     "operation": "message.search",
@@ -7641,7 +7820,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.search/2"
+    "schema": "cli.json.message.search/3"
   },
   "message.send": {
     "operation": "message.send",
@@ -7699,7 +7878,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.notice.list/2"
+    "schema": "cli.json.notice.list/3"
   },
   "notice.post": {
     "operation": "notice.post",
@@ -7837,7 +8016,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/4"
+    "schema": "cli.json.paste/5"
   },
   "preflight": {
     "operation": "preflight",
@@ -8053,6 +8232,39 @@
     },
     "schema": "cli.json.rehearse/4"
   },
+  "reminder.list": {
+    "operation": "reminder.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "fired_at": 1001,
+            "late": false,
+            "note": "stand-up",
+            "reminder": "000102030405060708090a0b0c0d0e0f"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.list/1"
+  },
+  "reminder.set": {
+    "operation": "reminder.set",
+    "reply": {
+      "result": {
+        "at": 1000,
+        "fired_at": null,
+        "late": false,
+        "note": "stand-up",
+        "reminder": "000102030405060708090a0b0c0d0e0f"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.set/1"
+  },
   "report": {
     "operation": "report",
     "reply": {
@@ -8265,11 +8477,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/3"
+    "schema": "cli.json.role.create/5"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8283,11 +8502,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/3"
+    "schema": "cli.json.role.edit/5"
   },
   "role.get": {
     "operation": "role.get",
@@ -8301,11 +8527,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.get/2"
+    "schema": "cli.json.role.get/4"
   },
   "role.list": {
     "operation": "role.list",
@@ -8321,14 +8554,19 @@
             ],
             "role": "reviewer",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "version": 3
+            "version": 3,
+            "holders": [],
+            "authority_generation": 1,
+            "edit": null,
+            "constraints": [],
+            "expires": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.list/2"
+    "schema": "cli.json.role.list/4"
   },
   "role.replace-authority": {
     "operation": "role.replace-authority",
@@ -8342,11 +8580,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/3"
+    "schema": "cli.json.role.replace-authority/5"
   },
   "run": {
     "operation": "run",
@@ -8495,11 +8740,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/4"
+    "schema": "cli.json.space.create/6"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -8514,11 +8768,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/5"
+    "schema": "cli.json.space.fork/7"
   },
   "space.get": {
     "operation": "space.get",
@@ -8533,11 +8796,38 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.get/3"
+    "schema": "cli.json.space.get/5"
+  },
+  "space.inventory": {
+    "operation": "space.inventory",
+    "reply": {
+      "result": {
+        "declarations": [],
+        "declared_destinations": "No member declaration in this fixture.",
+        "egress_changes": [],
+        "egress_declarations": [],
+        "exported_objects": "No disclosures in this fixture.",
+        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
+        "operator_statements": [],
+        "reductions": [],
+        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.inventory/1"
   },
   "space.invite": {
     "operation": "space.invite",
@@ -8548,6 +8838,17 @@
       "status": "completed"
     },
     "schema": "cli.json.space.invite/2"
+  },
+  "space.labels.set": {
+    "operation": "space.labels.set",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.labels.set/1"
   },
   "space.leave": {
     "operation": "space.leave",
@@ -8586,14 +8887,23 @@
               "template.team"
             ],
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "label_text": ""
+            "label_text": "",
+            "confirmation": {
+              "state": "confirmed"
+            },
+            "verification": {
+              "state": "verified",
+              "verified_at": 1000,
+              "required_within": 3600000,
+              "content_held": false
+            }
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.list/3"
+    "schema": "cli.json.space.list/5"
   },
   "space.policy.set_envelope": {
     "operation": "space.policy.set_envelope",
@@ -8630,11 +8940,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/4"
+    "schema": "cli.json.space.update/6"
   },
   "state.history": {
     "operation": "state.history",
@@ -8727,11 +9046,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/4"
+    "schema": "cli.json.template.apply/6"
   },
   "template.get": {
     "operation": "template.get",
@@ -8839,12 +9167,21 @@
             "template.team"
           ],
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "label_text": ""
+          "label_text": "",
+          "confirmation": {
+            "state": "confirmed"
+          },
+          "verification": {
+            "state": "verified",
+            "verified_at": 1000,
+            "required_within": 3600000,
+            "content_held": false
+          }
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/3"
+    "schema": "cli.json.up/5"
   },
   "webhook.get": {
     "operation": "webhook.get",
@@ -8859,11 +9196,33 @@
         "stance": {
           "class": "e3-at-most-once"
         },
-        "state": "verified"
+        "state": "verified",
+        "signing_keys": [
+          {
+            "algorithm": "ed25519",
+            "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+          }
+        ],
+        "callback_url": "https://events.example/ratatoskr-ingest/registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "declaration": "what it discloses",
+        "undelivered": [
+          {
+            "at": 0,
+            "event": "event-1",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 0,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reason": null,
+            "request": null,
+            "state": "dead-lettered"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.get/3"
+    "schema": "cli.json.webhook.get/5"
   },
   "webhook.list": {
     "operation": "webhook.list",
@@ -8887,7 +9246,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.list/3"
+    "schema": "cli.json.webhook.list/5"
   },
   "webhook.redrive": {
     "operation": "webhook.redrive",
@@ -8917,7 +9276,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/3"
+    "schema": "cli.json.webhook.register/5"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -8943,11 +9302,12 @@
         "stance": {
           "class": "e3-at-most-once"
         },
-        "state": "verified"
+        "state": "verified",
+        "secret": "shown once"
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.rotate/4"
+    "schema": "cli.json.webhook.rotate/6"
   },
   "webhook.verify": {
     "operation": "webhook.verify",
@@ -8966,7 +9326,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.verify/3"
+    "schema": "cli.json.webhook.verify/5"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
@@ -9090,5 +9450,176 @@
       "status": "completed"
     },
     "schema": "cli.json.reminder.list/1"
+  },
+  "airlock.list": {
+    "operation": "airlock.list",
+    "reply": {
+      "result": {
+        "held": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "org": null,
+            "introduction": true,
+            "direct": true,
+            "note": "hello",
+            "until": 5000,
+            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sent": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "until": 5000,
+            "accepted": false,
+            "outcome": "declined-by-recipient-policy"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.airlock.list/1"
+  },
+  "airlock.decline": {
+    "operation": "airlock.decline",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.airlock.decline/1"
+  },
+  "archive.read": {
+    "operation": "archive.read",
+    "reply": {
+      "result": {
+        "custodians": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "retention": 86400000,
+        "custodian": false,
+        "epoch": 1,
+        "complete": true,
+        "owed": 0,
+        "omitted": 3,
+        "unanswered": [],
+        "messages": [
+          {
+            "at": 1000,
+            "attachments": [
+              {
+                "index": 0,
+                "media_type": "text/plain",
+                "name": "report.txt",
+                "size": 3
+              }
+            ],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [
+              "AgZrZXlfaWQBAQEBAQEBAQEBAQEBAQEBBnNlYWxlZAICAw=="
+            ],
+            "reply_to": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "secret": null,
+            "text": "completed surface response",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.archive.read/1"
+  },
+  "archive.rotate": {
+    "operation": "archive.rotate",
+    "reply": {
+      "result": {
+        "epoch": 2
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.archive.rotate/1"
+  },
+  "backup.create": {
+    "operation": "backup.create",
+    "reply": {
+      "result": {
+        "backup": {
+          "upload": "00000000000000000000000000000000",
+          "size": 3,
+          "complete": true
+        },
+        "expires": 5000,
+        "notices": [
+          "notice"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.create/1"
+  },
+  "backup.restore": {
+    "operation": "backup.restore",
+    "reply": {
+      "result": {
+        "contacts": 2,
+        "consent": true,
+        "messages": 1,
+        "expires": 5000
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.restore/1"
+  },
+  "backup.read": {
+    "operation": "backup.read",
+    "reply": {
+      "result": {
+        "messages": [
+          {
+            "at": 1000,
+            "attachments": [
+              {
+                "index": 0,
+                "media_type": "text/plain",
+                "name": "report.txt",
+                "size": 3
+              }
+            ],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [
+              "AgZrZXlfaWQBAQEBAQEBAQEBAQEBAQEBBnNlYWxlZAICAw=="
+            ],
+            "reply_to": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "secret": null,
+            "text": "completed surface response",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.read/1"
   }
 }

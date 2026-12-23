@@ -1101,7 +1101,7 @@ fn standing(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     host: rtk_identity::HostMark,
-    serves_agents: bool,
+    classes: Option<rtk_identity::DeviceClasses>,
     keys: &[rtk_crypto::SigningKey],
 ) -> Result<Signed<rtk_identity::DeviceStanding>> {
     let device = ctx.inner.device;
@@ -1123,8 +1123,11 @@ fn standing(
             principal,
             device,
             host,
-            serves_agents,
+            serves_agents: classes.is_some(),
             controllers,
+            classes: classes
+                .map(|classes| Signed::sign(classes, ctx.inner.keys().signing()))
+                .transpose()?,
             at: ctx.now,
         },
         ctx.inner.keys().signing(),
@@ -1285,14 +1288,14 @@ impl Endpoint {
             .await
     }
 
-    /// Journal what this device states about itself (§12.9): the machine it runs on, whether it
-    /// serves agents, and the controller keys it holds, each signing for it. Only the keys of the
-    /// principal's set in force are stated. Stating what is already journaled changes nothing.
+    /// Journal what this device, which serves agents, states about itself (§12.6, §12.9): the
+    /// machine it runs on, its classes, and the controller keys it holds, each signing for it.
+    /// Only the keys of the principal's set in force are stated. Stating what is already journaled changes nothing.
     pub async fn state_standing(
         &self,
         client: &BrokerClient,
         host: rtk_identity::HostMark,
-        serves_agents: bool,
+        classes: rtk_identity::DeviceClasses,
         keys: Vec<rtk_crypto::SigningKey>,
     ) -> Result<()> {
         let record = self
@@ -1308,7 +1311,7 @@ impl Endpoint {
                             .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
                     })
                     .collect();
-                let standing = standing(ctx, principal, host, serves_agents, &keys)?;
+                let standing = standing(ctx, principal, host, Some(classes), &keys)?;
                 let (records, _) = custody(ctx, principal)?;
                 Ok(records
                     .latest(ctx.inner.device)
@@ -1330,7 +1333,7 @@ impl Endpoint {
         host: rtk_identity::HostMark,
         keys: Vec<rtk_crypto::SigningKey>,
     ) -> Result<Signed<rtk_identity::DeviceStanding>> {
-        self.run(move |ctx| standing(ctx, principal, host, false, &keys))
+        self.run(move |ctx| standing(ctx, principal, host, None, &keys))
             .await
     }
 
@@ -1358,6 +1361,37 @@ impl Endpoint {
             self.submit_identity_record(client, record).await?;
         }
         Ok(())
+    }
+
+    /// This principal's identity journal as this device holds it, for a device of the same
+    /// principal that reads no broker: which controller set is in force follows from it. The
+    /// authority's declarations are left out, because each is about a device that has it already.
+    pub async fn identity_notices(&self) -> Result<Vec<IdentityNotice>> {
+        self.run(|ctx| {
+            Ok(entries_of(ctx.tx, ctx.principal()?, true)?
+                .into_iter()
+                .filter(|notice| {
+                    !matches!(
+                        IdentityEvent::from_authority(&notice.event),
+                        Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
+                    )
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Take on what [`Self::identity_notices`] gave on another device of this principal. Each
+    /// entry carries the sequencer's receipt and its authors' signatures, which are checked here
+    /// as for one this device read itself.
+    pub async fn take_identity_notices(&self, notices: Vec<IdentityNotice>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            for notice in &notices {
+                accept_own(ctx, notice)?;
+            }
+            settle(ctx).map(drop)
+        })
+        .await
     }
 
     /// Where each controller key of `principal`'s set is, as seen from `device`, from the journal

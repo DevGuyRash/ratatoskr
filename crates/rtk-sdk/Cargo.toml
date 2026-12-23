@@ -9,10 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["openpgp"]
+default = ["openpgp", "smime"]
+calls = ["dep:rtk-calls"]
+# Hooks that let a test play a dishonest member (a committer that lies in the state it hands over).
+# The tests that need them run with this feature, which rtk-e2e enables in a workspace-wide run.
+test-support = []
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
+smime = ["rtk-identity/smime"]
 # B2: optional public service surfaces used by the separately built gateway.
 gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-custodian", "dep:rtk-webhooks", "dep:serde_json", "dep:rtk-secrets"]
 
@@ -25,6 +30,7 @@ rtk-custodian = { workspace = true, optional = true }
 rtk-secrets = { workspace = true, optional = true }
 rtk-webhooks = { workspace = true, optional = true }
 rtk-types.workspace = true
+rtk-calls = { workspace = true, optional = true }
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
@@ -80,3 +86,11 @@ http-body-util.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "newcomer"
+required-features = ["test-support"]
+
+[[test]]
+name = "calls"
+required-features = ["calls", "test-support"]

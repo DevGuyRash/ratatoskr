@@ -3465,7 +3465,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     )
     .unwrap();
     let statement = client.conformance().await.unwrap();
-    assert_eq!(statement.statement.earned, rtk_types::CustodianClass::Sc1);
+    assert_eq!(
+        statement.statement.earned_once_published,
+        rtk_types::CustodianClass::Sc1
+    );
     assert!(!statement.statement.attested);
     let args = params(&[
         ("iss", text("remote-issuer")),
