@@ -716,7 +716,9 @@ where
     page(shared, read.principal, read.after).await
 }
 
-/// Everything the devices of `principal` stated of themselves in its identity journal, in order.
+/// Everything the devices of `principal` stated of themselves in its identity journal, in order. A
+/// recovered device states itself in the record of its recovery (§4.6), also where that is still open
+/// or was objected to: its keys are then in no set in force.
 pub(crate) async fn standings<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
@@ -744,12 +746,21 @@ where
             break;
         };
         for entry in &page {
-            if let Some((event, _)) = crate::journal::recorded_event(entry.body())?
-                && let Ok(Some(rtk_identity::IdentityEvent::Record(
-                    rtk_identity::IdentityRecord::DeviceStanding(standing),
-                ))) = rtk_identity::IdentityEvent::from_authority(&event)
-            {
-                stated.push(standing);
+            let Some((event, _)) = crate::journal::recorded_event(entry.body())? else {
+                continue;
+            };
+            let Ok(Some(rtk_identity::IdentityEvent::Record(record))) =
+                rtk_identity::IdentityEvent::from_authority(&event)
+            else {
+                continue;
+            };
+            match record {
+                rtk_identity::IdentityRecord::DeviceStanding(standing) => stated.push(standing),
+                rtk_identity::IdentityRecord::Recovery {
+                    controllers: Some(controllers),
+                    ..
+                } => stated.push(controllers.standing),
+                _ => {}
             }
         }
         next = last.saturating_add(1);
