@@ -140,7 +140,9 @@ impl Endpoint {
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "space:admin")
+            if !record
+                .policy
+                .holds_at(ctx.principal()?, "space:admin", ctx.now)
                 || route.source.is_empty()
                 || route.source.len() > 256
             {

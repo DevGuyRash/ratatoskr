@@ -1585,7 +1585,9 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                Ok(record.policy.holds(ctx.principal()?, "reconcile"))
+                Ok(record
+                    .policy
+                    .holds_at(ctx.principal()?, "reconcile", ctx.now))
             })
             .await?;
         if !allowed {
@@ -1727,7 +1729,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
     record.verify(&key)?;
     let held = space::load(ctx.tx, space)?;
-    if !held.policy.holds(principal, "reconcile") {
+    if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let mut storage = log_key(space, record.statement.request_id);

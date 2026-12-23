@@ -90,6 +90,17 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
     )?)
 }
 pub(crate) fn state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
+    let compared = compared_state(ctx, space)?;
+    // A comparison agrees on epochs, chains and KT. What a newcomer was told of the space's own
+    // state is not among them: until another holder confirms it, the space is unchecked here.
+    if !matches!(compared, VerificationState::Contradicted { .. })
+        && crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed
+    {
+        return Ok(VerificationState::Unchecked);
+    }
+    Ok(compared)
+}
+fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
             let state = compare(ctx, &pair, pair.at)?;

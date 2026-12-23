@@ -619,7 +619,7 @@ async fn a_daemon_admitted_into_a_space_during_a_call_takes_its_state_and_joins(
     // every admission needs.
     let c = t.admit_unconfirmed(15003, &[]).await;
     t.catch_up_and_confirm().await;
-    t.synchronized(&c).await;
+    t.confirmed(&c.member).await;
     t.rights(c.member.principal, false, true).await;
     common::eventually(&c.member.endpoint, || async {
         c.member

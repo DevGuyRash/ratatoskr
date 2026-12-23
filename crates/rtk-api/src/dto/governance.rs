@@ -692,8 +692,9 @@ pub struct RoleRequest {
 }
 
 /// Role changes are sequenced against a generation; right strings are validated by rtk-policy.
-/// The write names the role's complete next state: its rights, the members that hold it, and
-/// the mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority
+/// The write names the role's complete next state: its rights, the restrictions its holders act
+/// under, the members that hold it, and the mandatory reason recorded with the editor and the
+/// diff (§12.2). A replacement-authority
 /// write may name in-flight requests to stop at their next safe point; every other in-flight
 /// request continues under its original limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -706,6 +707,10 @@ pub struct RoleWriteRequest {
     pub if_generation: Generation,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    /// Restrictions on everything a holder does in the space. Leaving one out of an edit removes
+    /// it.
+    #[schemars(with = "Vec<Via<rtk_policy::Constraint>>")]
+    pub constraints: Vec<rtk_policy::Constraint>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub holders: Vec<PrincipalId>,
     pub parents: Vec<String>,
@@ -728,11 +733,15 @@ pub struct RoleView {
     pub version: Generation,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Vec<Via<rtk_policy::Constraint>>")]
+    pub constraints: Vec<rtk_policy::Constraint>,
     pub parents: Vec<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires: Option<Timestamp>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub holders: Vec<PrincipalId>,
     #[schemars(
-        description = "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version. Absent for a version written before audited edits."
+        description = "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version."
     )]
     pub edit: Option<Rce<rtk_policy::RoleEditRecord>>,
     #[schemars(with = "Via<Generation>")]

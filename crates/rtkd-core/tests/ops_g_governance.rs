@@ -25,6 +25,7 @@ fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteReq
         role: "worker".into(),
         if_generation: Generation(generation),
         rights: vec![rtk_policy::Right::new(right).unwrap()],
+        constraints: vec![],
         holders: vec![],
         parents: vec![],
         expires: None,
@@ -112,43 +113,34 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
     // A member can submit opaque control bytes to the broker. Every endpoint still rejects a
     // signed role control from an editor who lacks role:create; this reaches the receive guard.
     #[derive(serde::Serialize)]
-    struct RoleControl {
-        space: rtk_types::SpaceId,
-        editor: rtk_types::PrincipalId,
-        issuer: rtk_types::DeviceId,
-        issued_at: rtk_types::Timestamp,
-        role: String,
-        version: Generation,
-        rights: std::collections::BTreeSet<rtk_policy::Right>,
-        parents: Vec<String>,
-        expires: Option<rtk_types::Timestamp>,
-        mutation: rtk_sdk::RoleMutation,
+    struct Conferral {
+        statement: rtk_proto::Signed<rtk_sdk::RoleEdit>,
+        postures: Vec<()>,
     }
-    impl rtk_proto::Statement for RoleControl {
-        fn statement_class(&self) -> rtk_crypto::StatementClass {
-            rtk_crypto::StatementClass::new(
-                "ratatoskr.sdk.role-update",
-                rtk_crypto::KeyClass::Device,
-            )
-        }
-    }
-    let signer = &f.devices[1];
-    let forged = rtk_proto::Signed::sign(
-        RoleControl {
-            space: f.space,
-            editor: f.members[1].principal(),
-            issuer: f.members[1].device(),
-            issued_at: f.members[1].endpoint().now(),
-            role: "forged-role".into(),
-            version: Generation(1),
-            rights: [rtk_policy::Right::new("send").unwrap()].into(),
-            parents: vec![],
-            expires: None,
-            mutation: rtk_sdk::RoleMutation::Create,
-        },
-        signer,
-    )
-    .unwrap();
+    let forged = Conferral {
+        statement: rtk_proto::Signed::sign(
+            rtk_sdk::RoleEdit {
+                space: f.space,
+                editor: f.members[1].principal(),
+                issuer: f.members[1].device(),
+                issued_at: f.members[1].endpoint().now(),
+                role: "forged-role".into(),
+                version: Generation(1),
+                rights: [rtk_policy::Right::new("send").unwrap()].into(),
+                constraints: [].into(),
+                holders: [f.members[1].principal()].into(),
+                parents: vec![],
+                expires: None,
+                mutation: rtk_sdk::RoleMutation::Create,
+                reason: "mine".into(),
+                authority_generation: Generation(1),
+                stop: [].into(),
+            },
+            &f.devices[1],
+        )
+        .unwrap(),
+        postures: vec![],
+    };
     let id = f.members[1]
         .endpoint()
         .send(rtk_sdk::Compose::new(
@@ -160,7 +152,7 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
                 .unwrap()
                 .main_thread,
             rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "rtk-sdk.role".into(),
+                name: "rtk-sdk.role/3".into(),
                 body: rtk_codec::to_vec(&forged).unwrap(),
             }),
         ))
@@ -1501,6 +1493,7 @@ async fn call_rights_are_conferred_scoped_and_revoked_through_the_api() {
         role: "caller".into(),
         if_generation: Generation(generation),
         rights: vec![rtk_policy::Right::new("call:start").unwrap()],
+        constraints: vec![],
         holders,
         parents: vec![],
         expires: None,

@@ -33,7 +33,7 @@ impl Endpoint {
     ) -> Result<rtk_policy::LinkRequest> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
@@ -109,7 +109,7 @@ impl Endpoint {
     > {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
@@ -157,7 +157,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "send") {
+            if !record.policy.holds_at(ctx.principal()?, "send", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let info = crate::space::info(ctx, space)?;
@@ -285,7 +285,7 @@ impl Endpoint {
                 .wake
                 .lock()
                 .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-            let rights = record.policy.rights_of(me);
+            let rights = record.policy.rights_at(me, ctx.now);
             let member =
                 crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
                     .map(|posture| posture.declaration);
@@ -303,7 +303,7 @@ impl Endpoint {
                 Some(rtk_policy::verify_capability(
                     &ctx.inner.registry,
                     &token,
-                    record.policy.capability_root,
+                    crate::capability::issuer(ctx, &record, &token)?.root,
                     ctx.now,
                     &operation,
                     &format!("space:{}", space.to_bare_string()),
@@ -317,6 +317,16 @@ impl Endpoint {
             } else {
                 None
             };
+            let boundary = rtk_policy::Boundary::Dispatch;
+            let grants = crate::authority::grants_for(
+                ctx,
+                &record,
+                me,
+                &operation,
+                boundary,
+                member.as_ref(),
+            )?;
+            let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
             let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
             let actual_inventory = crate::label_state::inventories(ctx, space)?;
             let labels_for_combinations = labels.clone();
@@ -336,10 +346,12 @@ impl Endpoint {
                 authority: AuthoritySnapshot {
                     principal: me,
                     role_rights: rights.clone(),
-                    grants: rules.grants,
+                    grants,
                     token,
-                    inherited: rules.inherited,
-                    restrictions: rules.restrictions,
+                    inherited: rtk_policy::InheritedConstraints::new(
+                        crate::authority::constraints_on(&record, me, ctx.now),
+                    ),
+                    restrictions,
                     member,
                     minimums: Some(rules.minimums),
                     revoked: rules.revoked,
@@ -380,22 +392,7 @@ impl Endpoint {
                             3,
                         )
                     }),
-                    rights: rtk_wake::WakeRights {
-                        ceiling: if rights.iter().any(|right| right.as_str() == "wake:urgent") {
-                            WakeLevel::Urgent
-                        } else {
-                            WakeLevel::Normal
-                        },
-                        interrupt: rights
-                            .iter()
-                            .any(|right| right.as_str() == "wake:interrupt"),
-                        multicast: rights
-                            .iter()
-                            .any(|right| right.as_str() == "wake:multicast"),
-                        targets: rtk_wake::WakeTargetScope::Any,
-                        valid_from: None,
-                        valid_until: None,
-                    },
+                    rights: crate::dispatch::wake_rights(ctx, &record, me),
                     group: Some(space),
                     role: None,
                     message_seq: None,

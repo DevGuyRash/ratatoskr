@@ -72,12 +72,31 @@ fn write(role: &str, expected: u64, names: &[&str], holders: &[PrincipalId]) -> 
         role: role.into(),
         expected: Generation(expected),
         rights: rights(names),
+        constraints: BTreeSet::new(),
         holders: holders.iter().copied().collect(),
         parents: Vec::new(),
         expires: None,
         reason: format!("{role} at version {}", expected + 1),
         stop: BTreeSet::new(),
     }
+}
+
+/// A conferring control as a member that writes its own body encodes it: the signed statement and
+/// no device posture.
+fn conferral<S: serde::Serialize>(statement: rtk_proto::Signed<S>) -> Vec<u8>
+where
+    rtk_proto::Signed<S>: serde::Serialize,
+{
+    #[derive(serde::Serialize)]
+    struct Conferral<T> {
+        statement: T,
+        postures: Vec<()>,
+    }
+    rtk_codec::to_vec(&Conferral {
+        statement,
+        postures: Vec::new(),
+    })
+    .unwrap()
 }
 
 impl Team {
@@ -302,6 +321,7 @@ async fn an_unauthorized_role_version_is_refused_at_every_member() {
             role: "self-made".into(),
             version: Generation(1),
             rights: rights(&["call:start"]),
+            constraints: BTreeSet::new(),
             holders: BTreeSet::from([t.bob.principal]),
             parents: Vec::new(),
             expires: None,
@@ -324,8 +344,8 @@ async fn an_unauthorized_role_version_is_refused_at_every_member() {
             t.space,
             t.thread,
             rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "rtk-sdk.role/2".into(),
-                body: rtk_codec::to_vec(&forged).unwrap(),
+                name: "rtk-sdk.role/3".into(),
+                body: conferral(forged),
             }),
         ))
         .await
@@ -446,143 +466,6 @@ async fn a_grant_counts_in_its_scope_until_revoked_or_its_issuer_is_tightened() 
     t.bob_reaches("call:join", None, None).await;
     t.a.close().await;
     t.b.close().await;
-}
-
-/// A member admitted later holds the same roles and grants as everyone else: they come with its
-/// invitation, each checked against its editor's or issuer's signature.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_later_member_derives_the_same_authority_from_its_invitation() {
-    let t = team(9731).await;
-    let carol = Member::enroll(&t.pki, 9733, PrincipalKind::Human).await;
-    introduce(&t.alice, &carol).await;
-    introduce(&t.bob, &carol).await;
-    t.role(
-        RoleMutation::Create,
-        write("caller", 0, &["call:start"], &[t.bob.principal]),
-    )
-    .await;
-    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
-    c.connected(WAIT).await.unwrap();
-    join(&t.pki, &t.alice, &t.a, &carol, t.space).await;
-    assert_eq!(
-        t.decision(&carol, t.bob.principal, "call:start", None)
-            .await,
-        None
-    );
-    assert_eq!(
-        carol
-            .endpoint
-            .role_record(t.space, "caller".into())
-            .await
-            .unwrap()
-            .holders,
-        BTreeSet::from([t.bob.principal])
-    );
-    c.close().await;
-    t.a.close().await;
-    t.b.close().await;
-}
-
-/// A role version the inviter adds to an invitation, signed by a member who never had the right
-/// to write it, confers nothing at the newcomer: the newcomer holds the roles the members agreed
-/// on, and the carried one is not among them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
-    use rtk_crypto::KeyStore;
-    let t = team(9751).await;
-    let carol = Member::enroll(&t.pki, 9753, PrincipalKind::Human).await;
-    introduce(&t.alice, &carol).await;
-    introduce(&t.bob, &carol).await;
-    // Carol receives the members' vouches through her own broker session.
-    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
-    c.connected(WAIT).await.unwrap();
-    t.role(
-        RoleMutation::Create,
-        write("caller", 0, &["call:start"], &[t.bob.principal]),
-    )
-    .await;
-    let device_key = |member: &Member| {
-        member
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap()
-    };
-    // Bob signs a version of a role he has no right to create; the inviter carries it.
-    let forged = rtk_proto::Signed::sign(
-        rtk_sdk::RoleEdit {
-            space: t.space,
-            editor: t.bob.principal,
-            issuer: t.bob.device,
-            issued_at: t.bob.endpoint.now(),
-            role: "self-made".into(),
-            version: Generation(1),
-            rights: rights(&["space:admin", "call:join"]),
-            holders: BTreeSet::from([t.bob.principal]),
-            parents: Vec::new(),
-            expires: None,
-            mutation: RoleMutation::Create,
-            reason: "mine".into(),
-            authority_generation: Generation(1),
-            stop: BTreeSet::new(),
-        },
-        &device_key(&t.bob),
-    )
-    .unwrap();
-    let mut invitation = t
-        .alice
-        .endpoint
-        .invite(t.space, carol.principal)
-        .await
-        .unwrap()
-        .statement;
-    invitation.policy.roles.insert("self-made".into(), forged);
-    let invitation = rtk_proto::Signed::sign(invitation, &device_key(&t.alice)).unwrap();
-    let offer = match carol
-        .endpoint
-        .consider_invitation(invitation)
-        .await
-        .unwrap()
-    {
-        rtk_sdk::JoinDecision::Offer(offer) => *offer,
-        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, t.space).await,
-        other => panic!("{other:?}"),
-    };
-    let pending = t.alice.endpoint.admit(offer).await.unwrap();
-    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    carol
-        .endpoint
-        .accept_welcome(t.alice.endpoint.welcome(pending).await.unwrap())
-        .await
-        .unwrap();
-    eventually(&carol.endpoint, || async {
-        carol
-            .endpoint
-            .authority_established(t.space)
-            .await
-            .unwrap_or(false)
-    })
-    .await;
-    assert_eq!(
-        t.decision(&carol, t.bob.principal, "call:start", None)
-            .await,
-        None,
-        "the sequenced role counts"
-    );
-    assert_eq!(
-        t.decision(&carol, t.bob.principal, "call:join", None).await,
-        Some(Outcome::PolicyDenied),
-        "the forged one does not"
-    );
-    assert_eq!(
-        carol
-            .endpoint
-            .role_record(t.space, "self-made".into())
-            .await
-            .err()
-            .map(|error| error.outcome()),
-        Some(Outcome::NotFound)
-    );
 }
 
 async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) {
@@ -884,6 +767,7 @@ async fn a_grant_whose_revocation_does_not_match_its_capability_counts_nowhere()
         ],
         capability: capability.clone(),
         revocation: vec![vec![17; 32]],
+        constraints: BTreeSet::new(),
     };
     let key = t
         .alice
@@ -898,8 +782,8 @@ async fn a_grant_whose_revocation_does_not_match_its_capability_counts_nowhere()
             t.space,
             t.thread,
             Payload::Control(ControlPayload::Domain {
-                name: "rtk-sdk.grant".into(),
-                body: rtk_codec::to_vec(&Signed::sign(forged, &key).unwrap()).unwrap(),
+                name: "rtk-sdk.grant/2".into(),
+                body: conferral(Signed::sign(forged, &key).unwrap()),
             }),
         ))
         .await

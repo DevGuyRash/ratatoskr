@@ -370,27 +370,13 @@ async fn the_newcomers_label_follows_the_policy_it_is_handed() {
         },
     )
     .await;
-    let visible = |endpoint: &rtk_sdk::Endpoint| {
-        let endpoint = endpoint.clone();
-        let space = t.space;
-        async move {
-            endpoint
-                .space_inventories(space)
-                .await
-                .unwrap()
-                .combinations
-                .reductions
-                .iter()
-                .any(|r| r.id.to_string() == "LR-17")
-        }
-    };
     // Admitted, the newcomer's label follows the policy it was handed from its first range, as
     // the others' does.
     let c = t.admit_unconfirmed(15003, &[]).await;
-    assert!(visible(&c.member.endpoint).await);
-    t.synchronized(&c).await;
-    assert!(visible(&c.member.endpoint).await);
-    assert!(visible(&t.a.endpoint).await);
+    assert!(speaking_shown(&c.member, t.space).await);
+    t.confirmed(&c.member).await;
+    assert!(speaking_shown(&c.member, t.space).await);
+    assert!(speaking_shown(&t.a, t.space).await);
     // The label history it keeps goes on from the policy too (§3.5): it records the label the
     // others record from the item that handed it the policy on.
     all_caught_up(&t, &[&c]).await;
@@ -1152,14 +1138,6 @@ async fn all_caught_up(t: &Team, guests: &[&fixture::Guest]) {
     }
 }
 
-/// An anchor as a member that forges one writes it: the epoch it names and a digest.
-#[derive(serde::Serialize)]
-struct ForgedAnchor {
-    epoch: u64,
-    digest: [u8; 32],
-}
-const ANCHOR: &str = "rtk-sdk.call-anchor/1";
-
 /// Queue `command` from `member` and wait only until the sequencer has it.
 async fn sequenced(
     member: &common::Member,
@@ -1173,15 +1151,6 @@ async fn sequenced(
         .await
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
-}
-async fn synchronized(endpoint: &rtk_sdk::Endpoint, t: &Team) {
-    eventually(endpoint, || async {
-        endpoint.call_synchronized(t.space).await.unwrap()
-    })
-    .await;
-}
-async fn epoch(endpoint: &rtk_sdk::Endpoint, t: &Team) -> u64 {
-    endpoint.space_info(t.space).await.unwrap().epoch
 }
 
 #[tokio::test]
@@ -1198,7 +1167,7 @@ async fn a_newcomer_holds_the_members_state_when_its_committer_falls_silent_once
     let welcome = t.welcome_for(&t.b, &t.bc, &c.member).await;
     t.gate_b.hold();
     c.member.endpoint.accept_welcome(welcome).await.unwrap();
-    synchronized(&c.member.endpoint, &t).await;
+    t.confirmed(&c.member).await;
     agree(&[&t.a.endpoint, &c.member.endpoint], message).await;
     // A's human confirms the larger audience (§4.3); then A confers call:join, and C's join is
     // valid where A applies it.
@@ -1226,149 +1195,12 @@ async fn a_newcomer_holds_the_members_state_when_its_committer_falls_silent_once
     t.close().await;
 }
 
+/// A committer lies about the speaking policy, and swears to it, while the only other holder is
+/// away. The newcomer's label does not rely on it meanwhile (LR-17), nobody confirms it, and the
+/// other holder's return ends it.
 #[tokio::test]
-async fn a_committer_that_hands_a_newcomer_a_false_state_cannot_make_it_diverge() {
-    use rtk_types::Generation;
-    let t = Team::new().await;
-    // B leaves, so A is the only member a newcomer could take the state from.
-    let removal =
-        t.a.endpoint
-            .remove_device(t.space, t.b.device)
-            .await
-            .unwrap();
-    t.ac.wait_accepted(removal, WAIT).await.unwrap();
-    sequenced(
-        &t.a,
-        &t.ac,
-        &t,
-        CallCommand::SpeakingMode {
-            generation: Generation(0),
-            mode: SpeakingMode::Visible,
-        },
-    )
-    .await;
-    // A hands newcomers a policy it does not hold.
-    t.a.endpoint
-        .falsify_call_handoffs(
-            t.space,
-            rtk_sdk::calls::SpeakingPolicy {
-                mode: SpeakingMode::Visible,
-                generation: Generation(9),
-            },
-        )
-        .await
-        .unwrap();
-    let c = t.enroll(15003, &[]).await;
-    let welcome = t.welcome_for(&t.a, &t.ac, &c.member).await;
-    c.member.endpoint.accept_welcome(welcome).await.unwrap();
-    // The anchor A sequenced names the state A holds: C stops at the conflict and never holds
-    // the false state as the space's.
-    eventually(&c.member.endpoint, || async {
-        t.contradicted(&c.member).await
-    })
-    .await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    assert!(
-        c.member
-            .endpoint
-            .call_speaking_policy(t.space)
-            .await
-            .is_err()
-    );
-    assert!(!t.contradicted(&t.a).await);
-    let held = t.a.endpoint.call_speaking_policy(t.space).await.unwrap();
-    assert_eq!(
-        (held.mode, held.generation),
-        (SpeakingMode::Visible, Generation(1))
-    );
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_member_without_call_rights_cannot_give_a_newcomer_a_state_through_any_channel() {
-    use rtk_types::Generation;
-    let t = Team::new().await;
-    let c = t.admit(15003, &[]).await;
-    // A vote of the withdrawn synchronization, carrying a visible policy, reaches no call code.
-    let vote = rtk_codec::to_vec(&("State", Generation(9))).unwrap();
-    let id = t.send_control(&t.b, "rtk-sdk.call-sync/1", vote).await;
-    let seq = t.bc.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&c.member.endpoint, || async {
-        c.member.endpoint.space_info(t.space).await.unwrap().cursor >= seq
-    })
-    .await;
-    let policy = c
-        .member
-        .endpoint
-        .call_speaking_policy(t.space)
-        .await
-        .unwrap();
-    assert_eq!(
-        (policy.mode, policy.generation),
-        (SpeakingMode::Hidden, Generation(0))
-    );
-    // An anchor naming another epoch says nothing anyone can check: void everywhere.
-    let stale = ForgedAnchor {
-        epoch: epoch(&t.b.endpoint, &t).await - 1,
-        digest: [7; 32],
-    };
-    t.raw_control(
-        &t.b,
-        &t.bc,
-        ANCHOR,
-        rtk_codec::to_vec(&stale).unwrap(),
-        Outcome::EpochStale,
-    )
-    .await;
-    for member in [&t.a, &t.b, &c.member] {
-        assert!(!t.contradicted(member).await);
-    }
-    // An anchor of this epoch naming a state nobody holds halts every member that holds the
-    // state; nobody adopts anything from it.
-    let forged = ForgedAnchor {
-        epoch: epoch(&t.b.endpoint, &t).await,
-        digest: [7; 32],
-    };
-    t.send_control(&t.b, ANCHOR, rtk_codec::to_vec(&forged).unwrap())
-        .await;
-    for member in [&t.a, &c.member] {
-        eventually(&member.endpoint, || async { t.contradicted(member).await }).await;
-    }
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn nothing_a_newcomer_sends_contradicts_the_members_with_evidence_against_another() {
-    let t = Team::new().await;
-    let message = t.start().await;
-    let c = t.admit(15003, &[]).await;
-    // Its admission contradicts nobody.
-    for member in [&t.a, &t.b, &c.member] {
-        assert!(!t.contradicted(member).await);
-    }
-    agree(&[&t.a.endpoint, &t.b.endpoint, &c.member.endpoint], message).await;
-    // A false anchor from the newcomer halts the members, and the sequenced message that
-    // carried it is the newcomer's own, signed by it.
-    let forged = ForgedAnchor {
-        epoch: epoch(&c.member.endpoint, &t).await,
-        digest: [7; 32],
-    };
-    t.send_control(&c.member, ANCHOR, rtk_codec::to_vec(&forged).unwrap())
-        .await;
-    for member in [&t.a, &t.b] {
-        eventually(&member.endpoint, || async { t.contradicted(member).await }).await;
-    }
-    let tip = t.tip().await;
-    assert_eq!(t.sequenced_by(c.member.device).await.last(), Some(&tip));
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_welcome_whose_call_state_is_stripped_or_altered_is_refused_before_anything_is_consumed()
-{
+async fn a_false_speaking_policy_is_not_relied_on_and_does_not_survive_the_other_holder() {
+    use rtk_sdk::{StateConfirmation, calls::SpeakingPolicy};
     use rtk_types::Generation;
     let t = Team::new().await;
     t.command(
@@ -1380,38 +1212,62 @@ async fn a_welcome_whose_call_state_is_stripped_or_altered_is_refused_before_any
         },
     )
     .await;
+    // A tells C that nobody's speaking is visible.
+    let speaking = SpeakingPolicy {
+        mode: SpeakingMode::Hidden,
+        generation: Generation(9),
+    };
+    let lie = rtk_sdk::FalseState {
+        speaking: Some(speaking),
+        ..Default::default()
+    };
+    t.a.endpoint.falsify_state(t.space, lie).await.unwrap();
+    t.gate_b.hold();
     let c = t.enroll(15003, &[]).await;
     let welcome = t.welcome_for(&t.a, &t.ac, &c.member).await;
-    let accept = |welcome: rtk_sdk::Welcome| {
-        let endpoint = c.member.endpoint.clone();
-        async move {
-            endpoint
-                .accept_welcome(welcome)
-                .await
-                .map_err(|e| e.outcome())
-        }
-    };
-    let mut stripped = welcome.clone();
-    stripped.calls = None;
-    assert_eq!(accept(stripped).await, Err(Outcome::Malformed));
-    let mut altered = welcome.clone();
-    altered.calls.as_mut().unwrap()[0] ^= 1;
-    assert_eq!(accept(altered).await, Err(Outcome::HeaderMismatch));
-    // Nothing was consumed: the genuine Welcome still admits it, with the members' state.
-    accept(welcome).await.unwrap();
-    synchronized(&c.member.endpoint, &t).await;
-    let policy = c
+    c.member.endpoint.accept_welcome(welcome).await.unwrap();
+    let sworn = t.a.endpoint.false_anchor(t.space).await.unwrap();
+    let sworn = t.send_control(&t.a, "rtk-sdk.state-anchor/1", sworn).await;
+    let sworn = t.ac.wait_accepted(sworn, WAIT).await.unwrap();
+    eventually(&c.member.endpoint, || async {
+        c.member.endpoint.space_info(t.space).await.unwrap().cursor >= sworn
+    })
+    .await;
+    // C works with what it was told and says that only A vouches for it.
+    let told = c
         .member
         .endpoint
         .call_speaking_policy(t.space)
         .await
         .unwrap();
-    assert_eq!(
-        (policy.mode, policy.generation),
-        (SpeakingMode::Visible, Generation(1))
+    assert_eq!(told.generation, Generation(9));
+    assert!(matches!(
+        c.member.endpoint.state_confirmation(t.space).await.unwrap(),
+        StateConfirmation::Unchecked { source, .. } if source == t.a.principal
+    ));
+    assert!(
+        speaking_shown(&c.member, t.space).await,
+        "the label allows for what nobody has confirmed"
     );
+    t.gate_b.release();
+    for member in [&t.b, &c.member] {
+        eventually(&member.endpoint, || async { t.contradicted(member).await }).await;
+    }
     c.close().await;
     t.close().await;
+}
+
+/// Whether `member`'s label of `space` says that speaking activity is visible to the forwarder.
+async fn speaking_shown(member: &common::Member, space: rtk_types::SpaceId) -> bool {
+    member
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .combinations
+        .reductions
+        .iter()
+        .any(|reduction| reduction.id.to_string() == "LR-17")
 }
 
 #[tokio::test]
@@ -1428,7 +1284,7 @@ async fn the_welcome_carries_no_call_state_in_the_clear() {
     assert!(!contains(&call.0));
     assert!(!contains(message.header_digest.as_bytes()));
     c.member.endpoint.accept_welcome(welcome).await.unwrap();
-    synchronized(&c.member.endpoint, &t).await;
+    t.confirmed(&c.member).await;
     agree(&[&t.a.endpoint, &c.member.endpoint], message).await;
     c.close().await;
     t.close().await;
@@ -1462,7 +1318,7 @@ async fn calls_need_a_space_that_requires_call_sframe() {
     assert_eq!(refused.to_string(), "unsupported-requirement:call.sframe");
     assert_eq!(
         t.a.endpoint
-            .call_synchronized(other)
+            .call_speaking_policy(other)
             .await
             .unwrap_err()
             .outcome(),
@@ -1523,8 +1379,8 @@ async fn honest_controls_racing_admissions_contradict_nobody() {
         .await;
         assert!(!t.contradicted(member).await);
     }
-    synchronized(&c.member.endpoint, &t).await;
-    synchronized(&d.member.endpoint, &t).await;
+    t.confirmed(&c.member).await;
+    t.confirmed(&d.member).await;
     agree(
         &[
             &t.a.endpoint,
@@ -1562,7 +1418,7 @@ async fn a_member_that_never_recorded_the_recorders_posture_holds_the_same_recor
     let c = t.enroll_without_postures(15003).await;
     let welcome = t.welcome_for(&t.b, &t.bc, &c.member).await;
     c.member.endpoint.accept_welcome(welcome).await.unwrap();
-    synchronized(&c.member.endpoint, &t).await;
+    t.confirmed(&c.member).await;
     t.confirm_growth_of(&t.a).await;
     t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
         .await;
@@ -1612,7 +1468,7 @@ async fn a_member_that_never_recorded_the_recorders_posture_holds_the_same_recor
     let d = t.enroll(15004, &[&c]).await;
     let welcome = t.welcome_for(&t.b, &t.bc, &d.member).await;
     d.member.endpoint.accept_welcome(welcome).await.unwrap();
-    synchronized(&d.member.endpoint, &t).await;
+    t.confirmed(&d.member).await;
     let tip = t.tip().await;
     for member in [&t.a, &t.b, &c.member, &d.member] {
         eventually(&member.endpoint, || async {

@@ -364,8 +364,8 @@ fn mention_flag(
                 &rtk_wake::MentionRequest {
                     target,
                     recipients: std::slice::from_ref(&recipient),
-                    mention_all_right: record.policy.holds(sender, "mention:all"),
-                    multicast_right: record.policy.holds(sender, "wake:multicast"),
+                    mention_all_right: record.policy.holds_at(sender, "mention:all", ctx.now),
+                    multicast_right: record.policy.holds_at(sender, "wake:multicast", ctx.now),
                     wake: &wake,
                     claimant: None,
                 },
@@ -468,14 +468,12 @@ pub(crate) fn revalidate_execution(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
+        return Ok(Err(outcome));
+    }
     // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
     if !crate::coordination::wait_gate(ctx, message)? {
         return Ok(Err(Outcome::DependencyMissing));
-    }
-    // An action is never taken on an authority state the space's members have not agreed on
-    // (§12.1, §12.2): until they have, the input is not here yet.
-    if !crate::authority_admission::established(ctx, record.space)? {
-        return Ok(Err(Outcome::PolicyInputStale));
     }
     revalidate_at(ctx, record, message, true)
 }
@@ -608,19 +606,23 @@ pub(crate) fn retention_gate(
     }
 }
 
-/// The sender's verified wake rights, from its role rights in the space (§11.2).
-fn wake_rights(record: &SpaceRecord, sender: PrincipalId) -> WakeRights {
-    let ceiling = if record.policy.holds(sender, "wake:urgent") {
+/// The sender's verified wake rights, from its role rights in the space (§11.2). What its roles
+/// restrict caps what they grant (§12.2).
+pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> WakeRights {
+    let ceiling = crate::authority::wake_restriction(record, sender, ctx.now);
+    let holds = |right| record.policy.holds_at(sender, right, ctx.now);
+    let held = if holds("wake:urgent") {
         WakeLevel::Urgent
-    } else if record.policy.holds(sender, "wake:normal") {
+    } else if holds("wake:normal") {
         WakeLevel::Normal
     } else {
         WakeLevel::None
     };
     WakeRights {
-        ceiling,
-        interrupt: record.policy.holds(sender, "interrupt"),
-        multicast: record.policy.holds(sender, "wake:multicast"),
+        ceiling: held.min(ceiling),
+        interrupt: ceiling == WakeLevel::Interrupt
+            && (holds("interrupt") || holds("wake:interrupt")),
+        multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
         valid_from: None,
         valid_until: None,
@@ -767,9 +769,11 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     // verified role rights, with this endpoint's lasting wake state: message-ID deduplication,
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
-    let rights = wake_rights(&record, entry.sender);
+    let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
-    if !record.policy.holds(entry.sender, "wake:multicast")
+    if !record
+        .policy
+        .holds_at(entry.sender, "wake:multicast", ctx.now)
         && validated
             .body()
             .mentions

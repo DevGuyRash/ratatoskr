@@ -46,14 +46,12 @@ impl Statement for MemberPosture {
     }
 }
 /// The org-signed posture this device stores for `device`, as recorded.
-#[cfg(feature = "calls")]
 pub(crate) fn signed(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
     tx.get(POSTURE, device.as_bytes())
 }
 /// A posture another member presents for `device`, checked at the sequenced time `at`: signed
 /// by the org root of its principal and current then. Every member decides alike from it, where
 /// a posture looked up in its own store would depend on what that member happened to record.
-#[cfg(feature = "calls")]
 pub(crate) fn presented(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,

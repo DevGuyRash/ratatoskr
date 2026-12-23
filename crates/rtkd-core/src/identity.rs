@@ -105,12 +105,12 @@ pub async fn maintain_with(
 ) -> Result<Option<KtPublished>> {
     let published = publish_with(endpoint, client, authority).await;
     let _ = endpoint.finish_device_rotation(client).await;
-    // A space whose members have not yet agreed on its authority state for this device is asked
-    // again, so a withheld or lost vouch does not hold the device there (§12.2).
-    if let Ok(spaces) = endpoint.unestablished_spaces().await {
-        for space in spaces {
-            let _ = endpoint.request_authority_state(space).await;
-        }
+    // A space whose state only one member has vouched for to this device is asked for a second
+    // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
+    let _ = endpoint.request_state_confirmations().await;
+    // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
+    for space in endpoint.spaces().await.unwrap_or_default() {
+        let _ = endpoint.align_broker_rights(client, space).await;
     }
     published
 }

@@ -18,13 +18,13 @@
 
 use crate::endpoint::Ctx;
 use crate::space::{self, SpacePolicy, SpaceRecord};
-use crate::store::kind;
+use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
-use rtk_policy::{GrantTarget, Right, ScopedGrant};
+use rtk_policy::{Constraint, GrantTarget, OperationRegistry, Right, ScopedGrant};
 use rtk_proto::{
-    CapabilityRef, ConsentManifest, ControllerSet, ControllerStatementBody, Signed,
-    SignedControllerStatement,
+    CapabilityRef, ConsentManifest, ControllerSet, ControllerStatementBody, DeviceCertificate,
+    Signed, SignedControllerStatement,
 };
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -54,8 +54,9 @@ pub struct RoleRecord {
     pub parents: Vec<String>,
     pub expires: Option<Timestamp>,
     pub holders: BTreeSet<PrincipalId>,
-    /// The audited record of this version: editor, diff and reason. A version written before
-    /// audited role edits has none, and no holders.
+    /// Restrictions on everything its holders do in the space.
+    pub constraints: BTreeSet<Constraint>,
+    /// The audited record of this version: editor, diff and reason.
     pub edit: Option<rtk_policy::RoleEditRecord>,
     /// The authority generation this version was issued under.
     pub authority_generation: Generation,
@@ -68,6 +69,8 @@ pub struct RoleWrite {
     /// The version the caller read (0 to create).
     pub expected: Generation,
     pub rights: BTreeSet<Right>,
+    /// Restrictions on everything its holders do in the space (§12.2).
+    pub constraints: BTreeSet<Constraint>,
     pub holders: BTreeSet<PrincipalId>,
     pub parents: Vec<String>,
     pub expires: Option<Timestamp>,
@@ -90,6 +93,7 @@ pub struct RoleEdit {
     pub role: String,
     pub version: Generation,
     pub rights: BTreeSet<Right>,
+    pub constraints: BTreeSet<Constraint>,
     pub holders: BTreeSet<PrincipalId>,
     pub parents: Vec<String>,
     pub expires: Option<Timestamp>,
@@ -104,7 +108,7 @@ pub struct RoleEdit {
 
 impl rtk_proto::Statement for RoleEdit {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.role-edit/2", KeyClass::Device)
+        StatementClass::new("ratatoskr.sdk.role-edit/3", KeyClass::Device)
     }
 }
 
@@ -129,11 +133,14 @@ pub struct GrantIssuance {
     pub grants: Vec<ScopedGrant>,
     pub capability: CapabilityRef,
     pub revocation: Vec<Vec<u8>>,
+    /// The issuer's own restrictions when it issued the grant. They stay on the grant when the
+    /// issuer's are loosened later: a loosening never changes a signed delegation (§12.2).
+    pub constraints: BTreeSet<Constraint>,
 }
 
 impl rtk_proto::Statement for GrantIssuance {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.grant-issuance", KeyClass::Device)
+        StatementClass::new("ratatoskr.sdk.grant-issuance/2", KeyClass::Device)
     }
 }
 
@@ -143,6 +150,10 @@ pub(crate) const MAX_ROLES: usize = 64;
 pub(crate) const MAX_HOLDERS: usize = 1024;
 /// The most rights one role or grant names.
 const MAX_RIGHTS: usize = 128;
+/// The most restrictions one role or grant names.
+const MAX_CONSTRAINTS: usize = 64;
+/// The most principals a handed state names.
+const MAX_MEMBERS: usize = 4096;
 /// The most live sequenced grants one space holds.
 pub(crate) const MAX_GRANTS: usize = 256;
 /// The most revoked capability identifiers one space keeps until their tokens expire.
@@ -150,51 +161,21 @@ pub(crate) const MAX_REVOKED: usize = 4096;
 /// The most in-flight requests one replacement stops.
 const MAX_STOPPED: usize = 256;
 
-/// A role without holders in this endpoint's store: one a pre-audit `rtk-sdk.role` control left
-/// (its layout is unchanged, so those records keep decoding), or a carried version this
-/// endpoint could not justify. It confers nothing and orders the role's next version.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LegacyRoleRecord {
-    space: SpaceId,
-    role: String,
-    version: Generation,
-    rights: BTreeSet<Right>,
-    parents: Vec<String>,
-    expires: Option<Timestamp>,
+/// A sequenced statement that confers rights, with the org-signed postures of the devices whose
+/// holders it brings over the template floor (§25 F1), so that every member judges the floor
+/// alike instead of by what it happened to record itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "T: rtk_proto::Statement + Serialize",
+    deserialize = "T: rtk_proto::Statement + serde::de::DeserializeOwned"
+))]
+pub(crate) struct Conferral<T> {
+    pub statement: Signed<T>,
+    pub postures: Vec<Signed<crate::MemberPosture>>,
 }
 
-/// The pre-audit role control (`rtk-sdk.role`). Members still apply one in sequence, so a
-/// history that holds one decodes and orders the same everywhere; it confers nothing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct RoleUpdate {
-    space: SpaceId,
-    editor: PrincipalId,
-    issuer: DeviceId,
-    issued_at: Timestamp,
-    role: String,
-    version: Generation,
-    rights: BTreeSet<Right>,
-    parents: Vec<String>,
-    expires: Option<Timestamp>,
-    mutation: RoleMutation,
-}
-
-impl LegacyRoleRecord {
-    /// Whether this is the record of role `name` in `space`.
-    pub(crate) fn names(&self, space: SpaceId, name: &str) -> bool {
-        self.space == space && self.role == name
-    }
-}
-
-impl rtk_proto::Statement for RoleUpdate {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.role-update", KeyClass::Device)
-    }
-}
-
-pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role";
-pub(crate) const ROLE_EDIT_CONTROL: &str = "rtk-sdk.role/2";
-pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant";
+pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
+pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
 pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
 const ROLE_AUDIT: &str = "role-edit-audit";
 
@@ -233,8 +214,13 @@ pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<ControllerSet> {
     crate::identity_journal::current_controller_set(ctx)
 }
 
-fn require_right(record: &SpaceRecord, principal: PrincipalId, right: &str) -> Result<()> {
-    if record.policy.holds(principal, right) {
+fn require_right(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    right: &str,
+) -> Result<()> {
+    if crate::authority::may(ctx, record, principal, &Right::new(right)?)? {
         Ok(())
     } else {
         Err(SdkError::Outcome(Outcome::PolicyDenied))
@@ -275,8 +261,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            crate::authority_admission::require_established(ctx, space)?;
-            require_right(&record, principal, mutation.right())?;
+            require_right(ctx, &record, principal, mutation.right())?;
             let prior = current_role(ctx, &record, &write.role)?;
             if prior.as_ref().map_or(Generation(0), |prior| prior.version) != write.expected {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
@@ -297,6 +282,7 @@ impl Endpoint {
                 role: write.role,
                 version: Generation(write.expected.0.saturating_add(1)),
                 rights: write.rights,
+                constraints: write.constraints,
                 holders: write.holders,
                 parents: write.parents,
                 expires: write.expires,
@@ -308,16 +294,22 @@ impl Endpoint {
                 },
                 stop: write.stop,
             };
-            check_role_edit(ctx, &record, &edit, prior.as_ref())?;
-            let signed = Signed::sign(edit, ctx.inner.keys().signing())?;
+            let roster = space::roster(ctx, space)?;
+            let conferred = conferred_by_role(ctx, &record, &edit);
+            let postures = crate::authority::postures(ctx, &record, &roster, &conferred)?;
+            check_role_edit(ctx, &record, &roster, &edit, prior.as_ref(), &postures)?;
+            let statement = Signed::sign(edit, ctx.inner.keys().signing())?;
             crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
                     record.main_thread,
                     rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: ROLE_EDIT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&signed)?,
+                        name: ROLE_CONTROL.into(),
+                        body: rtk_codec::to_vec(&Conferral {
+                            statement,
+                            postures,
+                        })?,
                     }),
                 ),
             )
@@ -363,10 +355,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            crate::authority_admission::require_established(ctx, space)?;
-            if !covers(&record.policy.rights_at(issuer, ctx.now), "grant:issue") {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
+            require_right(ctx, &record, issuer, "grant:issue")?;
             space::require_sendable(&record)?;
             match fence {
                 Some((applied, policy, membership))
@@ -403,47 +392,35 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            let sealed = record
-                .issuer
-                .as_ref()
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-            let seed = crate::keys::open_local(
-                ctx.inner.keystore.as_ref(),
-                sealed,
-                crate::space::ISSUER_INFO,
-                space.as_bytes(),
+            let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
+            let roster = space::roster(ctx, space)?;
+            let (token, root) = crate::capability::mint(
+                ctx,
+                &record,
+                crate::capability::Mint {
+                    holder,
+                    rights: rights.clone(),
+                    expires: expiry,
+                    thread,
+                    request,
+                    constraints: constraints.clone(),
+                },
             )?;
-            let seed =
-                zeroize::Zeroizing::<[u8; 32]>::new(crate::store::exact(&seed, "issuer seed")?);
-            let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
-            let mut claims = rtk_policy::CapabilityClaims::new(
-                format!("space:{}", space.to_bare_string()),
-                format!("space:{}", space.to_bare_string()),
-                holder.to_bytes(),
-                rights.clone(),
-                ctx.now,
-                expiry,
-            );
-            claims.scopes.insert(format!("space:{space}"));
-            claims.authority_generation = authority_generation;
-            if let Some(thread) = thread {
-                claims.scopes.insert(format!("thread:{thread}"));
-            }
-            if let Some(request) = request {
-                claims.scopes.insert(format!("request:{request}"));
-            }
-            let token = issuer_key.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
             let capability = CapabilityRef(token.to_bytes());
             let issuance = GrantIssuance {
                 space,
                 issuer,
                 device: ctx.inner.device,
                 grants,
-                revocation: token.revocation_ids(record.policy.capability_root)?,
+                revocation: token.revocation_ids(root)?,
                 capability: capability.clone(),
+                constraints,
             };
-            check_grant_issuance(ctx, &record, &issuance)?;
-            let signed = Signed::sign(issuance, ctx.inner.keys().signing())?;
+            let conferred = BTreeMap::from([(principal, rights)]);
+            let conferred = newly(&record, conferred, ctx.now);
+            let postures = crate::authority::postures(ctx, &record, &roster, &conferred)?;
+            check_grant_issuance(ctx, &record, &roster, &issuance, &postures)?;
+            let statement = Signed::sign(issuance, ctx.inner.keys().signing())?;
             crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
@@ -451,7 +428,10 @@ impl Endpoint {
                     record.main_thread,
                     rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                         name: GRANT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&signed)?,
+                        body: rtk_codec::to_vec(&Conferral {
+                            statement,
+                            postures,
+                        })?,
                     }),
                 ),
             )?;
@@ -468,9 +448,8 @@ impl Endpoint {
             let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
             let record = space::load(ctx.tx, space)?;
-            crate::authority_admission::require_established(ctx, space)?;
-            require_right(&record, ctx.principal()?, "grant:issue")?;
-            let root = record.policy.capability_root;
+            require_right(ctx, &record, ctx.principal()?, "grant:issue")?;
+            let root = crate::capability::issuer(ctx, &record, &token)?.root;
             let ids = token.revocation_ids(root)?;
             if ids.is_empty() {
                 return Err(SdkError::Outcome(Outcome::Malformed));
@@ -508,7 +487,6 @@ impl Endpoint {
     pub async fn grant_records(&self, space: SpaceId) -> Result<Vec<GrantRecord>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            crate::authority_admission::require_established(ctx, space)?;
             let me = ctx.principal()?;
             let revoked = revoked_grants(ctx)?;
             let mut records: Vec<_> = record
@@ -542,21 +520,12 @@ impl Endpoint {
     pub async fn role_records(&self, space: SpaceId) -> Result<Vec<RoleRecord>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            crate::authority_admission::require_established(ctx, space)?;
-            let mut roles: BTreeMap<String, RoleRecord> = BTreeMap::new();
-            for (_key, legacy) in ctx
-                .tx
-                .scan::<LegacyRoleRecord>(kind::ROLE, space.as_bytes())?
-            {
-                if legacy.space == space {
-                    roles.insert(legacy.role.clone(), legacy.into());
-                }
-            }
-            for signed in record.policy.roles.values() {
-                let role = role_of(ctx, &signed.statement)?;
-                roles.insert(role.role.clone(), role);
-            }
-            Ok(roles.into_values().collect())
+            record
+                .policy
+                .roles
+                .values()
+                .map(|signed| role_of(ctx, &signed.statement))
+                .collect()
         })
         .await
     }
@@ -565,7 +534,6 @@ impl Endpoint {
     pub async fn role_record(&self, space: SpaceId, role: String) -> Result<RoleRecord> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            crate::authority_admission::require_established(ctx, space)?;
             current_role(ctx, &record, &role)?.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
@@ -672,26 +640,26 @@ impl Endpoint {
 
 pub(crate) fn apply_grant_revocation(
     ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
+    space: SpaceId,
     sender: PrincipalId,
-    at: Timestamp,
     bytes: &[u8],
 ) -> Result<()> {
+    let at = ctx.now;
+    let mut current = space::load(ctx.tx, space)?;
     let signed: rtk_proto::Signed<GrantRevocation> = rtk_codec::from_slice(bytes)?;
     let value = &signed.statement;
-    if value.space != record.space || value.ids.is_empty() || value.ids.len() > 1024 {
+    if value.space != space || value.ids.is_empty() || value.ids.len() > 1024 {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, value.issuer)?;
     signed.verify(&key)?;
-    require_right(record, sender, "grant:issue")?;
+    require_right(ctx, &current, sender, "grant:issue")?;
     if value.ids.iter().any(|id| id.is_empty() || id.len() > 128) {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     // The grant the capability carried stops at this sequenced position at every member, and
     // the space keeps its identifiers until no token they name can still be live.
-    let mut current = space::load(ctx.tx, record.space)?;
-    let latest = at.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME);
+    let latest = at.saturating_add(LONGEST_TOKEN);
     let mut revoked = Vec::with_capacity(value.ids.len());
     for id in &value.ids {
         let expiry = current
@@ -712,6 +680,9 @@ pub(crate) fn apply_grant_revocation(
     keep_revoked(ctx, &mut current.policy, revoked, at)?;
     space::store(ctx.tx, &current)
 }
+
+/// The longest any capability lives, whatever its rights (§3.9).
+const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
 /// Record revoked capability identifiers in the space (until the latest expiry of a token they
 /// can name) and in this endpoint's revocation set, and forget the ones whose tokens have all
@@ -753,12 +724,7 @@ pub(crate) fn held_capability(
         .map(|signed| &signed.statement)
         .filter(|issuance| issuance.grantee() == Some(principal))
         .filter(|issuance| !issuance.revocation.iter().any(|id| revoked.contains(id)))
-        .filter(|issuance| {
-            covers(
-                &record.policy.rights_at(issuance.issuer, ctx.now),
-                "grant:issue",
-            )
-        })
+        .filter(|issuance| record.policy.stands_behind(issuance, ctx.now))
         .find(|issuance| {
             issuance.grants.iter().all(|grant| grant.expiry > ctx.now)
                 && required.iter().all(|right| {
@@ -791,22 +757,6 @@ impl RoleMutation {
     }
 }
 
-impl From<LegacyRoleRecord> for RoleRecord {
-    fn from(value: LegacyRoleRecord) -> Self {
-        Self {
-            space: value.space,
-            role: value.role,
-            version: value.version,
-            rights: value.rights,
-            parents: value.parents,
-            expires: value.expires,
-            holders: BTreeSet::new(),
-            edit: None,
-            authority_generation: Generation(1),
-        }
-    }
-}
-
 /// A sequenced role version with its audited record, as this endpoint applied it.
 fn role_of(ctx: &Ctx<'_>, value: &RoleEdit) -> Result<RoleRecord> {
     Ok(RoleRecord {
@@ -814,13 +764,11 @@ fn role_of(ctx: &Ctx<'_>, value: &RoleEdit) -> Result<RoleRecord> {
         role: value.role.clone(),
         version: value.version,
         rights: value.rights.clone(),
+        constraints: value.constraints.clone(),
         parents: value.parents.clone(),
         expires: value.expires,
         holders: value.holders.clone(),
-        edit: ctx.tx.get(
-            ROLE_AUDIT,
-            &audit_key(value.space, &value.role, value.version),
-        )?,
+        edit: audit(ctx.tx, value)?,
         authority_generation: value.authority_generation,
     })
 }
@@ -843,10 +791,6 @@ impl GrantIssuance {
     }
 }
 
-fn role_key(space: SpaceId, role: &str) -> Vec<u8> {
-    [space.as_bytes().as_slice(), role.as_bytes()].concat()
-}
-
 fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     [
         space.as_bytes().as_slice(),
@@ -856,49 +800,84 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     .concat()
 }
 
-fn legacy_role(ctx: &Ctx<'_>, space: SpaceId, role: &str) -> Result<Option<LegacyRoleRecord>> {
-    ctx.tx.get(kind::ROLE, &role_key(space, role))
-}
-
-/// A role's current version: the sequenced one in the policy bundle, or else a pre-audit record.
+/// A role's current version.
 fn current_role(ctx: &Ctx<'_>, record: &SpaceRecord, role: &str) -> Result<Option<RoleRecord>> {
-    if let Some(signed) = record.policy.roles.get(role) {
-        return role_of(ctx, &signed.statement).map(Some);
-    }
-    Ok(legacy_role(ctx, record.space, role)?.map(RoleRecord::from))
+    record
+        .policy
+        .roles
+        .get(role)
+        .map(|signed| role_of(ctx, &signed.statement))
+        .transpose()
 }
 
-fn validate_role_fields(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    role: &str,
-    parents: &[String],
-    expires: Option<Timestamp>,
-    at: Timestamp,
-) -> Result<()> {
+/// How far ahead of the sequencer a signer's clock may run before its statement is refused.
+/// Every member compares the signed time with the sequenced one, never with its own clock.
+pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
+fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
+    let parents = &edit.parents;
     let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
-    if role.is_empty()
-        || role.len() > 128
+    if edit.role.is_empty()
+        || edit.role.len() > 128
         || parents.len() > 32
         || parents
             .iter()
-            .any(|parent| parent.is_empty() || parent.len() > 128 || parent == role)
+            .any(|parent| parent.is_empty() || parent.len() > 128 || *parent == edit.role)
         || unique_parents.len() != parents.len()
+        || edit.constraints.len() > MAX_CONSTRAINTS
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    if at > ctx.now {
+    if edit.issued_at > now.saturating_add(CLOCK_SKEW) {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
-    if expires.is_some_and(|expires| expires <= at) {
+    if edit.expires.is_some_and(|expires| expires <= now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    for parent in parents {
-        if current_role(ctx, record, parent)?.is_none() {
-            return Err(SdkError::Outcome(Outcome::NotFound));
-        }
+    if parents
+        .iter()
+        .any(|parent| !record.policy.roles.contains_key(parent))
+    {
+        return Err(SdkError::Outcome(Outcome::NotFound));
     }
     Ok(())
+}
+
+/// The rights each member would hold through named roles with `edit` in force and does not hold
+/// now.
+fn conferred_by_role(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    edit: &RoleEdit,
+) -> BTreeMap<PrincipalId, BTreeSet<Right>> {
+    let mut after = record.policy.role_table();
+    after.insert(edit.role.as_str(), edit);
+    let conferred = record
+        .policy
+        .rights
+        .keys()
+        .map(|member| {
+            let rights = held_roles(&after, *member, Some(ctx.now))
+                .flat_map(|role| role.rights.iter().cloned())
+                .collect();
+            (*member, rights)
+        })
+        .collect();
+    newly(record, conferred, ctx.now)
+}
+
+/// What `conferred` adds to what each principal holds at `now`.
+fn newly(
+    record: &SpaceRecord,
+    mut conferred: BTreeMap<PrincipalId, BTreeSet<Right>>,
+    now: Timestamp,
+) -> BTreeMap<PrincipalId, BTreeSet<Right>> {
+    for (member, rights) in &mut conferred {
+        let before = record.policy.rights_at(*member, now);
+        rights.retain(|right| !before.iter().any(|old| old.covers(right)));
+    }
+    conferred.retain(|_, rights| !rights.is_empty());
+    conferred
 }
 
 /// Every check a role version must pass, at its editor before it is queued and at every member
@@ -908,17 +887,12 @@ fn validate_role_fields(
 fn check_role_edit(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
+    roster: &[DeviceCertificate],
     edit: &RoleEdit,
     prior: Option<&RoleRecord>,
+    postures: &[Signed<crate::MemberPosture>],
 ) -> Result<rtk_policy::RoleEditRecord> {
-    validate_role_fields(
-        ctx,
-        record,
-        &edit.role,
-        &edit.parents,
-        edit.expires,
-        edit.issued_at,
-    )?;
+    validate_role_fields(record, edit, ctx.now)?;
     if edit.space != record.space
         || edit.rights.len() > MAX_RIGHTS
         || edit.holders.len() > MAX_HOLDERS
@@ -948,19 +922,22 @@ fn check_role_edit(
     if !generation_ok {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let no_constraints = BTreeSet::new();
     let audit = rtk_policy::role_edit_record(
         prior.map(|prior| rtk_policy::RoleState {
             version: prior.version.0,
             rights: &prior.rights,
-            constraints: &no_constraints,
+            constraints: &prior.constraints,
             holders: &prior.holders,
+            parents: &prior.parents,
+            expires: prior.expires,
         }),
         rtk_policy::RoleState {
             version: edit.version.0,
             rights: &edit.rights,
-            constraints: &no_constraints,
+            constraints: &edit.constraints,
             holders: &edit.holders,
+            parents: &edit.parents,
+            expires: edit.expires,
         },
         edit.editor,
         &edit.reason,
@@ -973,74 +950,61 @@ fn check_role_edit(
             _ => Outcome::Malformed,
         })
     })?;
-    if record.policy.kind == crate::SpaceKind::Group {
-        // Whoever newly receives a template-floor right through this version must meet the
-        // floor (§25 F1); a narrowing never needs it.
-        let mut after = record.policy.role_table();
-        after.insert(edit.role.as_str(), edit);
-        for member in record.policy.rights.keys() {
-            let before = record.policy.rights_at(*member, edit.issued_at);
-            let newly: BTreeSet<Right> = rights_through(&after, *member, Some(edit.issued_at))
-                .into_iter()
-                .filter(|right| !before.iter().any(|old| old.covers(right)))
-                .collect();
-            if !newly.is_empty() {
-                crate::authority::require_floor(ctx, record, *member, &newly)?;
-            }
-        }
+    if !matches!(
+        audit.kind(),
+        rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop
+    ) {
+        require_released(ctx, record.space, edit.editor)?;
     }
+    let conferred = conferred_by_role(ctx, record, edit);
+    crate::authority::check_floor(ctx, record, roster, &conferred, postures)?;
     Ok(audit)
 }
 
-/// A sequenced role version as every member checks it before applying it: signed by a device
-/// of its editor, who holds the right it needs, at the next version of the role, passing
-/// [`check_role_edit`]. Validation runs this at step 4, so an input that is not here yet (a
-/// holder's posture) holds the item back instead of voiding it at one member only.
-pub(crate) fn verify_role_edit(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
+/// An andon in force for `principal` is a mandatory restriction on what it may confer (§12.1,
+/// §14.5): nobody widens authority under one. Narrowing it stays possible.
+fn require_released(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<()> {
+    if crate::andon::in_force(ctx.tx, space, principal)?.engaged() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Apply one signed, sequenced role version, checked as every member checks it at the sequenced
+/// time (`ctx.now`): signed by a device of its editor, who holds the right it needs, at the next
+/// version of the role, passing [`check_role_edit`]. Every member keeps the audited diff, and from
+/// this position on derives every holder's rights and restrictions from it.
+pub(crate) fn apply_role_edit(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
     sender: PrincipalId,
+    seq: Seq,
     bytes: &[u8],
-) -> Result<(Signed<RoleEdit>, rtk_policy::RoleEditRecord)> {
-    let signed: Signed<RoleEdit> = rtk_codec::from_slice(bytes)?;
+) -> Result<()> {
+    let Conferral {
+        statement: signed,
+        postures,
+    } = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?;
+    let mut record = space::load(ctx.tx, space)?;
     let edit = &signed.statement;
-    if edit.space != record.space || edit.editor != sender {
+    if edit.space != space || edit.editor != sender {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, edit.issuer)?;
     signed.verify(&key)?;
-    require_right(record, sender, edit.mutation.right())?;
-    let prior = current_role(ctx, record, &edit.role)?;
+    require_right(ctx, &record, sender, edit.mutation.right())?;
+    let prior = current_role(ctx, &record, &edit.role)?;
     let expected = prior.as_ref().map_or(Generation(1), |prior| {
         Generation(prior.version.0.saturating_add(1))
     });
     if edit.version != expected {
         return Err(Outcome::CasConflict.into());
     }
-    let audit = check_role_edit(ctx, record, edit, prior.as_ref())?;
-    Ok((signed, audit))
-}
-
-/// Apply one signed, sequenced role version. This is called from the normal MLS control path,
-/// so every member validates the same editor, version, generation, holders, parents and expiry,
-/// keeps the audited diff, and from this position on derives every holder's rights from it.
-pub(crate) fn apply_role_edit(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
-    (seq, at): (Seq, Timestamp),
-    bytes: &[u8],
-) -> Result<()> {
-    let mut record = space::load(ctx.tx, record.space)?;
-    let (signed, audit) = verify_role_edit(ctx, &record, sender, bytes)?;
+    let roster = space::roster(ctx, space)?;
+    let audit = check_role_edit(ctx, &record, &roster, edit, prior.as_ref(), &postures)?;
     // What an issuer stopped holding before this position (a role that expired) is cut first.
-    prune_grants(ctx, &mut record.policy, at)?;
-    let edit = &signed.statement;
-    ctx.tx.put(
-        ROLE_AUDIT,
-        &audit_key(record.space, &edit.role, edit.version),
-        &audit,
-    )?;
+    prune_grants(ctx, &mut record.policy, ctx.now)?;
+    keep_audit(ctx.tx, edit, &audit)?;
     if edit.mutation == RoleMutation::ReplaceAuthority {
         let mut stop = record
             .policy
@@ -1057,7 +1021,7 @@ pub(crate) fn apply_role_edit(
     }
     let role = edit.role.clone();
     record.policy.roles.insert(role, signed);
-    prune_grants(ctx, &mut record.policy, at)?;
+    prune_grants(ctx, &mut record.policy, ctx.now)?;
     space::store(ctx.tx, &record)
 }
 
@@ -1070,15 +1034,9 @@ pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestam
     let mut revoked = Vec::new();
     for signed in std::mem::take(&mut policy.grants) {
         let issuance = &signed.statement;
-        let held = policy.rights_at(issuance.issuer, at);
         if first_expiry(issuance) <= at {
             // An expired grant counts nowhere; it is simply no longer carried.
-        } else if covers(&held, "grant:issue")
-            && issuance
-                .grants
-                .iter()
-                .all(|grant| held.iter().any(|right| right.covers(&grant.right)))
-        {
+        } else if policy.stands_behind(issuance, at) {
             kept.push(signed);
         } else {
             let expiry = first_expiry(issuance);
@@ -1089,89 +1047,76 @@ pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestam
     keep_revoked(ctx, policy, revoked, at)
 }
 
-/// Apply one pre-audit role control. It is checked as before and recorded as a role without
-/// holders, so it confers no right; its version still orders later edits of that role.
-pub(crate) fn apply_role_update(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
-    bytes: &[u8],
-) -> Result<()> {
-    let signed: rtk_proto::Signed<RoleUpdate> = rtk_codec::from_slice(bytes)?;
-    let update = &signed.statement;
-    if update.space != record.space || update.editor != sender {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, update.issuer)?;
-    signed.verify(&key)?;
-    require_right(record, sender, update.mutation.right())?;
-    validate_role_fields(
-        ctx,
-        record,
-        &update.role,
-        &update.parents,
-        update.expires,
-        update.issued_at,
-    )?;
-    let prior = current_role(ctx, record, &update.role)?;
-    match update.mutation {
-        RoleMutation::Create if prior.is_some() => return Err(Outcome::CasConflict.into()),
-        RoleMutation::Edit | RoleMutation::ReplaceAuthority if prior.is_none() => {
-            return Err(Outcome::NotFound.into());
-        }
-        _ => {}
-    }
-    let expected_version = prior.map_or(Generation(1), |prior| {
-        Generation(prior.version.0.saturating_add(1))
-    });
-    if update.version != expected_version || record.policy.roles.contains_key(&update.role) {
-        return Err(Outcome::CasConflict.into());
-    }
-    ctx.tx.put(
-        kind::ROLE,
-        &role_key(record.space, &update.role),
-        &LegacyRoleRecord {
-            space: record.space,
-            role: update.role.clone(),
-            version: update.version,
-            rights: update.rights.clone(),
-            parents: update.parents.clone(),
-            expires: update.expires,
-        },
-    )
-}
-
 /// Every check a grant issuance must pass, at its issuer before it is queued and at every member
 /// when it is sequenced: one grantee who is a member, at most one grant per right, all for one
 /// target and lifetime within the bound, issued under the current authority generation, by an
-/// issuer that holds `grant:issue` and every right it grants (§12.3).
+/// issuer that holds `grant:issue` and every right it grants under its own restrictions, to a
+/// grantee that meets the template floor (§12.3, §25 F1).
 fn check_grant_issuance(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
+    roster: &[DeviceCertificate],
     issuance: &GrantIssuance,
+    postures: &[Signed<crate::MemberPosture>],
 ) -> Result<()> {
     let policy = &record.policy;
-    let Some(first) = issuance.grants.first() else {
+    let (grantee, rights) = check_grant_record(ctx, record, issuance)?;
+    if !policy.rights.contains_key(&grantee) {
+        return Err(Outcome::Malformed.into());
+    }
+    for grant in &issuance.grants {
+        if grant.authority_generation != policy.authority_generation()
+            || grant.issued_at > ctx.now.saturating_add(CLOCK_SKEW)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    let holder = grant_claims(ctx, record, issuance)?.holder;
+    if !roster
+        .iter()
+        .any(|m| m.principal == grantee && m.device_key.to_bytes() == holder)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let own = crate::authority::constraints_on(record, issuance.issuer, ctx.now);
+    if !policy.stands_behind(issuance, ctx.now) || !own.is_subset(&issuance.constraints) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    require_released(ctx, record.space, issuance.issuer)?;
+    let conferred = newly(record, BTreeMap::from([(grantee, rights)]), ctx.now);
+    crate::authority::check_floor(ctx, record, roster, &conferred, postures)
+}
+
+/// What a grant record must be wherever it is read: one grantee, one right per grant, one target
+/// and lifetime within the bound, and exactly what the capability it carries says (§12.3), so
+/// that revoking or using the one is revoking or using the other.
+fn check_grant_record(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    issuance: &GrantIssuance,
+) -> Result<(PrincipalId, BTreeSet<Right>)> {
+    let (Some(first), Some(grantee)) = (issuance.grants.first(), issuance.grantee()) else {
         return Err(Outcome::Malformed.into());
     };
-    let rights: BTreeSet<&Right> = issuance.grants.iter().map(|grant| &grant.right).collect();
-    if issuance.grants.len() > MAX_RIGHTS
+    let rights: BTreeSet<Right> = issuance.grants.iter().map(|g| g.right.clone()).collect();
+    if issuance.space != record.space
+        || issuance.grants.len() > MAX_RIGHTS
         || rights.len() != issuance.grants.len()
         || issuance.revocation.is_empty()
         || issuance.revocation.len() > 64
+        || issuance.constraints.len() > MAX_CONSTRAINTS
         || issuance
             .revocation
             .iter()
             .any(|id| id.is_empty() || id.len() > 128)
-        || issuance.grantee().is_none()
-        || !policy.rights.contains_key(&first.grantee)
     {
         return Err(Outcome::Malformed.into());
     }
     for grant in &issuance.grants {
-        // Every grant revalidates its lifetime bound for its right.
+        // The bound depends on what the core registry says a right does, never on what an
+        // endpoint registered beside it, so that every member bounds a grant alike.
         ScopedGrant::new(
-            &ctx.inner.registry,
+            &OperationRegistry::core(),
             grant.grantee,
             grant.right.clone(),
             grant.target.clone(),
@@ -1182,88 +1127,79 @@ fn check_grant_issuance(
         if grant.target != first.target
             || grant.issued_at != first.issued_at
             || grant.expiry != first.expiry
-            || grant.authority_generation != policy.authority_generation()
-            || grant.issued_at > ctx.now
+            || grant.authority_generation != first.authority_generation
         {
             return Err(Outcome::PolicyDenied.into());
         }
     }
-    // The record must describe the capability it carries, under the space's root: the same
-    // rights, generation and expiry, and the revocation identifiers the token itself has, so
-    // revoking the capability ends every record of it (§12.3).
-    let token = rtk_policy::CapabilityToken::from_bytes(issuance.capability.0.clone())
-        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-    let claims = token
-        .claims(policy.capability_root)
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-    let ids = token
-        .revocation_ids(policy.capability_root)
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-    if ids != issuance.revocation
-        || claims.rights != rights.iter().map(|right| (*right).clone()).collect()
+    let claims = grant_claims(ctx, record, issuance)?;
+    if claims.rights != rights
+        || claims.constraints != issuance.constraints
+        || Some(&claims.scopes) != target_scopes(record.space, &first.target).as_ref()
         || claims.authority_generation != first.authority_generation
         || claims.expires.as_millis() / 1000 != first.expiry.as_millis() / 1000
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let held = policy.rights_at(issuance.issuer, first.issued_at);
-    if !covers(&held, "grant:issue")
-        || !issuance
-            .grants
-            .iter()
-            .all(|grant| held.iter().any(|right| right.covers(&grant.right)))
+    Ok((grantee, rights))
+}
+
+/// The claims of the capability a grant carries, signed by its issuer: the space's root for the
+/// creator, or the issuer's own certified key.
+fn grant_claims(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    issuance: &GrantIssuance,
+) -> Result<rtk_policy::CapabilityClaims> {
+    let token = rtk_policy::CapabilityToken::from_bytes(issuance.capability.0.clone())
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    let issuer = crate::capability::issuer(ctx, record, &token)?;
+    if issuer.member.unwrap_or(record.policy.creator) != issuance.issuer
+        || token.revocation_ids(issuer.root)? != issuance.revocation
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if policy.kind == crate::SpaceKind::Group {
-        // A grant newly conferring a template-floor right needs its holder to meet the floor,
-        // as a role does (§25 F1).
-        let before = policy.rights_at(first.grantee, first.issued_at);
-        let newly: BTreeSet<Right> = issuance
-            .grants
-            .iter()
-            .map(|grant| grant.right.clone())
-            .filter(|right| !before.iter().any(|old| old.covers(right)))
-            .collect();
-        crate::authority::require_floor(ctx, record, first.grantee, &newly)?;
-    }
-    Ok(())
+    Ok(token.claims(issuer.root)?)
 }
 
-/// A sequenced grant issuance as every member checks it before applying it (at validation
-/// step 4 and again when applying): signed by a device of its issuer, passing
-/// [`check_grant_issuance`].
-pub(crate) fn verify_grant_issuance(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
+/// The token scopes that say what `target` says, where a token can say it.
+fn target_scopes(space: SpaceId, target: &GrantTarget) -> Option<BTreeSet<String>> {
+    match target {
+        GrantTarget::Space(named) if *named == space => {
+            Some(crate::capability::scopes(space, None, None))
+        }
+        GrantTarget::Thread(named, thread) if *named == space => {
+            Some(crate::capability::scopes(space, Some(*thread), None))
+        }
+        _ => None,
+    }
+}
+
+/// Apply one signed, sequenced grant issuance, checked as every member checks it at the sequenced
+/// time: from this position on, the grantee's boundaries count it while it is live, its issuer
+/// still stands behind it, and it is not revoked.
+pub(crate) fn apply_grant_issuance(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
     sender: PrincipalId,
     bytes: &[u8],
-) -> Result<Signed<GrantIssuance>> {
-    let signed: Signed<GrantIssuance> = rtk_codec::from_slice(bytes)?;
+) -> Result<()> {
+    let Conferral {
+        statement: signed,
+        postures,
+    } = rtk_codec::from_slice::<Conferral<GrantIssuance>>(bytes)?;
+    let mut record = space::load(ctx.tx, space)?;
     let issuance = &signed.statement;
-    if issuance.space != record.space || issuance.issuer != sender {
+    if issuance.space != space || issuance.issuer != sender {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, issuance.device)?;
     signed.verify(&key)?;
-    check_grant_issuance(ctx, record, issuance)?;
-    Ok(signed)
-}
-
-/// Apply one signed, sequenced grant issuance: from this position on, the grantee's boundaries
-/// count it while it is live, its issuer still holds what it granted, and it is not revoked.
-pub(crate) fn apply_grant_issuance(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
-    at: Timestamp,
-    bytes: &[u8],
-) -> Result<()> {
-    let mut record = space::load(ctx.tx, record.space)?;
-    let signed = verify_grant_issuance(ctx, &record, sender, bytes)?;
-    let issuance = &signed.statement;
+    let roster = space::roster(ctx, space)?;
+    check_grant_issuance(ctx, &record, &roster, issuance, &postures)?;
     // A grant that can never count again is not carried: expired at this sequenced position, or
     // revoked in this space already. Every member decides this from the same sequenced inputs.
+    let at = ctx.now;
     let revoked = &record.policy.revoked;
     record.policy.grants.retain(|held| {
         first_expiry(&held.statement) > at
@@ -1293,164 +1229,161 @@ pub(crate) fn apply_grant_issuance(
     space::store(ctx.tx, &record)
 }
 
-/// The named roles and grants a policy carried into this endpoint in an invitation, kept as the
-/// newcomer's provisional view until the members present at its admission agree on the space's
-/// authority state (see [`crate::authority_admission`]). A role version or grant is kept when a
-/// recorded device of its editor or issuer signed it for this space; the view establishes
-/// nothing, and every authority-dependent operation is refused until the agreed state replaces
-/// it.
-pub(crate) fn carried(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    mut policy: SpacePolicy,
-) -> Result<SpacePolicy> {
-    let mut roles = BTreeMap::new();
-    for (name, signed) in std::mem::take(&mut policy.roles)
-        .into_iter()
-        .take(MAX_ROLES)
+/// Every named role, grant and issuer certificate in a state this newly admitted device was
+/// handed, checked as a receiver of each checks it, except for what only the log shows
+/// ([`crate::newcomer`]): each is signed by a device its signer's authenticated history has,
+/// names this space, keeps its bounds and says what the capability it carries says.
+pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -> Result<()> {
+    let mismatch = || SdkError::Outcome(Outcome::HeaderMismatch);
+    let mut record = space::load(ctx.tx, space)?;
+    record.policy = policy.clone();
+    if policy.roles.len() > MAX_ROLES
+        || policy.grants.len() > MAX_GRANTS
+        || policy.revoked.len() > MAX_REVOKED
+        || policy.rights.len() > MAX_MEMBERS
     {
-        let edit = &signed.statement;
-        if name == edit.role
-            && edit.space == space
-            && signed_by(ctx, edit.editor, edit.issuer, |key| {
-                signed.verify(key).map(|_| ()).map_err(Into::into)
-            })?
-        {
-            roles.insert(name, signed);
-        }
-    }
-    policy.roles = roles;
-    let mut grants = Vec::new();
-    for signed in std::mem::take(&mut policy.grants) {
-        let issuance = &signed.statement;
-        if grants.len() < MAX_GRANTS
-            && issuance.space == space
-            && signed_by(ctx, issuance.issuer, issuance.device, |key| {
-                signed.verify(key).map(|_| ()).map_err(Into::into)
-            })?
-        {
-            grants.push(signed);
-        }
-    }
-    policy.grants = grants;
-    if policy.revoked.len() > MAX_REVOKED {
         return Err(Outcome::Malformed.into());
     }
-    Ok(policy)
+    for (device, signed) in &policy.issuers {
+        let key = &signed.statement;
+        if key.device != *device
+            || !signed_by(ctx, key.principal, |signer| {
+                crate::capability::verify(ctx, space, signed, signer)
+            })?
+        {
+            return Err(mismatch());
+        }
+    }
+    let mut generation = Generation(1);
+    for (name, signed) in &policy.roles {
+        let edit = &signed.statement;
+        generation = generation.max(edit.authority_generation);
+        if *name != edit.role
+            || edit.space != space
+            || edit.version == Generation(0)
+            || edit.rights.len() > MAX_RIGHTS
+            || edit.constraints.len() > MAX_CONSTRAINTS
+            || edit.holders.len() > MAX_HOLDERS
+            || edit
+                .parents
+                .iter()
+                .any(|parent| !policy.roles.contains_key(parent))
+            || !signed_by(ctx, edit.editor, |key| {
+                Ok(signed.verify(key).map(|_| ())?)
+            })?
+        {
+            return Err(mismatch());
+        }
+    }
+    if policy.authority_generation() != generation {
+        return Err(mismatch());
+    }
+    for signed in &policy.grants {
+        let issuance = &signed.statement;
+        if !signed_by(ctx, issuance.issuer, |key| {
+            Ok(signed.verify(key).map(|_| ())?)
+        })? {
+            return Err(mismatch());
+        }
+        let (grantee, _) = check_grant_record(ctx, &record, issuance)?;
+        let holder = grant_claims(ctx, &record, issuance)?.holder;
+        // A grantee that left may be unknown here; its grant counts for no member then.
+        if let Some(facts) = crate::facts::load(ctx.tx, grantee)?
+            && !facts.keys().any(|key| key.to_bytes() == holder)
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
 }
 
 /// The audited record of a role version this endpoint applied or was given.
-pub(crate) fn audit(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    edit: &RoleEdit,
-) -> Result<Option<rtk_policy::RoleEditRecord>> {
-    ctx.tx
-        .get(ROLE_AUDIT, &audit_key(space, &edit.role, edit.version))
+pub(crate) fn audit(tx: &Tx<'_>, edit: &RoleEdit) -> Result<Option<rtk_policy::RoleEditRecord>> {
+    tx.get(ROLE_AUDIT, &audit_key(edit.space, &edit.role, edit.version))
 }
 
 /// Keep the audited record of a role version.
 pub(crate) fn keep_audit(
-    ctx: &Ctx<'_>,
+    tx: &Tx<'_>,
     edit: &RoleEdit,
     audit: &rtk_policy::RoleEditRecord,
 ) -> Result<()> {
-    ctx.tx.put(
+    tx.put(
         ROLE_AUDIT,
         &audit_key(edit.space, &edit.role, edit.version),
         audit,
     )
 }
 
-/// The pre-audit role records of a space, by role.
-pub(crate) fn legacy_roles(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-) -> Result<BTreeMap<String, LegacyRoleRecord>> {
-    Ok(ctx
-        .tx
-        .scan::<LegacyRoleRecord>(kind::ROLE, space.as_bytes())?
+/// `policy` with only the named roles and grants whose signer this endpoint can authenticate: what
+/// an invitation's copy may justify its inviter by.
+pub(crate) fn authentic(ctx: &Ctx<'_>, mut policy: SpacePolicy) -> Result<SpacePolicy> {
+    for (name, signed) in std::mem::take(&mut policy.roles)
         .into_iter()
-        .filter(|(_, record)| record.space == space)
-        .map(|(_, record)| (record.role.clone(), record))
-        .collect())
-}
-
-/// Make `roles` the pre-audit role records of a space.
-pub(crate) fn replace_legacy_roles(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    roles: &BTreeMap<String, LegacyRoleRecord>,
-) -> Result<()> {
-    for name in legacy_roles(ctx, space)?.keys() {
-        ctx.tx.delete(kind::ROLE, &role_key(space, name))?;
-    }
-    for (name, record) in roles {
-        ctx.tx.put(kind::ROLE, &role_key(space, name), record)?;
-    }
-    Ok(())
-}
-
-impl From<&RoleEdit> for LegacyRoleRecord {
-    fn from(edit: &RoleEdit) -> Self {
-        Self {
-            space: edit.space,
-            role: edit.role.clone(),
-            version: edit.version,
-            rights: edit.rights.clone(),
-            parents: edit.parents.clone(),
-            expires: edit.expires,
+        .take(MAX_ROLES)
+    {
+        if signed_by(ctx, signed.statement.editor, |key| {
+            Ok(signed.verify(key).map(|_| ())?)
+        })? {
+            policy.roles.insert(name, signed);
         }
     }
+    for signed in std::mem::take(&mut policy.grants)
+        .into_iter()
+        .take(MAX_GRANTS)
+    {
+        if signed_by(ctx, signed.statement.issuer, |key| {
+            Ok(signed.verify(key).map(|_| ())?)
+        })? {
+            policy.grants.push(signed);
+        }
+    }
+    Ok(policy)
 }
 
-/// Whether `verify` accepts the key of `device`, a device of `principal` this endpoint
-/// recorded. A device it has no record of is no signature; a fault of its own storage is an
-/// error, never "not signed".
+/// Whether `verify` accepts a key `principal` certified for one of its devices at any time: a
+/// document stays authentic when the device that signed it has rotated its key or left. No
+/// recorded history is no signature; a fault of this endpoint's own storage is an error.
 fn signed_by(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
-    device: DeviceId,
-    verify: impl FnOnce(&VerifyingKey) -> Result<()>,
+    verify: impl Fn(&VerifyingKey) -> Result<()>,
 ) -> Result<bool> {
-    match crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device) {
-        Ok(key) => Ok(verify(&key).is_ok()),
-        Err(error) if crate::receive::item_error(&error) => Ok(false),
-        Err(error) => Err(error),
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(false);
+    };
+    for key in facts.keys() {
+        if crate::receive::verdict(verify(&key))?.is_ok() {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
-/// Whether a verified capability still counts at this boundary (§12.2). A capability that carries
-/// a sequenced grant counts only while the grant's issuer still holds `grant:issue` and every
-/// right it granted: a tightening of the issuer reaches it at its next use. Replacement authority
-/// refuses a capability minted under an older authority generation. A request that was in
-/// flight when the replacement was sequenced continues under its original limits, unless the
-/// operator named it to stop at its next safe point; this check is that safe point. A stopped
-/// request's work resumes under the new generation as a child request with a new capability.
-pub(crate) fn require_live_capability(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    generation: Generation,
+/// The live sequenced grant a verified capability carries, if it carries one.
+pub(crate) fn issuance<'a>(
+    record: &'a SpaceRecord,
     revocation: &[Vec<u8>],
-    request: Option<RequestId>,
-) -> Result<()> {
-    if let Some(issuance) = record
+) -> Option<&'a GrantIssuance> {
+    record
         .policy
         .grants
         .iter()
         .map(|held| &held.statement)
         .find(|issuance| issuance.revocation == revocation)
-    {
-        let issuer = record.policy.rights_at(issuance.issuer, ctx.now);
-        if !covers(&issuer, "grant:issue")
-            || !issuance
-                .grants
-                .iter()
-                .all(|grant| issuer.iter().any(|right| right.covers(&grant.right)))
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-    }
+}
+
+/// Whether replacement authority still lets a capability of `generation` count (§12.2): it
+/// refuses one minted under an older authority generation. A request that was in flight when the
+/// replacement was sequenced continues under its original limits, unless the operator named it to
+/// stop at its next safe point; this check is that safe point. A stopped request's work resumes
+/// under the new generation as a child request with a new capability.
+pub(crate) fn require_generation(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    generation: Generation,
+    request: Option<RequestId>,
+) -> Result<()> {
     let Some(replacement) = &record.policy.replacement else {
         return Ok(());
     };
@@ -1472,12 +1405,13 @@ pub(crate) fn covers(rights: &BTreeSet<Right>, name: &str) -> bool {
     Right::new(name).is_ok_and(|required| rights.iter().any(|right| right.covers(&required)))
 }
 
-/// The rights `principal` holds through the roles of `roles` it holds, with their parents'.
-fn rights_through(
-    roles: &BTreeMap<&str, &RoleEdit>,
+/// The roles of `roles` that `principal` holds, with their parents, while each is live at `now`.
+/// Without a time, a role that expires counts nowhere.
+fn held_roles<'a>(
+    roles: &BTreeMap<&str, &'a RoleEdit>,
     principal: PrincipalId,
     now: Option<Timestamp>,
-) -> BTreeSet<Right> {
+) -> impl Iterator<Item = &'a RoleEdit> + use<'a> {
     let live = |edit: &RoleEdit| {
         edit.expires
             .is_none_or(|expires| now.is_some_and(|now| now < expires))
@@ -1487,22 +1421,16 @@ fn rights_through(
         .filter(|edit| edit.holders.contains(&principal))
         .map(|edit| edit.role.as_str())
         .collect();
-    let mut seen = BTreeSet::new();
-    let mut rights = BTreeSet::new();
+    let mut seen: BTreeMap<&str, &'a RoleEdit> = BTreeMap::new();
     while let Some(name) = pending.pop() {
-        if seen.len() >= MAX_ROLES || !seen.insert(name) {
-            continue;
+        if let Some(edit) = roles.get(name).copied()
+            && live(edit)
+            && seen.insert(edit.role.as_str(), edit).is_none()
+        {
+            pending.extend(edit.parents.iter().map(String::as_str));
         }
-        let Some(edit) = roles.get(name) else {
-            continue;
-        };
-        if !live(edit) {
-            continue;
-        }
-        rights.extend(edit.rights.iter().cloned());
-        pending.extend(edit.parents.iter().map(String::as_str));
     }
-    rights
+    seen.into_values()
 }
 
 impl SpacePolicy {
@@ -1521,47 +1449,75 @@ impl SpacePolicy {
             .collect()
     }
 
-    /// The rights `principal` holds through the named roles it holds, with each role's parents'
-    /// rights, while the role is live at `now`. Without a time, a role that expires confers
-    /// nothing, so no time-free decision ever counts an expired role.
-    pub(crate) fn role_rights(
+    /// The named roles `principal` holds, with their parents, while each is live at `now`.
+    pub(crate) fn roles_of(
         &self,
         principal: PrincipalId,
         now: Option<Timestamp>,
-    ) -> BTreeSet<Right> {
-        if self.roles.is_empty() {
-            return BTreeSet::new();
-        }
-        rights_through(&self.role_table(), principal, now)
+    ) -> impl Iterator<Item = &RoleEdit> {
+        held_roles(&self.role_table(), principal, now)
+    }
+
+    /// Whether the issuer of a sequenced grant still stands behind it at `now`: it holds
+    /// `grant:issue` and every right it granted, none of them denied to it. A tightening of the
+    /// issuer reaches every grant it issued this way (§12.2).
+    fn stands_behind(&self, issuance: &GrantIssuance, now: Timestamp) -> bool {
+        self.exercises(issuance.issuer, "grant:issue", now)
+            && issuance
+                .grants
+                .iter()
+                .all(|grant| self.exercises(issuance.issuer, grant.right.as_str(), now))
     }
 
     /// The sequenced grants to `principal` that count at `now`: issued under the current
-    /// authority generation, by an issuer that still holds `grant:issue` and the right it
-    /// granted (a tightening of the issuer reaches every grant it issued). Their target and
-    /// lifetime are the evaluator's to check at the boundary.
-    pub(crate) fn live_grants(&self, principal: PrincipalId, now: Timestamp) -> Vec<ScopedGrant> {
+    /// authority generation, by an issuer that still stands behind them. Their target and
+    /// lifetime, and what restricts their issuer's own actions, are the evaluator's to check at
+    /// the boundary.
+    pub(crate) fn live_issuances(
+        &self,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> impl Iterator<Item = &GrantIssuance> {
         let generation = self.authority_generation();
-        let mut live = Vec::new();
-        for issuance in self.grants.iter().map(|signed| &signed.statement) {
-            if issuance.grantee() != Some(principal) {
-                continue;
-            }
-            let issuer = self.rights_at(issuance.issuer, now);
-            if !covers(&issuer, "grant:issue") {
-                continue;
-            }
-            live.extend(
-                issuance
-                    .grants
-                    .iter()
-                    .filter(|grant| {
-                        grant.authority_generation >= generation
-                            && issuer.iter().any(|right| right.covers(&grant.right))
-                    })
-                    .cloned(),
-            );
+        self.grants
+            .iter()
+            .map(|signed| &signed.statement)
+            .filter(move |issuance| {
+                issuance.grantee() == Some(principal)
+                    && issuance
+                        .grants
+                        .iter()
+                        .all(|grant| grant.authority_generation >= generation)
+                    && self.stands_behind(issuance, now)
+            })
+    }
+
+    /// Follow the roster after a commit: a device that left certifies no key any more, and the
+    /// grants it issued under that key end with it.
+    pub(crate) fn retire_issuers(&mut self, roster: &[DeviceCertificate], at: Timestamp) {
+        let before = self.issuers.len();
+        self.issuers
+            .retain(|device, _| roster.iter().any(|member| member.device == *device));
+        if self.issuers.len() == before {
+            return;
         }
-        live
+        let creator = self.creator;
+        let issuers = &self.issuers;
+        let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.grants)
+            .into_iter()
+            .partition(|grant| {
+                let grant = &grant.statement;
+                grant.issuer == creator || issuers.contains_key(&grant.device)
+            });
+        self.grants = kept;
+        for grant in ended {
+            let expiry = first_expiry(&grant.statement);
+            if expiry > at {
+                for id in grant.statement.revocation {
+                    self.revoked.insert(id, expiry);
+                }
+            }
+        }
     }
 }
 
@@ -1910,7 +1866,7 @@ impl crate::BrokerClient {
             .endpoint
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                require_right(&record, ctx.principal()?, "grant:issue")?;
+                require_right(ctx, &record, ctx.principal()?, "grant:issue")?;
                 space::require_sendable(&record)?;
                 Ok((
                     record.cursor,

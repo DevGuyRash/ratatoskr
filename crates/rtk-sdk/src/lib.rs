@@ -87,13 +87,13 @@ mod approval;
 mod archive;
 mod attachment;
 mod authority;
-mod authority_admission;
 mod backup;
 mod bridge_approval;
 mod bridge_support;
 mod budget;
 mod bundle;
 mod burn;
+mod capability;
 pub use bridge_approval::{BridgeAsk, BridgeAttachment, OP as BRIDGE_ATTACH_OP, StandingApproval};
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -153,6 +153,10 @@ pub mod local_broker;
 mod mention;
 mod monetary;
 mod native_broker;
+mod newcomer;
+#[cfg(feature = "test-support")]
+pub use newcomer::FalseState;
+pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
@@ -209,6 +213,7 @@ pub use backup::{
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
+pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
     GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,

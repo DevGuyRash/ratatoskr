@@ -45,6 +45,13 @@ impl CapabilityRoot {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// The hint a token carries about which root signed it, so a verifier that knows several
+    /// picks its key without trying them all. It is no evidence of anything.
+    pub fn hint(&self) -> u32 {
+        let [a, b, c, d, ..] = self.0;
+        u32::from_be_bytes([a, b, c, d])
+    }
 }
 
 /// An issuer key. The private seed is zeroized and never formatted or serialized.
@@ -148,6 +155,7 @@ impl CapabilityIssuer {
             source.push_str("authority_generation({generation});\n");
         }
         let builder = biscuit_auth::Biscuit::builder()
+            .root_key_id(self.root()?.hint())
             .code_with_params(source, params, HashMap::new())
             .map_err(|_| PolicyError::InvalidToken)?;
         let biscuit = builder
@@ -278,6 +286,13 @@ impl CapabilityToken {
         let public = PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
         Biscuit::from(self.bytes.as_slice(), public).map_err(|_| PolicyError::InvalidToken)
+    }
+
+    /// The unverified hint about which root signed this token ([`CapabilityRoot::hint`]).
+    pub fn root_hint(&self) -> Option<u32> {
+        biscuit_auth::UnverifiedBiscuit::from(self.bytes.as_slice())
+            .ok()?
+            .root_key_id()
     }
 
     pub(crate) fn consent_claims(

@@ -508,7 +508,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
             })
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
         let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-        rtk_policy::capability_constraints(&token, record.policy.capability_root)?;
+        let issuer = crate::capability::issuer(ctx, &record, &token)?;
+        rtk_policy::capability_constraints(&token, issuer.root)?;
     }
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;
@@ -689,15 +690,13 @@ fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result
             ctx,
             space,
             ctx.inner.device,
+            ctx.now,
             body,
         ))?
         .is_ok()
-    } else if name == crate::authority_admission::VOUCH_CONTROL
-        || name == crate::authority_admission::REQUEST_CONTROL
-    {
-        crate::authority_admission::admission_fact(ctx, space, name, body)?
     } else {
-        false
+        // An anchor or a request for one says nothing a member of the group could not compute.
+        name == crate::newcomer::ANCHOR_CONTROL || name == crate::newcomer::REQUEST_CONTROL
     })
 }
 
@@ -860,13 +859,30 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
-    if record.pending_commit.is_some() || !record.is_operational() {
+    if record.pending_commit.is_some() {
         return Ok(());
     }
-    if let Some(entry) = first_open(ctx.tx, space)? {
+    if let Some(entry) = next_open(ctx.tx, &record)? {
         prepare_entry(ctx, &mut record, entry)?;
     }
     space::store(ctx.tx, &record)
+}
+
+/// The next entry of a space that may leave it. In a contradicted space that is only this
+/// device's own signed side of the conflict (§7.7), after whatever was sealed before the conflict
+/// was found, which the evidence follows in the sender chain.
+fn next_open(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
+    if record.is_operational() || record.state == space::SpaceState::Leaving {
+        return first_open(tx, record.space);
+    }
+    let Some(evidence) = crate::newcomer::evidence(tx, record.space)? else {
+        return Ok(None);
+    };
+    let open = |entry: &OutboxEntry| {
+        matches!(entry.state, EntryState::Prepared { .. })
+            || (entry.id == evidence && matches!(entry.state, EntryState::Queued))
+    };
+    Ok(entries(tx, record.space)?.into_iter().find(open))
 }
 
 /// Explicit offline export may include the whole backlog, but prepares it in bounded pages.
@@ -1290,10 +1306,7 @@ pub(crate) fn sendable(
         }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
-        if !record.is_operational() && record.state != space::SpaceState::Leaving {
-            continue;
-        }
-        let next = first_open(ctx.tx, space.space)?;
+        let next = next_open(ctx.tx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
             && let Some(carrier) = ctx

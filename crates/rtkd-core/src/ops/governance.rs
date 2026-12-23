@@ -500,7 +500,9 @@ fn role_view(role: rtk_sdk::RoleRecord) -> Result<rtk_api::dto::RoleView> {
         role: role.role,
         version: role.version,
         rights: role.rights.into_iter().collect(),
+        constraints: role.constraints.into_iter().collect(),
         parents: role.parents,
+        expires: role.expires,
         holders: role.holders.into_iter().collect(),
         edit: role
             .edit
@@ -534,14 +536,16 @@ async fn role_write(
     input: rtk_api::dto::RoleWriteRequest,
     mutation: rtk_sdk::RoleMutation,
 ) -> Result<Value> {
-    endpoint
+    let space = input.space;
+    let queued = endpoint
         .endpoint()
         .write_role(
-            input.space,
+            space,
             rtk_sdk::RoleWrite {
                 role: input.role,
                 expected: input.if_generation,
                 rights: input.rights.into_iter().collect(),
+                constraints: input.constraints.into_iter().collect(),
                 holders: input.holders.into_iter().collect(),
                 parents: input.parents,
                 expires: input.expires,
@@ -552,7 +556,35 @@ async fn role_write(
         )
         .await
         .map_err(domain)?;
+    align_sequencer(endpoint, space, Some(queued)).await;
     crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+}
+
+/// Bring the rights the sequencer enforces in line with a change of authority once it is
+/// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
+/// do it, the next maintenance round of a member that may does.
+async fn align_sequencer(
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    queued: Option<rtk_sdk::OutboxId>,
+) {
+    let Ok(client) = endpoint.sequencer().await else {
+        return;
+    };
+    if let Some(queued) = queued {
+        client.flush();
+        if client
+            .wait_accepted(queued, std::time::Duration::from_secs(20))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let _ = endpoint
+        .endpoint()
+        .align_broker_rights(&client, space)
+        .await;
 }
 
 async fn narrow_manifest(

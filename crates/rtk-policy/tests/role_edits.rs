@@ -27,6 +27,8 @@ struct Version {
     rights: BTreeSet<Right>,
     constraints: BTreeSet<rtk_policy::Constraint>,
     holders: BTreeSet<PrincipalId>,
+    parents: Vec<String>,
+    expires: Option<Timestamp>,
 }
 
 impl Version {
@@ -36,6 +38,8 @@ impl Version {
             rights: rights(names),
             constraints: BTreeSet::new(),
             holders: holders.iter().copied().collect(),
+            parents: Vec::new(),
+            expires: None,
         }
     }
 
@@ -45,6 +49,8 @@ impl Version {
             rights: &self.rights,
             constraints: &self.constraints,
             holders: &self.holders,
+            parents: &self.parents,
+            expires: self.expires,
         }
     }
 }
@@ -121,6 +127,56 @@ fn an_edit_records_editor_diff_and_reason_and_splits_by_direction() {
     assert_eq!(created.from_version, 0);
     assert_eq!(created.added_holders, [bob].into());
     assert_eq!(created.kind(), RoleEditKind::Loosening);
+
+    // A parent or an expiry decides who may do what as much as a right does, so the diff names
+    // a change of one, and the edit is never a no-op.
+    let inheriting = Version {
+        parents: vec!["callers".into()],
+        ..Version::new(5, &["call:start", "send"], &[bob])
+    };
+    let expiring = |version, at| Version {
+        expires: Some(Timestamp::from_millis(at)),
+        ..Version::new(version, &["call:start", "send"], &[bob])
+    };
+    let diff = |old: &Version, new: &Version| {
+        role_edit_record(
+            Some(old.state()),
+            new.state(),
+            editor,
+            "inherit",
+            at,
+            vec![],
+        )
+        .unwrap()
+    };
+    let gained = diff(&old, &inheriting);
+    assert_eq!(gained.added_parents, ["callers".to_owned()].into());
+    assert!(gained.applies_to_existing());
+    let lost = diff(
+        &inheriting,
+        &Version::new(6, &["call:start", "send"], &[bob]),
+    );
+    assert_eq!(lost.removed_parents, ["callers".to_owned()].into());
+    assert!(lost.applies_to_existing());
+    let bounded = diff(&old, &expiring(5, 9_000));
+    assert_eq!(bounded.kind(), RoleEditKind::Tightening);
+    let change = bounded.expiry.unwrap();
+    assert_eq!(
+        (change.from, change.to),
+        (None, Some(Timestamp::from_millis(9_000)))
+    );
+    assert_eq!(
+        diff(&expiring(4, 9_000), &expiring(5, 12_000)).kind(),
+        RoleEditKind::Loosening
+    );
+    assert_eq!(
+        diff(
+            &expiring(4, 9_000),
+            &Version::new(5, &["call:start", "send"], &[bob])
+        )
+        .kind(),
+        RoleEditKind::Loosening
+    );
 
     // The reason is mandatory and bounded, and the version is exactly the next one.
     let next = Version::new(5, &["send"], &[bob]);

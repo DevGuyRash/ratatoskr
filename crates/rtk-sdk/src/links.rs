@@ -344,7 +344,7 @@ fn mint_own_capability(
     }
     if !required
         .iter()
-        .all(|right| record.policy.holds(principal, right.as_str()))
+        .all(|right| record.policy.holds_at(principal, right.as_str(), ctx.now))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -621,7 +621,8 @@ fn plan(
         return Err(Outcome::PolicyDenied.into());
     }
     let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-    let creator_revocation_ids = token.revocation_ids(record.policy.capability_root)?;
+    let creator_revocation_ids =
+        token.revocation_ids(crate::capability::issuer(ctx, &record, &token)?.root)?;
     let resolved = resolve_sources(ctx, input)?;
     let info = crate::space::info(ctx, input.space)?;
     let spec = rtk_links::machine::CreateSpec {
@@ -647,7 +648,7 @@ fn plan(
         admission_key: extras.admission_key,
     };
     let mut authority = rtk_links::machine::CreationAuthority {
-        rights: record.policy.rights_of(ctx.principal()?),
+        rights: record.policy.rights_at(ctx.principal()?, ctx.now),
         level_enabled: true,
         creator_active: true,
         creator_revocation_ids,
@@ -732,13 +733,13 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
         .authority
         .get(&d.creator)
         .map_or(&neutral, |s| &s.statement.rules);
-    let rights = record.policy.rights_of(d.creator);
+    let rights = record.policy.rights_at(d.creator, ctx.now);
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked
         || !rights.iter().any(|right| right.covers(&required))
         || (d.level != LinkLevel::L0
             && d.verb == LinkVerb::View
-            && !record.policy.holds(d.creator, "declassify"))
+            && !record.policy.holds_at(d.creator, "declassify", ctx.now))
     {
         return Ok(Some(Cause::CreatorAuthorityLost));
     }

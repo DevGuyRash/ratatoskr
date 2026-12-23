@@ -28,6 +28,11 @@ pub struct RoleEditRecord {
     /// Principals who stop and start holding the role.
     pub removed_holders: BTreeSet<PrincipalId>,
     pub added_holders: BTreeSet<PrincipalId>,
+    /// Roles it stops and starts taking rights and restrictions from.
+    pub removed_parents: BTreeSet<String>,
+    pub added_parents: BTreeSet<String>,
+    /// When the role stops conferring anything, before and after an edit that changes it.
+    pub expiry: Option<ExpiryChange>,
     /// Mandatory reason.
     pub reason: String,
     /// Sequencing time.
@@ -37,17 +42,39 @@ pub struct RoleEditRecord {
     pub signature: Vec<u8>,
 }
 
+/// A role's expiry before and after an edit; `None` never expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiryChange {
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
+}
+impl ExpiryChange {
+    fn shortens(self) -> bool {
+        match (self.from, self.to) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(from), Some(to)) => to < from,
+        }
+    }
+}
+
 impl RoleEditRecord {
     /// Whether this record tightens, loosens, or changes both directions. Removing a right or a
-    /// holder, or adding a restriction, tightens; the opposite changes loosen.
+    /// holder, adding a restriction or an earlier expiry tightens; the opposite changes loosen.
+    /// A parent confers rights and restrictions alike, so changing one counts as both.
     pub fn kind(&self) -> RoleEditKind {
+        let parents = !self.removed_parents.is_empty() || !self.added_parents.is_empty();
         match (
             self.removed_rights.is_empty()
                 && self.added_constraints.is_empty()
-                && self.removed_holders.is_empty(),
+                && self.removed_holders.is_empty()
+                && !parents
+                && !self.expiry.is_some_and(ExpiryChange::shortens),
             self.added_rights.is_empty()
                 && self.removed_constraints.is_empty()
-                && self.added_holders.is_empty(),
+                && self.added_holders.is_empty()
+                && !parents
+                && self.expiry.is_none_or(ExpiryChange::shortens),
         ) {
             (true, true) => RoleEditKind::Noop,
             (false, true) => RoleEditKind::Tightening,
@@ -122,12 +149,16 @@ pub fn apply_role_edit_verified(
             rights: &old.rights,
             constraints: &old.constraints,
             holders: &holders,
+            parents: &[],
+            expires: None,
         }),
         RoleState {
             version: new.version,
             rights: &new.rights,
             constraints: &new.constraints,
             holders: &holders,
+            parents: &[],
+            expires: None,
         },
         editor,
         &reason,
@@ -159,11 +190,15 @@ pub struct RoleState<'a> {
     pub constraints: &'a BTreeSet<Constraint>,
     /// Principals holding the role.
     pub holders: &'a BTreeSet<PrincipalId>,
+    /// Roles it takes rights and restrictions from.
+    pub parents: &'a [String],
+    /// When it stops conferring anything.
+    pub expires: Option<Timestamp>,
 }
 
 /// The audited record of one role edit (§12.2): the next version (version 1 creates the role),
-/// edited by `editor` for a non-empty `reason`, with the diff of rights, restrictions and holders
-/// that splits it into the tightening applied at the next boundary of every outstanding grant and
+/// edited by `editor` for a non-empty `reason`, with the diff of everything that decides who may
+/// do what that splits it into the tightening applied at the next boundary of every outstanding grant and
 /// the loosening that only later grants receive.
 pub fn role_edit_record(
     old: Option<RoleState<'_>>,
@@ -190,6 +225,19 @@ pub fn role_edit_record(
     let diff = |left: &BTreeSet<_>, right: &BTreeSet<_>| -> BTreeSet<_> {
         left.difference(right).cloned().collect()
     };
+    let parents = |state: Option<RoleState<'_>>| -> BTreeSet<String> {
+        state.map_or_else(BTreeSet::new, |state| {
+            state.parents.iter().cloned().collect()
+        })
+    };
+    let (old_parents, new_parents) = (parents(old), parents(Some(new)));
+    // Creating a role with an expiry limits what is new; it changes nothing that was.
+    let expiry = old
+        .filter(|old| old.expires != new.expires)
+        .map(|old| ExpiryChange {
+            from: old.expires,
+            to: new.expires,
+        });
     Ok(RoleEditRecord {
         editor,
         from_version,
@@ -207,6 +255,9 @@ pub fn role_edit_record(
             .collect(),
         removed_holders: diff(old_holders, new.holders),
         added_holders: diff(new.holders, old_holders),
+        removed_parents: old_parents.difference(&new_parents).cloned().collect(),
+        added_parents: new_parents.difference(&old_parents).cloned().collect(),
+        expiry,
         reason: reason.to_owned(),
         edited_at,
         signature,

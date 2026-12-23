@@ -314,9 +314,13 @@ fn validate_steps(
     // active certificate in its principal's authenticated chain.
     // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
     // cannot revoke an acceptance already observed by another member.
+    // Likewise a control of the space's state counts or not at its place in the sequence, whoever
+    // reads it and whenever.
     let certificate_at = if matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
+            if name == crate::request_lifecycle::CONTROL
+                || name == crate::acceptance::CONTROL
+                || crate::newcomer::is_state_control(name))
     {
         opened.annotation().statement.delivered_at
     } else {
@@ -356,22 +360,11 @@ fn validate_steps(
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
-    {
-        if name == crate::authority::CONTROL {
-            crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
-        } else if name == crate::governance::ROLE_EDIT_CONTROL {
-            crate::governance::verify_role_edit(ctx, record, sender.principal, body)
-                .map_err(at_step(4))?;
-        } else if name == crate::governance::GRANT_CONTROL {
-            crate::governance::verify_grant_issuance(ctx, record, sender.principal, body)
-                .map_err(at_step(4))?;
-        }
-    }
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
-        &opened.body().payload
         && name == space::ADMISSION_CONTROL
     {
-        space::check_admission_data(ctx, record.space, sender.device, body).map_err(at_step(4))?;
+        let at = opened.annotation().statement.delivered_at;
+        space::check_admission_data(ctx, record.space, sender.device, at, body)
+            .map_err(at_step(4))?;
     }
     let attribution = crate::delegate::recorded_attribution(
         ctx,
@@ -539,7 +532,7 @@ fn dispatch_consent(
         operation: Some(op.to_owned()),
         operation_effect_class: Some(descriptor.effect_class),
         shared_space: true,
-        sender_rights: record.policy.rights_of(sender),
+        sender_rights: record.policy.rights_at(sender, ctx.now),
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     };
@@ -589,7 +582,9 @@ fn check_request(
                 .ok_or(Outcome::DependencyMissing)?,
         ),
     };
-    let root_authorized = record.policy.holds(sender.principal, "request:root");
+    let root_authorized = record
+        .policy
+        .holds_at(sender.principal, "request:root", ctx.now);
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
     crate::budget::check(ctx, record, header)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
@@ -773,13 +768,14 @@ pub(crate) fn operation_authority_constraints(
             }
         }
     }
+    let issuer = crate::capability::issuer(ctx, record, &token)?;
     let mut verification = None;
     let mut last_error = None;
     for candidate in holders {
         match verify_capability(
             registry,
             &token,
-            record.policy.capability_root,
+            issuer.root,
             ctx.now,
             operation,
             &audience,
@@ -799,13 +795,7 @@ pub(crate) fn operation_authority_constraints(
             .map(|error| error.outcome())
             .unwrap_or(Outcome::PolicyDenied)
     })?;
-    crate::governance::require_live_capability(
-        ctx,
-        record,
-        verification.authority_generation,
-        &token.revocation_ids(record.policy.capability_root)?,
-        request,
-    )?;
+    crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let defaults = crate::authority::AuthorityRules::default();
     let rules = record
@@ -823,22 +813,30 @@ pub(crate) fn operation_authority_constraints(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let mut restrictions = rules.restrictions.clone();
-    restrictions.authority_generation = record.policy.authority_generation();
-    let andon = crate::andon::in_force(ctx.tx, record.space, sender.principal)?;
-    restrictions.pause_dispatch |= andon.pause_dispatch;
-    restrictions.stop_execution |= andon.stop_execution;
-    if matches!(
+    crate::capability::check_issuer(
+        ctx,
+        record,
+        issuer,
+        &token,
+        (sender.principal, declared.as_ref()),
+        &verification.rights,
+        operation,
         boundary,
-        Boundary::ToolCall
-            | Boundary::ExternalCall
-            | Boundary::AttemptJournal
-            | Boundary::EgressDelivery
-    ) {
-        restrictions.pause_dispatch = false;
-    }
-    let mut grants = rules.grants.clone();
-    grants.extend(record.policy.live_grants(sender.principal, ctx.now));
+    )?;
+    let restrictions = crate::authority::restrictions_on(ctx, record, sender.principal, boundary)?;
+    let grants = crate::authority::grants_for(
+        ctx,
+        record,
+        sender.principal,
+        operation,
+        boundary,
+        declared.as_ref(),
+    )?;
+    let inherited = rtk_policy::InheritedConstraints::new(crate::authority::constraints_on(
+        record,
+        sender.principal,
+        ctx.now,
+    ));
     let mut input = rtk_policy::AuthorityInput {
         registry,
         principal: sender.principal,
@@ -846,7 +844,7 @@ pub(crate) fn operation_authority_constraints(
         role_rights: &role_rights,
         grants: &grants,
         token: Some(&verification),
-        inherited: &rules.inherited,
+        inherited: &inherited,
         restrictions: &restrictions,
         member: declared.as_ref(),
         space_minimums: Some(&rules.minimums),
@@ -870,9 +868,18 @@ pub(crate) fn operation_authority_constraints(
         .tx
         .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())?
     {
-        let broker_rights = policy.rights_of(sender.principal);
+        // For a right enforced at both places the stricter result governs (§4.10). The
+        // sequencer enforces only the rights a header shows; the rest are this endpoint's alone.
+        let mut both = policy.rights_of(sender.principal);
+        both.extend(
+            role_rights
+                .iter()
+                .chain(&verification.rights)
+                .filter(|right| !rtk_broker::policy::enforces(right))
+                .cloned(),
+        );
         input.token = None;
-        input.role_rights = &broker_rights;
+        input.role_rights = &both;
         input.grants = &[];
         let checked = rtk_policy::effective_authority(&input);
         if !checked.allowed {
@@ -881,7 +888,7 @@ pub(crate) fn operation_authority_constraints(
     }
     Ok((
         verification.rights,
-        rules.inherited.attenuate(verification.constraints),
+        inherited.attenuate(verification.constraints),
     ))
 }
 
@@ -1251,7 +1258,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
     crate::label_state::advance(ctx, statement.space)?;
-    crate::authority_admission::after_item(ctx, statement.space)?;
+    crate::newcomer::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 
@@ -1654,27 +1661,19 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
-                if let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
-                    &body.payload
-                    && crate::authority_admission::is_governance(name)
-                {
-                    crate::authority_admission::governance_sequenced(
-                        ctx,
-                        entry.space,
-                        statement.seq,
-                    )?;
-                }
                 let record = space::load(ctx.tx, entry.space)?;
-                let outcome = crate::ops::apply_sequenced(
-                    ctx,
-                    &record,
-                    &annotation,
-                    &header,
-                    identity.certificate.statement.principal,
-                    &body,
-                    true,
-                    false,
-                )?;
+                let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
+                    crate::ops::apply_sequenced(
+                        ctx,
+                        &record,
+                        &annotation,
+                        &header,
+                        identity.certificate.statement.principal,
+                        &body,
+                        true,
+                        false,
+                    )
+                })?;
                 if let Some(outcome) = outcome {
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
@@ -1700,6 +1699,27 @@ pub(crate) fn accept_entry(
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
     Ok(())
+}
+
+/// Run `apply` for a sequenced message. A control of the space's own state is judged at the time
+/// the sequencer gave it, at every member and whenever it reaches one, so that a clock or a late
+/// arrival never decides what the state is (§12.2).
+fn at_sequenced_time<T>(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    body: &SealedBody,
+    apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+) -> Result<T> {
+    if !matches!(&body.payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if crate::newcomer::is_state_control(name))
+    {
+        return apply(ctx);
+    }
+    let local_now = std::mem::replace(&mut ctx.now, annotation.statement.delivered_at);
+    let result = apply(ctx);
+    ctx.now = local_now;
+    result
 }
 
 /// Decrypt inside a savepoint; on any MLS failure undo its state writes.
@@ -1767,7 +1787,7 @@ fn foreign_delivery(
                     let summary = staged.summary().clone();
                     let consents = space::process_commit(
                         tx,
-                        now,
+                        (now, annotation.statement.delivered_at),
                         &inner.trust,
                         record,
                         header.statement.policy_generation,
@@ -1876,15 +1896,9 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
-    // A governance control is a step of the space's authority state whether or not it takes
-    // effect, and every receiver notes it before validating it (§12.2).
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) = &opened.body().payload
-        && crate::authority_admission::is_governance(name)
-    {
-        crate::authority_admission::governance_sequenced(ctx, space_id, seq)?;
-    }
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::ROLE_EDIT_CONTROL || name == crate::governance::GRANT_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
@@ -1937,16 +1951,19 @@ fn foreign_delivery(
         },
         Some(&plaintext),
     )?;
-    if let Some(outcome) = crate::ops::apply_sequenced(
-        ctx,
-        record,
-        &annotation,
-        &header,
-        sender.principal,
-        validated.body(),
-        false,
-        history_only,
-    )? {
+    let refused = at_sequenced_time(ctx, &annotation, validated.body(), |ctx| {
+        crate::ops::apply_sequenced(
+            ctx,
+            record,
+            &annotation,
+            &header,
+            sender.principal,
+            validated.body(),
+            false,
+            history_only,
+        )
+    })?;
+    if let Some(outcome) = refused {
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;

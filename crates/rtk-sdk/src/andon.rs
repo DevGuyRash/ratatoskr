@@ -21,11 +21,12 @@
 use rtk_proto::{AndonControl, ControlPayload, Payload};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
 use crate::outbox::{self, Compose, OutboxId};
-use crate::space::{self, SpaceRecord};
+use crate::space;
 use crate::store::{Tx, kind};
 
 /// What an andon covers.
@@ -70,18 +71,51 @@ fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     key
 }
 
+/// Every andon in force in `space`, by its scope.
+pub(crate) fn held(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, Andon>> {
+    tx.scan::<Andon>(kind::ANDON, space.as_bytes())?
+        .into_iter()
+        .map(|(key, andon)| {
+            let scope = match key.get(16..) {
+                Some([0]) => AndonScope::Space,
+                Some([1, principal @ ..]) => {
+                    let principal: [u8; 16] = crate::store::exact(principal, "andon key")?;
+                    AndonScope::Principal(PrincipalId::from_bytes(principal))
+                }
+                _ => return Err(crate::store::undecodable("andon key")),
+            };
+            Ok((scope, andon))
+        })
+        .collect()
+}
+
+/// Make `andons` the ones in force in `space`.
+pub(crate) fn replace(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    andons: &BTreeMap<AndonScope, Andon>,
+) -> Result<()> {
+    tx.delete_prefix(kind::ANDON, space.as_bytes())?;
+    for (scope, andon) in andons.iter().filter(|(_, andon)| andon.engaged()) {
+        tx.put(kind::ANDON, &key(space, *scope), andon)?;
+    }
+    Ok(())
+}
+
 /// Apply a sequenced andon control `name` from `sender`: only a holder of `andon` raises or
 /// clears one; anything else is ignored. A current control is merged into the record this
 /// endpoint holds, here and in sequence order, never carried as a whole record from the sender's
 /// view of it; a legacy control replaces the held record, as it always did.
 pub(crate) fn apply(
-    tx: &Tx<'_>,
-    record: &SpaceRecord,
+    ctx: &Ctx<'_>,
+    space: SpaceId,
     sender: PrincipalId,
     name: &str,
     body: &[u8],
 ) -> Result<()> {
-    if !record.policy.holds(sender, "andon") {
+    let tx = ctx.tx;
+    let record = space::load(tx, space)?;
+    if !record.policy.holds_at(sender, "andon", ctx.now) {
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
@@ -133,7 +167,7 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "andon") {
+            if !record.policy.holds_at(ctx.principal()?, "andon", ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             outbox::queue(
@@ -153,22 +187,7 @@ impl Endpoint {
 
     /// The andons in force in a space.
     pub async fn andons(&self, space: SpaceId) -> Result<Vec<(AndonScope, Andon)>> {
-        self.run(move |ctx| {
-            let held: Vec<(Vec<u8>, Andon)> = ctx.tx.scan(kind::ANDON, space.as_bytes())?;
-            let mut andons = Vec::new();
-            for (key, andon) in held {
-                let scope = match key.get(16..) {
-                    Some([0]) => AndonScope::Space,
-                    Some([1, principal @ ..]) => {
-                        let principal: [u8; 16] = crate::store::exact(principal, "andon key")?;
-                        AndonScope::Principal(PrincipalId::from_bytes(principal))
-                    }
-                    _ => return Err(crate::store::undecodable("andon key")),
-                };
-                andons.push((scope, andon));
-            }
-            Ok(andons)
-        })
-        .await
+        self.run(move |ctx| Ok(held(ctx.tx, space)?.into_iter().collect()))
+            .await
     }
 }

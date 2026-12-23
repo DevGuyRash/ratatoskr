@@ -340,6 +340,8 @@ impl PrincipalFacts {
             .retain(|entry| entry.removal.statement.removed_at <= now);
         self.recovery_changes
             .retain(|entry| entry.rotation.statement.rotated_at <= now);
+        self.rotations
+            .retain(|entry| entry.rotation.rotated_at <= now);
         if self
             .recovery_binding
             .as_ref()
@@ -349,6 +351,14 @@ impl PrincipalFacts {
             self.recovery_key = None;
         }
         self.device_set_with_trust(now, trust)
+    }
+
+    /// Every key this principal's authenticated history ever certified for one of its devices.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &VerifyingKey> {
+        self.chain
+            .iter()
+            .map(|entry| &entry.certificate.statement.device_key)
+            .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
     /// The chain entry that certifies `device`.
@@ -1020,7 +1030,7 @@ pub(crate) fn verify_tombstone_with(
             .policy
             .rights
             .keys()
-            .filter(|principal| record.policy.holds(**principal, "burn"))
+            .filter(|principal| record.policy.holds_at(**principal, "burn", ctx.now))
             .copied(),
     );
     if verified_generation.is_some()

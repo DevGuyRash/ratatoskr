@@ -286,7 +286,7 @@ impl Endpoint {
                 .ok_or(SdkError::from(Outcome::NotFound))?;
             let policy = crate::space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
-            let member = policy.policy.holds(principal, "read");
+            let member = policy.policy.holds_at(principal, "read", ctx.now);
             let visible = match &entry.intent().object {
                 rtk_proto::DisclosedObject::Message(message) => {
                     crate::receive::message(ctx.tx, message.space, message.seq)?
@@ -303,7 +303,11 @@ impl Endpoint {
                 rtk_labels::ledger::DisclosureAccess {
                     member,
                     object_visible: visible,
-                    inspect_disclosure: policy.policy.holds(principal, "inspect:disclosure"),
+                    inspect_disclosure: policy.policy.holds_at(
+                        principal,
+                        "inspect:disclosure",
+                        ctx.now,
+                    ),
                 },
             )
             .map_err(|e| SdkError::from(e.outcome()))?;

@@ -653,7 +653,10 @@ fn prepare(
             }) {
                 return false;
             }
-            if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
+            if new_fork
+                && plan.audience == BTreeSet::from([me])
+                && record.policy.holds_at(me, right, ctx.now)
+            {
                 return true;
             }
             record.policy.authority.get(&me).is_some_and(|snapshot| {

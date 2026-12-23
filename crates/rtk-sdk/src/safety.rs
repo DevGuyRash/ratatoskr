@@ -241,10 +241,8 @@ pub(crate) fn record_header(
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
     if let Some(capability) = &h.capability_ref {
         let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-        effective = effective.attenuate(rtk_policy::capability_constraints(
-            &token,
-            record.policy.capability_root,
-        )?);
+        let issuer = crate::capability::issuer(ctx, &record, &token)?;
+        effective = effective.attenuate(rtk_policy::capability_constraints(&token, issuer.root)?);
     }
     if let Some(verified) = ctx
         .tx
@@ -350,7 +348,7 @@ fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: Principa
     if requester != sender
         && !crate::space::load(ctx.tx, space)?
             .policy
-            .holds(sender, "space:admin")
+            .holds_at(sender, "space:admin", ctx.now)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -592,7 +590,7 @@ pub(crate) fn notify(
                 payload.request,
                 payload.deadline,
                 original.annotation.statement.delivered_at,
-                record.policy.holds(sender, "interrupt"),
+                record.policy.holds_at(sender, "interrupt", ctx.now),
                 Ok(()),
                 rtk_types::WakeTier::A,
             )?;
@@ -613,7 +611,7 @@ pub(crate) fn notify(
         payload.request,
         payload.deadline,
         ctx.now,
-        record.policy.holds(sender, "interrupt"),
+        record.policy.holds_at(sender, "interrupt", ctx.now),
         consent,
         tier,
     )?;
@@ -818,7 +816,7 @@ impl Endpoint {
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
                 let principal = ctx.principal()?;
-                if !record.policy.holds(principal, "space:admin")
+                if !record.policy.holds_at(principal, "space:admin", ctx.now)
                     && !(record.policy.kind == crate::SpaceKind::Solo
                         && record.policy.creator == principal)
                 {
@@ -881,7 +879,7 @@ impl Endpoint {
     ) -> Result<Vec<rtk_delivery::InterruptReport>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, message.space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let original = crate::receive::message(ctx.tx, message.space, message.seq)?

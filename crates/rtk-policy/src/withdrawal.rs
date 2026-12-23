@@ -9,7 +9,7 @@
 use crate::error::PolicyError;
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::Signed;
-use rtk_types::capabilities::{self, CapabilityId, CapabilityKind};
+use rtk_types::capabilities::{self, CapabilityId};
 use rtk_types::{Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,9 +59,10 @@ pub struct Withdrawals {
 
 impl Withdrawals {
     /// Apply a withdrawal signed by one of the deployment's release signers. Returns whether it
-    /// withdrew something not withdrawn before. A mandatory-security capability cannot be
-    /// negotiated away, so a statement withdrawing one is refused (its replacement comes with a
-    /// release); so is one naming neither a registered capability nor a bound-use adapter.
+    /// withdrew something not withdrawn before. A statement naming neither a registered capability
+    /// nor a bound-use adapter is refused. A mandatory-security capability is withdrawn like any
+    /// other: it cannot be negotiated away, so whatever needs it then stops instead of going on
+    /// without it.
     pub fn apply(
         &mut self,
         signed: &Signed<CapabilityWithdrawal>,
@@ -82,12 +83,8 @@ impl Withdrawals {
         let adapter = id
             .strip_prefix(ADAPTER_PREFIX)
             .is_some_and(|name| !name.is_empty());
-        match capabilities::lookup(id) {
-            Some(def) if def.kind() == CapabilityKind::MandatorySecurity => {
-                return Err(PolicyError::PolicyDenied);
-            }
-            None if !adapter => return Err(PolicyError::PolicyDenied),
-            _ => {}
+        if capabilities::lookup(id).is_none() && !adapter {
+            return Err(PolicyError::PolicyDenied);
         }
         if self.applied.contains_key(&statement.capability) {
             return Ok(false);

@@ -7,7 +7,8 @@
 //! the mechanism with `capability-withdrawn:<id>`: it leaves it out of its session offers,
 //! refuses to create or join a space that requires it, and refuses every later use of it (a
 //! withdrawn bound-use adapter leaves a secret that allowed only that adapter unusable until its
-//! creator re-issues it).
+//! creator re-issues it). Every session, space and dispatch rests on the mandatory-security
+//! mechanisms, so withdrawing one of those stops them all until a release replaces it.
 use std::collections::BTreeSet;
 
 use rtk_policy::{CapabilityWithdrawal, Withdrawals};
@@ -35,6 +36,18 @@ pub(crate) fn require_usable<'a>(
     let withdrawals = withdrawals(tx)?;
     for id in ids {
         withdrawals.check(id).map_err(SdkError::Outcome)?;
+    }
+    Ok(())
+}
+
+/// Refuse while a mandatory-security mechanism is withdrawn here: nothing that rests on it goes on
+/// without it, and nothing is negotiated in its place (§23.4).
+pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {
+    let withdrawals = withdrawals(tx)?;
+    for def in rtk_proto::mandatory() {
+        withdrawals
+            .check(&def.capability_id())
+            .map_err(SdkError::Outcome)?;
     }
     Ok(())
 }
@@ -99,10 +112,11 @@ impl Endpoint {
     }
 
     /// The capabilities this endpoint offers a broker now: the ones it supports, less the
-    /// withdrawn.
+    /// withdrawn. With a mandatory one withdrawn it offers nothing: no session is established.
     pub(crate) async fn offered_capabilities(&self) -> Result<BTreeSet<CapabilityId>> {
         let supported = self.inner.supported.clone();
         self.run(move |ctx| {
+            require_mandatory(ctx.tx)?;
             let withdrawals = withdrawals(ctx.tx)?;
             Ok(supported
                 .into_iter()

@@ -144,9 +144,6 @@ pub(crate) mod kind {
     pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
-    /// Pre-audit role documents, keyed by space and role name; current roles are in the space
-    /// policy.
-    pub const ROLE: &str = "role";
     /// Controller-approved derivative relaxations.
     pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";

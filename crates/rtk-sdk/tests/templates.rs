@@ -231,7 +231,12 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
         .record_posture(posture.clone())
         .await
         .unwrap();
-    bob.endpoint.record_posture(posture).await.unwrap();
+    bob.endpoint.record_posture(posture.clone()).await.unwrap();
+    #[derive(serde::Serialize)]
+    struct Conferral {
+        statement: Signed<rtk_sdk::AuthoritySnapshot>,
+        postures: Vec<Signed<rtk_sdk::MemberPosture>>,
+    }
     let snapshot = Signed::sign(
         rtk_sdk::AuthoritySnapshot {
             space,
@@ -257,8 +262,12 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
             space,
             thread,
             Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "rtk-sdk.authority".into(),
-                body: rtk_codec::to_vec(&snapshot).unwrap(),
+                name: "rtk-sdk.authority/2".into(),
+                body: rtk_codec::to_vec(&Conferral {
+                    statement: snapshot,
+                    postures: vec![posture],
+                })
+                .unwrap(),
             }),
         ))
         .await

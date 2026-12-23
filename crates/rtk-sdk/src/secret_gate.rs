@@ -124,7 +124,7 @@ pub(crate) fn gate_state(
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
-    let authority_allowed = record.policy.holds(principal, right);
+    let authority_allowed = record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();

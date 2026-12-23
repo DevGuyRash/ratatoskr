@@ -156,7 +156,7 @@ impl Team {
         };
         let pending = inviter.endpoint.admit(offer).await.unwrap();
         client.wait_accepted(pending.commit, WAIT).await.unwrap();
-        common::released_welcome(inviter, &pending).await
+        inviter.endpoint.welcome(pending).await.unwrap()
     }
     /// Whether `member` holds the space as `contradicted`.
     pub async fn contradicted(&self, member: &Member) -> bool {
@@ -194,12 +194,12 @@ impl Team {
             .seq
     }
     /// The same, then the other existing member applies the commit and its human confirms the
-    /// larger audience (§4.3), after which its answers reach the newcomer; returns once the
-    /// newcomer holds the space's call state.
+    /// larger audience (§4.3); returns once a second holder confirmed the newcomer's state.
     pub async fn admit(&self, seed: u64, earlier: &[&Guest]) -> Guest {
         let guest = self.admit_unconfirmed(seed, earlier).await;
         self.catch_up_and_confirm().await;
-        self.synchronized(&guest).await;
+        self.confirmed(&guest.member).await;
+        self.settled().await;
         guest
     }
     /// B has applied everything A has, and confirms the growth.
@@ -211,19 +211,17 @@ impl Team {
         .await;
         self.confirm_growth().await;
     }
-    /// Wait until the newcomer holds the call state, and the members have closed the
-    /// synchronization that gave it.
-    pub async fn synchronized(&self, guest: &Guest) {
-        eventually(&guest.member.endpoint, || async {
-            guest
-                .member
+    /// Wait until a second holder confirmed the state `member` was handed.
+    pub async fn confirmed(&self, member: &Member) {
+        eventually(&member.endpoint, || async {
+            member
                 .endpoint
-                .call_synchronized(self.space)
+                .state_confirmation(self.space)
                 .await
                 .unwrap()
+                == rtk_sdk::StateConfirmation::Confirmed
         })
         .await;
-        self.settled().await;
     }
     /// The members have applied everything sequenced so far.
     pub async fn settled(&self) {
@@ -250,34 +248,7 @@ impl Team {
     }
     /// The same for any member that has applied the commit.
     pub async fn confirm_growth_of(&self, member: &Member) {
-        let changes = member
-            .endpoint
-            .membership_changes(self.space)
-            .await
-            .unwrap();
-        if let Some(proposal) = changes.proposal {
-            let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-                .unwrap()
-                .unwrap();
-            let confirmation = rtk_proto::Signed::sign(
-                rtk_proto::CeremonyConfirmation {
-                    proposal: proposal.id,
-                    class: rtk_proto::CeremonyClass::DestinationGrowth,
-                    decision: rtk_proto::CeremonyDecision::Confirm,
-                    rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
-                    channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                    device: member.device,
-                    confirmed_at: member.endpoint.now(),
-                },
-                &key,
-            )
-            .unwrap();
-            member
-                .endpoint
-                .acknowledge_membership(self.space, Some(confirmation))
-                .await
-                .unwrap();
-        }
+        common::confirm_growth(member, self.space).await;
     }
     pub async fn new() -> Self {
         Self::on(common::system_pki()).await
@@ -349,11 +320,6 @@ impl Team {
         let seq = team.ac.wait_accepted(id, WAIT).await.unwrap();
         eventually(&team.b.endpoint, || async {
             team.b.endpoint.space_info(team.space).await.unwrap().cursor >= seq
-        })
-        .await;
-        // B was admitted too: it holds the space's call state once an anchor confirmed it.
-        eventually(&team.b.endpoint, || async {
-            team.b.endpoint.call_synchronized(team.space).await.unwrap()
         })
         .await;
         team.settled().await;

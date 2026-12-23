@@ -934,7 +934,7 @@ async fn content_queued_before_a_growth_is_held_until_a_human_confirms_the_growt
     // Carol joins meanwhile.
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
-    common::join_unestablished(&pki, &alice, &a, &carol, space).await;
+    join(&pki, &alice, &a, &carol, space).await;
     // Bob reconnects and learns of the growth before anything is sealed for it.
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
@@ -1031,7 +1031,7 @@ async fn an_agents_policy_that_refuses_a_growth_keeps_its_queued_content_out_of_
         .unwrap();
     let m = BrokerClient::start(mallory.endpoint.clone(), broker.connector());
     m.connected(WAIT).await.unwrap();
-    common::join_unestablished(&pki, &alice, &a, &mallory, space).await;
+    join(&pki, &alice, &a, &mallory, space).await;
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
     // The policy refuses the growth: the queued content is refused, never sealed for Mallory.
@@ -1191,7 +1191,7 @@ async fn membership_maintenance_passes_held_drafts_without_releasing_their_conte
         .await
         .unwrap();
     let before = bob.endpoint.space_info(space).await.unwrap().cursor;
-    common::join_unestablished(&pki, &alice, &a, &carol, space).await;
+    join(&pki, &alice, &a, &carol, space).await;
     for delivery in broker
         .log(space)
         .await

@@ -53,6 +53,23 @@ pub struct SpaceView {
     pub policy_generation: Generation,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    pub confirmation: SpaceConfirmation,
+}
+
+/// How sure this endpoint is that it holds the space's roles, grants, restrictions and call state
+/// as the members do (PRD §7.7). Work continues either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum SpaceConfirmation {
+    Confirmed,
+    /// The member that admitted this device handed it the state, and no other member has
+    /// confirmed it yet.
+    Unchecked {
+        #[schemars(with = "Via<PrincipalId>")]
+        source: PrincipalId,
+        #[schemars(with = "Via<Seq>")]
+        since: Seq,
+    },
 }
 
 /// Sequenced policy change; locked memberships cannot be unlocked here.

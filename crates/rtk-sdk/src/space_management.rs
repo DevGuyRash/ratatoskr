@@ -10,7 +10,7 @@ use rtk_types::{
     SpaceId, ThreadId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
@@ -79,7 +79,7 @@ pub struct PolicyChange {
     pub approval_threshold: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Change {
+pub(crate) struct Change {
     base: Generation,
     policy: SpacePolicy,
     group: GroupPolicy,
@@ -141,7 +141,9 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
 }
 fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     space::require_sendable(record)?;
-    if !record.policy.holds(ctx.principal()?, "space:admin")
+    if !record
+        .policy
+        .holds_at(ctx.principal()?, "space:admin", ctx.now)
         && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == ctx.principal()?)
     {
         return Err(Outcome::PolicyDenied.into());
@@ -291,12 +293,15 @@ impl Endpoint {
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
                 space::require_sendable(&record)?;
-                if !record.policy.holds(ctx.principal()?, "project") {
+                if !record.policy.holds_at(ctx.principal()?, "project", ctx.now) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if destination_label > space::info(ctx, source.space)?.label {
                     weaker = true;
-                    if !record.policy.holds(ctx.principal()?, "declassify") {
+                    if !record
+                        .policy
+                        .holds_at(ctx.principal()?, "declassify", ctx.now)
+                    {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     crate::identity_journal::require_high_risk(ctx)?;
@@ -583,8 +588,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "send")
-                || !record.policy.holds(ctx.principal()?, "read")
+            if !record.policy.holds_at(ctx.principal()?, "send", ctx.now)
+                || !record.policy.holds_at(ctx.principal()?, "read", ctx.now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -643,7 +648,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
             let me = ctx.principal()?;
-            if removing && me != principal && !record.policy.holds(me, "space:admin") {
+            if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let devices: Vec<_> = space::roster(ctx, space)?
@@ -675,11 +680,12 @@ impl Endpoint {
                 // A listing change must preserve the broker's role assignments and budget slices.
                 let mut policy = match &stored {
                     Some(previous) => previous.clone(),
-                    None => crate::local_broker::initial_policy(&record)?,
+                    None => crate::local_broker::initial_policy(ctx, &record)?,
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
-                crate::local_broker::bridge_attachers(&record, &mut policy);
+                let departures = crate::local_broker::departures(ctx, &record)?;
+                let mut policy = policy.with_departures(&departures);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.
@@ -796,7 +802,9 @@ pub(crate) fn apply_thread(
         )
     };
     if !history_only {
-        if !record.policy.holds(sender, "send") || !record.policy.holds(sender, "read") {
+        if !record.policy.holds_at(sender, "send", ctx.now)
+            || !record.policy.holds_at(sender, "read", ctx.now)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         if let Some(retention) = retention {
@@ -838,30 +846,20 @@ pub(crate) fn apply(
 ) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
-    if !record.policy.holds(sender, "space:admin")
+    if !record.policy.holds_at(sender, "space:admin", ctx.now)
         && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == sender)
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if change.base != record.policy.generation
-        || change.policy.generation
-            != change
-                .base
-                .next()
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?
-    {
+    if change.base != record.policy.generation {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if change.policy.creator != record.policy.creator
-        || change.policy.kind != record.policy.kind
-        || change.group.membership != record.group.membership
-        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
-            != Some(sender)
+    if crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
+        != Some(sender)
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    policy_shape(&change.policy, &change.group)?;
-    space::verify_policy(ctx, space, &change.policy, &change.statement)?;
+    verify_change(ctx, space, &change)?;
     if change.group == record.group {
         record.policy = keep_governance(&record.policy, change.policy);
         record.policy_statement = change.statement;
@@ -874,26 +872,82 @@ pub(crate) fn apply(
         )
     }
 }
-/// A policy change replaces the policy bundle, never the named roles, sequenced grants or
-/// replacement authority: those change only by their own sequenced, signed controls (§12.2).
+/// Everything about a policy change that does not depend on when it is read: it continues its base
+/// for this very space, keeps its shape, and carries its author's signature over exactly the
+/// policy it names.
+pub(crate) fn verify_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if Some(change.policy.generation) != change.base.next() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if change.policy.creator != record.policy.creator
+        || change.policy.kind != record.policy.kind
+        || change.group.membership != record.group.membership
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    policy_shape(&change.policy, &change.group)?;
+    space::verify_policy(ctx, space, &change.policy, &change.statement)
+}
+
+/// The policy changes sequenced in `space` whose group commit has not followed yet, by the device
+/// that makes them.
+pub(crate) fn pending_changes(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<DeviceId, Change>> {
+    tx.scan::<Change>(PENDING, space.as_bytes())?
+        .into_iter()
+        .map(|(key, change)| {
+            let device = crate::store::exact(&key[16..], "pending policy change key")?;
+            Ok((DeviceId::from_bytes(device), change))
+        })
+        .collect()
+}
+
+/// Make `changes` the ones pending in `space`.
+pub(crate) fn replace_pending(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    changes: &BTreeMap<DeviceId, Change>,
+) -> Result<()> {
+    tx.delete_prefix(PENDING, space.as_bytes())?;
+    for (device, change) in changes {
+        tx.put(PENDING, &pending_key(space, *device), change)?;
+    }
+    Ok(())
+}
+
+/// A policy change replaces the policy bundle, never what changes only by its own sequenced,
+/// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
+/// revocations, replacement authority and issuer keys. Its author's copy of those says nothing.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
 ) -> space::SpacePolicy {
+    next.rights = current
+        .rights
+        .keys()
+        .map(|member| (*member, space::expected_rights(&next, *member)))
+        .collect();
+    next.authority = current.authority.clone();
     next.roles = current.roles.clone();
     next.grants = current.grants.clone();
     next.replacement = current.replacement.clone();
+    next.revoked = current.revoked.clone();
+    next.issuers = current.issuers.clone();
     next
 }
 pub(crate) fn check_commit(
     tx: &crate::store::Tx<'_>,
     record: &SpaceRecord,
+    at: rtk_types::Timestamp,
     summary: &rtk_mls::CommitSummary,
 ) -> Result<()> {
     if summary.previous_policy != summary.policy {
         if !record
             .policy
-            .holds(summary.committer.principal, "space:admin")
+            .holds_at(summary.committer.principal, "space:admin", at)
             && !(record.policy.kind == SpaceKind::Solo
                 && record.policy.creator == summary.committer.principal)
         {

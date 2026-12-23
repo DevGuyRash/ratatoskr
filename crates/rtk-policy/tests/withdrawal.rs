@@ -58,10 +58,7 @@ fn a_withdrawal_names_a_withdrawable_mechanism_and_a_reason() {
         let signed = Signed::sign(statement, &release).unwrap();
         withdrawals.apply(&signed, &signers, now).is_err()
     };
-    // A mandatory-security capability cannot be negotiated away, so it is not withdrawn
-    // this way; an identifier the registry does not know is not a mechanism.
-    let mandatory = rtk_proto::mandatory().next().unwrap().capability_id();
-    assert!(refused(&mut withdrawals, statement(mandatory, 5_000, "x")));
+    // An identifier the registry does not know is not a mechanism.
     assert!(refused(
         &mut withdrawals,
         statement(id("no.such.thing"), 5_000, "x")
@@ -80,6 +77,15 @@ fn a_withdrawal_names_a_withdrawable_mechanism_and_a_reason() {
         statement(id("locator"), 20_000, "x")
     ));
     assert_eq!(withdrawals.statements().count(), 0);
+    // A broken mandatory-security mechanism is withdrawn like any other (§23.4): from then on it
+    // is refused, never negotiated around.
+    let mandatory = rtk_proto::mandatory().next().unwrap().capability_id();
+    let signed = Signed::sign(statement(mandatory.clone(), 5_000, "forgeable"), &release).unwrap();
+    assert_eq!(withdrawals.apply(&signed, &signers, now), Ok(true));
+    assert_eq!(
+        withdrawals.check(&mandatory),
+        Err(Outcome::CapabilityWithdrawn { id: mandatory })
+    );
     // A registered optional capability is withdrawable.
     let signed = Signed::sign(statement(id("locator"), 5_000, "broken"), &release).unwrap();
     assert_eq!(withdrawals.apply(&signed, &signers, now), Ok(true));

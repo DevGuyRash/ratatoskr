@@ -1,17 +1,18 @@
 //! Sequenced, creator-authorized authority snapshots (§12.1). They narrow or replace the
 //! current role/grant/restriction facts; every action boundary reads the same current snapshot.
 use crate::endpoint::Ctx;
+use crate::governance::Conferral;
 use crate::space::SpaceRecord;
 use crate::{Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_policy::{
-    InheritedConstraints, MandatoryRestrictions, MemberDeclaration, Right, ScopedGrant,
-    SpaceMinimums,
+    Boundary, Constraint, InheritedConstraints, MandatoryRestrictions, MemberDeclaration,
+    OperationRegistry, OperationRequest, Right, ScopedGrant, SpaceMinimums,
 };
-use rtk_proto::{ControlPayload, Payload, Signed, Statement};
+use rtk_proto::{ControlPayload, DeviceCertificate, Payload, Signed, Statement};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A disclosure grant scoped to this snapshot's source space, an optional source thread,
 /// and an exact destination audience (§7.9). A bare role right does not supply this scope.
@@ -27,7 +28,7 @@ pub struct ExportGrant {
 impl ExportGrant {
     fn validate(&self, now: Timestamp) -> Result<()> {
         if !matches!(self.right.as_str(), "project" | "declassify")
-            || self.issued_at > now
+            || self.issued_at > now.saturating_add(crate::governance::CLOCK_SKEW)
             || self.expiry <= self.issued_at
             || self.expiry.saturating_since(self.issued_at)
                 > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
@@ -130,7 +131,7 @@ impl Statement for AuthoritySnapshot {
         StatementClass::new("ratatoskr.sdk.authority", KeyClass::Device)
     }
 }
-pub(crate) const CONTROL: &str = "rtk-sdk.authority";
+pub(crate) const CONTROL: &str = "rtk-sdk.authority/2";
 
 pub(crate) fn verify(
     ctx: &Ctx<'_>,
@@ -142,7 +143,7 @@ pub(crate) fn verify(
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, creator, value.issuer)?;
     signed.verify(&key)?;
     if value.space != space
-        || value.at > ctx.now
+        || value.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         || value.generation <= Generation(1)
         || value.rules.grants.len() > 1024
         || value.rules.export_grants.len() > 1024
@@ -160,12 +161,14 @@ pub(crate) fn verify(
     }
     Ok(())
 }
+/// Check `rules` for `principal` and return what they newly confer on it, which the template
+/// floor then judges. A narrowing needs no permission to remove authority.
 fn validate_rules(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     principal: PrincipalId,
     rules: &AuthorityRules,
-) -> Result<()> {
+) -> Result<BTreeMap<PrincipalId, BTreeSet<Right>>> {
     if rules.host_exports
         && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
     {
@@ -177,13 +180,15 @@ fn validate_rules(
     let mut granted = rules
         .rights
         .clone()
-        .unwrap_or_else(|| record.policy.rights_of(principal));
+        .unwrap_or_else(|| record.policy.rights_at(principal, ctx.now));
     for grant in &rules.grants {
-        if grant.grantee != principal || grant.issued_at > ctx.now {
+        if grant.grantee != principal
+            || grant.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         ScopedGrant::new(
-            &ctx.inner.registry,
+            &OperationRegistry::core(),
             grant.grantee,
             grant.right.clone(),
             grant.target.clone(),
@@ -197,78 +202,255 @@ fn validate_rules(
         grant.validate(ctx.now)?;
         granted.insert(grant.right.clone());
     }
-    if !rules.revoked && record.policy.kind == crate::SpaceKind::Group {
-        // A narrowing never needs renewed permission to remove authority. Check the floor
-        // only for newly conferred rights; expired local evidence must not veto restrictions.
-        let previous = record.policy.rights_of(principal);
-        granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
-        require_floor(ctx, record, principal, &granted)?;
+    if rules.revoked {
+        return Ok(BTreeMap::new());
     }
-    Ok(())
+    let previous = record.policy.rights_at(principal, ctx.now);
+    granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
+    Ok(BTreeMap::from([(principal, granted)]))
 }
 
-/// The template floor (§25 F1) for rights newly conferred on `principal` in a space: when any of
-/// them is a floor right, every active device of the principal must have a current posture that
-/// meets the floor. An unknown posture is a stale input, never a pass.
-pub(crate) fn require_floor(
+/// Whether any of `granted` is a right the space's template sets a floor for (§25 F1).
+fn floored(record: &SpaceRecord, granted: &BTreeSet<Right>) -> bool {
+    record.policy.kind == crate::SpaceKind::Group
+        && granted.iter().any(|right| {
+            record
+                .policy
+                .policy
+                .floor
+                .rights
+                .iter()
+                .any(|floor| right.covers(floor) || floor.covers(right))
+        })
+}
+
+/// The org-signed postures the receivers of a conferral judge the template floor by: one for
+/// every device in the space of each principal it brings a floor right. A device whose posture
+/// this endpoint does not hold is a stale input, never a pass.
+pub(crate) fn postures(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
-    principal: PrincipalId,
-    granted: &BTreeSet<Right>,
+    roster: &[DeviceCertificate],
+    conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
+) -> Result<Vec<Signed<crate::MemberPosture>>> {
+    roster
+        .iter()
+        .filter(|member| {
+            conferred
+                .get(&member.principal)
+                .is_some_and(|rights| floored(record, rights))
+        })
+        .map(|member| {
+            crate::posture::signed(ctx.tx, member.device)?
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+        })
+        .collect()
+}
+
+/// The template floor (§25 F1) for rights newly conferred: when any of them is a floor right,
+/// every device the principal has in the space needs a posture that meets the floor at the
+/// sequenced time, among those the conferral presents.
+pub(crate) fn check_floor(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    roster: &[DeviceCertificate],
+    conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
+    postures: &[Signed<crate::MemberPosture>],
 ) -> Result<()> {
-    if !granted.iter().any(|right| {
-        record
-            .policy
-            .policy
-            .floor
-            .rights
-            .iter()
-            .any(|floor| right.covers(floor) || floor.covers(right))
-    }) {
-        return Ok(());
-    }
-    let facts = crate::facts::load(ctx.tx, principal)?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    for device in facts
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?
-        .active_devices()
-    {
-        if crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_none() {
-            return Err(Outcome::PolicyInputStale.into());
+    let floor = &record.policy.policy.floor;
+    for (principal, rights) in conferred {
+        if !floored(record, rights) {
+            continue;
         }
-        crate::posture::floor(
-            ctx.tx,
-            ctx.now,
-            &ctx.inner.trust,
-            &record.policy.policy,
-            principal,
-            device,
-            granted,
-        )?;
+        let mut devices = roster
+            .iter()
+            .filter(|member| member.principal == *principal)
+            .peekable();
+        if devices.peek().is_none() {
+            return Err(Outcome::SeparationRequired.into());
+        }
+        for member in devices {
+            let presented = postures
+                .iter()
+                .find(|posture| posture.statement.device == member.device)
+                .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+            let posture = crate::posture::presented(
+                ctx.tx,
+                &ctx.inner.trust,
+                presented,
+                member.device,
+                ctx.now,
+            )?;
+            if posture.principal != *principal
+                || posture.controllers.len() < usize::from(floor.min_controller_keys)
+                || posture.declaration.controller_separation > floor.max_separation
+            {
+                return Err(Outcome::SeparationRequired.into());
+            }
+        }
     }
     Ok(())
 }
 impl AuthorityAction {
-    fn request(&self, space: SpaceId) -> rtk_policy::OperationRequest {
-        rtk_policy::OperationRequest {
+    fn request(&self, space: SpaceId) -> OperationRequest {
+        OperationRequest {
             space: Some(space),
             thread: self.thread,
-            ..rtk_policy::OperationRequest::new(self.operation.clone(), Vec::new())
+            ..OperationRequest::new(self.operation.clone(), Vec::new())
         }
     }
 }
 
-/// The scoped grants that count for `principal` now: those of its sequenced authority snapshot
-/// and the live sequenced grants (§12.3).
-fn grants_of(ctx: &Ctx<'_>, record: &SpaceRecord, principal: PrincipalId) -> Vec<ScopedGrant> {
-    let mut grants = record
+fn rules_of(record: &SpaceRecord, principal: PrincipalId) -> Option<&AuthorityRules> {
+    record
         .policy
         .authority
         .get(&principal)
-        .map(|snapshot| snapshot.statement.rules.grants.clone())
+        .map(|snapshot| &snapshot.statement.rules)
+}
+
+/// The highest wake level the constraints on `principal` leave it (§11.2, §12.2).
+pub(crate) fn wake_restriction(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_types::WakeLevel {
+    constraints_on(record, principal, now)
+        .into_iter()
+        .filter_map(|constraint| match constraint {
+            rtk_policy::Constraint::WakeCeiling(level) => Some(level),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(rtk_types::WakeLevel::Interrupt)
+}
+
+/// Every restriction `principal` acts under in the space whatever it does: those it inherited and
+/// those of the roles it holds (§12.2, §14.9).
+pub(crate) fn constraints_on(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> BTreeSet<Constraint> {
+    rules_of(record, principal)
+        .into_iter()
+        .flat_map(|rules| rules.inherited.as_set().iter().cloned())
+        .chain(
+            record
+                .policy
+                .roles_of(principal, Some(now))
+                .flat_map(|role| role.constraints.iter().cloned()),
+        )
+        .collect()
+}
+
+/// The mandatory restrictions on `principal` at `boundary`: its sequenced ones and the andon in
+/// force (§12.1). A pause stops new work, so it does not reach the boundaries of running work.
+pub(crate) fn restrictions_on(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    boundary: Boundary,
+) -> Result<MandatoryRestrictions> {
+    let mut restrictions = rules_of(record, principal)
+        .map(|rules| rules.restrictions.clone())
         .unwrap_or_default();
-    grants.extend(record.policy.live_grants(principal, ctx.now));
-    grants
+    restrictions.authority_generation = record.policy.authority_generation();
+    let andon = crate::andon::in_force(ctx.tx, record.space, principal)?;
+    restrictions.pause_dispatch |= andon.pause_dispatch;
+    restrictions.stop_execution |= andon.stop_execution;
+    if matches!(
+        boundary,
+        Boundary::ToolCall
+            | Boundary::ExternalCall
+            | Boundary::AttemptJournal
+            | Boundary::EgressDelivery
+    ) {
+        restrictions.pause_dispatch = false;
+    }
+    Ok(restrictions)
+}
+
+/// Whether `principal` may exercise `right` in the space at `ctx.now`, by the inputs every member
+/// holds: its rights and the grants for the whole space, less what its sequenced restrictions and
+/// constraints take away. This is how a sequenced change of the space's own state is judged; it
+/// starts no work, so an andon does not enter here.
+pub(crate) fn may(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    right: &Right,
+) -> Result<bool> {
+    if !record.policy.holds_at(principal, right.as_str(), ctx.now) {
+        return Ok(false);
+    }
+    let rules = rules_of(record, principal);
+    let operation = OperationRequest {
+        space: Some(record.space),
+        ..OperationRequest::new(right.as_str(), Vec::new())
+    };
+    Ok(
+        !rules.is_some_and(|rules| rules.restrictions.stops(right.as_str()))
+            && InheritedConstraints::new(constraints_on(record, principal, ctx.now)).permits(
+                &operation,
+                rules.and_then(|rules| rules.member.as_ref()),
+                rtk_types::EffectClass::E1,
+            ),
+    )
+}
+
+/// Whether what restricts `issuer` itself leaves it able to stand behind `operation` at
+/// `boundary`: authority it passed on is never wider than its own (§12.1). `kept` are the
+/// restrictions it issued under.
+pub(crate) fn issuer_permits(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    issuer: PrincipalId,
+    kept: &BTreeSet<Constraint>,
+    operation: &OperationRequest,
+    boundary: Boundary,
+    member: Option<&MemberDeclaration>,
+) -> Result<bool> {
+    let mut constraints = constraints_on(record, issuer, ctx.now);
+    constraints.extend(kept.iter().cloned());
+    Ok(
+        !restrictions_on(ctx, record, issuer, boundary)?.stops(&operation.op)
+            && InheritedConstraints::new(constraints).permits(
+                operation,
+                member,
+                ctx.inner.registry.resolve(&operation.op).effect_class,
+            ),
+    )
+}
+
+/// The scoped grants that count for `operation` of `principal` now: those of its sequenced
+/// authority snapshot and the live sequenced grants whose issuers could take it themselves
+/// (§12.3).
+pub(crate) fn grants_for(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    operation: &OperationRequest,
+    boundary: Boundary,
+    member: Option<&MemberDeclaration>,
+) -> Result<Vec<ScopedGrant>> {
+    let mut grants = rules_of(record, principal)
+        .map(|rules| rules.grants.clone())
+        .unwrap_or_default();
+    for issuance in record.policy.live_issuances(principal, ctx.now) {
+        if issuer_permits(
+            ctx,
+            record,
+            issuance.issuer,
+            &issuance.constraints,
+            operation,
+            boundary,
+            member,
+        )? {
+            grants.extend(issuance.grants.iter().cloned());
+        }
+    }
+    Ok(grants)
 }
 
 /// Effective authority (§12.1) for an action of `principal` in a space that no capability token
@@ -279,34 +461,23 @@ pub(crate) fn decide(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     principal: PrincipalId,
-    operation: &rtk_policy::OperationRequest,
-    boundary: rtk_policy::Boundary,
+    operation: &OperationRequest,
+    boundary: Boundary,
 ) -> Result<rtk_policy::AuthorizationDecision> {
     let defaults = AuthorityRules::default();
-    let rules = record
-        .policy
-        .authority
-        .get(&principal)
-        .map_or(&defaults, |snapshot| &snapshot.statement.rules);
-    let role_rights = record.policy.rights_at(principal, ctx.now);
-    let grants = grants_of(ctx, record, principal);
-    let mut restrictions = rules.restrictions.clone();
-    restrictions.authority_generation = record.policy.authority_generation();
-    let andon = crate::andon::in_force(ctx.tx, record.space, principal)?;
-    restrictions.pause_dispatch |= andon.pause_dispatch;
-    restrictions.stop_execution |= andon.stop_execution;
-    let declared = rules.member.clone();
+    let rules = rules_of(record, principal).unwrap_or(&defaults);
+    let member = rules.member.as_ref();
     Ok(rtk_policy::effective_authority(
         &rtk_policy::AuthorityInput {
             registry: &ctx.inner.registry,
             principal,
             operation,
-            role_rights: &role_rights,
-            grants: &grants,
+            role_rights: &record.policy.rights_at(principal, ctx.now),
+            grants: &grants_for(ctx, record, principal, operation, boundary, member)?,
             token: None,
-            inherited: &rules.inherited,
-            restrictions: &restrictions,
-            member: declared.as_ref(),
+            inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
+            restrictions: &restrictions_on(ctx, record, principal, boundary)?,
+            member,
             space_minimums: Some(&rules.minimums),
             consent: None,
             revoked: rules.revoked,
@@ -316,42 +487,29 @@ pub(crate) fn decide(
     ))
 }
 
-pub(crate) fn check_update(ctx: &Ctx<'_>, record: &SpaceRecord, bytes: &[u8]) -> Result<()> {
-    let signed: Signed<AuthoritySnapshot> = rtk_codec::from_slice(bytes)?;
-    verify(ctx, record.space, record.policy.creator, &signed)?;
-    validate_rules(
-        ctx,
-        record,
-        signed.statement.principal,
-        &signed.statement.rules,
-    )?;
-    if signed.statement.generation.0 != record.policy.generation.0.saturating_add(1) {
-        return Err(Outcome::PolicyInputStale.into());
+/// Apply a sequenced authority snapshot, checked as every member checks it at the sequenced time:
+/// signed by a device of the space's creator, the next generation, its rules valid and what it
+/// newly confers within the template floor.
+pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {
+    let Conferral {
+        statement: signed,
+        postures,
+    } = rtk_codec::from_slice::<Conferral<AuthoritySnapshot>>(body)?;
+    let mut record = crate::space::load(ctx.tx, space)?;
+    verify(ctx, space, record.policy.creator, &signed)?;
+    let statement = &signed.statement;
+    let conferred = validate_rules(ctx, &record, statement.principal, &statement.rules)?;
+    let roster = crate::space::roster(ctx, space)?;
+    check_floor(ctx, &record, &roster, &conferred, &postures)?;
+    // Another revision took this generation first: void everywhere, and nothing waits for it.
+    if Some(statement.generation) != record.policy.generation.next() {
+        return Err(Outcome::CasConflict.into());
     }
-    Ok(())
-}
-pub(crate) fn apply(ctx: &mut Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) -> Result<()> {
-    let signed: Signed<AuthoritySnapshot> = rtk_codec::from_slice(body)?;
-    verify(ctx, record.space, record.policy.creator, &signed)?;
-    validate_rules(
-        ctx,
-        record,
-        signed.statement.principal,
-        &signed.statement.rules,
-    )?;
-    if signed.statement.generation.0 != record.policy.generation.0.saturating_add(1) {
-        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-    }
-    record.policy.generation = signed.statement.generation;
-    let principal = signed.statement.principal;
-    let at = signed.statement.at;
-    record.policy.authority.insert(principal, signed);
+    record.policy.generation = statement.generation;
+    record.policy.authority.insert(statement.principal, signed);
     // A narrowed issuer's grants stop here, as a role tightening's do (§12.2).
-    crate::governance::prune_grants(ctx, &mut record.policy, at)?;
-    crate::space::store(ctx.tx, record)?;
-    #[cfg(feature = "calls")]
-    crate::calls::rights_changed(ctx, record, principal)?;
-    Ok(())
+    crate::governance::prune_grants(ctx, &mut record.policy, ctx.now)?;
+    crate::space::store(ctx.tx, &record)
 }
 impl Endpoint {
     /// Read the effective authority inputs for a member. The projection is derived from the
@@ -382,7 +540,6 @@ impl Endpoint {
             if !record.policy.rights.contains_key(&principal) {
                 return Err(Outcome::NotFound.into());
             }
-            crate::authority_admission::require_established(ctx, space)?;
             let decision = match action {
                 Some(action) => {
                     let decision = decide(
@@ -390,7 +547,7 @@ impl Endpoint {
                         &record,
                         principal,
                         &action.request(space),
-                        rtk_policy::Boundary::Dispatch,
+                        Boundary::Dispatch,
                     )?;
                     Some((
                         action.operation,
@@ -403,7 +560,17 @@ impl Endpoint {
             Ok(AuthorityView {
                 generation: record.policy.generation,
                 rights: record.policy.rights_at(principal, ctx.now),
-                grants: grants_of(ctx, &record, principal),
+                grants: rules_of(&record, principal)
+                    .into_iter()
+                    .flat_map(|rules| rules.grants.iter())
+                    .chain(
+                        record
+                            .policy
+                            .live_issuances(principal, ctx.now)
+                            .flat_map(|issuance| issuance.grants.iter()),
+                    )
+                    .cloned()
+                    .collect(),
                 roles: record
                     .policy
                     .roles
@@ -451,12 +618,14 @@ fn queue_authority(
 ) -> Result<OutboxId> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, space)?;
-    crate::authority_admission::require_established(ctx, space)?;
     if ctx.principal()? != record.policy.creator || !record.policy.rights.contains_key(&principal) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    validate_rules(ctx, &record, principal, &rules)?;
-    let snapshot = Signed::sign(
+    let conferred = validate_rules(ctx, &record, principal, &rules)?;
+    let roster = crate::space::roster(ctx, space)?;
+    let postures = postures(ctx, &record, &roster, &conferred)?;
+    check_floor(ctx, &record, &roster, &conferred, &postures)?;
+    let statement = Signed::sign(
         AuthoritySnapshot {
             space,
             principal,
@@ -481,7 +650,10 @@ fn queue_authority(
             record.main_thread,
             Payload::Control(ControlPayload::Domain {
                 name: CONTROL.into(),
-                body: rtk_codec::to_vec(&snapshot)?,
+                body: rtk_codec::to_vec(&Conferral {
+                    statement,
+                    postures,
+                })?,
             }),
         ),
     )
@@ -552,7 +724,7 @@ impl Endpoint {
                 .get(&principal)
                 .map(|snapshot| snapshot.statement.rules.clone())
                 .unwrap_or_default();
-            let mut rights = record.policy.rights_of(principal);
+            let mut rights = record.policy.rights_at(principal, ctx.now);
             rights.extend(added);
             rules.rights = Some(rights);
             queue_authority(ctx, space, principal, rules)

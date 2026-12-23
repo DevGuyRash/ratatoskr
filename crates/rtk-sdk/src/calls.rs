@@ -15,6 +15,7 @@ use rtk_calls::{
     },
     signaling::{Offer, Sdp},
 };
+use rtk_policy::Right;
 use rtk_proto::{ControlPayload, Payload};
 use rtk_types::{
     DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
@@ -30,8 +31,7 @@ pub(crate) const CONTROL: &str = "rtk-sdk.call/1";
 const STATE: &str = "call-session-v1";
 const RESERVED: &str = "call-stream-reservation-v1";
 const MODE: &str = "call-speaking-mode-v1";
-pub(crate) mod anchor;
-pub(crate) use anchor::NAME as ANCHOR;
+pub(crate) mod snapshot;
 
 /// One sealed call control. Every variant is re-authorized at each receiver against the
 /// authenticated MLS roster and the current sequenced rights, never trusted from the sender.
@@ -165,11 +165,12 @@ fn authority(
     {
         return Err(Outcome::NotAdmitted.into());
     }
+    let may = |right: &str| crate::authority::may(ctx, &record, principal, &Right::new(right)?);
     Ok(Authority {
         device,
-        start: record.policy.holds(principal, "call:start"),
-        join: record.policy.holds(principal, "call:join"),
-        administer: record.policy.holds(principal, "space:admin"),
+        start: may("call:start")?,
+        join: may("call:join")?,
+        administer: may("space:admin")?,
     })
 }
 
@@ -212,34 +213,38 @@ pub(crate) fn enabled(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-/// Revoking `call:join` takes effect at once (§12.2): the principal's devices leave the call
-/// at the sequenced position of the authority change.
-pub(crate) fn rights_changed(
-    ctx: &mut Ctx<'_>,
-    record: &space::SpaceRecord,
-    principal: PrincipalId,
-) -> Result<()> {
-    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, record.space.as_bytes())? else {
+/// A tightening takes effect at once (§12.2): at the sequenced position of any change to what
+/// members may do, the devices of a participant that may no longer join leave the call.
+pub(crate) fn authority_changed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
         return Ok(());
     };
-    if !state.call.is_active() || record.policy.holds(principal, "call:join") {
+    if !state.call.is_active() || state.call.participants().is_empty() {
         return Ok(());
     }
-    let devices: Vec<DeviceId> = space::roster(ctx, record.space)?
-        .iter()
-        .filter(|m| m.principal == principal)
-        .map(|m| m.device)
-        .filter(|d| state.call.participants().contains_key(d))
-        .collect();
-    for device in devices {
+    let record = space::load(ctx.tx, space)?;
+    let join = Right::new("call:join")?;
+    let mut leaving = Vec::new();
+    for member in space::roster(ctx, space)? {
+        if state.call.participants().contains_key(&member.device)
+            && !crate::authority::may(ctx, &record, member.principal, &join)?
+        {
+            leaving.push(member.device);
+        }
+    }
+    if leaving.is_empty() {
+        return Ok(());
+    }
+    for device in leaving {
         state.call.leave(device).map_err(error)?;
         state.retire(device);
     }
     save(ctx.tx, &state)?;
     ctx.tx
-        .delete(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())
+        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
 
+/// Apply a sequenced call control, at its sequenced time.
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
     annotation: &rtk_proto::SignedAnnotation,
@@ -259,30 +264,17 @@ pub(crate) fn receive(
             max_seq_len: 4096,
         },
     )?;
-    ctx.tx.raw().execute_batch("SAVEPOINT call_apply")?;
-    // The sequencer's delivered time orders authority/ceremony freshness alike
-    // at every receiver; the driver's local clock is only a sending preview input.
-    let local_now = ctx.now;
-    ctx.now = at;
-    let result = (|| {
-        // A control that did not go to the whole roster would leave members with
-        // different call states, so every receiver of such a message refuses it.
-        let roster = space::roster(ctx, message.space)?
-            .iter()
-            .map(|m| m.principal)
-            .collect();
-        if header.statement.audience != rtk_proto::Audience::Principals(roster) {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        enabled(ctx, message.space)?;
-        apply(ctx, message, thread, sender, device, command, at)
-    })();
-    ctx.now = local_now;
-    if result.is_err() {
-        ctx.tx.raw().execute_batch("ROLLBACK TO call_apply")?;
+    // A control that did not go to the whole roster would leave members with
+    // different call states, so every receiver of such a message refuses it.
+    let roster = space::roster(ctx, message.space)?
+        .iter()
+        .map(|m| m.principal)
+        .collect();
+    if header.statement.audience != rtk_proto::Audience::Principals(roster) {
+        return Err(Outcome::PolicyDenied.into());
     }
-    ctx.tx.raw().execute_batch("RELEASE call_apply")?;
-    result
+    enabled(ctx, message.space)?;
+    apply(ctx, message, thread, sender, device, command, at)
 }
 
 fn apply(
@@ -696,28 +688,19 @@ pub(crate) fn confirm_recording(
     Ok(outbox)
 }
 
+/// Queue a call control for the whole roster.
 fn queue_control(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     thread: ThreadId,
     command: &CallCommand,
 ) -> Result<OutboxId> {
-    queue_body(ctx, space, thread, CONTROL, rtk_codec::to_vec(command)?)
-}
-/// Queue a sealed control for the whole roster.
-fn queue_body(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    thread: ThreadId,
-    name: &str,
-    body: Vec<u8>,
-) -> Result<OutboxId> {
     let mut compose = Compose::new(
         space,
         thread,
         Payload::Control(ControlPayload::Domain {
-            name: name.into(),
-            body,
+            name: CONTROL.into(),
+            body: rtk_codec::to_vec(command)?,
         }),
     );
     compose.audience = rtk_proto::Audience::Principals(
@@ -729,7 +712,8 @@ fn queue_body(
     crate::outbox::queue(ctx, compose)
 }
 
-/// `speaking_visible` feeds the label's LR-17 reduction while visible speaking is selected.
+/// `speaking_visible` feeds the label's LR-17 reduction while visible speaking is selected, and
+/// while nobody has confirmed what this newly admitted device was told about it (§7.7).
 pub(crate) fn label_facts(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -740,7 +724,10 @@ pub(crate) fn label_facts(
     facts.speaking_visible = state
         .filter(|s| s.call.is_active())
         .map_or(policy, |s| s.call.mode())
-        == SpeakingMode::Visible;
+        == SpeakingMode::Visible
+        || (enabled(ctx, space).is_ok()
+            && crate::newcomer::confirmation(ctx, space)?
+                != crate::newcomer::StateConfirmation::Confirmed);
     Ok(facts)
 }
 
@@ -754,8 +741,6 @@ impl Endpoint {
         command: CallCommand,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            // Until this device holds the members' call state it cannot know what its control
-            // would do: say so now instead.
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
@@ -788,31 +773,6 @@ impl Endpoint {
             speaking_policy(ctx.tx, space)
         })
         .await
-    }
-
-    /// Whether this device holds the space's call state as the members do. A device admitted
-    /// into a space holds the state its committer handed it only provisionally, until an anchor
-    /// confirms it (see [`anchor`]); until then every call operation answers
-    /// `policy-input-stale`.
-    pub async fn call_synchronized(&self, space: SpaceId) -> Result<bool> {
-        self.run(move |ctx| {
-            readable(ctx, space)?;
-            enabled(ctx, space)?;
-            Ok(anchor::synchronized(ctx, space).is_ok())
-        })
-        .await
-    }
-
-    /// Test support: hand every later newcomer of `space` this speaking policy instead of the
-    /// one this device holds, as a lying committer would.
-    #[cfg(feature = "test-support")]
-    pub async fn falsify_call_handoffs(
-        &self,
-        space: SpaceId,
-        policy: SpeakingPolicy,
-    ) -> Result<()> {
-        self.run(move |ctx| anchor::falsify(ctx, space, policy))
-            .await
     }
 
     /// Render the ceremony proposal that records `announcement` at this endpoint. The
@@ -940,17 +900,15 @@ fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })
 }
-/// Call state is only meaningful in a space with calls, once this device holds it as the members
-/// do: until then it answers `policy-input-stale`.
+/// Call state is only meaningful in a space with calls.
 fn ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     readable(ctx, space)?;
-    enabled(ctx, space)?;
-    anchor::synchronized(ctx, space)
+    enabled(ctx, space)
 }
 fn readable(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if space::load(ctx.tx, space)?
         .policy
-        .holds(ctx.principal()?, "read")
+        .holds_at(ctx.principal()?, "read", ctx.now)
     {
         Ok(())
     } else {

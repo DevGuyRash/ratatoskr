@@ -498,5 +498,11 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         label: info.label,
         policy_generation: info.policy_generation,
         required_capabilities: info.required_capabilities.clone(),
+        confirmation: match info.confirmation {
+            rtk_sdk::StateConfirmation::Confirmed => rtk_api::dto::SpaceConfirmation::Confirmed,
+            rtk_sdk::StateConfirmation::Unchecked { source, since } => {
+                rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
+            }
+        },
     }
 }
