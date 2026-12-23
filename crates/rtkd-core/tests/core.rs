@@ -406,7 +406,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         let report = classify(&host, ClassContext::default());
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
-        assert!(guidance.contains("remote custodian (SC-1) provides S2"));
+        assert!(guidance.contains("no command sets up a custodian on another machine yet"));
         assert!(guidance.contains("unavailable in this build"));
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),
