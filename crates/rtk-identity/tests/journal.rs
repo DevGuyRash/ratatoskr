@@ -2170,7 +2170,7 @@ fn a_recovery_brings_the_controllers_of_the_new_device_after_its_window() {
     assert!(open.controller_set.unwrap().keys().starts_with(set.keys()));
 
     let closed = p.replay_with(&new.devices, &set, &entries, &[], 82 * HOUR);
-    let taken = closed.controller_set.unwrap();
+    let taken = closed.controller_set.as_ref().unwrap();
     assert_eq!(taken.keys(), new.set().keys());
     assert_eq!((taken.version(), taken.change_threshold()), (3, 2));
     assert_eq!(closed.high_risk_withheld_until(), None);
