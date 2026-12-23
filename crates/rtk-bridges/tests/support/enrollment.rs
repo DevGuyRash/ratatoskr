@@ -117,6 +117,7 @@ pub async fn enroll_with(
         kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
         removals: Vec::new(),
         rotations: Vec::new(),
+        recovery_keys: Vec::new(),
     };
     endpoint.record_principal(facts.clone()).await.unwrap();
     pki.install_posture(&endpoint).await;
