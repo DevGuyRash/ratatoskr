@@ -21,8 +21,10 @@ pub struct UpResult {
     pub device: DeviceId,
     pub solo: SpaceView,
     pub embedded_broker: bool,
-    #[schemars(with = "Via<ProposalId>")]
-    pub recovery_proposal: ProposalId,
+    /// Under which this device hands over the recovery code it made; none where the principal's
+    /// recovery signer was made elsewhere.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub recovery_proposal: Option<ProposalId>,
     pub consent: ConsentStanding,
     pub classes: ClassReport,
 }

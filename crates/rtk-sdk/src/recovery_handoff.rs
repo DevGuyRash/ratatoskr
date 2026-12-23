@@ -60,16 +60,29 @@ impl Endpoint {
     /// Idempotently create a recovery signer and keep its code sealed under the endpoint wrap
     /// key until a separated ceremony hands it to the human. The proposal contains no code.
     pub async fn prepare_recovery_handoff(&self) -> Result<ProposalId> {
+        self.recovery_handoff()
+            .await?
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
+    }
+
+    /// The same, or `None` where the principal has a recovery signer that this device did not make,
+    /// as after its person came back with their code: there is nothing here to hand over.
+    pub async fn recovery_handoff(&self) -> Result<Option<ProposalId>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
+            let made_here = ctx.tx.exists(kind::SINGLETON, &marker(principal))?;
+            if !made_here {
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                if facts.recovery_key.is_some() || facts.chain.len() != 1 {
+                    return Ok(None);
+                }
+            }
             let key = match generate(ctx, principal)? {
                 (key, false) => key,
                 (key, true) => {
                     let mut facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                    if facts.recovery_key.is_some() || facts.chain.len() != 1 {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
                     facts.recovery_key = Some(key);
                     facts.recovery_binding = Some(Signed::sign(
                         crate::RecoveryBinding {
@@ -84,7 +97,7 @@ impl Endpoint {
                     key
                 }
             };
-            Ok(setup(ctx, principal, key, None)?.id)
+            Ok(Some(setup(ctx, principal, key, None)?.id))
         })
         .await
     }
