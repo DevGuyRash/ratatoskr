@@ -299,6 +299,16 @@ pub enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// This endpoint's custodian key: read it, or rotate it.
+    Custodian {
+        #[command(subcommand)]
+        command: CustodianCommand,
+    },
+    /// The org's pinned root: read it, or follow a change `rtkd org-root` signed.
+    OrgRoot {
+        #[command(subcommand)]
+        command: OrgRootCommand,
+    },
     Recover(JsonArgs),
     Report(JsonArgs),
     Daemon {
@@ -342,8 +352,89 @@ pub struct LinkCreateArgs {
     pub args: Option<String>,
 }
 
+/// The steps of keeping and using a recovery code (§4.6). The code itself is shown and typed only
+/// in `rtkd recovery`, on a device that hosts no agent. `@FILE` reads a text from a file.
+#[derive(Args, Debug)]
+#[group(multiple = false, conflicts_with_all = ["approve_device_code", "device_code", "poll_device_code", "add_device", "admit_device", "new_device", "issue_ticket", "ticket", "args"])]
+pub struct RecoveryArgs {
+    /// Propose releasing this principal's recovery code to the client that shows this key
+    /// (`rtkd recovery save` on your second device).
+    #[arg(long, value_name = "KEY")]
+    pub recovery_setup: Option<String>,
+    /// Release the code, sealed, to the client that signed this confirmation.
+    #[arg(long, value_name = "CONFIRMATION")]
+    pub recovery_code: Option<String>,
+    /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub recover: Option<rtk_types::PrincipalId>,
+    /// On the new device: take part with what `rtkd recovery use` printed, and print the
+    /// admission for whoever enrolled the principal.
+    #[arg(long, value_name = "PROOF")]
+    pub recovery_proof: Option<String>,
+    /// Where the principal was enrolled: admit the new device and print its approval.
+    #[arg(long, value_name = "ADMISSION")]
+    pub admit_recovery: Option<String>,
+    /// On the new device: take on the identity this approval returns.
+    #[arg(long, value_name = "APPROVAL")]
+    pub recovered: Option<String>,
+}
+
+impl RecoveryArgs {
+    fn step(&self) -> Result<Option<rtk_api::dto::EnrollLink>, SurfaceError> {
+        use rtk_api::dto::{EnrollLink, Rce};
+        fn carried<T: serde::Serialize + serde::de::DeserializeOwned>(
+            text: &str,
+        ) -> Result<Rce<T>, SurfaceError> {
+            let text = match text.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
+                None => text.to_owned(),
+            };
+            data_encoding::BASE64
+                .decode(text.trim().as_bytes())
+                .ok()
+                .and_then(|bytes| Rce::from_bytes(bytes).ok())
+                .ok_or(SurfaceError::Malformed)
+        }
+        Ok(Some(if let Some(key) = &self.recovery_setup {
+            EnrollLink::RecoverySetup {
+                recipient: data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(key.trim().as_bytes())
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(SurfaceError::Malformed)?,
+            }
+        } else if let Some(confirmation) = &self.recovery_code {
+            EnrollLink::RecoveryCode {
+                confirmation: carried(confirmation)?,
+            }
+        } else if let Some(principal) = self.recover {
+            EnrollLink::RecoverDevice { principal }
+        } else if let Some(proof) = &self.recovery_proof {
+            let proof: rtk_identity::RecoveryProof = carried(proof)?
+                .decode()
+                .map_err(|_| SurfaceError::Malformed)?;
+            EnrollLink::RecoverWithKey {
+                certificate: Rce::new(&proof.certificate).map_err(|_| SurfaceError::Malformed)?,
+                rotation: Rce::new(&proof.rotation).map_err(|_| SurfaceError::Malformed)?,
+            }
+        } else if let Some(admission) = &self.admit_recovery {
+            EnrollLink::AdmitRecovery {
+                admission: carried(admission)?,
+            }
+        } else if let Some(approval) = &self.recovered {
+            EnrollLink::Install {
+                approval: carried(approval)?,
+            }
+        } else {
+            return Ok(None);
+        }))
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
+    #[command(flatten)]
+    pub recovery: RecoveryArgs,
     /// Confirm the agent's public ticket on a separately enrolled human device.
     /// Supply the expected device and enrollment plan via --args @FILE.
     #[arg(long, value_name="TICKET", requires="args", conflicts_with_all=["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "api_token_stdin", "start_daemon", "socket"])]
@@ -576,6 +667,8 @@ simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallL
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
+simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
+simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { Approve => JoinApprove });
@@ -755,7 +848,9 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
+        let recovery = args.recovery.step()?;
         let link = match (&args.poll_device_code, &args.admit_device) {
+            _ if recovery.is_some() => recovery.ok_or(SurfaceError::Malformed)?,
             (Some(ticket), _) => EnrollLink::PollDeviceCode {
                 ticket: ticket.clone(),
             },
@@ -1804,6 +1899,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command } => generic(operation, command.request().1).map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
+        Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
+        Command::Custodian { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
         Command::Daemon { command } => match command {
@@ -1938,6 +2035,8 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Enroll(_) => OperationId::Enroll,
         Command::Device { command } => command.request().0,
         Command::Key { command } => command.request().0,
+        Command::OrgRoot { command } => command.request().0,
+        Command::Custodian { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
         Command::Daemon { command } => match command {

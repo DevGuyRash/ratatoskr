@@ -176,6 +176,7 @@ impl RemoteCustodian {
             custodian_key: rtk_crypto::X25519Public::from_bytes(key(&self.custodian_key)?),
             statement_key: rtk_crypto::VerifyingKey::from_bytes(&key(&self.statement_key)?)
                 .map_err(|_| Error::malformed("remote custodian statement key"))?,
+            earlier: Vec::new(),
         })
     }
 }

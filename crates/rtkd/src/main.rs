@@ -39,8 +39,126 @@ enum DeviceStep {
         state_dir: PathBuf,
     },
 }
+/// The code is shown and typed here, and nowhere else.
+#[cfg(any(unix, windows))]
+#[derive(Subcommand)]
+enum RecoveryStep {
+    /// On your second device: receive the recovery code your daemon's device made, once.
+    Save {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// When every device is lost: certify the new device whose request (`rtk enroll --recover`)
+    /// comes on the input, with the code typed after it. Shows the code that replaces it.
+    Use,
+}
+/// Every step reads the text an earlier step printed on its input and shows what it signs.
+#[cfg(any(unix, windows))]
+#[derive(Subcommand)]
+enum OrgRootStep {
+    /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
+    /// own, and print its public key.
+    Create {
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        signer: bool,
+    },
+    /// Certify a new org's identity authority, described as JSON, and print the org's trust.
+    Certify {
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// Make the next root and sign the change with the present one.
+    Rotate {
+        /// The present root's directory.
+        #[arg(long)]
+        key_dir: PathBuf,
+        /// The next root's directory.
+        #[arg(long)]
+        new_key_dir: PathBuf,
+        #[command(flatten)]
+        signers: NextSigners,
+    },
+    /// Add one signer's signature to a rotation.
+    Sign {
+        /// The signer's directory, or the `authority` directory of an authority the org named.
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// Declare the present root stolen, since a time in milliseconds since 1970.
+    Compromise {
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        since: u64,
+    },
+    /// Make a root for an org whose root was stolen or lost. Everyone has to pin it by hand.
+    Replace {
+        #[arg(long)]
+        new_key_dir: PathBuf,
+        #[command(flatten)]
+        signers: NextSigners,
+    },
+    /// Write the org's trust for its authority and its broker. Restart both afterwards.
+    Install {
+        /// The authority's state directory.
+        #[arg(long, required_unless_present = "anchor")]
+        state_dir: Option<PathBuf>,
+        /// The anchor file the broker's configuration names.
+        #[arg(long)]
+        anchor: Option<PathBuf>,
+    },
+    /// Pin another root on this stopped client, once its fingerprint is the one you were told.
+    Repin {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+    },
+}
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct NextSigners {
+    /// A signer of the next root, in hexadecimal; repeat it for each. The present ones stay when
+    /// none is given.
+    #[arg(long = "signer")]
+    signers: Vec<String>,
+    /// How many of them the next rotation needs.
+    #[arg(long)]
+    threshold: Option<u8>,
+}
+#[cfg(any(unix, windows))]
+impl NextSigners {
+    fn keys(&self) -> Result<Vec<rtk_crypto::VerifyingKey>> {
+        self.signers
+            .iter()
+            .map(|key| {
+                data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(key.replace(' ', "").as_bytes())
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+                    .ok_or_else(|| Error::malformed("signer key"))
+            })
+            .collect()
+    }
+}
 #[derive(Subcommand)]
 enum Command {
+    /// Your recovery code, on a device of your own that hosts no agent (PRD §4.6).
+    #[cfg(any(unix, windows))]
+    Recovery {
+        #[command(subcommand)]
+        step: RecoveryStep,
+    },
+    /// An org's root key, on the offline machine that holds it: make it, certify the identity
+    /// authority, rotate it with the org's signers, or give up a stolen one (PRD §18.6).
+    #[cfg(any(unix, windows))]
+    OrgRoot {
+        #[command(subcommand)]
+        step: OrgRootStep,
+    },
     /// A person's second device (§12.9, §20.1): it holds the controller keys, confirms decisions
     /// and serves no agent. Run it on a machine or phone the agent cannot reach.
     #[cfg(any(unix, windows))]
@@ -390,6 +508,44 @@ fn entry() -> Result<()> {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
                 }
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
+            }
+        }),
+        #[cfg(any(unix, windows))]
+        Command::Recovery { step } => runtime()?.block_on(async {
+            match step {
+                RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
+                RecoveryStep::Use => rtkd_core::recovery::spend().await,
+            }
+        }),
+        #[cfg(any(unix, windows))]
+        Command::OrgRoot { step } => runtime()?.block_on(async {
+            use rtkd_core::org_root;
+            match step {
+                OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
+                OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
+                OrgRootStep::Rotate {
+                    key_dir,
+                    new_key_dir,
+                    signers,
+                } => {
+                    org_root::rotate(&key_dir, &new_key_dir, signers.keys()?, signers.threshold)
+                        .await
+                }
+                OrgRootStep::Sign { key_dir } => org_root::cosign(&key_dir).await,
+                OrgRootStep::Compromise { key_dir, since } => {
+                    org_root::compromise(&key_dir, rtk_types::Timestamp::from_millis(since)).await
+                }
+                OrgRootStep::Replace {
+                    new_key_dir,
+                    signers,
+                } => org_root::replace(&new_key_dir, signers.keys()?, signers.threshold).await,
+                OrgRootStep::Install { state_dir, anchor } => {
+                    org_root::install(state_dir.as_deref(), anchor.as_deref()).await
+                }
+                OrgRootStep::Repin {
+                    state_dir,
+                    fingerprint,
+                } => org_root::repin(&state_dir, &fingerprint).await,
             }
         }),
         #[cfg(any(unix, windows))]

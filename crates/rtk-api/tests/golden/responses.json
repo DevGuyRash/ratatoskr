@@ -560,6 +560,36 @@
     },
     "schema": "cli.json.controller.veto/3"
   },
+  "custodian.get": {
+    "operation": "custodian.get",
+    "reply": {
+      "result": {
+        "earlier": [
+          "3333333333333333333333333333333333333333333333333333333333333333"
+        ],
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "published": null,
+        "statement_key": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.custodian.get/1"
+  },
+  "custodian.rotate": {
+    "operation": "custodian.rotate",
+    "reply": {
+      "result": {
+        "earlier": [
+          "3333333333333333333333333333333333333333333333333333333333333333"
+        ],
+        "key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "published": null,
+        "statement_key": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.custodian.rotate/1"
+  },
   "daemon.start": {
     "operation": "daemon.start",
     "reply": {
@@ -741,7 +771,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/5"
+    "schema": "cli.json.enroll/6"
   },
   "evidence": {
     "operation": "evidence",
@@ -7745,6 +7775,40 @@
       "status": "completed"
     },
     "schema": "cli.json.notify.remove/2"
+  },
+  "org-root.apply": {
+    "operation": "org-root.apply",
+    "reply": {
+      "result": {
+        "compromised_since": null,
+        "generation": 1,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signer_threshold": 1,
+        "signers": [
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.apply/1"
+  },
+  "org-root.get": {
+    "operation": "org-root.get",
+    "reply": {
+      "result": {
+        "compromised_since": null,
+        "generation": 1,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signer_threshold": 1,
+        "signers": [
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.get/1"
   },
   "pair": {
     "operation": "pair",

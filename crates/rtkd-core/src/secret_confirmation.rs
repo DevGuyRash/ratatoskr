@@ -105,7 +105,7 @@ impl DeviceInput {
     }
     /// The proposal to confirm: a length-prefixed RCE record, or the JSON line `rtk proposal get`
     /// printed on the daemon's machine.
-    async fn proposal(&mut self, what: &'static str) -> Result<rtk_proto::Proposal> {
+    pub(crate) async fn proposal(&mut self, what: &'static str) -> Result<rtk_proto::Proposal> {
         let deadline = tokio::time::Instant::now() + PROTOCOL_WAIT;
         self.fill(1, deadline, what).await?;
         // No record is long enough for its size to begin with this byte.
@@ -195,49 +195,91 @@ async fn controller_keys(
     Ok(held)
 }
 
+/// An enrolled device a person confirms decisions on, with the key it confirms with.
+pub(crate) struct ConfirmingDevice {
+    pub(crate) endpoint: crate::endpoint::EndpointRuntime,
+    keys: std::sync::Arc<rtk_crypto::FileKeyStore>,
+    key: SigningKey,
+}
+
+impl ConfirmingDevice {
+    pub(crate) async fn open(state: &Path) -> Result<Self> {
+        if !state.join("endpoint-bootstrap.rce").is_file() {
+            return Err(Error::refused(
+                Outcome::NotAdmitted,
+                "confirming device must already be enrolled",
+            ));
+        }
+        let endpoint = crate::endpoint::EndpointRuntime::open(state).await?;
+        let keys = endpoint.identity_keys()?;
+        let key = keys
+            .signing_key("rtk-sdk.device")
+            .map_err(super::custody::domain)?
+            .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "confirming device key"))?;
+        if key.verifying_key() != endpoint.endpoint().device_key() {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "confirming device key",
+            ));
+        }
+        Ok(Self {
+            endpoint,
+            keys,
+            key,
+        })
+    }
+
+    /// Refuse a proposal of another principal, or one that has lapsed.
+    fn admits(&self, proposal: &rtk_proto::Proposal) -> Result<()> {
+        if proposal.principal != self.endpoint.principal()
+            || self.endpoint.endpoint().now() >= proposal.expiry
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "confirming principal or expiry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Show `proposal` in the wording both sides render it with, wait for the person to type its
+    /// code back, and sign the confirmation.
+    pub(crate) async fn confirm(
+        &self,
+        input: &mut DeviceInput,
+        proposal: &rtk_proto::Proposal,
+    ) -> Result<Signed<CeremonyConfirmation>> {
+        self.admits(proposal)?;
+        // Every decision but a secret's has one owner of its wording, the library.
+        let rendered = rtk_sdk::render_proposal(proposal).map_err(super::custody::domain)?;
+        confirmed(
+            &self.endpoint,
+            &self.key,
+            input,
+            proposal,
+            &rendered.text,
+            rendered.digest,
+        )
+        .await
+    }
+}
+
 pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
-    if !state.join("endpoint-bootstrap.rce").is_file() {
-        return Err(Error::refused(
-            Outcome::NotAdmitted,
-            "confirming device must already be enrolled",
-        ));
-    }
-    let endpoint = crate::endpoint::EndpointRuntime::open(state).await?;
-    let keys = endpoint.identity_keys()?;
-    let key = keys
-        .signing_key("rtk-sdk.device")
-        .map_err(super::custody::domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "confirming device key"))?;
-    if key.verifying_key() != endpoint.endpoint().device_key() {
-        return Err(Error::refused(
-            Outcome::SignatureInvalid,
-            "confirming device key",
-        ));
-    }
+    let device = ConfirmingDevice::open(state).await?;
+    let ConfirmingDevice {
+        endpoint,
+        keys,
+        key,
+    } = &device;
     if reveal {
-        return confirm_reveal(&endpoint, keys.as_ref(), &key).await;
+        return confirm_reveal(endpoint, keys.as_ref(), key).await;
     }
     let mut input = DeviceInput::stdin();
     let proposal = input.proposal("confirmation proposal").await?;
-    if proposal.principal != endpoint.principal() || endpoint.endpoint().now() >= proposal.expiry {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "confirming principal or expiry",
-        ));
-    }
+    device.admits(&proposal)?;
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation {
-        // Every other decision has one owner of its wording, the library both sides render with.
-        let rendered = rtk_sdk::render_proposal(&proposal).map_err(super::custody::domain)?;
-        return confirm(
-            &endpoint,
-            &key,
-            &mut input,
-            &proposal,
-            &rendered.text,
-            rendered.digest,
-            &[],
-        )
-        .await;
+        let confirmation = device.confirm(&mut input, &proposal).await?;
+        return print_confirmation(&proposal, &confirmation, &[]);
     }
     let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
@@ -249,7 +291,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         .collect();
     if !pass_through.is_empty() {
-        let controllers = controller_keys(&endpoint, keys.as_ref()).await?;
+        let controllers = controller_keys(endpoint, keys.as_ref()).await?;
         for clause in pass_through {
             for controller in &controllers {
                 grants.push(
@@ -273,41 +315,34 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         }
     }
     let (text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
-    confirm(
-        &endpoint, &key, &mut input, &proposal, &text, digest, &grants,
-    )
-    .await
+    let confirmation = confirmed(endpoint, key, &mut input, &proposal, &text, digest).await?;
+    print_confirmation(&proposal, &confirmation, &grants)
 }
 
-/// Show the decision and its code, wait for the person to type the code back, and print the signed
-/// confirmation for `rtk confirm`.
-async fn confirm(
+/// Show the decision and its code, wait for the person to type the code back, and sign the
+/// confirmation.
+async fn confirmed(
     endpoint: &crate::endpoint::EndpointRuntime,
     key: &SigningKey,
     input: &mut DeviceInput,
     proposal: &rtk_proto::Proposal,
     text: &str,
     digest: rtk_proto::RenderedDigest,
-    grants: &[Signed<ControllerGrant>],
-) -> Result<()> {
+) -> Result<Signed<CeremonyConfirmation>> {
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
-    let mut output = std::io::stdout().lock();
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
-    )?;
-    output.flush()?;
+    {
+        let mut output = std::io::stdout().lock();
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({ "rendered": text, "digest": digest_text, "device": endpoint.device() })
+        )?;
+        output.flush()?;
+    }
     input
         .confirmed_by_human(&digest_text, decision_deadline(endpoint, proposal))
         .await?;
-    let grants = grants
-        .iter()
-        .map(|grant| {
-            rtk_api::dto::Rce::new(grant).map_err(|_| Error::malformed("controller grant"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let confirmation = Signed::sign(
+    Signed::sign(
         CeremonyConfirmation {
             proposal: proposal.id,
             class: proposal.class,
@@ -319,11 +354,26 @@ async fn confirm(
         },
         key,
     )
-    .map_err(super::custody::domain)?;
+    .map_err(super::custody::domain)
+}
+
+/// Print the signed confirmation for `rtk confirm`.
+fn print_confirmation(
+    proposal: &rtk_proto::Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    grants: &[Signed<ControllerGrant>],
+) -> Result<()> {
+    let grants = grants
+        .iter()
+        .map(|grant| {
+            rtk_api::dto::Rce::new(grant).map_err(|_| Error::malformed("controller grant"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = std::io::stdout().lock();
     let request = rtk_api::dto::ConfirmRequest {
         proposal: proposal.id,
         confirmation: Some(
-            rtk_api::dto::Rce::new(&confirmation)
+            rtk_api::dto::Rce::new(confirmation)
                 .map_err(|_| Error::malformed("secret confirmation"))?,
         ),
         secret_grants: grants,

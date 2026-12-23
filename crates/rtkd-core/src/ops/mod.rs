@@ -29,6 +29,8 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+mod custodian;
+mod org_root;
 mod reminder;
 pub mod request;
 pub mod secret;
@@ -182,6 +184,7 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::CustodianRotate
                 | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
@@ -352,6 +355,8 @@ pub async fn dispatch_with_caller(
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
+        CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
+        OrgRootGet | OrgRootApply => org_root::dispatch(operation, request, context).await,
         KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
         HandleIssue | HandleRename | HandleResolve => {
             handle::dispatch(operation, request, context).await

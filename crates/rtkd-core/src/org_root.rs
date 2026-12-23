@@ -1,0 +1,618 @@
+//! An org's root key on the machine that holds it (PRD §4.1, §18.6): the offline half of making a
+//! root, certifying the identity authority under it, and changing or giving up the root.
+//!
+//! Nothing here connects to anything. Each step reads text a person carried over, shows what it
+//! is about to sign, signs once the shown code is typed back, and prints what to carry on:
+//!
+//! 1. [`create`] makes the root, or one signer's key, in an encrypted key directory of its own.
+//! 2. [`certify`] signs the authority's first configuration and the anchor every broker and
+//!    client pins, with the signers a later rotation needs.
+//! 3. [`rotate`] makes the next root and signs the change with the old one; each signer adds a
+//!    signature with [`cosign`] until the threshold is met. The statement then goes to any member's
+//!    daemon (`rtk org-root apply`), which gives it to the broker and to the spaces it is in, and
+//!    [`install`] gives the authority its configuration under the new root.
+//! 4. [`compromise`] declares a stolen root. Everyone who learns of it holds the org's admissions
+//!    `stale` until they pin another. [`replace`] makes that other root without a word from the
+//!    stolen one, and [`repin`] pins it on each client, by a person who compared its fingerprint.
+//!
+//! Each key directory is written before anything is signed with its key, and every step can be
+//! repeated: a step that stopped half-way changed nothing anyone else has seen.
+
+use crate::{
+    Error, Result,
+    custody::key_store,
+    endpoint::RemoteBrokerProvision,
+    ops::domain,
+    roles::{AuthorityPublicKeys, AuthorityRoleConfiguration},
+    secret_confirmation::DeviceInput,
+};
+use rtk_authority::OrgConfiguration;
+use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_identity::{
+    IdentityAuthorityKeyCertificate, OrgNamespace, OrgRootRotation, OrgRootStatement, OrgSigners,
+    RootCompromiseStatement, SignedOrgRootRotation,
+};
+use rtk_proto::Signed;
+use rtk_sdk::local_broker::TrustAnchor;
+use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::Path;
+
+const ROOT: &str = "org-root";
+const SIGNER: &str = "org-signer";
+const MAX_TEXT: usize = 2 * 1024 * 1024;
+/// How long an online authority certificate of a new org lasts.
+const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(90);
+
+/// What `certify` is told about a new org. All of it is public.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewOrg {
+    /// What `rtkd authority-key` printed.
+    pub authority: AuthorityPublicKeys,
+    /// The DNS namespace given to `rtkd authority-key`.
+    pub namespace: String,
+    /// Keys whose signed commands the authority obeys.
+    pub operators: Vec<VerifyingKey>,
+    /// Broker keys that may read the authority's private feed.
+    #[serde(default)]
+    pub feed_readers: Vec<VerifyingKey>,
+    #[serde(default)]
+    pub security_owners: Vec<PrincipalId>,
+    /// The org's offline recovery controller.
+    pub org_recovery_controller: VerifyingKey,
+    /// How many operators a re-identification needs.
+    pub reidentification_threshold: u8,
+    /// The org's signers, whom a rotation of the root needs beside the root (§18.6).
+    pub signers: Vec<VerifyingKey>,
+    /// How many of them.
+    pub signer_threshold: u8,
+}
+
+/// An org's public trust under one root: what its authority runs with and what everyone pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgTrust {
+    pub configuration: AuthorityRoleConfiguration,
+    pub anchor: TrustAnchor,
+}
+
+/// A rotation on its way from the old root through the signers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rotation {
+    pub statement: OrgRootStatement,
+    /// The org's trust under the new root.
+    pub next: OrgTrust,
+}
+
+fn text<T: Serialize>(value: &T) -> Result<String> {
+    Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
+}
+
+/// Read one line of text a step printed: the text itself, or the JSON object it was printed in.
+async fn carried<T: DeserializeOwned + Serialize>(
+    input: &mut DeviceInput,
+    field: &str,
+    what: &'static str,
+) -> Result<T> {
+    let line = input.text(MAX_TEXT, what).await?;
+    let line = String::from_utf8(line).map_err(|_| Error::malformed(what))?;
+    let line = line.trim();
+    let object = serde_json::from_str::<serde_json::Value>(line).ok();
+    let encoded = match &object {
+        Some(object) => object
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::malformed(what))?,
+        None => line,
+    };
+    let bytes = data_encoding::BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|_| Error::malformed(what))?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+}
+
+/// A key as a person compares it: groups of four digits.
+pub fn fingerprint(key: &VerifyingKey) -> String {
+    let hex = data_encoding::HEXLOWER.encode(&key.to_bytes());
+    hex.as_bytes()
+        .chunks(4)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print(value: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{value}")?;
+    output.flush()?;
+    Ok(())
+}
+
+/// Show `rendered` with the digest of `value`, and go on once the person typed it back.
+async fn confirmed<T: Serialize>(
+    input: &mut DeviceInput,
+    rendered: String,
+    value: &T,
+) -> Result<()> {
+    let digest = data_encoding::HEXLOWER.encode(
+        &rtk_proto::tagged_digest("ratatoskr.daemon.org-root", &(&rendered, value))
+            .map_err(domain)?,
+    );
+    print(&serde_json::json!({ "rendered": rendered, "digest": digest }))?;
+    input
+        .confirmed_by_human(
+            &digest,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+        )
+        .await
+}
+
+fn now() -> Timestamp {
+    rtk_env::Clock::now(&rtk_env::SystemClock)
+}
+
+fn held(keys: &FileKeyStore, name: &'static str) -> Result<SigningKey> {
+    keys.signing_key(name)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, name))
+}
+
+/// The key `name` in `directory`, made there first if the directory has none.
+fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
+    let keys = key_store(directory)?;
+    if let Some(key) = keys.signing_key(name).map_err(domain)? {
+        return Ok(key);
+    }
+    let key = SigningKey::generate(&mut OsRng, class);
+    keys.put_signing_key(name, &key).map_err(domain)?;
+    Ok(key)
+}
+
+/// Make an org root, or one signer's key, in `directory`; print its public half.
+pub fn create(directory: &Path, signer: bool) -> Result<()> {
+    let (name, class) = if signer {
+        (SIGNER, KeyClass::IdentityAuthority)
+    } else {
+        (ROOT, KeyClass::OrgRoot)
+    };
+    let key = made(directory, name, class)?.verifying_key();
+    print(&serde_json::json!({
+        // As JSON wants it for `certify`, and as `--signer` takes it.
+        "key": key,
+        "fingerprint": fingerprint(&key),
+    }))
+}
+
+fn namespace(
+    org: OrgId,
+    domain_name: &str,
+    generation: u64,
+    root: &SigningKey,
+) -> Result<Signed<OrgNamespace>> {
+    Signed::sign(
+        OrgNamespace {
+            org,
+            domain: domain_name.to_owned(),
+            root_generation: generation,
+        },
+        root,
+    )
+    .map_err(domain)
+}
+
+/// Sign a new org's configuration and anchor with the root in `directory`.
+pub async fn certify(directory: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let line = input.text(MAX_TEXT, "new org").await?;
+    let new: NewOrg = serde_json::from_slice(&line).map_err(|_| Error::malformed("new org"))?;
+    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    // One root is one org.
+    let digest = rtk_crypto::sha256(&root.verifying_key().to_bytes());
+    let org = OrgId::from_bytes(
+        digest[..16]
+            .try_into()
+            .map_err(|_| Error::malformed("org id"))?,
+    );
+    let signers = OrgSigners::new(new.signers.clone(), new.signer_threshold).map_err(domain)?;
+    confirmed(
+        &mut input,
+        format!(
+            "Certify the org {org} for {}.\nRoot: {}\nOnline authority key: {}\nRotating the root will need the root and {} of these {} signers:\n{}",
+            new.namespace,
+            fingerprint(&root.verifying_key()),
+            fingerprint(&new.authority.identity),
+            signers.threshold,
+            signers.keys.len(),
+            signers.keys.iter().map(fingerprint).collect::<Vec<_>>().join("\n"),
+        ),
+        &new,
+    )
+    .await?;
+    let at = now();
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        org,
+        new.authority.identity,
+        at,
+        at.saturating_add(AUTHORITY_LIFETIME),
+        &root,
+    )
+    .map_err(domain)?;
+    let trust = OrgTrust {
+        anchor: TrustAnchor {
+            org,
+            root: root.verifying_key(),
+            authorities: vec![authority.clone()],
+            namespace: Some(namespace(org, &new.namespace, 0, &root)?),
+            probationary: false,
+            generation: 0,
+            signers: Some(signers),
+        },
+        configuration: AuthorityRoleConfiguration {
+            root: root.verifying_key(),
+            organization: Signed::sign(
+                OrgConfiguration {
+                    version: 1,
+                    org,
+                    namespace: new.namespace,
+                    operators: new.operators,
+                    feed_readers: new.feed_readers,
+                    security_owners: new.security_owners,
+                    org_recovery_controller: new.org_recovery_controller,
+                    reidentification_threshold: new.reidentification_threshold,
+                    authority,
+                    kt_vrf: new.authority.kt_vrf,
+                    kt_log: new.authority.kt_log,
+                },
+                &root,
+            )
+            .map_err(domain)?,
+            recertified: Vec::new(),
+            postgres: None,
+            restored: false,
+            last_verified_journal_head: None,
+        },
+    };
+    print(&serde_json::json!({ "org": org, "trust": text(&trust)? }))
+}
+
+/// `current` under another root: the same org, authority and history, each online key certified
+/// for exactly as long as before.
+fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Result<OrgTrust> {
+    let anchor = &current.anchor;
+    let generation = anchor
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| Error::malformed("root generation"))?;
+    let again = |certificate: &IdentityAuthorityKeyCertificate| {
+        IdentityAuthorityKeyCertificate::sign(
+            certificate.org,
+            certificate.key,
+            certificate.issued_at,
+            certificate.expiry,
+            root,
+        )
+        .map_err(domain)
+    };
+    let mut configuration = current.configuration.clone();
+    let mut organization = configuration.organization.statement.clone();
+    if organization.org != anchor.org {
+        return Err(Error::malformed("org trust"));
+    }
+    organization.authority = again(&organization.authority)?;
+    organization.version = organization
+        .version
+        .checked_add(1)
+        .ok_or_else(|| Error::malformed("org configuration version"))?;
+    // Principals were enrolled under every key the org ever certified.
+    let mut recertified = vec![organization.authority.clone()];
+    for certificate in anchor
+        .authorities
+        .iter()
+        .chain(&current.configuration.recertified)
+    {
+        if recertified.iter().all(|held| held.key != certificate.key) {
+            recertified.push(again(certificate)?);
+        }
+    }
+    let name = organization.namespace.clone();
+    configuration.root = root.verifying_key();
+    configuration.organization = Signed::sign(organization, root).map_err(domain)?;
+    configuration.recertified = recertified.clone();
+    Ok(OrgTrust {
+        configuration,
+        anchor: TrustAnchor {
+            org: anchor.org,
+            root: root.verifying_key(),
+            authorities: recertified,
+            namespace: Some(namespace(anchor.org, &name, generation, root)?),
+            probationary: anchor.probationary,
+            generation,
+            signers: Some(signers),
+        },
+    })
+}
+
+/// The signers named for the next rotation: the present ones unless others are given.
+fn next_signers(
+    current: &OrgTrust,
+    keys: Vec<VerifyingKey>,
+    threshold: Option<u8>,
+) -> Result<OrgSigners> {
+    let present = current.anchor.signers.as_ref();
+    let keys = match (keys.is_empty(), present) {
+        (false, _) => keys,
+        (true, Some(present)) => present.keys.clone(),
+        (true, None) => return Err(Error::malformed("the next root's signers")),
+    };
+    let threshold = threshold
+        .or(present.map(|present| present.threshold))
+        .ok_or_else(|| Error::malformed("the next root's signer threshold"))?;
+    OrgSigners::new(keys, threshold).map_err(domain)
+}
+
+/// Rotate the root in `directory` to one made in `next`: sign the change with the old root. The
+/// org's present trust comes on the input.
+pub async fn rotate(
+    directory: &Path,
+    next: &Path,
+    signers: Vec<VerifyingKey>,
+    threshold: Option<u8>,
+) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let old = held(key_store(directory)?.as_ref(), ROOT)?;
+    if old.verifying_key() != current.anchor.root {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the root in this directory is not the org's present root",
+        ));
+    }
+    let present = current.anchor.signers.clone().ok_or_else(|| {
+        Error::refused(
+            Outcome::PolicyDenied,
+            "this root was pinned without signers: it changes only by pinning another (`rtkd org-root replace`)",
+        )
+    })?;
+    let signers = next_signers(&current, signers, threshold)?;
+    // Kept before anything names it: a rotation whose new root is lost would lock the org out.
+    let new = made(next, ROOT, KeyClass::OrgRoot)?;
+    let next = reissued(&current, &new, signers.clone())?;
+    let rotation = OrgRootRotation {
+        org: current.anchor.org,
+        old_root: old.verifying_key(),
+        new_root: new.verifying_key(),
+        generation: next.anchor.generation,
+        issued_at: now(),
+        signers,
+    };
+    confirmed(&mut input, rendered(&rotation), &rotation).await?;
+    let rotation = Rotation {
+        statement: OrgRootStatement::Rotation {
+            rotation: SignedOrgRootRotation::sign(rotation, &old).map_err(domain)?,
+            authorities: next.anchor.authorities.clone(),
+        },
+        next,
+    };
+    progress(&rotation, &present)
+}
+
+fn rendered(rotation: &OrgRootRotation) -> String {
+    format!(
+        "Replace the root of org {}.\nOld root: {}\nNew root: {}\nThe next change will need the new root and {} of these {} signers:\n{}\nEvery member and broker of the org will trust the new root alone.",
+        rotation.org,
+        fingerprint(&rotation.old_root),
+        fingerprint(&rotation.new_root),
+        rotation.signers.threshold,
+        rotation.signers.keys.len(),
+        rotation
+            .signers
+            .keys
+            .iter()
+            .map(fingerprint)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Print a rotation with how many signatures it still needs and, once it needs none, the
+/// statement to apply and the org's trust under the new root.
+fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
+    let OrgRootStatement::Rotation {
+        rotation: signed, ..
+    } = &rotation.statement
+    else {
+        return Err(Error::malformed("root rotation"));
+    };
+    let agreed = signed
+        .signer_signatures
+        .iter()
+        .filter(|(key, _)| present.keys.contains(key))
+        .count();
+    let missing = usize::from(present.threshold).saturating_sub(agreed);
+    print(&serde_json::json!({
+        "rotation": text(&(rotation, present))?,
+        "signatures_missing": missing,
+    }))?;
+    if missing == 0 {
+        // Each line is one step's whole input: the daemon's, then the authority's and brokers'.
+        print(&serde_json::json!({ "statement": text(&rotation.statement)? }))?;
+        print(&serde_json::json!({
+            "trust": text(&rotation.next)?,
+            "fingerprint": fingerprint(&rotation.next.anchor.root),
+        }))?;
+    }
+    Ok(())
+}
+
+/// Add the signature of the signer in `directory` to a rotation. The authority's own online key
+/// signs from its state's `authority` directory, if the org named it a signer.
+pub async fn cosign(directory: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (mut rotation, present): (Rotation, OrgSigners) =
+        carried(&mut input, "rotation", "root rotation").await?;
+    let keys = key_store(directory)?;
+    let mut signer = None;
+    for name in [SIGNER, crate::roles::AUTHORITY_IDENTITY_KEY] {
+        if signer.is_none() {
+            signer = keys.signing_key(name).map_err(domain)?;
+        }
+    }
+    let signer = signer.ok_or_else(|| Error::refused(Outcome::NotFound, SIGNER))?;
+    if !present.keys.contains(&signer.verifying_key()) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the key in this directory is not one of the org's present signers",
+        ));
+    }
+    let OrgRootStatement::Rotation {
+        rotation: signed, ..
+    } = &mut rotation.statement
+    else {
+        return Err(Error::malformed("root rotation"));
+    };
+    confirmed(&mut input, rendered(&signed.rotation), &signed.rotation).await?;
+    signed.add_signer(&signer).map_err(domain)?;
+    progress(&rotation, &present)
+}
+
+/// Declare the root in `directory` compromised since `since`.
+pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    if root.verifying_key() != current.anchor.root || since > now() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "declare the org's present root compromised, since a time that has passed",
+        ));
+    }
+    let statement = RootCompromiseStatement {
+        org: current.anchor.org,
+        root: root.verifying_key(),
+        compromised_since: since,
+    };
+    confirmed(
+        &mut input,
+        format!(
+            "Declare the root of org {} compromised since {}.\nRoot: {}\nNobody new is admitted in the org's name until every broker and member has pinned another root by hand. This cannot be taken back.",
+            statement.org,
+            since.rfc3339(),
+            fingerprint(&statement.root),
+        ),
+        &statement,
+    )
+    .await?;
+    let statement = OrgRootStatement::Compromise(Signed::sign(statement, &root).map_err(domain)?);
+    print(&serde_json::json!({ "statement": text(&statement)? }))
+}
+
+/// Make a new root in `next` for an org whose root was stolen or lost. Nothing the old root signs
+/// is part of it, so nobody follows it by themselves: each broker and client is pinned by hand.
+pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let signers = next_signers(&current, signers, threshold)?;
+    let new = made(next, ROOT, KeyClass::OrgRoot)?;
+    let next = reissued(&current, &new, signers)?;
+    confirmed(
+        &mut input,
+        format!(
+            "Give org {} a new root without its old one.\nOld root: {}\nNew root: {}\nTell every operator and member this fingerprint over a channel you trust; each pins it by hand.",
+            current.anchor.org,
+            fingerprint(&current.anchor.root),
+            fingerprint(&new.verifying_key()),
+        ),
+        &next,
+    )
+    .await?;
+    print(&serde_json::json!({
+        "trust": text(&next)?,
+        "fingerprint": fingerprint(&new.verifying_key()),
+    }))
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let directory = path.parent().ok_or_else(|| Error::malformed("file path"))?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// Give the authority in `state` its configuration under the org's root, and write the anchor a
+/// broker pins to `anchor`. Databases and restore facts stay as this host has them. Each restarts
+/// to use it.
+pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    if let Some(state) = state {
+        let mut configuration = trust.configuration.clone();
+        if let Some(present) = crate::roles::authority_provisioning(state)? {
+            if present.organization.statement.org != trust.anchor.org
+                || present.organization.statement.version
+                    > configuration.organization.statement.version
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the authority here runs another org, or a newer configuration",
+                ));
+            }
+            configuration.postgres = present.postgres;
+            configuration.restored = present.restored;
+            configuration.last_verified_journal_head = present.last_verified_journal_head;
+        }
+        write(
+            &state.join("authority/configuration.rce"),
+            &rtk_codec::to_vec(&configuration).map_err(domain)?,
+        )?;
+    }
+    if let Some(anchor) = anchor {
+        write(anchor, &rtk_codec::to_vec(&trust.anchor).map_err(domain)?)?;
+    }
+    print(&serde_json::json!({
+        "org": trust.anchor.org,
+        "fingerprint": fingerprint(&trust.anchor.root),
+    }))
+}
+
+/// Pin the org's root on a stopped client (§18.6 "re-pinning out of band"): the person typed the
+/// fingerprint they were told over another channel, and it has to be the one brought here.
+pub async fn repin(state: &Path, told: &str) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let digits = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    if digits(told) != digits(&fingerprint(&trust.anchor.root)) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is not the root whose fingerprint you were told",
+        ));
+    }
+    // The key store admits one process: a daemon still running here keeps this from opening it.
+    let _stopped = key_store(&state.join("endpoint"))?;
+    let path = state.join("remote-broker.rce");
+    let mut provision: RemoteBrokerProvision = crate::endpoint::decode_remote_provision(
+        &std::fs::read(&path)
+            .map_err(|_| Error::refused(Outcome::NotFound, "a pinned remote org here"))?,
+    )?;
+    if provision.anchor.org != trust.anchor.org || provision.anchor.root == trust.anchor.root {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this client pins another org, or this root already",
+        ));
+    }
+    provision.anchor = trust.anchor;
+    write(&path, &rtk_codec::to_vec(&provision).map_err(domain)?)?;
+    print(&serde_json::json!({
+        "org": provision.anchor.org,
+        "fingerprint": fingerprint(&provision.anchor.root),
+    }))
+}

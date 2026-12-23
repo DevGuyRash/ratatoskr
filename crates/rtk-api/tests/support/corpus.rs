@@ -225,6 +225,10 @@ pub fn requests() -> BTreeMap<String, Value> {
             "secret.restore",
             json!({"backup": Rce::new(&example_backup()).unwrap()}),
         ),
+        (
+            "org-root.apply",
+            json!({"statement": Rce::new(&example_compromise()).unwrap()}),
+        ),
     ] {
         requests.insert(name.into(), value);
     }
@@ -300,6 +304,23 @@ pub fn requests() -> BTreeMap<String, Value> {
         requests.insert(name.into(), value);
     }
     requests
+}
+fn example_compromise() -> rtk_identity::OrgRootStatement {
+    let root = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(1),
+        rtk_crypto::KeyClass::OrgRoot,
+    );
+    rtk_identity::OrgRootStatement::Compromise(
+        rtk_proto::Signed::sign(
+            rtk_identity::RootCompromiseStatement {
+                org: rtk_types::OrgId::from_bytes([0; 16]),
+                root: root.verifying_key(),
+                compromised_since: rtk_types::Timestamp::from_millis(1000),
+            },
+            &root,
+        )
+        .unwrap(),
+    )
 }
 fn example_message() -> rtk_types::MessageRef {
     rtk_types::MessageRef {

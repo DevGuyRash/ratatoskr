@@ -3443,6 +3443,8 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         authorities: vec![pins.authority.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     };
     let port = rtk_testkit::free_port();
     rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();

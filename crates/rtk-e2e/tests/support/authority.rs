@@ -88,6 +88,7 @@ impl Org {
                 &root,
             )
             .unwrap(),
+            recertified: Vec::new(),
             postgres: None,
             restored: false,
             last_verified_journal_head: None,

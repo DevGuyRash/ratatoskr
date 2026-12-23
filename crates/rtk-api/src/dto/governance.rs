@@ -324,6 +324,12 @@ pub enum EnrollLink {
         )]
         claim: Rce<rtk_identity::TicketClaim>,
     },
+    /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
+    /// person's recovery client (`rtkd recovery use`), which certifies this device.
+    RecoverDevice {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+    },
     /// On a new device, when every device of its principal was lost (§4.6): take part in the
     /// recovery a native client authorized with the principal's recovery signer. Returns the
     /// admission to carry to the principal's identity authority.
@@ -710,6 +716,68 @@ pub struct KeyView {
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
+}
+
+/// Read or rotate this endpoint's custodian key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianKeyRequest {
+    /// The key to replace, in hexadecimal: a request repeated after its answer was lost then
+    /// rotates once. The present key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+}
+
+/// This endpoint's custodian, by its public keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CustodianKeyView {
+    /// The key secrets are sealed to, in hexadecimal.
+    pub key: String,
+    /// The key its statements are signed with, in hexadecimal. A rotation keeps it.
+    pub statement_key: String,
+    /// The keys it rotated away from, newest first. Each is destroyed.
+    pub earlier: Vec<String>,
+    /// Whether key transparency carries the key, for an installed custodian. One of a user
+    /// install is not published.
+    pub published: Option<bool>,
+}
+
+/// Name an org whose root this endpoint pins; the caller's own when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgRootRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
+}
+
+/// Follow a rotation or a declared compromise of an org's root.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgRootApplyRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: OrgRootStatement, as `rtkd org-root` printed it. It proves itself against the pinned root and its signers."
+    )]
+    pub statement: Rce<rtk_identity::OrgRootStatement>,
+}
+
+/// An org's root as this endpoint trusts it now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgRootView {
+    #[schemars(with = "Via<OrgId>")]
+    pub org: OrgId,
+    /// The root key in hexadecimal, for a person to compare.
+    pub root: String,
+    /// How often the org has rotated its root.
+    pub generation: u64,
+    /// Set once the root was declared compromised: the org's admissions are stale until another
+    /// root is pinned by hand.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub compromised_since: Option<Timestamp>,
+    /// The signers a rotation needs beside the root, in hexadecimal.
+    pub signers: Vec<String>,
+    /// How many of them. None were pinned when this is 0, and the root changes only by hand.
+    pub signer_threshold: u8,
 }
 
 /// Read one role document.

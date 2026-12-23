@@ -1847,6 +1847,82 @@ async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
     rotated_key(common::Backend::Postgres).await;
 }
 
+/// §4.5: `rtk custodian rotate` replaces the key every held secret is sealed to. The custodian is
+/// killed while it rotates; asked again for the same replacement it finishes exactly one, and the
+/// secret signs on with the key and the policy it had.
+#[cfg(target_os = "linux")]
+async fn rotated_custodian(backend: common::Backend) {
+    use ed25519_dalek::Verifier;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    let key = serde_json::json!({"kind": "ed25519-signing-key"});
+    let (handle, proposal) = fixture.generate(key, None, jwt_signing).await;
+    let proposal = proposal.expect_err("the JWT use's grant needs the ceremony");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let public = public_key(&fixture, handle).await;
+    let signs = async |fixture: &secret::Fixture| {
+        let (signed, signature) = sign_jwt(fixture, handle).await;
+        public.verify(signed.as_bytes(), &signature).unwrap();
+    };
+    signs(&fixture).await;
+    let (_, before) = fixture.daemon.cli(&["custodian", "get"], None).await;
+    let before = before["reply"]["result"].clone();
+    let first = before["key"].as_str().unwrap().to_owned();
+    assert_eq!(before["earlier"], serde_json::json!([]));
+
+    let daemon = fixture.daemon.process.as_ref().unwrap().child.id();
+    let replace = serde_json::json!({ "replace": first }).to_string();
+    let rotate = ["custodian", "rotate", "--args", &replace];
+    let (_, _) = tokio::join!(fixture.daemon.cli(&rotate, None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        nix::sys::signal::kill(custodian_child(daemon), nix::sys::signal::Signal::SIGKILL).unwrap();
+    });
+    fixture.restart(None).await;
+    let (_, rotated) = fixture.daemon.cli(&rotate, None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    let rotated = rotated["reply"]["result"].clone();
+    assert_ne!(rotated["key"], before["key"]);
+    assert_eq!(rotated["earlier"], serde_json::json!([first]));
+    assert_eq!(rotated["statement_key"], before["statement_key"]);
+    signs(&fixture).await;
+    assert_eq!(public_key(&fixture, handle).await, public);
+
+    // It holds over a restart, and only a key this custodian had can be replaced.
+    fixture.restart(None).await;
+    let (_, after) = fixture.daemon.cli(&["custodian", "get"], None).await;
+    assert_eq!(after["reply"]["result"]["key"], rotated["key"]);
+    signs(&fixture).await;
+    let (_, unknown) = fixture
+        .daemon
+        .cli(
+            &[
+                "custodian",
+                "rotate",
+                "--args",
+                &serde_json::json!({ "replace": "ab".repeat(32) }).to_string(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(unknown["reply"]["outcome"], "not-found", "{unknown}");
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_its_secrets_in_use_sqlite() {
+    rotated_custodian(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_its_secrets_in_use_postgres() {
+    rotated_custodian(common::Backend::Postgres).await;
+}
+
 /// §7.11 "exchange", §10.6: the authorization code goes from the CLI straight to the custodian,
 /// and nothing is redeemed until the creator's confirming device activates the secret. Then the
 /// endpoint journals the E3 creation and the custodian redeems the code once; the credential the

@@ -98,6 +98,9 @@ pub struct RemoteBrokerProvision {
     pub addresses: Vec<IpAddr>,
 }
 
+/// How often an attached device asks its broker for changes of the org's root.
+const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The session and child have the same owner. A failed startup, cancelled `up`, or the last
 /// endpoint handle going away closes the driver and reaps the separate broker process.
 struct BrokerSession {
@@ -119,6 +122,8 @@ impl BrokerSession {
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
+        let follow = endpoint.clone();
+        let mut roots: Option<tokio::time::Instant> = None;
         let links = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -135,6 +140,16 @@ impl BrokerSession {
                 }
                 if let Err(error) = client.drive_deposits().await {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+                }
+                // A device that shares no space with whoever changed the org's root learns of it
+                // here (§18.6).
+                if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                {
+                    roots = Some(tokio::time::Instant::now());
+                    if let Err(error) = follow.sync_org_roots(&client).await {
+                        tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                    }
                 }
             }
         });
@@ -253,11 +268,16 @@ impl EndpointRuntime {
         } else {
             None
         };
+        let provision_root = remote
+            .as_ref()
+            .map(|provision| provision.anchor.org_root())
+            .transpose()
+            .map_err(domain)?;
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
                 kt: enrollment.as_ref().unwrap_or(&local_trust.kt).clone(),
-                org_roots: vec![OrgRoot::new(provision.anchor.org, provision.anchor.root)],
+                org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
             },
@@ -697,6 +717,8 @@ impl EndpointRuntime {
             authorities: vec![identity.authority.clone()],
             namespace: None,
             probationary: false,
+            generation: 0,
+            signers: None,
         }
     }
 
@@ -906,6 +928,8 @@ impl EndpointRuntime {
                 authorities: vec![identity.authority.clone()],
                 namespace: None,
                 probationary: false,
+                generation: 0,
+                signers: None,
             },
             port,
         )

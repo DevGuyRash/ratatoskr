@@ -37,8 +37,12 @@ pub mod monitoring;
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
 pub mod ops;
+#[cfg(any(unix, windows))]
+pub mod org_root;
 pub mod platform;
 pub mod process;
+#[cfg(any(unix, windows))]
+pub mod recovery;
 #[cfg(any(unix, windows))]
 pub mod release;
 #[cfg(any(unix, windows))]

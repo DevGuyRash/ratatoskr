@@ -456,6 +456,10 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    /// Make the custodian key that will follow the one in force (§4.5).
+    NextKey,
+    /// Put it in force, on the certifying device's word.
+    RotateKey(Box<rtk_custodian::KeyRotation>),
     /// An opt-in custody backup sealed to this recovery key (§7.9, §7.11 "Backups").
     Backup {
         recovery: rtk_crypto::X25519Public,
@@ -489,6 +493,7 @@ enum Answer {
             Vec<(SecretHandleId, rtk_types::SpaceId)>,
         )>,
     ),
+    NextKey(rtk_crypto::X25519Public),
     Gate(Box<GateAnswer>),
     Creator(PathBuf),
     Ingest(Box<rtk_custodian::protocol::IngestAnswer>),
@@ -755,6 +760,40 @@ impl CustodianPeer {
             Answer::Backup(backup) => Ok(*backup),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),
             _ => Err(Error::malformed("custody backup reply")),
+        }
+    }
+    /// Rotate this custodian's key (§4.5): it makes the next one, `endpoint`'s device certifies
+    /// it, and the custodian seals everything it holds again to it and destroys the old one.
+    /// Repeating it after a lost answer rotates once more, which loses nothing.
+    pub async fn rotate(&self, endpoint: &rtk_sdk::Endpoint) -> Result<CustodianInfo> {
+        let refused = |outcome| Error::refused(outcome, "custodian key rotation");
+        let present = self.describe().await?;
+        let next = match decode(&self.command(encode(&Command::NextKey)?).await?)? {
+            Answer::NextKey(next) => next,
+            Answer::Refused(outcome) => return Err(refused(outcome)),
+            _ => return Err(Error::malformed("next custodian key reply")),
+        };
+        let [old, new] = endpoint
+            .certify_rotation(
+                present.identity.custodian_key,
+                next,
+                present.conformance.statement.earned,
+            )
+            .await
+            .map_err(domain)?;
+        let rotation = rtk_custodian::KeyRotation {
+            old,
+            new,
+            device_key: endpoint.device_key(),
+        };
+        match decode(
+            &self
+                .command(encode(&Command::RotateKey(Box::new(rotation)))?)
+                .await?,
+        )? {
+            Answer::Description(info) => Ok(*info),
+            Answer::Refused(outcome) => Err(refused(outcome)),
+            _ => Err(Error::malformed("custodian key rotation reply")),
         }
     }
     pub async fn describe(&self) -> Result<CustodianInfo> {
@@ -1139,16 +1178,19 @@ async fn open_role(
         replaceable: sqlite,
         restart,
     };
-    let info = CustodianInfo {
+    Ok(Opened {
+        info: describe(&custodian)?,
+        custodian,
+        restores,
+    })
+}
+
+fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
+    Ok(CustodianInfo {
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
         t_cell: custodian.t_cell(),
         cell_cores: custodian.cell_cores(),
-    };
-    Ok(Opened {
-        custodian,
-        info,
-        restores,
     })
 }
 
@@ -1156,7 +1198,8 @@ async fn open_role(
 /// client has: the supervisor's private stream, or a system install's control socket.
 struct Calls {
     custodian: Custodian,
-    info: CustodianInfo,
+    /// What the custodian says of itself. Only a key rotation changes it.
+    info: std::sync::RwLock<Arc<CustodianInfo>>,
     codes: StagedCodes,
     restores: Restores,
     runtime_directory: PathBuf,
@@ -1192,9 +1235,35 @@ impl Calls {
         self.sessions.wait().await;
     }
 
+    fn info(&self) -> Arc<CustodianInfo> {
+        self.info
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
         Ok(match decode::<Command>(bytes) {
-            Ok(Command::Describe) => Answer::Description(Box::new(self.info.clone())),
+            Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
+            Ok(Command::NextKey) => match self.custodian.next_key().await {
+                Ok(next) => Answer::NextKey(next),
+                Err(error) => Answer::Refused(error.outcome),
+            },
+            Ok(Command::RotateKey(rotation)) => match self.custodian.rotate_key(&rotation).await {
+                Ok(_) => {
+                    let info = describe(&self.custodian)?;
+                    *self
+                        .info
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Arc::new(info.clone());
+                    Answer::Description(Box::new(info))
+                }
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "the custodian key was not rotated");
+                    Answer::Refused(error.outcome)
+                }
+            },
             Ok(Command::Gate(call)) => Answer::Gate(Box::new(
                 rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
             )),
@@ -1470,7 +1539,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),
-        info,
+        info: std::sync::RwLock::new(Arc::new(info)),
         codes: StagedCodes::default(),
         restores,
         runtime_directory: context.runtime_directory.clone(),
