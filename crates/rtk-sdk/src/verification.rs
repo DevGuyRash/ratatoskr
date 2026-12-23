@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
 const PEER: &str = "peer-checkpoint";
+/// How many of each device's claims are kept to compare its next one with.
+const CLAIMS: usize = 16;
 const VIEW: &str = "verification-view";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
 /// KT checkpoints this device accepted, or proved a prefix of one it accepted, by tree size.
@@ -261,6 +263,48 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
             .kt_max_staleness,
     )?)
 }
+/// Two claims of one device that cannot both be true, where that is what contradicted `space`.
+pub(crate) fn conflicting(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<(ComparisonArtifacts, ComparisonArtifacts)>> {
+    Ok(tx
+        .get::<Compared>(VIEW, space.as_bytes())?
+        .filter(|pair| pair.left_device.device == pair.right_device.device)
+        .map(|pair| (pair.left, pair.right)))
+}
+/// Whose claims `left` and `right` are, if one member of `space` signed both and they cannot both
+/// be true.
+pub(crate) fn convicts(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (left, right): &(ComparisonArtifacts, ComparisonArtifacts),
+) -> Result<Option<PrincipalId>> {
+    let claim = &left.checkpoint.statement;
+    let Some(signer) = crate::space::roster(ctx, space)?
+        .into_iter()
+        .find(|member| member.device == claim.signer)
+    else {
+        return Ok(None);
+    };
+    if claim.space != space || right.checkpoint.statement.signer != claim.signer {
+        return Ok(None);
+    }
+    let pair = Compared {
+        at: ctx.now,
+        left: left.clone(),
+        right: right.clone(),
+        left_device: signer.clone(),
+        right_device: signer,
+    };
+    Ok(match compare(ctx, &pair, ctx.now)? {
+        VerificationState::Contradicted { evidence } => match evidence.attributed_party() {
+            Some(rtk_kt::Attribution::Device { principal, .. }) => Some(principal),
+            _ => None,
+        },
+        _ => None,
+    })
+}
 pub(crate) fn state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     let compared = compared_state(ctx, space)?;
     // A comparison agrees on epochs, chains and KT. What a newcomer was told of the space's own
@@ -470,23 +514,43 @@ pub(crate) fn observe(
         .clone();
     remote.checkpoint.verify(&certificate.device_key)?;
     // Compare two claims from the same signer first: this can attribute equivocation, unlike
-    // a mere mismatch between independent peers.
-    let repeated = ctx
-        .tx
-        .get::<ComparisonArtifacts>(PEER, &key(space, device))?
-        .map(|left| Compared {
+    // a mere mismatch between independent peers. An earlier claim counts as well as the last one,
+    // or a true statement between two false ones would hide them.
+    let own_claims = key(space, device);
+    let earlier = ctx.tx.scan::<ComparisonArtifacts>(PEER, &own_claims)?;
+    let mut repeated = None;
+    for (_, left) in earlier.iter().rev() {
+        let pair = Compared {
             at: ctx.now,
-            left,
+            left: left.clone(),
             right: remote.clone(),
             left_device: certificate.clone(),
             right_device: certificate.clone(),
-        });
-    ctx.tx.put(PEER, &key(space, device), &remote)?;
-    if let Some(pair) = repeated
-        && let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
-    {
+        };
+        if let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)? {
+            repeated = Some((pair, result));
+            break;
+        }
+    }
+    // In the order they came; the oldest go first.
+    let last = earlier
+        .last()
+        .and_then(|(at, _)| at.get(own_claims.len()..));
+    let next = match last {
+        Some(number) if !number.is_empty() => {
+            let number: [u8; 8] = crate::store::exact(number, "peer checkpoint key")?;
+            u64::from_be_bytes(number).saturating_add(1)
+        }
+        _ => 0,
+    };
+    let claim = [own_claims.as_slice(), &next.to_be_bytes()].concat();
+    ctx.tx.put(PEER, &claim, &remote)?;
+    for (at, _) in earlier.iter().rev().skip(CLAIMS - 1) {
+        ctx.tx.delete(PEER, at)?;
+    }
+    if let Some((pair, result)) = repeated {
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
-        crate::contradiction::mark(ctx, space)?;
+        crate::contradiction::mark(ctx, space, true)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         return Ok(result);
     }
@@ -513,6 +577,7 @@ pub(crate) fn observe(
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
     match result {
         VerificationState::Contradicted { .. } => {
+            crate::contradiction::concerns(ctx, space, pair.right_device.principal)?;
             crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         }
         VerificationState::Verified { .. } => {

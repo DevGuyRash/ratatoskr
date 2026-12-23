@@ -2709,7 +2709,7 @@ fn invite_with_intent(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == invitee)
+        .is_some_and(|r| r.excluded == Some(invitee))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -3388,7 +3388,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == candidate.principal)
+        .is_some_and(|r| r.excluded == Some(candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4568,11 +4568,14 @@ pub(crate) fn contradict_after(
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&ctx.now.as_millis().to_be_bytes());
-    ctx.tx.put(kind::CONTRADICTION, &key, &evidence.to_owned())
+    ctx.tx
+        .put(kind::CONTRADICTION, &key, &evidence.to_owned())?;
+    crate::contradiction::mark(ctx, space, false)
 }
 
 /// Move a space to `contradicted`: stop sending and automation there, keep the evidence (§7.7).
 pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    crate::contradiction::mark(ctx, space, false)?;
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
     store(ctx.tx, &record)?;
