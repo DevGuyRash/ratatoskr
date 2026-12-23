@@ -520,7 +520,7 @@ async fn create_native(
         let mut view = link_view(created.summary.clone(), None);
         // The link is live without its short name, whatever the shortener answers (§10.6).
         if let Some(spec) = shortener {
-            let uses = crate::bound_use::BoundUses::new(context.clone());
+            let uses = crate::bound_use::BoundUses::default();
             let system = crate::link_duties::shortener(context, endpoint, &uses, &spec);
             match client.shorten_link(view.link, &system).await {
                 Ok(short) => view.short_url = Some(short.as_str().to_owned()),

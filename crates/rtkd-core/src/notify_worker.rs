@@ -246,7 +246,7 @@ impl<G: Gate> UseGate for BridgeGate<'_, G> {
 impl<G: Gate> SecretUse<G> {
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
         Self {
-            uses: BoundUses::new(context.clone()),
+            uses: BoundUses::default(),
             context,
             gate,
             recorded: Default::default(),
@@ -269,6 +269,7 @@ impl<G: Gate> SecretUse<G> {
             .map_err(|error| Error::refused(error.outcome(), "credential content"))?;
         self.uses
             .call(
+                &self.context,
                 &BridgeGate(self.gate.as_ref()),
                 handle,
                 &format!("{CLAUSE}{}", request.operation()),

@@ -13,7 +13,7 @@ use rtk_custodian::{
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 /// A cell attestation lasts this long and is renewed a minute before it lapses.
 const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
@@ -37,23 +37,15 @@ struct Cell {
 }
 
 /// One endpoint process's bound uses: its execution cell, and the handles it has handed the
-/// custodian.
+/// custodian. It holds nothing of the daemon, which every call is given.
+#[derive(Default)]
 pub(crate) struct BoundUses {
-    context: Arc<DispatchContext>,
     cell: tokio::sync::Mutex<Option<Cell>>,
     /// Handles the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
 }
 
 impl BoundUses {
-    pub(crate) fn new(context: Arc<DispatchContext>) -> Self {
-        Self {
-            context,
-            cell: tokio::sync::Mutex::new(None),
-            held: Default::default(),
-        }
-    }
-
     /// The custodian holds the credential an activation made. Activation leaves the secret
     /// message with this endpoint, and a custodian answers a use only for a handle it was handed
     /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
@@ -61,6 +53,7 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
+        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
         record: &secret_state::Record,
@@ -73,7 +66,7 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        let runtime = self.context.endpoint()?;
+        let runtime = context.endpoint()?;
         match gate
             .ask(GateCall::Accept {
                 payload,
@@ -103,14 +96,19 @@ impl BoundUses {
     /// The endpoint's execution cell, registered with the custodian and renewed before it
     /// lapses. An unconfined endpoint is not an isolated cell: the custodian rates its
     /// custody accordingly (PRD §17.5).
-    async fn cell(&self, gate: &impl UseGate, now: Timestamp) -> Result<(SigningKey, Vec<u8>)> {
+    async fn cell(
+        &self,
+        context: &DispatchContext,
+        gate: &impl UseGate,
+        now: Timestamp,
+    ) -> Result<(SigningKey, Vec<u8>)> {
         let mut slot = self.cell.lock().await;
         if let Some(cell) = slot.as_ref()
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
             return Ok((cell.key.clone(), cell.attestation.clone()));
         }
-        let runtime = self.context.endpoint()?;
+        let runtime = context.endpoint()?;
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
         let answer = gate
@@ -142,6 +140,7 @@ impl BoundUses {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call(
         &self,
+        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
         name: &str,
@@ -150,10 +149,10 @@ impl BoundUses {
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     ) -> Result<(UseCall, secret_state::Record)> {
-        let runtime = self.context.endpoint()?;
+        let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = secret_state::load(&self.context.state_dir, handle)?;
-        self.hold(gate, handle, &record).await?;
+        let record = secret_state::load(&context.state_dir, handle)?;
+        self.hold(context, gate, handle, &record).await?;
         let clause: &UseClause = record
             .policy
             .uses
@@ -175,7 +174,7 @@ impl BoundUses {
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
         let now = endpoint.now();
-        let (key, attestation) = self.cell(gate, now).await?;
+        let (key, attestation) = self.cell(context, gate, now).await?;
         let mut nonce = [0; 32];
         rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
         let (space, request_id) = space.unwrap_or_else(|| {
@@ -211,7 +210,7 @@ impl BoundUses {
             facts: GateFacts {
                 model_reservation: None,
                 caller_is_agent: state.caller_is_agent,
-                enforcement: self.context.classes.enforcement,
+                enforcement: context.classes.enforcement,
                 authority_allowed: state.authority_allowed,
                 approvals_satisfied: state.approvals_satisfied,
                 andon_clear: state.andon_clear,

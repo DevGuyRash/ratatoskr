@@ -91,7 +91,7 @@ impl DispatchContext {
             async move { endpoint.sequencer().await.ok() }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(self.clone()),
+            crate::link_duties::run(Arc::downgrade(self)),
         ));
         drivers.insert(
             device,
