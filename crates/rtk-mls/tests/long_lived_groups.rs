@@ -4,7 +4,7 @@
 //! so these groups live in the past and are used now.
 mod common;
 use common::*;
-use rtk_mls::{GroupPolicy, KEY_PACKAGE_LIFETIME};
+use rtk_mls::{Group, GroupPolicy, KEY_PACKAGE_LIFETIME, KeyPackage, Provider};
 use rtk_types::{DurationMs, Timestamp};
 
 fn ago(now: Timestamp, by: DurationMs) -> Timestamp {
@@ -55,4 +55,41 @@ fn a_member_that_was_away_for_weeks_follows_the_commits_it_missed() {
         *bob.decrypt(&w, group, &header, &message).plaintext,
         b"welcome back"[..]
     );
+}
+
+#[test]
+fn an_erased_key_package_opens_no_welcome() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    let kp = bob.key_package(&w);
+    let consent = bob.consent(&w, &kp, space(), alice.certificate.principal);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let messages = group
+        .add_member(
+            &p,
+            &alice.signer,
+            &header,
+            &consent,
+            &w.validation(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    drop(tx);
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    KeyPackage::erase(&p, kp.reference()).unwrap();
+    let policy = GroupPolicy::default();
+    let joined = Group::join(
+        &p,
+        &messages.welcome,
+        &consent,
+        &policy,
+        &w.validation(),
+        |_| Ok(()),
+    );
+    assert!(joined.is_err());
 }

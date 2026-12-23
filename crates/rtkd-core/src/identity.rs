@@ -406,7 +406,11 @@ pub async fn maintenance_round(runtime: &EndpointRuntime) -> Result<()> {
         tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
     }
     let maintained = maintain(runtime).await.map(drop);
-    crate::consent::renew(runtime).await.and(maintained)
+    let erased = runtime.endpoint().erase_ended_key_packages().await;
+    let renewed = crate::consent::renew(runtime).await;
+    maintained
+        .and(renewed)
+        .and(erased.map(drop).map_err(domain))
 }
 
 /// Complete a confirmed identity proposal and publish what it changed.

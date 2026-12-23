@@ -1192,7 +1192,12 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        if self.spaces.contains_key(&cursor.space) {
+        // A device that was removed and added again subscribes anew.
+        if self
+            .spaces
+            .get(&cursor.space)
+            .is_some_and(|sub| !sub.removed)
+        {
             return Ok(());
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
@@ -1202,6 +1207,7 @@ impl Outbox {
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: session.caller.clone(),
+                after: cursor.after,
                 subscriber: Subscriber {
                     session: session.id,
                     tx: self.tx.clone(),
@@ -1402,7 +1408,7 @@ impl Outbox {
         let last = items.last().map(|item| item.seq);
         let recipient = sub.recipient;
         let phase = sub.catch_up;
-        let wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
+        let mut wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
             .into_iter()
             .filter_map(|(seq, generation, record)| {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
@@ -1419,6 +1425,10 @@ impl Outbox {
             .iter()
             .find(|(_, _, record, _)| removes(record, recipient.device))
             .map(|(seq, ..)| *seq);
+        // What follows the removal in the same page is not for it.
+        if let Some(removal) = removed_at {
+            wanted.retain(|(seq, ..)| *seq <= removal);
+        }
         let keys = shared.keys.clone();
         let frames = if wanted.is_empty() {
             Vec::new()
@@ -2426,7 +2436,10 @@ where
             // who holds `bridge:attach` need not administer the space, and an administrator
             // without it cannot attach. Admission of the bridge has its own checks.
             let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH) {
+            // A probationary identity attaches none, whatever its role says (§13.3).
+            if caller.probationary
+                || !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH)
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let authority = crate::context::authority(shared);
@@ -3068,6 +3081,7 @@ where
     let caller_owned = caller.clone();
     let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
+        after: read.after,
         reply,
     })
     .await?;
@@ -3167,6 +3181,7 @@ where
     ask(retry, handle(shared, denial.message.space), |reply| {
         Command::Member {
             caller: caller_owned,
+            after: denial.message.seq,
             reply,
         }
     })

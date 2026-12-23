@@ -137,6 +137,7 @@ pub fn exchange(
         Request::GrantRevoke(args) => Box::pin(unary::<ops::GrantRevoke>(client, args)),
         Request::GrantList(args) => Box::pin(unary::<ops::GrantList>(client, args)),
         Request::AuthorityGet(args) => Box::pin(unary::<ops::AuthorityGet>(client, args)),
+        Request::AuthoritySet(args) => Box::pin(unary::<ops::AuthoritySet>(client, args)),
         Request::ConsentBrokerFilter(args) => {
             Box::pin(unary::<ops::ConsentBrokerFilter>(client, args))
         }
@@ -240,6 +241,13 @@ pub fn exchange(
         Request::Recover(args) => Box::pin(unary::<ops::Recover>(client, args)),
         Request::Report(args) => Box::pin(unary::<ops::Report>(client, args)),
         Request::IntroductionSend(args) => Box::pin(unary::<ops::IntroductionSend>(client, args)),
+        Request::JoinList(args) => Box::pin(unary::<ops::JoinList>(client, args)),
+        Request::JoinGet(args) => Box::pin(unary::<ops::JoinGet>(client, args)),
+        Request::SpaceAutoAdmit(args) => Box::pin(unary::<ops::SpaceAutoAdmit>(client, args)),
+        Request::AvailabilityDeclare(args) => {
+            Box::pin(unary::<ops::AvailabilityDeclare>(client, args))
+        }
+        Request::AvailabilityList(args) => Box::pin(unary::<ops::AvailabilityList>(client, args)),
         Request::DirectoryCard(args) => Box::pin(unary::<ops::DirectoryCard>(client, args)),
         Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
         Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),

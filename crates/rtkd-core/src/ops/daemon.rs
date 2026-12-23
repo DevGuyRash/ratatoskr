@@ -201,12 +201,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
     }
     let mut held = None;
+    let mut rejoining = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
         {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
+        rejoining = endpoint
+            .endpoint()
+            .awaited_readmissions()
+            .await
+            .map_err(domain)?;
         // A broker client that stopped at something it could not handle, a delivery it could not
         // apply, a queued message it could not prepare or a step of its session it could not take,
         // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
@@ -268,6 +274,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             classes: context.classes.clone(),
             held,
             expiring,
+            rejoining,
         },
     )
 }

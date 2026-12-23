@@ -45,6 +45,7 @@ pub(crate) async fn outbox_frame(
                 rotation: None,
                 consents: Vec::new(),
                 permissions: Vec::new(),
+                rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {

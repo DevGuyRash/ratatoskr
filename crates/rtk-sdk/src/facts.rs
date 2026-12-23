@@ -14,7 +14,7 @@ use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
     Signed, Statement, Tombstone,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
@@ -367,16 +367,7 @@ impl PrincipalFacts {
             .iter()
             .max_by_key(|proof| proof.lookup.head.size)
             .into_iter()
-            .flat_map(|proof| &proof.lookup.entry.attributes)
-            .filter_map(|attribute| match attribute {
-                rtk_kt::KtAttribute::Handle(binding)
-                    if binding.principal == self.principal()
-                        && binding.status == rtk_kt::HandleStatus::Active =>
-                {
-                    Some(binding.handle.as_str())
-                }
-                _ => None,
-            })
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -527,6 +518,22 @@ pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
 
 pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
     tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
 }
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
@@ -790,18 +797,16 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     Ok(owners.get(&device).copied())
 }
 
-fn admission_key(
+fn admission_prefix(
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
 ) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(candidate.as_bytes());
     key.extend_from_slice(committer.as_bytes());
     key.extend_from_slice(&package.0);
-    key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -818,28 +823,33 @@ pub(crate) fn record_committer_admission(
         claim.committer,
     )?;
     let statement = admission.verify(&key)?;
-    let key = admission_key(
+    let mut key = admission_prefix(
         statement.space,
         statement.candidate_principal,
         statement.committer,
         statement.key_package_ref,
-        statement.policy_generation,
     );
+    key.extend_from_slice(&statement.policy_generation.to_be_bytes());
     ctx.tx.put(kind::ADMISSION, &key, &admission)
 }
 
+/// The committer's latest claim to admit `candidate` with `package`, among those made under a policy
+/// no newer than `generation`. A change sequenced between the claim and its commit voids no claim:
+/// whether the committer may still admit is asked of the policy itself.
 pub(crate) fn committer_admission(
     tx: &Tx<'_>,
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
+    generation: Generation,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    let admission: Option<Signed<CommitterAdmission>> = tx.get(
-        kind::ADMISSION,
-        &admission_key(space, candidate, committer, package, generation),
-    )?;
+    let claims = admission_prefix(space, candidate, committer, package);
+    let admission = tx
+        .scan::<Signed<CommitterAdmission>>(kind::ADMISSION, &claims)?
+        .into_iter()
+        .map(|(_, admission)| admission)
+        .rfind(|admission| admission.statement.policy_generation <= generation.0);
     if let Some(admission) = &admission {
         let facts = load(tx, admission.statement.committer_principal)?
             .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;

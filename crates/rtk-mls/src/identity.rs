@@ -200,6 +200,17 @@ impl KeyPackage {
             .map_err(|_| Error::Authentication)?;
         Self::checked(kp, p, validation)
     }
+    /// Erase the private half of the KeyPackage `reference` names, once no Welcome sealed to it can
+    /// arrive any more. One that was used to join is gone already, and that is no error.
+    pub fn erase<K: MlsKv>(p: &Provider<'_, K>, reference: KeyPackageRef) -> Result<(), Error> {
+        use openmls::prelude::tls_codec::DeserializeBytes as _;
+        use openmls_traits::storage::StorageProvider as _;
+        let mut named = vec![32];
+        named.extend_from_slice(&reference.0);
+        let named = openmls::prelude::KeyPackageRef::tls_deserialize_exact_bytes(&named)
+            .map_err(|_| Error::Malformed)?;
+        Ok(p.storage().delete_key_package(&named)?)
+    }
     fn checked<K: MlsKv>(
         kp: openmls::prelude::KeyPackage,
         p: &Provider<'_, K>,
