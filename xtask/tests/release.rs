@@ -191,3 +191,46 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
     std::fs::remove_file(programs.join("rtkd")).unwrap();
     assert!(build("third").unwrap_err().contains("rtkd"));
 }
+
+/// §22.8 on a small program: its own paths and its dependency's would both be in it.
+#[test]
+fn a_program_does_not_depend_on_where_it_was_built() {
+    let dir = tempfile::tempdir_in(workspace::target_dir(&workspace::root())).unwrap();
+    let build = |place: &str| {
+        let source = dir.path().join(place);
+        std::fs::create_dir_all(source.join("src")).unwrap();
+        std::fs::write(
+            source.join("Cargo.toml"),
+            "[package]\nname='place'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nitoa='=1.0.18'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("src/main.rs"),
+            "fn main() { let n = std::env::args().count(); println!(\"{} {}\", file!(), itoa::Buffer::new().format(100 / (n - 1))); }\n",
+        )
+        .unwrap();
+        let cargo = xtask::supply::cargo_path();
+        xtask::supply::run(
+            std::process::Command::new(&cargo)
+                .current_dir(&source)
+                .args(["generate-lockfile", "--offline"]),
+        )
+        .unwrap();
+        let built = xtask::supply::release_build(
+            &cargo,
+            &source,
+            &source.join("output"),
+            &[&program("place", "place")],
+        )
+        .unwrap();
+        assert_eq!(built.len(), 1);
+        std::fs::read(&built[0]).unwrap()
+    };
+    let first = build("a");
+    assert!(
+        first == build("another/and/longer/place"),
+        "the two builds differ"
+    );
+    let here = dir.path().to_str().unwrap().as_bytes();
+    assert!(!first.windows(here.len()).any(|window| window == here));
+}

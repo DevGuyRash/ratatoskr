@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
 
 ## Start your first endpoint
 
@@ -134,4 +134,5 @@ Process tests use temporary state and build their own binaries. Put PostgreSQL 1
 - [Product requirements](context/PRD.md) and [feature inventory](context/spec/00-feature-inventory.md)
 - [Architecture and crate boundaries](docs/ARCHITECTURE.md)
 - [Feature owners, part A](docs/feature-map-a.md) and [part B](docs/feature-map-b.md)
-- [Dependencies](docs/DEPENDENCIES.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Dependencies](docs/DEPENDENCIES.md), [first-party components](docs/COMPONENTS.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Security policy](SECURITY.md) and [how a release is made](docs/RELEASING.md)
