@@ -367,16 +367,7 @@ impl PrincipalFacts {
             .iter()
             .max_by_key(|proof| proof.lookup.head.size)
             .into_iter()
-            .flat_map(|proof| &proof.lookup.entry.attributes)
-            .filter_map(|attribute| match attribute {
-                rtk_kt::KtAttribute::Handle(binding)
-                    if binding.principal == self.principal()
-                        && binding.status == rtk_kt::HandleStatus::Active =>
-                {
-                    Some(binding.handle.as_str())
-                }
-                _ => None,
-            })
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -527,6 +518,55 @@ pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
 
 pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
     tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
+}
+
+/// What this endpoint holds of `principal`, as it is shown to somebody who never met it: the
+/// devices as KT holds them now, not every lookup that showed them.
+pub(crate) fn presented(tx: &Tx<'_>, principal: PrincipalId) -> Result<PrincipalFacts> {
+    let mut facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let newest = facts
+        .kt
+        .iter()
+        .filter(|proof| {
+            matches!(
+                proof.lookup.identifier,
+                rtk_kt::LookupIdentifier::Principal(_)
+            )
+        })
+        .max_by_key(|proof| proof.lookup.head.size)
+        .cloned();
+    facts.kt = newest.into_iter().collect();
+    Ok(facts)
+}
+
+/// Authenticate facts a stranger presented and keep what they prove. Facts older than those
+/// already held prove nothing new, and are no reason to refuse who presents them.
+pub(crate) fn learn(ctx: &Ctx<'_>, facts: PrincipalFacts) -> Result<()> {
+    let principal = facts.principal();
+    match crate::receive::verdict(record(ctx.tx, &ctx.inner.trust, ctx.now, facts))? {
+        Err(outcome)
+            if outcome != Outcome::PolicyInputStale || load(ctx.tx, principal)?.is_none() =>
+        {
+            Err(outcome.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.

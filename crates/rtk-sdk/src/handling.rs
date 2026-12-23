@@ -178,6 +178,7 @@ pub(crate) fn dispatch_failed(
                 queue.dead_letter(message, reason, ctx.now)?;
                 save(ctx, queue, message)?;
             }
+            crate::reputation::quarantined(ctx, message)?;
             crate::InboxState::Held(Outcome::Failed)
         }
     };
@@ -333,6 +334,9 @@ pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
             Outcome::Failed
         };
         let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+        if matches!(decision, RetryDecision::Quarantine) {
+            crate::reputation::quarantined(ctx, message)?;
+        }
         if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
             inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
                 crate::InboxState::Pending
@@ -392,6 +396,9 @@ impl Endpoint {
             let mut queue = queue(ctx, message)?;
             if let Some(reason) = failure {
                 let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+                if matches!(decision, RetryDecision::Quarantine) {
+                    crate::reputation::quarantined(ctx, message)?;
+                }
                 if matches!(
                     decision,
                     RetryDecision::DeadLetter | RetryDecision::Quarantine

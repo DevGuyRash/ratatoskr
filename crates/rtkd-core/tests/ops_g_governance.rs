@@ -976,8 +976,8 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     })
     .await
     .unwrap();
-    let rtk_sdk::JoinHandoff::Invitation(invitation) = rtk_codec::from_slice(&bytes).unwrap()
-    else {
+    let step: rtk_sdk::JoinStep = rtk_codec::from_slice(&bytes).unwrap();
+    let rtk_sdk::JoinHandoff::Invitation(invitation) = step.handoff else {
         panic!("approval invitation")
     };
     let rtk_sdk::JoinHandoff::Offer(mut offer) = f.members[2]
@@ -996,7 +996,13 @@ async fn a_rejected_join_offer_notifies_the_requester() {
             f.space,
             request,
             vec![],
-            Some(rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Offer(offer)).unwrap()),
+            Some(
+                rtk_codec::to_vec(&rtk_sdk::JoinStep {
+                    facts: Vec::new(),
+                    handoff: rtk_sdk::JoinHandoff::Offer(offer),
+                })
+                .unwrap(),
+            ),
             Some(f.members[0].principal()),
             support::WAIT,
         )

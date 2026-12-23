@@ -449,13 +449,26 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
-                crate::reputation::apply_response(
+                if let Err(error) = crate::reputation::apply_response(
                     ctx,
                     message,
                     sender,
                     header.statement.sender_device,
                     bytes,
-                )?;
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::reputation::SIGNAL_CONTROL if !own && !history_only => {
+                if let Err(error) = crate::reputation::apply_signal(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
             }
             #[cfg(feature = "gateway")]
             "link-created" if !history_only => {
@@ -583,6 +596,11 @@ pub(crate) fn apply_sequenced(
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
             // so one read from history applies as a live one does (§23.4).
+            crate::availability::CONTROL => {
+                if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::withdrawal::CONTROL => {
                 if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));
@@ -718,6 +736,9 @@ pub(crate) fn apply_sequenced(
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
             ctx.tx
                 .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+        }
+        Payload::DefectReport(_) if own && !history_only => {
+            crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
         }
         Payload::State(write) => {
             let key = register_key(record.space, &write.register);

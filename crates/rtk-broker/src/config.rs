@@ -418,6 +418,8 @@ pub struct RateLimits {
     pub card_creation: Rate,
     /// Join requests, per identity and per org.
     pub join_requests: Rate,
+    /// Joins, per joining identity and per org.
+    pub joins: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
@@ -444,6 +446,7 @@ impl Default for RateLimits {
             space_creation: Rate::new(30, 60_000),
             card_creation: Rate::new(5, 3_600_000),
             join_requests: Rate::new(10, 3_600_000),
+            joins: Rate::new(120, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
             sessions: Rate::new(30, 60_000),

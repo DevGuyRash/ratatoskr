@@ -76,9 +76,12 @@ impl DispatchContext {
         }
     }
     pub async fn resume_joins(&self) {
-        let Ok(endpoint) = self.endpoint() else {
-            return;
-        };
+        if let Ok(endpoint) = self.endpoint() {
+            self.resume_joins_of(endpoint).await;
+        }
+    }
+    /// Keep the join exchanges of `endpoint` moving while this daemon runs.
+    pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
         if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
@@ -86,7 +89,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_reader().await.ok()))
+            }
         });
         drivers.insert(device, driver);
     }
@@ -344,6 +350,9 @@ pub async fn dispatch_with_caller(
         DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
             directory::dispatch(operation, request, context).await
         }
+        AvailabilityDeclare | AvailabilityList => {
+            directory::availability(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
@@ -355,6 +364,7 @@ pub async fn dispatch_with_caller(
         | SpaceList
         | SpaceGet
         | SpaceUpdate
+        | SpaceAutoAdmit
         | SpaceLeave
         | SpaceInvite
         | SpaceRemove
@@ -441,6 +451,8 @@ pub async fn dispatch_with_caller(
         | ProposalGet
         | Join
         | JoinApprove
+        | JoinList
+        | JoinGet
         | Andon
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste

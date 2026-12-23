@@ -799,6 +799,129 @@
     },
     "schema": "cli.json.device.rotate/4"
   },
+  "availability.declare": {
+    "operation": "availability.declare",
+    "reply": {
+      "result": {
+        "declared_at": 1000,
+        "dormant_capable": true,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "quiet_hours": {
+          "from": 22,
+          "until": 7
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.availability.declare/1"
+  },
+  "availability.list": {
+    "operation": "availability.list",
+    "reply": {
+      "result": [
+        {
+          "declared_at": 1000,
+          "dormant_capable": true,
+          "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quiet_hours": {
+            "from": 22,
+            "until": 7
+          }
+        }
+      ],
+      "status": "completed"
+    },
+    "schema": "cli.json.availability.list/1"
+  },
+  "join.get": {
+    "operation": "join.get",
+    "reply": {
+      "result": {
+        "client_class": "native",
+        "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires": 5000,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "principal_kind": "service",
+        "key_custody": "operated-by Example Org",
+        "destinations": [
+          {
+            "destination": "gateway",
+            "endpoint_local": false,
+            "host_operated": false,
+            "operator": "Example Org",
+            "infrastructure": "Example Cloud"
+          }
+        ],
+        "untrusted_note": "Please admit me"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.join.get/1"
+  },
+  "join.list": {
+    "operation": "join.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "client_class": "native",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires": 5000,
+            "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "principal_kind": "service",
+            "key_custody": "operated-by Example Org",
+            "destinations": [
+              {
+                "destination": "gateway",
+                "endpoint_local": false,
+                "host_operated": false,
+                "operator": "Example Org",
+                "infrastructure": "Example Cloud"
+              }
+            ],
+            "untrusted_note": "Please admit me"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.join.list/1"
+  },
+  "space.auto_admit": {
+    "operation": "space.auto_admit",
+    "reply": {
+      "result": {
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "label": "sealed",
+        "name": "team",
+        "policy_generation": 3,
+        "required_capabilities": [
+          "template.team"
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.auto_admit/1"
+  },
   "directory.card": {
     "operation": "directory.card",
     "reply": {
@@ -8260,7 +8383,11 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "evidence_available": true,
-            "observation": "accepted contribution",
+            "observation": "defect-report",
+            "observed_at": 1000,
+            "observer": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "subject": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "weight_permille": 500,
             "response": {
               "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "seq": 7,
@@ -8272,7 +8399,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.reputation.inspect/2"
+    "schema": "cli.json.reputation.inspect/3"
   },
   "reputation.respond": {
     "operation": "reputation.respond",

@@ -15,8 +15,7 @@ use rtk_broker::SpacePolicy;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, CardAck, CardEdit, CardPublish, CardRead, CardState, CardUnlist,
-    JoinRequestSubmit, Notice,
-    NoticeDeliver, PolicyChange, SpaceCreate,
+    JoinRequestSubmit, Notice, NoticeDeliver, PolicyChange, SpaceCreate,
 };
 use rtk_policy::Right;
 use rtk_proto::{
@@ -418,6 +417,27 @@ async fn principal_probation(env: Env) {
         card: principal_card(&linked_id, 1, WakeTier::D, "Link enrollee"),
     };
     assert_eq!(refused(&linked.call(&publish).await), Outcome::PolicyDenied);
+    // Nor does it attach a bridge, even in a space of its own whose roles let it.
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(linked_id.principal);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .insert(right("bridge:attach"));
+    let created = linked
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    let bridge = rtk_broker::wire::BridgeDeclare {
+        space,
+        registration: rtk_types::RegistrationId::from_bytes([7; 16]),
+    };
+    assert_eq!(refused(&linked.call(&bridge).await), Outcome::PolicyDenied);
     open_or_refusal::<CardAck>(
         &issuer
             .call(&CardPublish {
@@ -453,6 +473,8 @@ async fn principal_probation(env: Env) {
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&linked.call(&bridge).await)
+        .expect("released from probation, its role decides");
     let replay: AuthorityAck = open_or_refusal(&issuer.call(&release).await).unwrap();
     assert!(
         replay.deduplicated,

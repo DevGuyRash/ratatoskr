@@ -231,6 +231,7 @@ pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result
     }
     if let Some(denial) = &report.denial {
         queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+        crate::reputation::bounced(ctx, denial.message, &denial.outcome)?;
     }
     Ok(())
 }

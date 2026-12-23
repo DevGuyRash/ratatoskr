@@ -2838,6 +2838,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        self.limit_joins(&commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3653,6 +3654,39 @@ where
         Ok(adds
             .iter()
             .all(|added| waiting.contains(&added.statement.principal)))
+    }
+
+    /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
+    /// admits it. A further device of a present member is no join.
+    async fn limit_joins(&self, commit: &MembershipCommit, now: Timestamp) -> BrokerResult<()> {
+        let members = self.roster.principals();
+        let mut seen = BTreeSet::new();
+        for permission in &commit.permissions {
+            let joining = &permission.statement;
+            if joining.consent.is_none()
+                || members.contains(&joining.principal)
+                || !seen.insert(joining.principal)
+            {
+                continue;
+            }
+            let probationary = self
+                .shared
+                .probationary(joining.org, joining.principal)
+                .await?;
+            let rates = &self.shared.rates;
+            if !self.shared.limiter.allow_principal(
+                "join",
+                (joining.principal, joining.org, probationary),
+                rates.joins,
+                rates,
+                now,
+            ) {
+                return Err(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(rates.joins.per_ms),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and

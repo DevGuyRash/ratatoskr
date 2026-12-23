@@ -516,13 +516,25 @@ impl Fixture {
         client.wait_accepted(id, WAIT).await.unwrap();
         let id = endpoint.rotate_admission_key(self.space).await.unwrap();
         client.wait_accepted(id, WAIT).await.unwrap();
-        endpoint
-            .publish_admission_card(
-                &client,
+        let base = endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let (id, _) = endpoint
+            .change_space_policy(
                 self.space,
-                "governance join tests".into(),
-                "public HPKE key".into(),
+                base,
+                rtk_sdk::space_management::PolicyChange {
+                    discoverability: Some(rtk_types::Discoverability::Listed),
+                    ..Default::default()
+                },
             )
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        endpoint
+            .publish_managed_policy(&client, self.space)
             .await
             .unwrap();
     }

@@ -513,6 +513,20 @@ impl EndpointRuntime {
             .map(crate::monitoring::Monitor::kt_source)
     }
 
+    /// Where this daemon reads the KT entries of principals it never met: the provisioned
+    /// monitoring source, or else the attached broker's public surface. What either answers is
+    /// verified against the pinned log and witnesses.
+    pub(crate) async fn kt_reader(&self) -> Result<rtk_sdk::KtSource> {
+        if let Some(source) = self.kt_source().await {
+            return Ok(source);
+        }
+        let (broker, ..) = self.broker_http_parameters().await?;
+        Ok(rtk_sdk::KtSource {
+            network: self.link_network(&broker).await?,
+            broker,
+        })
+    }
+
     /// The extension service, when the operator provisioned modules for this endpoint.
     pub fn extensions(&self) -> Result<&Arc<crate::extension::Extensions>> {
         self.extensions.as_ref().ok_or_else(|| {
