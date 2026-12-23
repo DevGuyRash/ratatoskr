@@ -191,6 +191,19 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            if let rtk_sdk::TypedDecision::AcknowledgeEvidenceGap(_) =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                let client = endpoint.sequencer().await?;
+                rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
+                    .reconcile_evidence_gap(&client, input.proposal, confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
             | rtk_sdk::TypedDecision::AirlockAsk(_) =

@@ -300,7 +300,7 @@ async fn live_handles(
     (handles, unknown)
 }
 
-fn kebab(value: &impl serde::Serialize) -> Result<String> {
+pub(super) fn kebab(value: &impl serde::Serialize) -> Result<String> {
     match serde_json::to_value(value) {
         Ok(Value::String(text)) => Ok(text),
         Ok(Value::Object(fields)) if fields.len() == 1 => {

@@ -1571,12 +1571,76 @@ impl EffectRunner {
     /// into the space so the executors learn it: `confirmed-done` completes the effect,
     /// `abandoned` ends it, `confirmed-not-done` allows one deliberate re-run under the next
     /// attempt epoch.
+    ///
+    /// Where the evidence of earlier attempts is incomplete the decision is a person's (§20.1):
+    /// it is refused with a proposal, which [`Self::reconcile_evidence_gap`] completes.
     pub async fn reconcile(
         &self,
         client: &BrokerClient,
         space: SpaceId,
         request: RequestId,
         resolution: Resolution,
+    ) -> Result<()> {
+        self.settle(client, space, request, resolution, false).await
+    }
+
+    /// Complete the evidence-gap decision `proposal` with the ceremony confirmation of the
+    /// person who made it, on a channel no agent can drive, and record it. The proposal is spent
+    /// once the resolution is journaled; until then the same confirmation resumes it.
+    pub async fn reconcile_evidence_gap(
+        &self,
+        client: &BrokerClient,
+        proposal: rtk_types::ProposalId,
+        confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<()> {
+        let decided = self
+            .endpoint
+            .run(move |ctx| {
+                use crate::ceremony::{self, TypedDecision};
+                let pending = ceremony::pending(ctx.tx, proposal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let TypedDecision::AcknowledgeEvidenceGap(decided) = ceremony::decision(&pending)?
+                else {
+                    return Err(Outcome::Malformed.into());
+                };
+                let principal = ctx.principal()?;
+                if pending.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                let devices = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                ceremony::complete(
+                    &pending,
+                    &confirmation,
+                    &devices,
+                    ceremony::Separation::Required,
+                    ctx.now,
+                )?;
+                Ok(decided)
+            })
+            .await?;
+        self.settle(
+            client,
+            decided.space,
+            decided.request,
+            decided.resolution,
+            true,
+        )
+        .await?;
+        self.endpoint
+            .run(move |ctx| ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes()))
+            .await
+    }
+
+    async fn settle(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        resolution: Resolution,
+        confirmed: bool,
     ) -> Result<()> {
         let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
@@ -1612,6 +1676,32 @@ impl EffectRunner {
             .map_or(AttemptId::from_bytes([0; 16]), |record| {
                 record.statement.attempt_id
             });
+        if !confirmed {
+            let unattempted = prior.is_empty();
+            self.endpoint
+                .run_changed(move |ctx| {
+                    let gap = unattempted
+                        || match &local {
+                            Some(log) => pending_reconciliation(ctx, log)? == Some(true),
+                            None => false,
+                        };
+                    if !gap {
+                        return Ok(Ok(()));
+                    }
+                    Ok(Err(crate::ceremony::require(
+                        ctx,
+                        crate::ceremony::TypedDecision::AcknowledgeEvidenceGap(
+                            crate::ceremony::EvidenceGapDecision {
+                                space,
+                                request,
+                                resolution,
+                            },
+                        ),
+                        DurationMs::from_days(1),
+                    )?))
+                })
+                .await??;
+        }
         let previous: Vec<Signed<ReconciliationRecord>> = self
             .endpoint
             .run(move |ctx| {

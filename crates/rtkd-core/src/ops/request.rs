@@ -844,6 +844,28 @@ pub(super) async fn dispatch(
                 .reconcile(&client, space, input.request, input.resolution)
                 .await
                 .map_err(domain)?;
+            if !input.note.trim().is_empty() {
+                // The journal is the host's to keep, so the words go into the space, sealed.
+                let info = endpoint
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .send_text(
+                        space,
+                        info.main_thread,
+                        format!(
+                            "Reconciled {} as {}: {}",
+                            input.request,
+                            super::security::kebab(&input.resolution)?,
+                            input.note
+                        ),
+                    )
+                    .await
+                    .map_err(domain)?;
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         _ => unavailable(operation, "request operation is not assembled"),

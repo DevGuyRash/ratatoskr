@@ -327,6 +327,54 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         TypedAnswer::OutcomeUnknown(answer) if answer.effects.is_empty()
     ));
 
+    // Nothing here says whether anybody attempted this request, so what became of it is an
+    // evidence-gap decision (§20.1): a caller of the API gets a proposal, and records nothing.
+    let request = completed(
+        asked
+            .daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread: completed(
+                    asked
+                        .daemon
+                        .call::<ops::ThreadList>(&PageRequest {
+                            space: Some(space),
+                            ..Default::default()
+                        })
+                        .await,
+                )
+                .items[0]
+                    .thread,
+                request: RequestId::from_bytes([70; 16]),
+                operation: "send".into(),
+                args: serde_json::json!({"text": "work"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(10)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([71; 16]),
+            })
+            .await,
+    )
+    .request;
+    let resolution = serde_json::json!({
+        "request": request,
+        "attempt": null,
+        "resolution": rtk_proto::Resolution::ConfirmedDone,
+        "note": "",
+    })
+    .to_string();
+    let (status, reply) = asked
+        .daemon
+        .cli(&["reconcile", "--args", &resolution], None)
+        .await;
+    assert!(!status.success(), "{reply}");
+    assert_eq!(reply["reply"]["outcome"], "ceremony-required", "{reply}");
+    assert!(reply["reply"]["proposal_id"].is_string(), "{reply}");
+
     let guarantee = asked
         .ask(
             &[
