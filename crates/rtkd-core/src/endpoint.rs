@@ -184,6 +184,11 @@ impl BrokerSession {
                 if let Err(error) = client.drive_deposits().await {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
                 }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.burn_copies().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                }
                 // A device that shares no space with whoever changed the org's root learns of it
                 // here (§18.6).
                 if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
