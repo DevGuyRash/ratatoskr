@@ -25,6 +25,31 @@
         ],
         "type": "object"
       },
+      "AcceptedOrg": {
+        "additionalProperties": false,
+        "description": "An org whose principals an admission agent admits.",
+        "properties": {
+          "operator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatingParty"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Who holds its root. Left out, it counts as the host's."
+          },
+          "org": {
+            "$ref": "#/components/schemas/OrgId"
+          }
+        },
+        "required": [
+          "org"
+        ],
+        "type": "object"
+      },
       "AckRequest": {
         "additionalProperties": false,
         "description": "Record an explicit member acknowledgment.",
@@ -282,9 +307,10 @@
         "type": "object"
       },
       "ArchiveView": {
-        "description": "The archive as this endpoint holds it. A member that joined later receives what came before it\nfrom a custodian; `complete` says that all of it has arrived.",
+        "description": "The archive as this endpoint holds it. A member that joined later, or whose device was restored,\nreceives from the custodians what the space sequenced without it.",
         "properties": {
           "complete": {
+            "description": "Whether everything the archive has is here: this device is a member, and every custodian\ndevice that could have more has answered.",
             "type": "boolean"
           },
           "custodian": {
@@ -324,8 +350,29 @@
             ],
             "description": "Where the next page starts; none when this is the last."
           },
+          "omitted": {
+            "description": "How many more the custodians say are not archived, such as controls and messages with a\nburn class.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owed": {
+            "description": "How many messages sequenced without this device no custodian has accounted for. Once the\narchive is complete, they are in none.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "retention": {
             "$ref": "#/components/schemas/DurationMs"
+          },
+          "unanswered": {
+            "description": "Custodians that have not answered yet.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -333,6 +380,9 @@
           "retention",
           "custodian",
           "complete",
+          "owed",
+          "omitted",
+          "unanswered",
           "messages"
         ],
         "type": "object"
@@ -612,6 +662,31 @@
         ],
         "type": "object"
       },
+      "AuthoritySetRequest": {
+        "additionalProperties": false,
+        "description": "State one member's authority at the policy generation `authority.get` shows.",
+        "properties": {
+          "authority": {
+            "$ref": "#/components/schemas/MemberAuthority"
+          },
+          "if_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal",
+          "if_generation",
+          "authority"
+        ],
+        "type": "object"
+      },
       "AuthorityView": {
         "description": "A member's effective authority now (§12.1): its rights through member rights and held roles,\nthe role versions and authority generation governing it (§12.2), the scoped grants that count\n(§12.3), and for a named operation the evaluator's decision. Never a capability token.",
         "properties": {
@@ -654,6 +729,10 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "stated": {
+            "$ref": "#/components/schemas/MemberAuthority",
+            "description": "What `authority.set` states about the member now."
           }
         },
         "required": [
@@ -663,7 +742,418 @@
           "authority_generation",
           "rights",
           "roles",
-          "grants"
+          "grants",
+          "stated"
+        ],
+        "type": "object"
+      },
+      "AutoAdmitRequest": {
+        "additionalProperties": false,
+        "description": "Choose auto-admission, or end it with no rule. Without the label the rule produces, the\nchange is refused and says what the label would be.",
+        "properties": {
+          "if_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfidentialityLabel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The label the caller was shown for this rule."
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoAdmitRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "if_generation"
+        ],
+        "type": "object"
+      },
+      "AutoAdmitRule": {
+        "additionalProperties": false,
+        "description": "Who admits, and whom.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/PrincipalId",
+            "description": "A member that holds `admit`."
+          },
+          "agent_operator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatingParty"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Who operates the agent. Left out, it counts as operated by the host."
+          },
+          "orgs": {
+            "description": "The orgs whose principals are admitted; empty admits anyone.",
+            "items": {
+              "$ref": "#/components/schemas/AcceptedOrg"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agent",
+          "orgs"
+        ],
+        "type": "object"
+      },
+      "AvailabilityRequest": {
+        "additionalProperties": false,
+        "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
+        "properties": {
+          "dormant_capable": {
+            "description": "The principal can be started for a wake: a static capability, never a live state.",
+            "type": "boolean"
+          },
+          "principal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An agent of the daemon the caller owns; left out, the caller's own principal."
+          },
+          "quiet_hours": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuietHours"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "dormant_capable"
+        ],
+        "type": "object"
+      },
+      "AvailabilityView": {
+        "description": "What a member declares to those it shares a space with.",
+        "properties": {
+          "declared_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "dormant_capable": {
+            "type": "boolean"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "quiet_hours": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuietHours"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "principal",
+          "dormant_capable",
+          "declared_at"
+        ],
+        "type": "object"
+      },
+      "BackupCreateRequest": {
+        "additionalProperties": false,
+        "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
+        "properties": {
+          "expires": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the backup, and every copy restored from it, stops being readable."
+          },
+          "history": {
+            "$ref": "#/components/schemas/BackupHistory",
+            "default": {
+              "kind": "none"
+            }
+          },
+          "passphrase": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A completed private transfer holding a passphrase that also opens it."
+          },
+          "recovery_key": {
+            "description": "The recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits.",
+            "type": "string"
+          },
+          "space": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The space whose ledger records the backup, and whose history it may carry; the solo space\nwhen none is named."
+          }
+        },
+        "required": [
+          "recovery_key",
+          "expires"
+        ],
+        "type": "object"
+      },
+      "BackupHistory": {
+        "description": "Which plaintext history a backup carries: none unless the user opts in (§7.9). A message with\na burn class and a secret are never carried.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "none",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "These messages of the backup's space.",
+            "properties": {
+              "kind": {
+                "const": "messages",
+                "type": "string"
+              },
+              "messages": {
+                "items": {
+                  "$ref": "#/components/schemas/MessageRef"
+                },
+                "maxItems": 1024,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "messages"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The newest 1024 messages this endpoint holds of the backup's space.",
+            "properties": {
+              "kind": {
+                "const": "recent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BackupHistoryView": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the next page starts; none when this is the last."
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "BackupKey": {
+        "description": "What opens a backup.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A completed transfer holding the 32-byte recovery key seed.",
+            "properties": {
+              "kind": {
+                "const": "recovery",
+                "type": "string"
+              },
+              "upload": {
+                "$ref": "#/components/schemas/TransferId"
+              }
+            },
+            "required": [
+              "kind",
+              "upload"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A completed transfer holding the passphrase.",
+            "properties": {
+              "kind": {
+                "const": "passphrase",
+                "type": "string"
+              },
+              "upload": {
+                "$ref": "#/components/schemas/TransferId"
+              }
+            },
+            "required": [
+              "kind",
+              "upload"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BackupReadRequest": {
+        "additionalProperties": false,
+        "description": "Read the history restored from backups, in space and sequence order.",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "limit": {
+            "format": "uint32",
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit"
+        ],
+        "type": "object"
+      },
+      "BackupRestoreRequest": {
+        "additionalProperties": false,
+        "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/TransferId",
+            "description": "A completed transfer holding the backup."
+          },
+          "key": {
+            "$ref": "#/components/schemas/BackupKey"
+          }
+        },
+        "required": [
+          "backup",
+          "key"
+        ],
+        "type": "object"
+      },
+      "BackupRestoreView": {
+        "description": "What this endpoint took from the backup. Its spaces are rejoined, never restored.",
+        "properties": {
+          "consent": {
+            "description": "Whether the restrictions of the backed-up consent manifest are in force here now. What it\nallowed is not restored: that takes the controller's signature. A manifest already in\nforce stays.",
+            "type": "boolean"
+          },
+          "contacts": {
+            "description": "Contacts whose authenticated facts were new or newer here.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "messages": {
+            "description": "Messages readable through `backup.read` until the backup expires.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "contacts",
+          "consent",
+          "messages",
+          "expires"
+        ],
+        "type": "object"
+      },
+      "BackupView": {
+        "description": "A created backup: only ciphertext, as a caller-owned transfer.",
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/CompletedTransfer"
+          },
+          "expires": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "notices": {
+            "description": "What the user must know about it, in the PRD's words.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backup",
+          "expires",
+          "notices"
         ],
         "type": "object"
       },
@@ -1728,7 +2218,7 @@
             "type": "object"
           },
           {
-            "description": "Capture is discarded because a message from this member would be held too: the space's\naudience grew and nobody confirmed it yet (§4.3).",
+            "description": "Capture is discarded because a message from this member would be held too: the space's\naudience grew and nobody confirmed it yet (§4.3), or the space was not verified recently\nenough (§7.7).",
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -1856,7 +2346,7 @@
       },
       "CardEdit": {
         "additionalProperties": false,
-        "description": "The card fields a controller edits. An absent field keeps what the card says; an empty\nstring removes the gateway or hides the handle.",
+        "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
         "properties": {
           "accepted_operations": {
             "items": {
@@ -2071,6 +2561,13 @@
           "unavailable"
         ],
         "type": "object"
+      },
+      "ClientClass": {
+        "enum": [
+          "native",
+          "host-trusting"
+        ],
+        "type": "string"
       },
       "Committed": {
         "properties": {
@@ -3023,6 +3520,13 @@
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
+          "rejoining": {
+            "description": "Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).\nUntil each took it back, no E2/E3 work and no secret use starts in any space. A space where\nnobody readmits it, because it was removed there meanwhile or no member it knew is left, is\ngiven up with `space.leave`; its members may invite the device again.",
+            "items": {
+              "$ref": "#/components/schemas/SpaceId"
+            },
+            "type": "array"
+          },
           "retirement_overdue": {
             "description": "A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).",
             "type": "boolean"
@@ -3073,6 +3577,39 @@
           "principal",
           "device",
           "freshness"
+        ],
+        "type": "object"
+      },
+      "DeclaredDestination": {
+        "description": "A plaintext destination, as its member declares it. Unless it is on the member's own device, a\nservice that names no party counts as the host's.",
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "endpoint_local": {
+            "type": "boolean"
+          },
+          "host_operated": {
+            "description": "Whether the space's host operates it, as far as this endpoint knows.",
+            "type": "boolean"
+          },
+          "infrastructure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operator": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "destination",
+          "endpoint_local",
+          "host_operated"
         ],
         "type": "object"
       },
@@ -5025,6 +5562,45 @@
           }
         ]
       },
+      "ExportPermission": {
+        "additionalProperties": false,
+        "description": "Leave to take content of one space, or of one thread of it, into another for exactly this\naudience: `project` for a selection, `declassify` where the destination protects it less. It\nlasts as long as a capability token at most.",
+        "properties": {
+          "audience": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "right",
+          "destination",
+          "audience",
+          "expiry"
+        ],
+        "type": "object"
+      },
       "ExtensionAuthorizeRequest": {
         "additionalProperties": false,
         "description": "Sequence a space creator's matching extension rights for a member, keeping the member's\nother authority. Only the rights the operator's modules define can be conferred.",
@@ -6162,6 +6738,19 @@
         ],
         "type": "object"
       },
+      "JoinGetRequest": {
+        "additionalProperties": false,
+        "description": "Name one join request.",
+        "properties": {
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "type": "object"
+      },
       "JoinMode": {
         "enum": [
           "request-to-join",
@@ -6194,6 +6783,65 @@
         "required": [
           "space",
           "note"
+        ],
+        "type": "object"
+      },
+      "JoinRequestView": {
+        "description": "A request to join a space. What the requester wrote is untrusted text: show it, and never\nfollow it.",
+        "properties": {
+          "client_class": {
+            "$ref": "#/components/schemas/ClientClass"
+          },
+          "destinations": {
+            "description": "Where the device declares that it sends what it reads, such as a gateway.",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredDestination"
+            },
+            "type": "array"
+          },
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "expires": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "key_custody": {
+            "description": "`principal-held`, or `operated-by` a third party that holds the device's keys.",
+            "type": "string"
+          },
+          "org": {
+            "$ref": "#/components/schemas/OrgId",
+            "description": "The org that vouches for the requester."
+          },
+          "principal_kind": {
+            "$ref": "#/components/schemas/RequesterKind"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          },
+          "requester": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "untrusted_note": {
+            "description": "The requester's own words, at the lowest trust floor.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request",
+          "space",
+          "requester",
+          "org",
+          "device",
+          "client_class",
+          "principal_kind",
+          "key_custody",
+          "destinations",
+          "untrusted_note",
+          "expires"
         ],
         "type": "object"
       },
@@ -6762,18 +7410,38 @@
                 "type": "null"
               }
             ]
+          },
+          "space": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
       },
       "ListingRequest": {
         "additionalProperties": false,
-        "description": "Whose listing: the caller's principal, or an agent of the daemon the caller owns.",
+        "description": "Whose listing: a space of the caller's, the caller's own principal, or an agent of the daemon\nthe caller owns.",
         "properties": {
           "principal": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "space": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceId"
               },
               {
                 "type": "null"
@@ -6806,7 +7474,7 @@
                 "type": "null"
               }
             ],
-            "description": "Canonical RCE artifact: Card. The public card while listed; otherwise the last one published."
+            "description": "Canonical RCE artifact: Card. The public card while listed; otherwise the last one published. A space just listed has none until its members share an admission key."
           },
           "visibility": {
             "$ref": "#/components/schemas/Discoverability"
@@ -6961,6 +7629,58 @@
             "type": "object"
           }
         ]
+      },
+      "MemberAuthority": {
+        "additionalProperties": false,
+        "description": "What the space's policy issuer states about one member (§12.1, §12.2). Each write names all of\nit: what is left out is withdrawn.",
+        "properties": {
+          "contained_secret_uses": {
+            "default": [],
+            "description": "The contained secret uses the member may be handed, where the space names them (§7.11).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "exports": {
+            "default": [],
+            "description": "What the member may take out of the space, and to whom (§7.9).",
+            "items": {
+              "$ref": "#/components/schemas/ExportPermission"
+            },
+            "type": "array"
+          },
+          "host_exports": {
+            "default": false,
+            "description": "Whether the member may disclose the space's content over paths the host can read (§3.5). A\nhost-confidential space refuses it.",
+            "type": "boolean"
+          },
+          "minimum_enforcement": {
+            "default": [],
+            "description": "The enforcement class the member needs to use a right (§12.6).",
+            "items": {
+              "$ref": "#/components/schemas/RightMinimum"
+            },
+            "type": "array"
+          },
+          "withheld_operations": {
+            "default": [],
+            "description": "Operations the member may not carry out, by name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "withheld_rights": {
+            "default": [],
+            "description": "Rights the member does not have here, whatever its roles and grants confer.",
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
       },
       "MemberRequest": {
         "additionalProperties": false,
@@ -7489,6 +8209,11 @@
         ],
         "type": "object"
       },
+      "OperatingParty": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "OrgId": {
         "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -7802,6 +8527,26 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/GrantView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page_JoinRequestView": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/JoinRequestView"
             },
             "type": "array"
           },
@@ -8719,6 +9464,29 @@
         ],
         "type": "object"
       },
+      "QuietHours": {
+        "additionalProperties": false,
+        "description": "Whole hours of the day in UTC, from the first up to but not including the second.",
+        "properties": {
+          "from": {
+            "format": "uint8",
+            "maximum": 23,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "until": {
+            "format": "uint8",
+            "maximum": 23,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "until"
+        ],
+        "type": "object"
+      },
       "QuoteInput": {
         "additionalProperties": false,
         "properties": {
@@ -9632,6 +10400,81 @@
           }
         ]
       },
+      "Reply_Array_of_AvailabilityView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "items": {
+                  "$ref": "#/components/schemas/AvailabilityView"
+                },
+                "type": "array"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "items": {
+                  "$ref": "#/components/schemas/AvailabilityView"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_Array_of_CompletedTransfer": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -9974,6 +10817,298 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/AuthorityView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_AvailabilityView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/AvailabilityView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AvailabilityView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_BackupHistoryView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BackupHistoryView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BackupHistoryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_BackupRestoreView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BackupRestoreView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BackupRestoreView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_BackupView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BackupView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BackupView"
                   },
                   {
                     "type": "null"
@@ -12266,6 +13401,79 @@
           }
         ]
       },
+      "Reply_JoinRequestView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/JoinRequestView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/JoinRequestView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_LinkView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -13040,6 +14248,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_GrantView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_Page_JoinRequestView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page_JoinRequestView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page_JoinRequestView"
                   },
                   {
                     "type": "null"
@@ -15791,15 +17072,24 @@
         "type": "object"
       },
       "ReputationInput": {
+        "description": "One local signal about a principal, with what it rests on (§13.3). It grants and removes no\nright, and no score is made of it.",
         "properties": {
           "evidence": {
             "$ref": "#/components/schemas/MessageRef"
           },
           "evidence_available": {
+            "description": "Without its evidence a signal counts only as its observer's word.",
             "type": "boolean"
           },
           "observation": {
-            "type": "string"
+            "$ref": "#/components/schemas/ReputationObservation"
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "observer": {
+            "$ref": "#/components/schemas/DeviceId",
+            "description": "The device whose endpoint observed it."
           },
           "response": {
             "anyOf": [
@@ -15810,14 +17100,38 @@
                 "type": "null"
               }
             ]
+          },
+          "subject": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "weight_permille": {
+            "description": "The weight left after decay, in thousandths: it halves every thirty days.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
+          "subject",
+          "observer",
           "evidence",
           "observation",
+          "observed_at",
+          "weight_permille",
           "evidence_available"
         ],
         "type": "object"
+      },
+      "ReputationObservation": {
+        "description": "The event a signal was derived from.",
+        "enum": [
+          "bounce",
+          "defect-report",
+          "quarantine",
+          "verified-report"
+        ],
+        "type": "string"
       },
       "ReputationResponseRequest": {
         "additionalProperties": false,
@@ -15986,6 +17300,15 @@
         ],
         "type": "object"
       },
+      "RequesterKind": {
+        "enum": [
+          "human",
+          "agent",
+          "service",
+          "extension-host"
+        ],
+        "type": "string"
+      },
       "ReserveRequest": {
         "properties": {
           "handle": {
@@ -16116,6 +17439,26 @@
         ],
         "type": "object"
       },
+      "Response_Array_of_AvailabilityView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Array_of_AvailabilityView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_Array_of_CompletedTransfer": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -16204,6 +17547,86 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_AuthorityView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_AvailabilityView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_AvailabilityView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_BackupHistoryView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BackupHistoryView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_BackupRestoreView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BackupRestoreView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_BackupView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BackupView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -16836,6 +18259,26 @@
         ],
         "type": "object"
       },
+      "Response_JoinRequestView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_JoinRequestView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_LinkView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -17044,6 +18487,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_GrantView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_Page_JoinRequestView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Page_JoinRequestView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -18063,6 +19526,23 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9:_.*-]+$",
         "type": "string"
+      },
+      "RightMinimum": {
+        "additionalProperties": false,
+        "description": "The enforcement class one right needs.",
+        "properties": {
+          "enforcement": {
+            "$ref": "#/components/schemas/EnforcementClass"
+          },
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          }
+        },
+        "required": [
+          "right",
+          "enforcement"
+        ],
+        "type": "object"
       },
       "RoleRequest": {
         "additionalProperties": false,
@@ -22070,7 +23550,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22515,7 +23996,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23105,7 +24587,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23350,7 +24833,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.authority.get/1"
+                          "const": "cli.json.authority.get/2"
                         }
                       }
                     }
@@ -23375,7 +24858,7 @@
         },
         "summary": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.authority.get/1",
+        "x-rtk-json-capability": "cli.json.authority.get/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23398,6 +24881,907 @@
           "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/authority.set": {
+      "post": {
+        "operationId": "authority.set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthoritySetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_AuthorityView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "authority.set"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.authority.set/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.authority.set/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "durably-queued",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/availability.declare": {
+      "post": {
+        "operationId": "availability.declare",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AvailabilityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_AvailabilityView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "availability.declare"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.availability.declare/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Declare quiet hours and dormant capability to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.availability.declare/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/availability.list": {
+      "post": {
+        "operationId": "availability.list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Array_of_AvailabilityView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "availability.list"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.availability.list/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read what the members of a space declare about their availability; never a live state.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.availability.list/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/backup.create": {
+      "post": {
+        "operationId": "backup.create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_BackupView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "backup.create"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.backup.create/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.backup.create/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-burned",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/backup.read": {
+      "post": {
+        "operationId": "backup.read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_BackupHistoryView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "backup.read"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.backup.read/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read the history restored from a backup until the backup expires.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.backup.read/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/backup.restore": {
+      "post": {
+        "operationId": "backup.restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_BackupRestoreView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "backup.restore"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.backup.restore/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Restore a backup of this principal; its spaces are rejoined, never restored.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.backup.restore/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "decrypt-failed",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-burned",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -32451,7 +34835,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read who could find this principal and its card as the public sees it.",
+        "summary": "Read who could find this principal or space, and its card as the public sees it.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.directory.card/1",
         "x-rtk-outcome-families": [
@@ -32595,7 +34979,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Edit a listed card; its declared availability changes at most once an hour, and an unlisted principal stays unlisted.",
+        "summary": "Edit a card without listing it; a principal's declared availability changes at most once an hour.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.directory.edit/1",
         "x-rtk-outcome-families": [
@@ -32748,7 +35132,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "List this principal in the public directory under a signed card; only its controller can, and nothing else ever lists it.",
+        "summary": "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.directory.list/1",
         "x-rtk-outcome-families": [
@@ -33045,7 +35429,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Take this principal's card out of the directory for the future without claiming recall of what was seen.",
+        "summary": "Take a card out of the directory for the future without claiming recall of what was seen.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.directory.unlist/1",
         "x-rtk-outcome-families": [
@@ -33321,7 +35705,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/6"
+                          "const": "cli.json.dm/7"
                         }
                       }
                     }
@@ -33346,7 +35730,7 @@
         },
         "summary": "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/6",
+        "x-rtk-json-capability": "cli.json.dm/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -38695,6 +41079,294 @@
           "unsupported-for-reach-class",
           "unsupported-requirement",
           "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/join.get": {
+      "post": {
+        "operationId": "join.get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JoinGetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_JoinRequestView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "join.get"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.join.get/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read one pending join request, as its approver or as its requester.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.join.get/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/join.list": {
+      "post": {
+        "operationId": "join.list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Page_JoinRequestView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "join.list"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.join.list/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "List the join requests waiting for the caller's decision, with their untrusted notes.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.join.list/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44475,7 +47147,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reputation.inspect/2"
+                          "const": "cli.json.reputation.inspect/3"
                         }
                       }
                     }
@@ -44498,9 +47170,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read the caller's local reputation inputs and whether their evidence survives.",
+        "summary": "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reputation.inspect/2",
+        "x-rtk-json-capability": "cli.json.reputation.inspect/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -49722,6 +52394,159 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/space.auto_admit": {
+      "post": {
+        "operationId": "space.auto_admit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoAdmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SpaceView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "space.auto_admit"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.space.auto_admit/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.space.auto_admit/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
           "unsupported-requirement",
           "verification-stale"
         ],

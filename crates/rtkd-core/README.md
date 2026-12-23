@@ -69,36 +69,62 @@ A person who loses every device comes back with their recovery code (PRD §4.6).
 After the loss:
 
 1. On the new machine, run `rtk enroll --recover <principal>` and carry its `handover` to `rtkd recovery use`. Type the code. It shows the code that replaces the one you typed; write it down before you confirm.
-2. On the new machine, run `rtk enroll --recovery-proof <handover>`. If an organization's own authority answers at the broker, the new device is enrolled. Otherwise it prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`.
+2. On the new machine, run `rtk enroll --recovery-proof <handover>`. It prints an `admission`: whoever issued your ticket runs `rtk enroll --admit-recovery <admission>`, and you run `rtk enroll --recovered <approval>`. Where the organization runs its own authority service, that service answers at once and there is nothing to carry.
 
-A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+Whoever admits the new device announces the recovery to all of your devices and spaces before anyone can meet it. A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
+
+Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
 
 ## Changing an org's root
 
-An org's root key and the signers a change of it needs are made offline with `rtkd org-root create` (PRD §18.6). `certify` binds them to the org's online authority. Every step reads the text the step before it printed and shows what it signs.
+This section is for an org that runs the separate [authority service](#authority-service). An org founded with `rtk up` keeps its root in the founder's daemon and names no signers, so its root does not rotate. If its keys were stolen, go to [the last part](#when-the-keys-of-a-team-founded-with-rtk-up-were-stolen).
 
-- **Rotate.** `rtkd org-root rotate` signs with the present root, and each signer adds their signature with `sign` until the threshold is met. The last one prints a `statement` and a `trust`. Give the statement to any member (`rtk org-root apply --args <statement>`); the broker passes it on to the others within a minute. Give the trust to the operator, who stops the authority, runs `rtkd org-root install`, and starts it again.
-- **Give up a stolen root.** `rtkd org-root compromise` declares it. From then on nothing new is admitted in the org's name, and no rotation is followed.
-- **Pin another root.** `rtkd org-root replace` makes one without the old root's signature, and prints a `pin` text and a `fingerprint`. Because nothing vouches for it, each member runs `rtkd org-root repin` with the text, and with the fingerprint they got from the operator in person or by phone.
+The root key and the keys of the signers who must agree to change it stay offline, each in a key directory of its own (PRD §18.6, §4.1). Each step reads one line on its input, shows what it is about to sign, waits for `CONFIRM` and the digest it shows, and prints one JSON object per line. Give the whole printed line to the next step.
 
-These steps are for an org that runs the separate [authority service](#authority-service). An org founded with `rtk up` keeps its root in the founder's daemon and names no signers, so its root does not rotate. If its keys are stolen, follow the next section.
+### Founding the org
+
+1. On the authority's host, run `rtkd authority-key --state-dir DIR --namespace org.example`. It prints the authority's public keys.
+2. On an offline machine, run `rtkd org-root create --key-dir ROOT`. Each signer runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Both print the public `key`.
+3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `rotate_before`. **Keep the `trust` line: every later step needs the newest one.**
+4. On the authority's host, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the `trust` line, where `ANCHOR` is the file the broker's configuration names under `[trust] anchors`. Start both.
+
+The authority's certificate lasts a year. **On the date `rotate_before`, nobody in the org can connect any more unless the root was rotated before.** The authority warns in its log from 60 days before. Members' own credentials end with the certificate they were issued under at the latest, and nothing renews those yet (`docs/FOLLOWUPS.md`).
+
+### Rotating the root
+
+1. Run `rtkd org-root rotate --key-dir ROOT --new-key-dir NEXT` with the newest `trust` line. It prints a `rotation`.
+2. Give that line to one signer after another, each of whom runs `rtkd org-root sign --key-dir SIGNER`. The last one needed also prints a `statement` line and a new `trust` line.
+3. Any member runs `rtk org-root apply --args '<statement line>'`. The broker hands it on, and members who are connected follow within a minute. Others follow when they connect.
+4. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them.
+
+### When the root was stolen
+
+1. Run `rtkd org-root compromise --key-dir ROOT --since MILLISECONDS` with the newest `trust` line. `--since` counts milliseconds since 1970: `date -d '2026-12-23 14:00' +%s000` prints it. Any member runs `rtk org-root apply` with the `statement` line. From then on nobody new is admitted in the org's name, and nobody follows a rotation.
+2. Run `rtkd org-root replace --new-key-dir FRESH` with the newest `trust` line. It prints a new `trust` line and a `fingerprint`.
+3. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them. Do this **before** the members' step.
+4. Send every member the new `trust` line by any channel. Give them the `fingerprint` in person or by phone.
+5. Each member stops their daemon (`rtk daemon stop`), runs `rtkd org-root repin --state-dir DIR --fingerprint FINGERPRINT` with the line on its input, and starts it again. Until then they hold the org's admissions `stale`.
+
+A service installed with `rtk install --system` takes its pin from its administrator's file at every start, so `repin --state-dir` refuses it. As root, copy `/etc/ratatoskr/broker-SERVICE.rce`, run `rtkd org-root repin --provision COPY --fingerprint FINGERPRINT`, and run `rtk install --system --broker SERVICE=COPY`.
 
 ### When the keys of a team founded with `rtk up` were stolen
 
 The root and the key that signs memberships are in one key store, so a thief who has one has both. Do this in order, on the operator's machine once you trust it again. The key store does not open on another machine.
 
-1. **Say so.** Stop the daemon. Run `rtkd org-root compromise --state-dir <state> --since <milliseconds since 1970>`. Start the daemon and run `rtk org-root apply --args <statement>`. Connected members learn of it within a minute, and nobody new is admitted in the org's name.
-2. **Replace both keys.** Stop the daemon again and run `rtkd org-root replace --state-dir <state>`. It lists everyone your daemon enrolled, with their kind and the time. Read the list before you confirm: a thief who used your daemon can have enrolled somebody. To leave somebody out, stop there and run it again with `--without <principal>`. Everyone your daemon did not enroll itself is left out already.
+1. **Say so.** Stop the daemon. Run `rtkd org-root compromise --state-dir DIR --since MILLISECONDS`, with the time as above. Start the daemon and run `rtk org-root apply --args '<statement line>'`. Connected members learn of it within a minute, and nobody new is admitted in the org's name.
+2. **Replace both keys.** Stop the daemon again and run `rtkd org-root replace --state-dir DIR`. It lists everyone your daemon enrolled, with their kind and the time. Read the list before you confirm: a thief who used your daemon can have enrolled somebody. To leave somebody out, stop there and run it again with `--without <principal>`. Everyone your daemon did not enroll itself is left out already.
 3. **Start the daemon.** It takes the new keys into use. Every member is cut off until they have done step 5.
-4. **Tell every member.** Send them the `pin` text by any channel. Give them the `fingerprint` in person or by phone.
-5. **Each member** stops their daemon, runs `rtkd org-root repin --state-dir <state> --fingerprint <fingerprint>` with the text on its input, and starts it again. A broker you run elsewhere needs `rtkd org-root install --anchor <file>` with the same text.
+4. **Tell every member.** Send them the line with `pin` by any channel. Give them the `fingerprint` in person or by phone.
+5. **Each member** stops their daemon, runs `rtkd org-root repin --state-dir DIR --fingerprint FINGERPRINT` with that line on its input, and starts it again. A broker you run elsewhere needs `rtkd org-root install --anchor ANCHOR` with the same line. A member's service installed with `rtk install --system` cannot take the new credential from its administrator's file: enroll it again.
 6. **Replace what else the machine held.** Run `rtk device rotate` and `rtk custodian rotate` on the operator's daemon, move the controllers to a [second device](#second-device) if they were still here, and replace every credential for another service.
+
+A space in which somebody you left out changed the state may refuse people who join later, because nobody vouches for that signature any more. Open a new space if that happens.
 
 This does not change the keys of the broker that the daemon runs itself. Whoever copied the whole state directory has those too and could pose as that broker to your members. If that may have happened, found a new org instead.
 
 ## Rotating the custodian key
 
-`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once.
+`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once. A secret stays usable through 32 rotations; the next one is refused until the secret is issued again or burned.
 
 ## Bridge credentials
 

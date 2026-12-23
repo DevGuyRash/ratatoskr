@@ -182,6 +182,35 @@ pub(crate) fn tell(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId, org: OrgId) -> 
     ctx.tx.put(TOLD, &key, &live.root.generation())
 }
 
+/// The rotations of every org this endpoint pins, for a newcomer that may not have heard of them.
+pub(crate) fn rotations(tx: &Tx<'_>, trust: &TrustAnchors) -> Result<Vec<OrgRootStatement>> {
+    let mut statements = Vec::new();
+    for root in &trust.org_roots {
+        statements.extend(live(tx, trust, root.org())?.rotations);
+    }
+    Ok(statements)
+}
+
+/// This device joined `space`, whose members know `statements`. Follow those it can check, and tell
+/// them of what it knows beyond.
+pub(crate) fn follow(
+    ctx: &mut Ctx<'_>,
+    space: rtk_types::SpaceId,
+    statements: &[OrgRootStatement],
+) -> Result<()> {
+    for statement in statements {
+        let bytes = rtk_codec::to_vec(statement)?;
+        if let Err(outcome) = crate::receive::verdict(receive(ctx, space, &bytes))? {
+            tracing::debug!(target: "rtk_sdk", %outcome, "a handed org root was not followed");
+        }
+    }
+    let orgs: Vec<_> = ctx.inner.trust.org_roots.iter().map(OrgRoot::org).collect();
+    for org in orgs {
+        tell(ctx, space, org)?;
+    }
+    Ok(())
+}
+
 /// The live pinned root of `org`.
 pub(crate) fn root(ctx: &Ctx<'_>, org: OrgId) -> Result<OrgRoot> {
     root_in(ctx.tx, &ctx.inner.trust, org)
@@ -280,7 +309,8 @@ impl Endpoint {
     }
 
     /// Bring a statement about an org's root to the broker, which gives it to every device of the
-    /// org that asks, and then to this endpoint and its spaces. Repeating it changes nothing.
+    /// org that asks, and to this endpoint and its spaces, which need no broker's consent to
+    /// follow it. Repeating it changes nothing.
     pub async fn publish_org_root(
         &self,
         client: &BrokerClient,
@@ -293,15 +323,17 @@ impl Endpoint {
             Ok(())
         })
         .await?;
-        let _: AuthorityAck = client
+        let answer: Result<AuthorityAck> = client
             .request(
                 &OrgRootSubmit {
                     statement: statement.clone(),
                 },
                 REQUEST_TIMEOUT,
             )
-            .await?;
-        self.relay_org_root(statement).await
+            .await;
+        let changed = self.relay_org_root(statement).await?;
+        answer?;
+        Ok(changed)
     }
 
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;

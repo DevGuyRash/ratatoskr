@@ -2783,7 +2783,8 @@ where
 
     /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
     /// `committer` rests on. What changes authority is sealed; its header says that it is a control
-    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
+    /// (§6.2, `op_class`), which counts from a member that may change it. The committer knows its own.
+    /// One that is far behind reads first.
     async fn overtaken(
         &self,
         committer: DeviceId,
@@ -2807,7 +2808,13 @@ where
         for item in primary.read_space_from(self.space, from, page).await? {
             if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
                 let header = &message.header.statement;
-                if header.op_class == OpClass::Control && header.sender_device != committer {
+                let device = header.sender_device;
+                if header.op_class == OpClass::Control
+                    && device != committer
+                    && self.roster.members.get(&device).is_some_and(|sender| {
+                        crate::policy::changes_authority(&self.policy.rights_of(sender.principal))
+                    })
+                {
                     return Ok(true);
                 }
             }
@@ -2999,6 +3006,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        self.limit_joins(&caller, &commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3822,6 +3830,46 @@ where
         Ok(adds
             .iter()
             .all(|added| waiting.contains(&added.statement.principal)))
+    }
+
+    /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
+    /// admits it. A further device of a present member is no join.
+    async fn limit_joins(
+        &self,
+        caller: &Caller,
+        commit: &MembershipCommit,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let members = self.roster.principals();
+        let joining: BTreeSet<_> = commit
+            .adds
+            .iter()
+            .map(|added| added.statement.principal)
+            .filter(|principal| !members.contains(principal))
+            .collect();
+        for principal in joining {
+            // The joining device's own permission names its org; without one, whoever admits it
+            // answers for it.
+            let org = commit
+                .permissions
+                .iter()
+                .find(|permission| permission.statement.principal == principal)
+                .map_or(caller.org, |permission| permission.statement.org);
+            let probationary = self.shared.probationary(org, principal).await?;
+            let rates = &self.shared.rates;
+            if !self.shared.limiter.allow_principal(
+                "join",
+                (principal, org, probationary),
+                rates.joins,
+                rates,
+                now,
+            ) {
+                return Err(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(rates.joins.per_ms),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and

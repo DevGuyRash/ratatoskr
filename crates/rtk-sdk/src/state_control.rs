@@ -163,6 +163,10 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
+    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let author = Author::of(&roster, header.statement.sender_device)?;
     let changes_rights = match name {
         crate::newcomer::ANCHOR_CONTROL => {

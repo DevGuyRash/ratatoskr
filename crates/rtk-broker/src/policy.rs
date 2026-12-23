@@ -70,10 +70,14 @@ pub mod rights {
     pub const RECONCILE: &str = "reconcile";
     /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
     pub const ROLE_EDIT: &str = "role:edit";
+    /// Create named roles and issue or revoke grants (§12.2, §12.3). What they confer is sealed; the
+    /// broker orders commits after the controls of those who hold them ([`changes_authority`]).
+    pub const ROLE_CREATE: &str = "role:create";
+    pub const GRANT_ISSUE: &str = "grant:issue";
     /// Submit abuse reports (§9.4).
     pub const REPORT: &str = "report";
 
-    /// Every right in this module.
+    /// Every right the broker enforces.
     pub const ALL: [&str; 22] = [
         SEND,
         READ,
@@ -98,6 +102,8 @@ pub mod rights {
         ROLE_EDIT,
         REPORT,
     ];
+    /// Rights the broker is told of and does not enforce.
+    pub const TOLD: [&str; 2] = [ROLE_CREATE, GRANT_ISSUE];
 }
 
 /// Whether the broker enforces `right`, or a part of it, from the header. Every other right is the
@@ -399,6 +405,19 @@ pub fn holds(rights: &BTreeSet<Right>, required: &str) -> bool {
         return false;
     };
     rights.iter().any(|granted| granted.covers(&required))
+}
+
+/// Whether a holder of `rights` may change what members may do. Nobody else's control can have, whatever
+/// its header says.
+pub fn changes_authority(held: &BTreeSet<Right>) -> bool {
+    [
+        rights::ADMIN,
+        rights::ROLE_EDIT,
+        rights::ROLE_CREATE,
+        rights::GRANT_ISSUE,
+    ]
+    .iter()
+    .any(|right| holds(held, right))
 }
 
 /// The header-level authority decision for one operation, through `rtk-policy`'s single

@@ -687,38 +687,42 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
 async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_attestation() {
     let team = Team::new().await;
     let id = team
-        .alice
-        .endpoint
-        .send_text(team.space, team.thread, "observed evidence".into())
-        .await
-        .unwrap();
-    team.a.wait_accepted(id, WAIT).await.unwrap();
-    let evidence = team.alice.endpoint.sent_ref(id).await.unwrap();
-    team.settle().await;
-    team.bob
-        .endpoint
-        .observe_reputation(team.alice.principal, evidence, DurationMs::from_hours(1))
-        .await
-        .unwrap();
-    let inputs = team
         .bob
         .endpoint
-        .reputation_inputs(team.alice.principal, None, 128)
+        .report_defect(
+            team.space,
+            team.thread,
+            team.alice.principal,
+            rtk_proto::DefectReport {
+                target: "build".into(),
+                steps: vec!["run it".into()],
+                observed: "fails".into(),
+                expected: "passes".into(),
+                severity: rtk_proto::Severity::High,
+                fingerprint: "E0001".into(),
+            },
+        )
         .await
         .unwrap();
-    team.alice
-        .endpoint
-        .inspect_reputation_input(inputs[0].clone())
-        .await
-        .unwrap();
+    team.b.wait_accepted(id, WAIT).await.unwrap();
+    let evidence = team.bob.endpoint.sent_ref(id).await.unwrap();
     let (a, b) = team.sockets().await;
-    assert_eq!(
-        completed(b.call::<ops::ReputationInspect>(&page(team.space)).await)
-            .items
-            .len(),
-        1,
-        "the observer can inspect an input about another member"
-    );
+    let observed = completed(b.call::<ops::ReputationInspect>(&page(team.space)).await).items;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].subject, team.alice.principal);
+    assert_eq!(observed[0].observer, team.bob.device);
+    assert_eq!(observed[0].evidence, evidence);
+    assert_eq!(observed[0].observation, ReputationObservation::DefectReport);
+    assert_eq!(observed[0].weight_permille, 1000);
+    // The subject is shown the same signal, without asking anybody for it.
+    tokio::time::timeout(WAIT, async {
+        while completed(a.call::<ops::ReputationInspect>(&page(team.space)).await).items != observed
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let response = ReputationResponseRequest {
         evidence,
         response: "Additional context from the subject.".into(),

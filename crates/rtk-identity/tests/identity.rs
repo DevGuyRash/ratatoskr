@@ -1116,7 +1116,12 @@ impl Org {
             .pinned(4, Some(self.set()))
             .unwrap()
     }
-    fn rotation(&self, new_root: &SigningKey, signers: &[&SigningKey]) -> SignedOrgRootRotation {
+    fn rotation(
+        &self,
+        new_root: &SigningKey,
+        authorities: Vec<IdentityAuthorityKeyCertificate>,
+        signers: &[&SigningKey],
+    ) -> SignedOrgRootRotation {
         let mut signed = SignedOrgRootRotation::sign(
             OrgRootRotation {
                 org: self.id,
@@ -1125,8 +1130,10 @@ impl Org {
                 generation: 5,
                 issued_at: Timestamp::from_millis(10),
                 signers: self.set(),
+                authorities,
             },
             &self.root,
+            new_root,
         )
         .unwrap();
         for signer in signers {
@@ -1152,16 +1159,38 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
     };
     let recertified = online(10, 1000, &new_root);
     let statement = OrgRootStatement::Rotation {
-        rotation: org.rotation(&new_root, &[&org.signers[0], &org.signers[2]]),
-        authorities: vec![recertified.clone()],
+        rotation: org.rotation(
+            &new_root,
+            vec![recertified.clone()],
+            &[&org.signers[0], &org.signers[2]],
+        ),
     };
+    // Nobody can pass the rotation on without the org's online keys: they are part of what the
+    // root and its signers signed (§18.6).
+    let mut stripped = statement.clone();
+    let OrgRootStatement::Rotation { rotation } = &mut stripped else {
+        unreachable!()
+    };
+    rotation.rotation.authorities.clear();
     let mut root = org.pinned();
+    assert_eq!(
+        root.apply(&stripped, Timestamp::from_millis(11)),
+        Err(IdentityError::SignatureInvalid)
+    );
+    assert_eq!(root, org.pinned());
     assert!(root.apply(&statement, Timestamp::from_millis(11)).unwrap());
     assert_eq!(
         (root.key(), root.generation()),
         (new_root.verifying_key(), 5)
     );
     assert_eq!(root.authority(&recertified.key), Some(&recertified));
+    // Whoever pins the new root by hand still knows the rotation that ended in it.
+    let anew = OrgRoot::new(org.id, new_root.verifying_key())
+        .pinned(5, Some(org.set()))
+        .unwrap();
+    assert!(anew.ends_here(&statement));
+    assert!(!anew.ends_here(&stripped));
+    assert!(!org.pinned().ends_here(&statement));
     // Under the old root the same key certifies nothing any more.
     assert_eq!(
         online(1, 1000, &org.root).verify(&root, Timestamp::from_millis(12)),
@@ -1256,28 +1285,35 @@ fn a_stolen_root_alone_cannot_rotate_itself() {
         )
         .unwrap();
     }
-    refused(root, org.rotation(&thief, &own.iter().collect::<Vec<_>>()));
+    refused(
+        root,
+        org.rotation(&thief, Vec::new(), &own.iter().collect::<Vec<_>>()),
+    );
     // One signer is below the threshold, and signs once however often it is listed.
-    let mut once = org.rotation(&thief, &[&org.signers[1]]);
+    let mut once = org.rotation(&thief, Vec::new(), &[&org.signers[1]]);
     let repeated = once.signer_signatures[0].clone();
     once.signer_signatures.push(repeated);
     refused(org.pinned(), once);
     // The old root's signature on something else, and a root pinned without signers.
     let agreed: Vec<_> = org.signers.iter().collect();
-    let mut other = org.rotation(&thief, &agreed);
+    let mut other = org.rotation(&thief, Vec::new(), &agreed);
     let another = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    other.old_root_signature = org.rotation(&another, &[]).old_root_signature;
+    other.old_root_signature = org.rotation(&another, Vec::new(), &[]).old_root_signature;
     refused(org.pinned(), other);
     refused(
         OrgRoot::new(org.id, org.root.verifying_key())
             .pinned(4, None)
             .unwrap(),
-        org.rotation(&thief, &agreed),
+        org.rotation(&thief, Vec::new(), &agreed),
     );
     // What the signers agreed to cannot be altered afterwards.
-    let mut altered = org.rotation(&thief, &agreed);
+    let mut altered = org.rotation(&thief, Vec::new(), &agreed);
     altered.rotation.signers = OrgSigners::new(vec![own[0].verifying_key()], 1).unwrap();
     refused(org.pinned(), altered);
+    // The root is no signer of its own rotation.
+    let own = OrgSigners::new(vec![org.root.verifying_key()], 1).unwrap();
+    let pinned = OrgRoot::new(org.id, org.root.verifying_key()).pinned(4, Some(own));
+    assert_eq!(pinned, Err(IdentityError::PolicyDenied));
 }
 
 #[test]

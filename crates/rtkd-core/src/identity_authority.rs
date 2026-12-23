@@ -263,11 +263,10 @@ async fn open_local(
             .zip(&facts.recovery_changes)
             .map(|(entry, change)| rtk_authority::Recovery {
                 signer: entry.signer,
-                admission: rtk_identity::RecoveryAdmission {
-                    certificate: entry.certificate.clone(),
-                    rotation: change.rotation.clone(),
-                    device_signature: change.device_signature,
-                },
+                certificate: entry.certificate.clone(),
+                rotation: change.rotation.clone(),
+                device_signature: change.device_signature,
+                announcement: None,
             })
             .collect::<Vec<_>>();
         authority
@@ -283,7 +282,7 @@ async fn open_local(
                     },
                     recovery_key: recoveries
                         .last()
-                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .map(|recovery| recovery.rotation.statement.new_key)
                         .or(facts.recovery_key),
                     recovery_binding: facts.recovery_binding,
                     recoveries,

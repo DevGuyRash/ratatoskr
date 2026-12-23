@@ -357,16 +357,7 @@ impl PrincipalFacts {
             .iter()
             .max_by_key(|proof| proof.lookup.head.size)
             .into_iter()
-            .flat_map(|proof| &proof.lookup.entry.attributes)
-            .filter_map(|attribute| match attribute {
-                rtk_kt::KtAttribute::Handle(binding)
-                    if binding.principal == self.principal()
-                        && binding.status == rtk_kt::HandleStatus::Active =>
-                {
-                    Some(binding.handle.as_str())
-                }
-                _ => None,
-            })
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -520,6 +511,22 @@ pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<Princip
     tx.get(kind::PEER, principal.as_bytes())
 }
 
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
+}
+
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 /// How many principal lookups the facts of one principal keep (the newest by head).
 const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
@@ -528,6 +535,34 @@ pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    record_credential_at(tx, trust, now, now, facts)
+}
+
+/// Record the facts of somebody whose signature on a document of a space's state has to be checked
+/// and who left it since. They show whose key it was. Whether the person is still who the org said
+/// is no question then, so a credential that has run out counts as it did before that (§4.2).
+pub(crate) fn record_signer(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let ends = facts
+        .credential
+        .statement
+        .expiry
+        .min(facts.authority.expiry);
+    let last = Timestamp::from_millis(ends.as_millis().saturating_sub(1));
+    record_credential_at(tx, trust, now, now.min(last), facts)
+}
+
+fn record_credential_at(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    credential_at: Timestamp,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -538,8 +573,13 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    let credential = crate::trust::verify_credential(
+        tx,
+        trust,
+        &facts.credential,
+        &facts.authority,
+        credential_at,
+    )?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
