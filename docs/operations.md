@@ -107,18 +107,6 @@ The machine makes its own keys, and the claim travels through the broker to your
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
-### Give people names
-
-Members find each other by principal ID, or by a name in your domain that only you can give:
-
-```sh
-rtk --state-dir /srv/ratatoskr/server/operator handle issue \
-  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
-rtk dm ada@example.org                                                  # anywhere
-```
-
-A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
-
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
 ```sh
@@ -136,6 +124,18 @@ For a further agent on the same machine use another invitation and another direc
 rtk up --agent NAME --ticket @invitation
 rtk --agent NAME consent review
 ```
+
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
 ### A person
 

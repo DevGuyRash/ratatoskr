@@ -591,10 +591,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::AcknowledgeRegression(lost) => {
-            let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device sent nothing through it and started no work with outside effects.";
+            let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";
             text.push_str(&match lost.space {
-                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. {since}\nWork through this broker again in the other spaces? This space can't go on here: the broker would give whatever is sent next a position this device already holds. What you send in it waits on this device, and goes out only if the broker gets its record back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
-                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. {since}\nWork through this broker again? It is told of this device's present state. A space the broker lost part of asks on its own.\n", lost.broker, lost.held),
+                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. {since}, and sent nothing in this space.\nStart such work through this broker again? This space can't go on here: the broker would give whatever is sent next a position this device already holds. What you send in it waits on this device, and goes out only if the broker gets its record back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
+                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. {since}, and sent nothing in any space.\nWork through this broker again? It is told of this device's present state. A space the broker lost part of asks on its own.\n", lost.broker, lost.held),
             });
         }
         TypedDecision::AcknowledgeEvidenceGap(gap) => {

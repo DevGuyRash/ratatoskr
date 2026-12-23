@@ -16,10 +16,11 @@
 //!   space stopped carries over.
 //! * **What an acknowledgment does.** It records that the human knows. A contradicted space stays
 //!   stopped, and a request whose evidence has a gap is not run again. Only a broker's lost
-//!   record is different: this device holds everything it would send through that broker until
-//!   its human takes the loss as it is, or the broker has the record again. Even then nothing goes
-//!   out in the space the loss is in, because the broker would give it a position this device
-//!   already holds.
+//!   record is different: this device starts no work with outside effects through that broker
+//!   until its human takes the loss as it is, or the broker has the record again. Nothing goes out
+//!   in the space the loss is in, acknowledged or not, because the broker would give it a position
+//!   this device already holds. The other spaces go on, unless the loss is in the broker's record
+//!   of this device itself: until that is acknowledged nothing goes out anywhere.
 use crate::ceremony::{CeremonyLabel, ContradictionDecision, EvidenceGapDecision, TypedDecision};
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::{Tx, kind};
@@ -303,12 +304,19 @@ pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
         .map(|regressed| regressed.of.broker))
 }
-/// Whether work through the broker is held: a regression nobody acknowledged is left.
+/// Whether E2 and E3 work through the broker is held: a regression nobody acknowledged is left.
 pub(crate) fn held(tx: &Tx<'_>) -> Result<bool> {
     Ok(tx
         .scan::<Regressed>(REGRESSION, &[])?
         .iter()
         .any(|(_, regressed)| regressed.acknowledged.is_none()))
+}
+/// Whether the broker's record of this device itself is short and nobody acknowledged that: then
+/// nothing is sent in any space.
+pub(crate) fn device_lost(tx: &Tx<'_>) -> Result<bool> {
+    Ok(tx
+        .get::<Regressed>(REGRESSION, &regression_key(None))?
+        .is_some_and(|regressed| regressed.acknowledged.is_none()))
 }
 /// The broker's record is older than this device's own. Whether that holds this device's work: it
 /// does until its human acknowledges the loss.
