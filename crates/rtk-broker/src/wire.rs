@@ -238,6 +238,21 @@ pub struct MembershipCommit {
     /// Audience-bound permission for each added device. Legacy commits grant no peer access.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Signed<crate::identity_admission::JournalPermission>>,
+    /// On what the committer's right to it rests. A commit without one keeps its earlier encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rests_on: Option<CommitBasis>,
+}
+
+/// What a commit's committer knew of who may do what when it made it. Members judge a commit at its
+/// position, by roles the sequencer cannot read, and one they reject stops the space. So a commit
+/// that a change of authority or the end of a right overtook is refused before it is sequenced, and
+/// its committer decides again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitBasis {
+    /// The last position the committer had applied.
+    pub after: Seq,
+    /// When the right it used runs out by itself, if it does.
+    pub until: Option<Timestamp>,
 }
 
 impl<'de> Deserialize<'de> for MembershipCommit {
@@ -259,6 +274,8 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             consents: compat::Newer<Vec<Signed<JoinConsent>>>,
             #[serde(default)]
             permissions: compat::Newer<Vec<Signed<crate::identity_admission::JournalPermission>>>,
+            #[serde(default)]
+            rests_on: compat::Newer<Option<CommitBasis>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(MembershipCommit {
@@ -271,6 +288,7 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             rotation: fields.rotation.0,
             consents: fields.consents.0,
             permissions: fields.permissions.0,
+            rests_on: fields.rests_on.0,
         })
     }
 }

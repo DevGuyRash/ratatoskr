@@ -490,6 +490,31 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
+    /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
+    /// role or grant that confers it runs out and none that lasts longer does.
+    pub(crate) fn runs_out(
+        &self,
+        principal: PrincipalId,
+        right: &str,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let roles = self
+            .roles
+            .values()
+            .filter_map(|role| role.statement.expires);
+        let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
+        let mut ends: Vec<_> = roles
+            .chain(grants.map(|grant| grant.expiry))
+            .filter(|end| *end > now)
+            .collect();
+        ends.sort_unstable();
+        ends.into_iter().find(|end| {
+            // A grant still counts at the instant it ends.
+            let after = end.saturating_add(DurationMs::from_millis(1));
+            !self.holds_at(principal, right, after)
+        })
+    }
+
     fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
         Right::new(right).is_ok_and(|right| {
             !self
@@ -3527,6 +3552,7 @@ fn admit_device(
             replaces,
         },
     )?;
+    outbox::commit_rests_on(ctx, &record, commit, right_name(admission_right))?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
@@ -3559,12 +3585,16 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let permitted = target_principal == me
-        || record.policy.holds_at(me, "space:admin", ctx.now)
-        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?;
-    if !permitted {
+    // The right it rests on, if it takes one.
+    let right = if target_principal == me
+        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?
+    {
+        None
+    } else if record.policy.holds_at(me, "space:admin", ctx.now) {
+        Some("space:admin")
+    } else {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
+    };
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
@@ -3572,6 +3602,9 @@ pub(crate) fn remove_device(
         Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
     })?;
     let id = outbox::queue_commit(ctx, space, header, commit, CommitPurpose::Remove { device })?;
+    if right.is_some() {
+        outbox::commit_rests_on(ctx, &record, id, right)?;
+    }
     record.pending_commit = Some(id);
     store(ctx.tx, &record)?;
     Ok(id)

@@ -2116,3 +2116,116 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     c.close().await;
     f.close().await;
 }
+
+/// PRD §12.2, §4.3: Alice takes `invite` from Bob while an admission of his is on its way. He made
+/// it when he held the right, and everybody would reject it now, which stops a space for good. The
+/// sequencer refuses it instead, and all of them go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_overtaken_by_a_tightening_is_refused_and_the_space_goes_on() {
+    let mut f = Fixture::new().await;
+    let (bob, carol) = (f.members[1].principal(), f.members[2].principal());
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let mut hire = role(f.space, 0, "invite");
+    hire.holders = vec![bob];
+    reported(
+        a.call::<ops::RoleCreate>(&hire).await,
+        Outcome::DurablyQueued,
+    );
+    let invitation = {
+        let bob = f.members[1].endpoint();
+        until(async || bob.role_record(f.space, "worker".into()).await.is_ok()).await;
+        bob.invite(f.space, carol).await.unwrap()
+    };
+    let rtk_sdk::JoinDecision::Offer(offer) = f.members[2]
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the fixture's manifest allows the join");
+    };
+    // Bob's connection drops, and he admits Carol before he hears of anything.
+    let session = f.members[1].sequencer().await.unwrap();
+    session.stop().await.unwrap();
+    until(async || {
+        session
+            .connected(std::time::Duration::from_millis(50))
+            .await
+            .is_err()
+    })
+    .await;
+    drop(session);
+    let pending = f.members[1].endpoint().admit(*offer).await.unwrap();
+    // The sequencer learns what the sealed edit means only after it is sequenced: this is that
+    // moment, so Bob still may invite as far as it knows.
+    let alice = f.members[0].clone();
+    let edit = rtk_sdk::RoleWrite {
+        role: "worker".into(),
+        expected: Generation(1),
+        rights: [rtk_policy::Right::new("send").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [bob].into(),
+        parents: vec![],
+        expires: None,
+        reason: "he invites nobody any more".into(),
+        stop: Default::default(),
+    };
+    alice
+        .endpoint()
+        .write_role(f.space, edit, rtk_sdk::RoleMutation::Edit)
+        .await
+        .unwrap();
+    alice.sequencer().await.unwrap().flush();
+    until(async || {
+        let role = alice.endpoint().role_record(f.space, "worker".into()).await;
+        role.is_ok_and(|role| role.version == Generation(2))
+    })
+    .await;
+
+    drop(f.members.remove(1));
+    let runtime = support::open_runtime(f.dirs[1].path()).await;
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    support::synchronize(
+        runtime.endpoint(),
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker/evidence.db"),
+    )
+    .await;
+    f.members.insert(1, std::sync::Arc::new(runtime));
+    let bob = f.members[1].endpoint();
+    until(async || {
+        let status = bob.outbox_status(pending.commit).await.unwrap();
+        status != rtk_sdk::OutboxStatus::Queued
+    })
+    .await;
+    assert_eq!(
+        bob.outbox_status(pending.commit).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::EpochStale)
+    );
+    assert_eq!(
+        bob.invite(f.space, carol).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    // They still hear each other.
+    for (from, to) in [(0, 1), (1, 0)] {
+        let said = f.members[from]
+            .endpoint()
+            .create_thread(f.space, "and on".into())
+            .await
+            .unwrap();
+        f.members[from].sequencer().await.unwrap().flush();
+        until(async || {
+            let threads = f.members[to].endpoint().threads(f.space).await.unwrap();
+            threads.iter().any(|(thread, _)| *thread == said)
+        })
+        .await;
+    }
+    for member in &f.members[..2] {
+        let info = member.endpoint().space_info(f.space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+    }
+    drop(alice);
+    a.close().await;
+    f.close().await;
+}

@@ -2781,6 +2781,40 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
+    /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
+    /// `committer` rests on. What changes authority is sealed; its header says that it is a control
+    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
+    async fn overtaken(
+        &self,
+        committer: DeviceId,
+        basis: crate::wire::CommitBasis,
+        state: &SpaceState,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        if basis.until.is_some_and(|until| now >= until) {
+            return Ok(true);
+        }
+        let from = Seq(basis.after.0.saturating_add(1));
+        let behind = state.next_seq.0.saturating_sub(from.0);
+        let page = self.shared.limits.catch_up_page;
+        if usize::try_from(behind).is_ok_and(|behind| behind > page) {
+            return Ok(true);
+        }
+        if behind == 0 {
+            return Ok(false);
+        }
+        let primary = &self.shared.journals.primary;
+        for item in primary.read_space_from(self.space, from, page).await? {
+            if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
+                let header = &message.header.statement;
+                if header.op_class == OpClass::Control && header.sender_device != committer {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -2816,6 +2850,11 @@ where
             return self.accepted(prior.seq, true).await;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
+        if let Some(basis) = commit.rests_on
+            && self.overtaken(caller.device, basis, &state, now).await?
+        {
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
