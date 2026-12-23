@@ -1363,6 +1363,11 @@ fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), principal.as_bytes()].concat()
 }
 
+/// Whether a member of `space` asked to leave it and is not removed yet.
+pub(crate) fn anyone_leaving(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.any_with_prefix(LEAVING, space.as_bytes())
+}
+
 /// The requests to leave `space` that a commit has yet to carry out, by principal.
 pub(crate) fn leaving(
     tx: &crate::store::Tx<'_>,
@@ -1521,8 +1526,7 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
-    // Every outbound pass asks this of every space. The roster loads the space's MLS group, so
-    // read it only where somebody is leaving.
+    // The roster loads the space's MLS group, so read it only where somebody is leaving.
     let leaving = leaving(ctx.tx, space)?;
     if leaving.is_empty() {
         return Ok(());
