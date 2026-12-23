@@ -82,6 +82,12 @@ rtk daemon run
 
 The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
+For a further agent on the same machine use another invitation. It gets its own identity, and `rtk --agent NAME` acts as it.
+
+```sh
+rtk up --agent NAME --ticket @invitation
+```
+
 ### A person
 
 A person's first device needs a computer of their own where no agent runs, and a passkey or security key.
