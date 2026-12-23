@@ -25,6 +25,7 @@ on_both! {
     a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
+    a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -705,6 +706,66 @@ async fn local_restore(env: Env) {
     );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// The KT log is no more than a projection of its journaled publications (§19): an older copy of
+/// it, or none at all, becomes the log that was served before, and the next entry extends it.
+async fn kt_log_lost(env: Env) {
+    let alice = env.org.identity();
+    let phone = env.org.device_of(alice.principal);
+    let publish = async |broker: &TestBroker, devices: &[&_]| {
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(alice.principal),
+                kt_entry_of(alice.principal, &alice.credential, devices),
+            )
+            .await;
+    };
+    let head = async |broker: &TestBroker| {
+        let reply = Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+            .await;
+        assert_eq!(reply.status, 200);
+        rtk_kt::CheckpointNote::from_note(reply.body)
+            .unwrap()
+            .head()
+            .clone()
+    };
+    let log = env.path(&Stores::main(&env).state).join("kt.db");
+    let lose = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", log.display()));
+        }
+    };
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &[&alice.certificate]).await;
+    broker.stop().await;
+    let backup = env.path("kt-backup.db");
+    rusqlite::Connection::open(&log)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &[&alice.certificate, &phone.certificate]).await;
+    let seen = head(&broker).await;
+    assert_eq!(seen.size, 2);
+    broker.stop().await;
+
+    lose();
+    std::fs::copy(&backup, &log).unwrap();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(head(&broker).await, seen, "completed from an older copy");
+    broker.stop().await;
+
+    lose();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(head(&broker).await, seen, "rebuilt from nothing");
+    let client = Client::connect(broker.addr, &env.ca, &phone).await;
+    client.close().await;
+    publish(&broker, &[&alice.certificate]).await;
+    assert_eq!(head(&broker).await.size, 3);
     broker.stop().await;
 }
 

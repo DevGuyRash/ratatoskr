@@ -1,2 +1,5 @@
 # Protocol fixtures are compared byte for byte on every platform.
 crates/*/tests/golden/** -text
+
+# License texts are copies of their sources, byte for byte.
+xtask/notices/*.txt -text

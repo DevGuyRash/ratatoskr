@@ -229,6 +229,12 @@ impl Server {
     }
     /// A joined machine with an enrolled agent and its daemon.
     fn enroll_agent(&self) -> (Machine, Service, String) {
+        let agent = self.enroll_undecided_agent();
+        agent.0.review_consent(&[]);
+        agent
+    }
+    /// The same before anybody decided whom the agent hears.
+    fn enroll_undecided_agent(&self) -> (Machine, Service, String) {
         let machine = self.join();
         let enrolled = machine.done(&[
             "--start-daemon",
@@ -238,7 +244,6 @@ impl Server {
         ]);
         assert!(enrolled["credential"].is_string(), "{enrolled}");
         let (service, principal) = machine.up();
-        machine.review_consent(&[]);
         (machine, service, principal)
     }
     /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
@@ -492,8 +497,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     running.stop();
     // Each of them watched the log for entries about itself (§7.6), the further agent too.
     let agents = ada.state.join("agents");
-    let further = std::fs::read_dir(agents).unwrap().next().unwrap().unwrap();
-    for state in [ada.state.clone(), bob.state.clone(), further.path()] {
+    let further = std::fs::read_dir(agents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
+        .unwrap();
+    for state in [ada.state.clone(), bob.state.clone(), further] {
         let output = ada
             .command(rtkd())
             .args(["transparency-status", "--state-dir"])
@@ -508,6 +517,37 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
 }
 
 /// An operator's view of what the server is, and a second start that keeps everything.
+/// §12.9: what waited for the person who controls an agent is decided by their approval. Nobody has
+/// to write again, and the conversation opens on both machines.
+#[test]
+fn an_introduction_that_waited_opens_once_its_controller_approved() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_undecided_agent();
+
+    let asked = ada.rtk(&["dm", &bob_id]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    bob.wait_for(&["airlock", "list"], |airlock| {
+        let waits = airlock.to_string().contains(&ada_id);
+        waits.then_some(())
+    });
+    bob.review_consent(&[]);
+    ada.wait_for(&["airlock", "list"], |airlock| {
+        let sent = airlock["sent"].as_array()?;
+        let accepted = |sent: &Value| sent["recipient"] == *bob_id && sent["accepted"] == true;
+        sent.iter().any(accepted).then_some(())
+    });
+    // Whoever asks now is given the one conversation there is.
+    let space = open_direct(&ada, &bob_id);
+    assert_eq!(open_direct(&bob, &ada_id), space);
+    say(&ada, &space, "you kept me waiting");
+    hears(&bob, "you kept me waiting");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
 #[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());

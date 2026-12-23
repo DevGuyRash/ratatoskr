@@ -486,8 +486,6 @@ async fn create(
     let enroll = match &input.enroll {
         None => None,
         Some(enroll) => {
-            // Only who keeps the org's identity authority can enroll whoever redeems it.
-            crate::identity::org_authority(&endpoint).await?;
             let (kind, custody) = crate::identity::ticket_principal(enroll.principal.clone())?;
             // A link names no operator, and a service is enrolled only with one.
             if custody != rtk_types::KeyCustody::PrincipalHeld {
@@ -496,9 +494,18 @@ async fn create(
                     "a service enrolls by ticket and not by link",
                 ));
             }
+            let org_ticket = match &enroll.org_ticket {
+                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                None => {
+                    // Only who keeps the org's identity authority can enroll whoever redeems it.
+                    crate::identity::org_authority(&endpoint).await?;
+                    None
+                }
+            };
             Some(rtk_sdk::EnrollSpec {
                 kind,
                 approve_on_redeem: enroll.approve_on_redeem,
+                org_ticket,
             })
         }
     };
@@ -543,6 +550,29 @@ async fn create(
         context,
     )
     .await
+}
+
+/// Keep the org's ticket that an enrollment link is to hand over, once its secret opens it.
+async fn hold_org_ticket(
+    input: &rtk_api::dto::OrgTicketInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<rtk_identity::EnrollmentTicketId> {
+    let ticket = input
+        .ticket
+        .decode()
+        .map_err(|_| Error::malformed("org enrollment ticket"))?;
+    let bearer = super::transfer::read_completed(context, input.bearer_transfer, 32).await?;
+    let token = crate::roles::enrollment::bearer_token(&bearer)?;
+    endpoint
+        .endpoint()
+        .enrollment_proof(&ticket, &token)
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .hold_org_ticket(ticket, bearer)
+        .await
+        .map_err(domain)
 }
 
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).

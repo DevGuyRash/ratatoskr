@@ -135,7 +135,7 @@ impl CallDriver {
         let (stop, mut stopped) = watch::channel(false);
         let mut changes = runtime.endpoint().changes();
         let mut worker = Worker {
-            recording_root: runtime.state_dir().join("call-recordings"),
+            recording_root: runtime.state_directory().join("call-recordings"),
             runtime: runtime.clone(),
             config,
             directory,
@@ -325,11 +325,16 @@ impl LiveCall {
     }
 }
 
+/// How many 20 ms frames one `call.audio_write` takes: enough for an answer that takes 200 ms.
+const AUDIO_FRAMES_PER_WRITE: usize = 10;
+
 /// A forwarder whose call the sequencer has not accepted yet.
 struct Starting {
     forwarder: Component,
     local: std::net::SocketAddr,
     id: OutboxId,
+    /// Whoever asked for the call was told that it did not start.
+    given_up: bool,
 }
 
 struct Worker {
@@ -528,14 +533,20 @@ impl Worker {
             }
             Request::CallMediaStatus(input) => self.status(op, input.announcement).await,
             Request::CallAudioWrite(input) => {
-                let pcm = rtk_calls::audio::PcmFrame::new(input.samples).map_err(domain)?;
+                use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+                let frames = input.samples.chunks(SAMPLES_PER_FRAME);
+                if !(1..=AUDIO_FRAMES_PER_WRITE).contains(&frames.len()) {
+                    return Err(Error::malformed("capture frames"));
+                }
+                let frames: Vec<_> = frames
+                    .map(|samples| PcmFrame::new(samples.to_vec()).map_err(domain))
+                    .collect::<Result<_>>()?;
                 let (media, voice) = self.media(input.announcement).await?;
                 if voice == dto::CallVoice::Sending {
-                    media
-                        .component
-                        .request(Command::Audio(pcm))
-                        .await
-                        .map_err(domain)?;
+                    for frame in frames {
+                        let audio = Command::Audio(frame);
+                        media.component.request(audio).await.map_err(domain)?;
+                    }
                 }
                 done(op, dto::CallAudioQueued { voice })
             }
@@ -577,8 +588,15 @@ impl Worker {
         self.sync().await;
         match then {
             Then::Started(space) => {
-                // Not yet sequenced: the forwarder waits for it, and a later pass serves the call.
-                let announcement = result?;
+                let announcement = match result {
+                    Ok(announcement) => announcement,
+                    Err(error) => {
+                        if error.outcome() == Outcome::TimedOut {
+                            self.give_up_start(space, id).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 if let Some(live) = self.calls.get(&space)
                     && live.forwarder.is_none()
                     && let Some(outcome) = &live.held
@@ -728,6 +746,7 @@ impl Worker {
                         forwarder,
                         local,
                         id,
+                        given_up: false,
                     },
                 );
                 self.flush().await;
@@ -740,6 +759,20 @@ impl Worker {
                 let _ = forwarder.stop().await;
                 Err(error)
             }
+        }
+    }
+    /// The caller was told that the call did not start, so it must not ring when the sequencer is
+    /// reached again. A start the sequencer may have already is ended as soon as it says so.
+    async fn give_up_start(&mut self, space: SpaceId, id: OutboxId) {
+        let withdrawn = self.endpoint().withdraw_call_start(id).await;
+        let Some(starting) = self.starting.get_mut(&space).filter(|held| held.id == id) else {
+            return;
+        };
+        starting.given_up = true;
+        if withdrawn.is_ok_and(|withdrawn| withdrawn)
+            && let Some(starting) = self.starting.remove(&space)
+        {
+            let _ = starting.forwarder.stop().await;
         }
     }
     /// The call running in `space`, if there is one.
@@ -1249,6 +1282,11 @@ impl Worker {
             let Some(mut starting) = self.starting.remove(&space) else {
                 continue;
             };
+            if starting.given_up {
+                // The pass ends a call of this device's that has no forwarder.
+                let _ = starting.forwarder.stop().await;
+                continue;
+            }
             let served = async {
                 let announcement = self.endpoint().sent_ref(id).await.map_err(domain)?;
                 let state = self.session(announcement).await?;

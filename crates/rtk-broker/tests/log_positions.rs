@@ -154,6 +154,12 @@ async fn kept(env: Env) {
     let commit = welcome.annotation().statement.message_ref();
     let mut control = Spec::text();
     control.kind = rtk_types::Kind::Control;
+    control.op_class = rtk_types::OpClass::Control;
+    // A title, for example: a control that changes no authority.
+    let mut title = control.clone();
+    title.op_class = rtk_types::OpClass::Inform;
+    title.idempotency = random16();
+    let title = sequenced(&post(&mut owner, space, 1, &title, |_| {}).await.unwrap()).0;
     let control = sequenced(&post(&mut owner, space, 1, &control, |_| {}).await.unwrap()).0;
     let text = sequenced(
         &post(&mut owner, space, 1, &Spec::text(), |_| {})
@@ -164,6 +170,7 @@ async fn kept(env: Env) {
     for (target, expected) in [
         (commit, Err(Outcome::PolicyDenied)),
         (control, Err(Outcome::PolicyDenied)),
+        (title, Ok(())),
         (text, Ok(())),
     ] {
         let request = rtk_broker::wire::BurnSubmit {

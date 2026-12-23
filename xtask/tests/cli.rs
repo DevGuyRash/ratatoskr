@@ -70,6 +70,7 @@ case "$*" in
     [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
     exec "$REAL_CARGO" "$@"
     ;;
+  'tree --offline --locked --package '*) exit 0 ;;
   'auditable build'*)
     echo 'auditable command reached' >&2
     [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
@@ -201,7 +202,7 @@ esac
         .position(|line| line.starts_with("deny --locked check licenses bans advisories sources"))
         .expect("CI must reach cargo deny");
     let auditable = position_start(
-        "auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir ",
+        "auditable build --offline --locked --package rtk-cli --bin rtk --features  --release --message-format=json --config ",
     );
     let workspace_tests = position("test --locked --workspace --message-format=json");
     assert!(vendor < deny, "vendor must precede deny: {invocations}");

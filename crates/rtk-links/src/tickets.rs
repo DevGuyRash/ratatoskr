@@ -37,6 +37,9 @@ pub const REDEEM: &str = "link.ticket-redeem";
 pub const POLL: &str = "link.ticket-poll";
 /// The creating device consumes a reserved ticket: `Signed<TicketConsume>`; the reply is empty.
 pub const CONSUME: &str = "link.ticket-consume";
+/// The creating device leaves the answer for a redeemer whose use it consumed:
+/// `Signed<TicketReply>`; the reply is empty.
+pub const ANSWER: &str = "link.ticket-answer";
 /// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply
 /// is empty.
 pub const REFUSE: &str = "link.ticket-refuse";
@@ -106,8 +109,8 @@ impl TicketSubmission {
 pub enum TicketAnswer {
     /// The ticket is reserved for this device and its creator has not decided.
     Reserved,
-    /// The creator consumed it. An enrollment gets its approval here; a join continues in the
-    /// exchange its redemption opened.
+    /// The creator consumed it. An enrollment gets its approval here, once it is made; a join
+    /// continues in the exchange its redemption opened.
     Consumed {
         #[serde(with = "serde_bytes")]
         reply: Option<Vec<u8>>,
@@ -145,6 +148,16 @@ pub struct TicketConsume {
     pub reply: Option<Vec<u8>>,
 }
 statement!(TicketConsume, "ratatoskr.link.ticket-consume/1");
+/// What an enrolled device fetches. It may follow the consumption: a principal is made only after
+/// the use of its ticket is certain, because nobody can unmake it (§13.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketReply {
+    pub space: SpaceId,
+    pub redemption: Redemption,
+    #[serde(with = "serde_bytes")]
+    pub reply: Vec<u8>,
+}
+statement!(TicketReply, "ratatoskr.link.ticket-answer/1");
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketRefuse {
     pub space: SpaceId,
@@ -498,7 +511,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             || grant.space != self.space
             || holder.redemption.statement != grant.redemption
             || grant.declaration_digest != digest
-            || (row.declaration.verb == LinkVerb::Enroll) != reply.is_some()
+            || row.declaration.verb != LinkVerb::Enroll && reply.is_some()
         {
             return Err(Error::hidden());
         }
@@ -531,6 +544,35 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
         settle(&mut tx, self.space, exchange).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Leave the answer for a redeemer whose use was consumed without one. The first answer stays.
+    pub async fn answer_ticket(&self, answer: TicketReply, device: DeviceId) -> Result<()> {
+        if answer.reply.len() > MAX_CLAIM {
+            return Err(Error::malformed());
+        }
+        let mut tx = self.current().await?;
+        let id = answer.redemption.link;
+        let exchange = answer.redemption.exchange()?;
+        let row: LinkRecord = read(&mut tx, row_key(id))
+            .await?
+            .ok_or_else(Error::hidden)?;
+        let mut holder: Holder = read(&mut tx, holder_key(exchange))
+            .await?
+            .ok_or_else(Error::hidden)?;
+        if row.declaration.device != device
+            || row.declaration.verb != LinkVerb::Enroll
+            || holder.redemption.statement != answer.redemption
+            || !holder.consumed
+        {
+            return Err(Error::hidden());
+        }
+        if holder.reply.is_none() {
+            holder.reply = Some(answer.reply);
+            write(&mut tx, holder_key(exchange), &holder).await?;
+            tx.commit().await?;
+        }
         Ok(())
     }
 

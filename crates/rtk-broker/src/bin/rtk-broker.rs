@@ -80,6 +80,12 @@ fn main() -> ExitCode {
                 gap.request_id, gap.outcome
             );
         }
+        for (kind, scope) in &broker.report.unwitnessed {
+            println!("unwitnessed {} scope={scope:?}", kind.name());
+        }
+        if !broker.report.kt_complete {
+            println!("key-transparency incomplete: not served");
+        }
         let stopped = tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             result = rtk_broker::parent_closed(), if parent_stdin => result,

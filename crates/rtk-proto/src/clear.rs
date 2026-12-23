@@ -118,8 +118,17 @@ impl ClearMessage {
         header: &SignedHeader,
         key: &VerifyingKey,
     ) -> Result<SealedBody, ProtoError> {
-        let statement = header.verify(key)?;
-        let frame = self.frame.verify(key)?;
+        header.verify(key)?;
+        self.frame.verify(key)?;
+        self.body(header)
+    }
+
+    /// The body `header` commits to, with every check but who signed the two: what a reader has
+    /// that holds no key it could check them with. It is nobody's word but the one it got this
+    /// from.
+    pub fn body(&self, header: &SignedHeader) -> Result<SealedBody, ProtoError> {
+        let statement = &header.statement;
+        let frame = &self.frame.statement;
         if frame.space != statement.space || frame.header != header.digest()? {
             return Err(ProtoError::Invalid("a clear frame of another message"));
         }

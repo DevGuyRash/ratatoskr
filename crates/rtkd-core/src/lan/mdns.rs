@@ -81,6 +81,16 @@ impl LanDiscovery {
             announced: None,
         })
     }
+    /// An owner that only announces. It must not browse: the mDNS thread waits for whoever
+    /// browses to take each result, and answers nobody while it waits.
+    pub fn announcer() -> Result<Self> {
+        Ok(Self {
+            daemon: ServiceDaemon::new().map_err(|_| Error::absent("mDNS sockets"))?,
+            events: None,
+            stopped: false,
+            announced: None,
+        })
+    }
     /// One local sequencer per owner. Shutdown withdraws it before stopping the daemon.
     pub fn announce(&mut self, announcement: &LanAnnouncement) -> Result<()> {
         if self.announced.is_some() {
@@ -140,7 +150,7 @@ impl LanDiscovery {
         if !self.stopped {
             // mdns-sd can block on its bounded browse sender. Disconnect the receiver before
             // waiting for shutdown so a caller that stopped consuming cannot strand its thread.
-            drop(self.events.take());
+            let browsing = self.events.take().is_some();
             let withdraw = if let Some(name) = self.announced.take() {
                 self.daemon
                     .unregister(&name)
@@ -155,10 +165,13 @@ impl LanDiscovery {
             } else {
                 Ok(())
             };
-            let browse = self
-                .daemon
-                .stop_browse(SERVICE_TYPE)
-                .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "stop mDNS browse"));
+            let browse = if browsing {
+                self.daemon
+                    .stop_browse(SERVICE_TYPE)
+                    .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "stop mDNS browse"))
+            } else {
+                Ok(())
+            };
             let stopped = self
                 .daemon
                 .shutdown()

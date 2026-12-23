@@ -311,6 +311,24 @@ where
             .len(),
         2
     );
+    // Reporting has a right of its own.
+    let mut rights = member
+        .endpoint
+        .authority_view(space, member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("report").unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let id = member
+        .endpoint
+        .publish_authority(space, member.principal, rules)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
     // A report is its moderator's and an introduction its controller's, not a delegate's, whatever
     // consent the author gave (§9.4, §12.9).
     let post = async |payload: Payload, reply: Option<(rtk_types::MessageRef, &str)>| {
@@ -364,6 +382,35 @@ where
             .expect("a delegate reads no report")
             .outcome(),
         Outcome::NotVisible
+    );
+    let note = "never for a model";
+    let introduction = rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
+        subject: member.principal,
+        note: note.into(),
+        proposed_space: space,
+    })
+    .unwrap();
+    let introduction = post(Payload::Introduction(introduction), None).await;
+    let quoting = post(text("as they say"), Some((introduction, note))).await;
+    assert_eq!(
+        delegate
+            .prepare_read(introduction, recipients.clone())
+            .await
+            .err()
+            .expect("a delegate reads no introduction")
+            .outcome(),
+        Outcome::NotVisible
+    );
+    let read = delegate
+        .prepare_read(quoting, recipients.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        read.view.reply.unwrap().quote.unwrap(),
+        rtk_api::dto::QuoteView::Hidden {
+            outcome: Outcome::NotVisible
+        },
+        "nor does a quote give it to them"
     );
     // An excerpt is the quoted author's: it needs that author's consent, not only the replier's.
     let allowed = post(text("you may show this"), None).await;

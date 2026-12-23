@@ -1673,3 +1673,102 @@ fn call_policy_control_has_a_pinned_canonical_layout() {
     let decoded: CallCommand = rtk_codec::from_slice(bytes).unwrap();
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), bytes);
 }
+
+/// An administrator mutes B. B does not unmute itself, and comes back muted when it leaves and joins
+/// again, until the administrator lets it speak. A mute of its own B lifts itself.
+#[tokio::test]
+async fn an_administrators_mute_holds_until_an_administrator_lifts_it() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    let join = t.join_command(&t.b, message).await;
+    t.command(&t.b, &t.bc, join).await;
+    let mute = |muted| CallCommand::Mute {
+        announcement: message,
+        device: t.b.device,
+        muted,
+    };
+    let muted = async || {
+        t.settled().await;
+        let mut shown = Vec::new();
+        for member in [&t.a, &t.b] {
+            let state = member.endpoint.call_session(message).await.unwrap();
+            shown.push(state.muted.contains(&t.b.device));
+        }
+        assert_eq!(shown[0], shown[1]);
+        shown[0]
+    };
+    t.command(&t.b, &t.bc, mute(true)).await;
+    t.command(&t.b, &t.bc, mute(false)).await;
+    assert!(!muted().await);
+
+    t.command(&t.a, &t.ac, mute(true)).await;
+    t.raw(&t.b, &t.bc, mute(false), Outcome::PolicyDenied).await;
+    let leave = CallCommand::Leave {
+        announcement: message,
+    };
+    t.command(&t.b, &t.bc, leave).await;
+    let join = t.join_command(&t.b, message).await;
+    t.command(&t.b, &t.bc, join).await;
+    assert!(muted().await);
+    t.command(&t.a, &t.ac, mute(false)).await;
+    assert!(!muted().await);
+    t.close().await;
+}
+
+/// B starts the space's one call and then loses `call:start`. The call ends at every member at that
+/// position, and A can start another.
+#[tokio::test]
+async fn a_starter_that_may_start_no_call_keeps_none() {
+    let t = Team::new().await;
+    t.rights(t.b.principal, true, true).await;
+    let id =
+        t.b.endpoint
+            .call_command(t.space, t.thread, start_command())
+            .await
+            .unwrap();
+    t.bc.wait_accepted(id, WAIT).await.unwrap();
+    let message = t.b.endpoint.sent_ref(id).await.unwrap();
+    t.settled().await;
+    let running = async |member: &Member| {
+        let state = member.endpoint.call_session(message).await.unwrap();
+        state.call.is_active()
+    };
+    assert!(running(&t.a).await && running(&t.b).await);
+    t.rights(t.b.principal, false, true).await;
+    t.settled().await;
+    assert!(!running(&t.a).await && !running(&t.b).await);
+    t.start().await;
+    t.close().await;
+}
+
+/// B's start never leaves its device, and B is told that it failed. It does not ring once the
+/// sequencer is there again.
+#[tokio::test]
+async fn a_start_given_up_on_rings_nowhere_later() {
+    let mut t = Team::new().await;
+    t.rights(t.b.principal, true, true).await;
+    let before = t.sequenced_by(t.b.device).await.len();
+    let (space, thread) = (t.space, t.thread);
+    let away = std::mem::replace(&mut t.bc, t.ac.clone());
+    let Ok(away) = std::sync::Arc::try_unwrap(away) else {
+        panic!("nobody else holds B's client");
+    };
+    away.stop().await.unwrap();
+    let start = t.b.endpoint.call_command(space, thread, start_command());
+    let start = start.await.unwrap();
+    assert!(t.b.endpoint.withdraw_call_start(start).await.unwrap());
+    assert!(!t.b.endpoint.withdraw_call_start(start).await.unwrap());
+    let back = BrokerClient::start(t.b.endpoint.clone(), t._broker.connector());
+    t.bc = std::sync::Arc::new(back);
+    let said = t.b.endpoint.send_text(space, thread, "hello".into()).await;
+    t.bc.wait_accepted(said.unwrap(), WAIT).await.unwrap();
+    assert_eq!(t.sequenced_by(t.b.device).await.len(), before + 1);
+    assert_eq!(
+        t.b.endpoint.outbox_status(start).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::TimedOut)
+    );
+    t.settled().await;
+    assert!(!t.contradicted(&t.a).await);
+    t.close().await;
+}

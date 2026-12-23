@@ -123,6 +123,7 @@ impl Deployment {
                 },
                 self.pki.now(),
             )
+            .await
             .unwrap();
     }
     pub fn connector(&self) -> WssConnector {

@@ -70,6 +70,7 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
             new_root: new_root.verifying_key(),
             generation: 1,
             issued_at: now,
+            agreed_by: pki.signers(),
             signers: pki.signers(),
             authorities: vec![recertified],
         },

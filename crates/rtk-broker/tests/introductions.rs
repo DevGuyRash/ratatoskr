@@ -107,10 +107,19 @@ async fn carried(env: Env) {
     assert_eq!(held.welcome.unwrap().as_ref(), b"sealed welcome");
     assert!(held.answer.is_none());
 
+    // Bob was added before he could say no: he says that he is in, or refuses the Welcome.
+    let no = bob.call(&step(to, id, IntroductionStep::End)).await;
+    assert_eq!(refused(&no), Outcome::CasConflict);
+    let claimed = alice.call(&step(to, id, IntroductionStep::Joined)).await;
+    assert_eq!(refused(&claimed), Outcome::PolicyDenied);
     // It ends once: the content is gone, and it cannot be sent again.
-    open_or_refusal::<Accepted>(&bob.call(&step(to, id, IntroductionStep::End)).await).unwrap();
+    for _ in 0..2 {
+        let joined = bob.call(&step(to, id, IntroductionStep::Joined)).await;
+        open_or_refusal::<Accepted>(&joined).unwrap();
+    }
     let ended = read(&mut bob, to, id).await;
     assert!(ended.ended && ended.introduction.is_none() && ended.welcome.is_none());
+    assert!(read(&mut alice, to, id).await.joined);
     assert_eq!(refused(&alice.call(&sealed).await), Outcome::CasConflict);
     // The Welcome it did take stays accepted, for a sender that lost the reply; another is not.
     for (bytes, taken) in [(&b"sealed welcome"[..], true), (b"another", false)] {

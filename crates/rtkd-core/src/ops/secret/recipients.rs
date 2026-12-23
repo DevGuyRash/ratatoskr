@@ -70,8 +70,18 @@ pub(super) async fn admit(
     relay: Option<rtk_types::RequestId>,
     recipients: &[SecretRecipient],
 ) -> Result<()> {
+    // Another device of the creator's own principal takes what its creator puts there, as this
+    // one does: its custodian uses it from a confined cell alone where it has no better class,
+    // and asking the device would only fail while it is away.
+    let recipients: Vec<_> = recipients
+        .iter()
+        .filter(|recipient| recipient.principal != policy.creator)
+        .collect();
+    if recipients.is_empty() {
+        return Ok(());
+    }
     // What is known of a recipient without it is decided without asking anyone.
-    for recipient in recipients {
+    for recipient in &recipients {
         floor(policy, recipient)?;
     }
     let devices = recipients

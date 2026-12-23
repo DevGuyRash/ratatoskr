@@ -82,6 +82,9 @@ pub struct UnreadPage {
     pub more: usize,
     /// Messages an earlier briefing showed that are still not acknowledged.
     pub presented: usize,
+    /// Whether a briefing has something new to show: a message among them whose views are not
+    /// limited. A briefing only names the others, which makes them no less new.
+    pub fresh: bool,
 }
 
 /// A request this principal is asked to execute that has not ended.
@@ -572,6 +575,7 @@ impl Endpoint {
                     if given(&message) {
                         continue;
                     }
+                    page.fresh |= !unread.limited_views && spaces.contains(&message.space);
                     if page.messages.len() >= limit || !spaces.contains(&message.space) {
                         page.more += 1;
                         continue;

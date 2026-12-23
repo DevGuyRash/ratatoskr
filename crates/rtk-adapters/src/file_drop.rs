@@ -2,7 +2,8 @@
 //!
 //! Each verified message is one JSON file, because the agents this tier is for can only read
 //! files. The sender's text is one JSON string under `text_from_sender`, so it cannot close
-//! its field or add another.
+//! its field or add another. How far its origin is established stands beside it, in fields the
+//! writer takes from the verified message.
 
 use std::fs::File;
 use std::fs::{self, OpenOptions};
@@ -10,14 +11,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rtk_proto::DispatchableMessage;
-use rtk_types::{DeviceId, MessageRef, PrincipalId};
+use rtk_types::{DeviceId, Kind, MessageRef, PrincipalId};
 use rtk_wake::NotificationFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
+use crate::briefing::Trust;
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_ORIGIN_BYTES: usize = 4 * 1024;
+/// JSON writes a control character in six bytes, so any text this long fits a record.
+const SAFE_TEXT_BYTES: usize = 128 * 1024;
 const MAX_FILES: usize = 256;
 const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -29,19 +34,53 @@ pub struct DropContents {
     pub sender: DeviceId,
     /// The verified sender principal, where the sidecar supplied it.
     pub from: Option<PrincipalId>,
+    pub kind: Kind,
+    /// How far the message's origin is established (§14.8).
+    pub trust: Trust,
+    /// What the endpoint knows of where content from outside the space came from.
+    pub origin: Option<String>,
+    /// Whether the host of the space can read the message (§3.5).
+    pub host_readable: Option<bool>,
     #[serde(rename = "text_from_sender")]
     pub text: String,
+    /// The length of the whole text, where only its beginning is here.
+    pub cut_from_bytes: Option<usize>,
     /// Computed by the recipient endpoint, never taken from a sender-signed record.
     pub flags: NotificationFlags,
 }
 
 impl DropContents {
+    fn cut(&mut self, limit: usize) {
+        if self.text.len() > limit {
+            self.cut_from_bytes.get_or_insert(self.text.len());
+            self.text.truncate(self.text.floor_char_boundary(limit));
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, AdapterError> {
+        let mut encoded = serde_json::to_vec_pretty(self)
+            .map_err(|_| AdapterError::InvalidInput("file-drop record"))?;
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
+
     fn validate(&self) -> Result<(), AdapterError> {
         if self.text.len() > MAX_TEXT_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
         Ok(())
     }
+}
+
+/// What the endpoint shows of a message on its other surfaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    /// The sender's text.
+    pub text: String,
+    /// Where content from outside the space came from.
+    pub origin: Option<String>,
+    /// Whether the host of the space can read it.
+    pub host_readable: Option<bool>,
 }
 
 /// Confirmation of a local file write, not an agent receipt. Only an explicit agent
@@ -128,30 +167,33 @@ impl FileDrop {
         message: &DispatchableMessage,
         flags: NotificationFlags,
     ) -> Result<DropWritten, AdapterError> {
-        self.store(message, None, crate::render_payload(message)?, flags)
+        let shown = Shown {
+            text: crate::render_payload(message)?,
+            ..Shown::default()
+        };
+        self.store(message, None, shown, flags)
     }
 
-    /// As [`write`](Self::write), with the text the endpoint shows for the message on its other
+    /// As [`write`](Self::write), with what the endpoint shows of the message on its other
     /// surfaces. A secret still shows only its handle (§11.6).
     pub fn write_as(
         &self,
         message: &DispatchableMessage,
         from: PrincipalId,
-        text: String,
+        mut shown: Shown,
         flags: NotificationFlags,
     ) -> Result<DropWritten, AdapterError> {
-        let text = match message.payload() {
-            rtk_proto::DispatchPayload::Secret(_) => crate::render_payload(message)?,
-            rtk_proto::DispatchPayload::Content(_) => text,
-        };
-        self.store(message, Some(from), text, flags)
+        if let rtk_proto::DispatchPayload::Secret(_) = message.payload() {
+            shown.text = crate::render_payload(message)?;
+        }
+        self.store(message, Some(from), shown, flags)
     }
 
     fn store(
         &self,
         message: &DispatchableMessage,
         from: Option<PrincipalId>,
-        text: String,
+        shown: Shown,
         flags: NotificationFlags,
     ) -> Result<DropWritten, AdapterError> {
         ensure_directory_protected(&self.root)?;
@@ -180,17 +222,29 @@ impl FileDrop {
             #[cfg(unix)]
             directory.sync_all()?;
         }
-        let record = DropContents {
+        let mut record = DropContents {
             message: message.message().annotation().statement.message_ref(),
             sender: message.message().header().statement.sender_device,
             from,
-            text,
+            kind: message.message().header().statement.kind.clone(),
+            trust: message.message().body().lineage.trust_floor.into(),
+            origin: shown.origin.map(|mut origin| {
+                origin.truncate(origin.floor_char_boundary(MAX_ORIGIN_BYTES));
+                origin
+            }),
+            host_readable: shown.host_readable,
+            text: shown.text,
+            cut_from_bytes: None,
             flags,
         };
-        record.validate()?;
-        let mut encoded = serde_json::to_vec_pretty(&record)
-            .map_err(|_| AdapterError::InvalidInput("file-drop record"))?;
-        encoded.push(b'\n');
+        // A text too long for a file is there in part and says so: an agent that can only read
+        // files would otherwise never learn of it.
+        record.cut(MAX_TEXT_BYTES);
+        let mut encoded = record.encode()?;
+        if encoded.len() > MAX_RECORD_BYTES {
+            record.cut(SAFE_TEXT_BYTES);
+            encoded = record.encode()?;
+        }
         if encoded.len() > MAX_RECORD_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
@@ -258,6 +312,16 @@ impl FileDrop {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Remove a file of [`records`](Self::records) that is not a record this writer made. Only
+    /// the sidecar's own account can have put it there.
+    pub fn discard(&self, path: &Path) -> Result<(), AdapterError> {
+        ensure_directory_protected(&self.root)?;
+        if path.parent() != Some(&self.root) {
+            return Err(AdapterError::PermissionDenied);
+        }
+        Ok(fs::remove_file(path)?)
     }
 
     /// Reads one file after checking the same record and size limits.

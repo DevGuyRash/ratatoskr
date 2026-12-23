@@ -15,4 +15,8 @@ pub use authority::{
     VerifierRequest, VerifierResponse, authority, authority_provisioning, authority_public_keys,
     call_local_authority, verifier_declaration,
 };
-pub use witness::{WitnessConfiguration, WitnessLogRegistration, witness, witness_public_key};
+pub(crate) use witness::note_signer;
+pub use witness::{
+    WitnessConfiguration, WitnessDeclaration, WitnessLogRegistration, configure_witness, witness,
+    witness_public_key,
+};

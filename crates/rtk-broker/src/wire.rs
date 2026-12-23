@@ -494,6 +494,13 @@ pub enum Notice {
     /// A message burned (§8.5); in catch-up, notices are delivered before the messages after
     /// the cursor (§15.2).
     Burn(BurnNotice),
+    /// Every recipient endpoint of an `after-ack` message acknowledged it (§8.4): the signed
+    /// acknowledgments its burn refers to (§8.6). A message whose floor has not passed is hidden
+    /// from here on (§8.3).
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<Receipt>>,
+    },
     /// A join request for the space's admission airlock (§13.9): the requester and its sealed
     /// request, never injected as an instruction.
     JoinRequest {
@@ -668,12 +675,34 @@ pub enum PostOrder {
     Reactions,
 }
 
-/// A post a search found, as a member would receive it, so that its author, order and content are
-/// checked and never believed.
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPost {
     /// The post.
-    pub post: rtk_proto::Deliver,
+    pub post: ShownPost,
     /// The broker's count of the reactions to it, in a Listed space.
     pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
 }
@@ -817,6 +846,9 @@ pub struct QuietHoursSubmit {
     pub at: Timestamp,
     /// The hours, or none.
     pub hours: Option<rtk_types::QuietHours>,
+    /// Take them only if they let no wake through that the ones in force hold back: the choice
+    /// of an agent, which may not loosen what its controller set meanwhile (§12.9).
+    pub tighten: bool,
 }
 
 /// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
@@ -828,7 +860,16 @@ pub struct QuietHoursRead {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuietHoursCurrent {
     /// The choice.
-    pub choice: Option<QuietHoursSubmit>,
+    pub choice: Option<QuietHoursChoice>,
+}
+
+/// A principal's choice of quiet hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursChoice {
+    /// When it was made.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
@@ -1021,7 +1062,11 @@ pub enum IntroductionStep {
     Refuse(serde_bytes::ByteBuf),
     /// The sender's Welcome for the join it admitted.
     Welcome(serde_bytes::ByteBuf),
-    /// Either party is done: the content is deleted, and the introduction cannot be sent again.
+    /// The recipient took the Welcome and is in: the content is deleted.
+    Joined,
+    /// Either party ends it without a join: the content is deleted, and the introduction cannot be
+    /// sent again. Not for a recipient that was handed a Welcome: it is a member by then, and says
+    /// `Joined` or `Refuse`.
     End,
 }
 /// Submit one step of the introduction of the calling principal, or to it.
@@ -1064,6 +1109,8 @@ pub struct IntroductionContent {
     pub answer: Option<serde_bytes::ByteBuf>,
     pub welcome: Option<serde_bytes::ByteBuf>,
     pub ended: bool,
+    /// It ended because the recipient took the Welcome.
+    pub joined: bool,
 }
 frame_body!(
     IntroductionCardPublish,
@@ -1907,6 +1954,16 @@ impl TrustAnchor {
             let _ = root.recertify(authority.clone());
         }
         Ok(root)
+    }
+}
+
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
     }
 }
 

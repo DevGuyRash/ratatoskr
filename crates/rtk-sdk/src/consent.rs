@@ -213,6 +213,7 @@ pub(crate) fn world(
     let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     Ok(rtk_policy::ConsentWorld {
         sender: Some(sender),
+        sender_roles: named_roles(ctx, sender)?,
         sender_org: credential.as_ref().map(|c| c.org),
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
@@ -222,6 +223,27 @@ pub(crate) fn world(
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     })
+}
+
+/// The roles that this principal's own rules name and `sender` holds.
+pub(crate) fn named_roles(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
+    let mut held = std::collections::BTreeSet::new();
+    let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(held);
+    };
+    for rule in &manifest.rules {
+        if let rtk_proto::ConsentSubject::Role { space, role } = rule.subject()
+            && let Some(record) = crate::space::find(ctx.tx, *space)?
+            && crate::governance::current_role(ctx, &record, role)?
+                .is_some_and(|role| role.holders.contains(&sender))
+        {
+            held.insert((*space, role.clone()));
+        }
+    }
+    Ok(held)
 }
 
 /// Evaluate `action` by `sender` in `record`'s space under this principal's consent.

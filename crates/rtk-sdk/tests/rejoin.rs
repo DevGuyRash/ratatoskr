@@ -291,6 +291,60 @@ async fn a_reopened_database_needs_fresh_signed_evidence_before_mls_can_run() {
         .unwrap();
 }
 
+/// What a device did while it was offline puts it ahead of the broker's record, and it attaches again
+/// all the same. A broker that lost what it once confirmed is still found out (§4.6).
+#[tokio::test]
+async fn work_done_offline_is_no_loss_of_the_brokers() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 14_471, PrincipalKind::Human).await;
+    let open = async |seed| {
+        let store = rtk_store::EndpointStore::open(&member.db).unwrap();
+        let config = pki.config(member.keystore.clone(), seed);
+        rtk_sdk::Endpoint::open(store, config).await.unwrap()
+    };
+    let compare = async |endpoint: &rtk_sdk::Endpoint, generation| {
+        let state = endpoint.device_state().await.unwrap().statement;
+        let epochs = state.epochs.into_iter();
+        let evidence = rtk_sdk::StartupEvidence {
+            device: state.device,
+            nonce: endpoint.startup_challenge().await.unwrap().nonce,
+            generation,
+            at: pki.now(),
+            epochs: epochs
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        };
+        let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+        let compared = endpoint.synchronize_startup(evidence, Vec::new()).await;
+        compared.unwrap()
+    };
+    let generation = async |endpoint: &rtk_sdk::Endpoint| {
+        let state = endpoint.device_state().await.unwrap();
+        state.statement.generation
+    };
+    let endpoint = open(14_472).await;
+    let known = generation(&endpoint).await;
+    assert_eq!(compare(&endpoint, known).await, StartupState::Normal);
+    // Something the broker hears nothing of moves the state on, as a commit or a backup does.
+    let held = endpoint.posture(endpoint.device()).await.unwrap().unwrap();
+    let mut posture = held.statement;
+    posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+    let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+    endpoint.record_posture(posture).await.unwrap();
+    assert!(generation(&endpoint).await > known);
+    drop(endpoint);
+    let endpoint = open(14_473).await;
+    assert_eq!(compare(&endpoint, known).await, StartupState::Normal);
+    drop(endpoint);
+    let endpoint = open(14_474).await;
+    let lost = compare(&endpoint, known - 1).await;
+    assert_eq!(lost, StartupState::Synchronizing);
+}
+
 async fn restored_rejoin_case<P, J>(
     pki: &common::Pki,
     broker: &common::TestBroker<P, J>,

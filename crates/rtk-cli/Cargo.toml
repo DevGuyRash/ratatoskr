@@ -64,4 +64,5 @@ rtk-testkit.workspace = true
 tokio-rustls.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true, features = ["signal"] }
 seccompiler.workspace = true
