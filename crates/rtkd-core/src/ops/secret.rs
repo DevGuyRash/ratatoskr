@@ -612,162 +612,30 @@ async fn prepare_put(
             }),
         );
     }
-    let custodian = context
-        .custodian
-        .as_ref()
-        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-    // A value is created or ingested only by a custodian on this host (§17.5).
-    custodian.ingests_locally()?;
-    let info = custodian.describe().await?;
-    let mut policy = policy_from_input(
+    let (record, request) = plan_record(
         &input.metadata,
-        principal,
-        info.identity.custodian_key.into(),
-        endpoint
-            .endpoint()
-            .identity()
-            .await
-            .map_err(domain)?
-            .credential
-            .statement
-            .kind
-            == rtk_proto::PrincipalKind::Agent,
-        endpoint.endpoint().now(),
-        &slot,
-        !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
-    )?;
-    if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
-        for clause in &mut policy.uses {
-            if let Destination::Origin {
-                origin,
-                identity_pin,
-            } = &mut clause.destination
-            {
-                let destination = provision
-                    .destinations
-                    .iter()
-                    .find(|destination| destination.origin == *origin)
-                    .ok_or_else(|| {
-                        Error::refused(
-                            Outcome::PolicyDenied,
-                            "secret destination is not operator-pinned",
-                        )
-                    })?;
-                *identity_pin = destination.spki;
-            }
-        }
-    }
-    // The secret's policy issuer: a new one for a new secret. A rotation is signed by the same
-    // issuer, so every generation verifies under the root its custodians already hold.
-    let (issuer, wrapped, root) = match &current {
-        None => {
-            let mut issuer_seed = zeroize::Zeroizing::new([0u8; 32]);
-            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *issuer_seed)
-                .map_err(|_| Error::refused(Outcome::Failed, "policy entropy"))?;
-            let issuer = CapabilityIssuer::from_bytes(&issuer_seed);
-            let root = issuer.root().map_err(domain)?;
-            let wrapped = crate::secret_state::wrap(
-                endpoint.policy_keys(true).await?.as_ref(),
-                policy.handle,
-                &issuer_seed,
-            )?;
-            (issuer, wrapped, root)
-        }
-        Some(current) => (
-            crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), current)?,
-            current.issuer.clone(),
-            current.creator.root,
-        ),
-    };
-    let mut holder = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
-    let credential = PolicyCredential::mint(
-        policy.clone(),
-        &issuer,
-        holder,
-        endpoint.endpoint().now(),
-        policy.expires,
-        &mut OsRng,
-    )
-    .map_err(domain)?;
-    let bundle = PolicyBundle {
-        policy: policy.clone(),
-        root: None,
-        relays: Vec::new(),
-        token: credential.token().to_bytes(),
-        grant: None,
-    }
-    .encode()
-    .map_err(domain)?;
-    let request = IngestRequest {
-        space: input.metadata.space,
-        display_name: input.metadata.display_name,
-        kind: input.metadata.kind,
-        origin: input.metadata.origin,
-        declared_entropy_bits: input.metadata.declared_entropy_bits,
-        policy: bundle,
-        recipients: vec![CustodianRecipient {
-            principal,
-            device: endpoint.device(),
-            custodian_key: info.identity.custodian_key,
-        }],
-        value_len: input.metadata.value_len,
-    };
-    let creator = CreatorContext {
-        principal,
-        root,
-        source: match input.source {
+        match input.source {
             rtk_api::dto::SecretInputSource::Stdin => ValueSource::Stdin,
             rtk_api::dto::SecretInputSource::Terminal => ValueSource::Terminal,
             rtk_api::dto::SecretInputSource::File => ValueSource::File,
         },
-        unconfined_same_user_agent: context.classes.enforcement != rtk_types::EnforcementClass::X2,
-    };
-    // An import's proposal decides the bare policy; any other path's, the creation too.
-    let decision = match &created {
-        None => rtk_codec::to_vec(&policy).map_err(domain)?,
-        Some(creation) => rtk_codec::to_vec(&creation::CreationDecision {
-            creation: creation.clone(),
-            display_name: request.display_name.clone(),
-            declared_entropy_bits: request.declared_entropy_bits,
-            policy: policy.clone(),
-        })
-        .map_err(domain)?,
-    };
-    let proposal = rtk_proto::Proposal {
-        id: rtk_types::ProposalId::from_bytes(
-            policy.digest().map_err(domain)?[..16]
-                .try_into()
-                .map_err(|_| Error::malformed("activation proposal"))?,
-        ),
-        class: rtk_proto::CeremonyClass::SecretActivation,
-        principal,
-        decision,
-        created_at: endpoint.endpoint().now(),
-        expiry: policy.expires.min(
-            endpoint
-                .endpoint()
-                .now()
-                .saturating_add(rtk_types::DurationMs::from_mins(15)),
-        ),
-    };
+        created.as_ref(),
+        &slot,
+        current.as_ref(),
+        rtk_types::DurationMs::from_mins(15),
+        &endpoint,
+        &context,
+    )
+    .await?;
+    let (policy, proposal) = (record.policy.clone(), record.proposal.clone());
+    let creator = record.creator.clone();
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     let _write = match rotating {
         Some(write) => write,
         None => crate::secret_state::lock(policy.handle).await,
-    };
-    let record = crate::secret_state::Record {
-        space: request.space,
-        creator: creator.clone(),
-        policy: policy.clone(),
-        issuer: wrapped,
-        proposal: proposal.clone(),
-        payload: None,
-        activation: None,
-        grants: Vec::new(),
-        reveal: None,
-        revealed: None,
-        pending_ledger: None,
-        revealed_at: None,
     };
     // A rotation waits beside the active generation, which stays usable until it activates.
     match input.rotates {
@@ -901,6 +769,259 @@ async fn custodian_request(
 }
 
 /// The handle, generation and lineage a new policy names.
+/// The record and the custodian request of one generation of a secret, unsaved: what
+/// `secret.put` and a secret drop box's deposits are both created from.
+#[allow(clippy::too_many_arguments)]
+async fn plan_record(
+    metadata: &rtk_api::dto::SecretMetadataInput,
+    source: ValueSource,
+    created: Option<&creation::Creation>,
+    slot: &Slot,
+    current: Option<&crate::secret_state::Record>,
+    proposal_lifetime: rtk_types::DurationMs,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<(crate::secret_state::Record, IngestRequest)> {
+    let principal = endpoint.principal();
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+    // A value is created or ingested only by a custodian on this host (§17.5).
+    custodian.ingests_locally()?;
+    let info = custodian.describe().await?;
+    let mut policy = policy_from_input(
+        metadata,
+        principal,
+        info.identity.custodian_key.into(),
+        endpoint
+            .endpoint()
+            .identity()
+            .await
+            .map_err(domain)?
+            .credential
+            .statement
+            .kind
+            == rtk_proto::PrincipalKind::Agent,
+        endpoint.endpoint().now(),
+        slot,
+        !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
+    )?;
+    if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
+        for clause in &mut policy.uses {
+            if let Destination::Origin {
+                origin,
+                identity_pin,
+            } = &mut clause.destination
+            {
+                let destination = provision
+                    .destinations
+                    .iter()
+                    .find(|destination| destination.origin == *origin)
+                    .ok_or_else(|| {
+                        Error::refused(
+                            Outcome::PolicyDenied,
+                            "secret destination is not operator-pinned",
+                        )
+                    })?;
+                *identity_pin = destination.spki;
+            }
+        }
+    }
+    // The secret's policy issuer: a new one for a new secret. A rotation is signed by the same
+    // issuer, so every generation verifies under the root its custodians already hold.
+    let (issuer, wrapped, root) = match current {
+        None => {
+            let mut issuer_seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *issuer_seed)
+                .map_err(|_| Error::refused(Outcome::Failed, "policy entropy"))?;
+            let issuer = CapabilityIssuer::from_bytes(&issuer_seed);
+            let root = issuer.root().map_err(domain)?;
+            let wrapped = crate::secret_state::wrap(
+                endpoint.policy_keys(true).await?.as_ref(),
+                policy.handle,
+                &issuer_seed,
+            )?;
+            (issuer, wrapped, root)
+        }
+        Some(current) => (
+            crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), current)?,
+            current.issuer.clone(),
+            current.creator.root,
+        ),
+    };
+    let mut holder = [0u8; 32];
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
+    let credential = PolicyCredential::mint(
+        policy.clone(),
+        &issuer,
+        holder,
+        endpoint.endpoint().now(),
+        policy.expires,
+        &mut OsRng,
+    )
+    .map_err(domain)?;
+    let bundle = PolicyBundle {
+        policy: policy.clone(),
+        root: None,
+        relays: Vec::new(),
+        token: credential.token().to_bytes(),
+        grant: None,
+    }
+    .encode()
+    .map_err(domain)?;
+    let request = IngestRequest {
+        space: metadata.space,
+        display_name: metadata.display_name.clone(),
+        kind: metadata.kind,
+        origin: metadata.origin,
+        declared_entropy_bits: metadata.declared_entropy_bits,
+        policy: bundle,
+        recipients: vec![CustodianRecipient {
+            principal,
+            device: endpoint.device(),
+            custodian_key: info.identity.custodian_key,
+        }],
+        value_len: metadata.value_len,
+    };
+    let creator = CreatorContext {
+        principal,
+        root,
+        source,
+        unconfined_same_user_agent: context.classes.enforcement != rtk_types::EnforcementClass::X2,
+    };
+    // An import's proposal decides the bare policy; any other path's, the creation too.
+    let decision = match created {
+        None => rtk_codec::to_vec(&policy).map_err(domain)?,
+        Some(creation) => rtk_codec::to_vec(&creation::CreationDecision {
+            creation: creation.clone(),
+            display_name: request.display_name.clone(),
+            declared_entropy_bits: request.declared_entropy_bits,
+            policy: policy.clone(),
+        })
+        .map_err(domain)?,
+    };
+    let proposal = rtk_proto::Proposal {
+        id: rtk_types::ProposalId::from_bytes(
+            policy.digest().map_err(domain)?[..16]
+                .try_into()
+                .map_err(|_| Error::malformed("activation proposal"))?,
+        ),
+        class: rtk_proto::CeremonyClass::SecretActivation,
+        principal,
+        decision,
+        created_at: endpoint.endpoint().now(),
+        expiry: policy
+            .expires
+            .min(endpoint.endpoint().now().saturating_add(proposal_lifetime)),
+    };
+    let record = crate::secret_state::Record {
+        space: request.space,
+        creator,
+        policy,
+        issuer: wrapped,
+        proposal,
+        payload: None,
+        activation: None,
+        grants: Vec::new(),
+        reveal: None,
+        revealed: None,
+        pending_ledger: None,
+        revealed_at: None,
+    };
+    Ok((record, request))
+}
+
+/// The record a secret drop box's deposit becomes, and the request the custodian imports it
+/// under: a new secret of the box's declared metadata, named by the deposit so that importing it
+/// again finds it. The record is kept before the custodian is asked, and its request is remade
+/// from it on a retry.
+pub(crate) async fn plan_deposit(
+    metadata: &rtk_api::dto::SecretMetadataInput,
+    handle: SecretHandleId,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<(crate::secret_state::Record, IngestRequest)> {
+    let _write = crate::secret_state::lock(handle).await;
+    let slot = Slot {
+        handle,
+        generation: Generation(1),
+        // One lineage per deposit: two depositors' values are unrelated.
+        lineage: LineageId::from_bytes(*handle.as_bytes()),
+    };
+    let (mut record, mut request) = plan_record(
+        metadata,
+        ValueSource::Stdin,
+        None,
+        &slot,
+        None,
+        DEPOSIT_PROPOSAL,
+        endpoint,
+        context,
+    )
+    .await?;
+    match crate::secret_state::load(&context.state_dir, handle) {
+        Ok(held) => {
+            // The same deposit again: the custodian is asked under the record already kept.
+            request.policy = crate::secret_state::policy_bundle(
+                endpoint.policy_keys(false).await?.as_ref(),
+                &held,
+                endpoint.endpoint().now(),
+            )?;
+            record = held;
+        }
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            crate::secret_state::save(&context.state_dir, &record)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok((record, request))
+}
+
+/// Refuse a box's intake metadata at creation as `secret.put` would refuse it.
+pub(crate) async fn check_intake(
+    metadata: &rtk_api::dto::SecretMetadataInput,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<()> {
+    let principal = endpoint.principal();
+    if metadata.origin != IngestOrigin::Import
+        || metadata.value_len != 0
+        || metadata.recipients != [principal]
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a box imports for its creator and names no value",
+        ));
+    }
+    endpoint
+        .endpoint()
+        .secret_gate_state(metadata.space, "secret:create".into())
+        .await
+        .and_then(|state| state.require())
+        .map_err(|error| crate::endpoint::assembly(error, "secret creation authority"))?;
+    let slot = Slot {
+        handle: SecretHandleId::from_bytes(random()),
+        generation: Generation(1),
+        lineage: LineageId::from_bytes(random()),
+    };
+    plan_record(
+        metadata,
+        ValueSource::Stdin,
+        None,
+        &slot,
+        None,
+        DEPOSIT_PROPOSAL,
+        endpoint,
+        context,
+    )
+    .await
+    .map(drop)
+}
+
+/// How long the creator has to activate a deposited secret.
+const DEPOSIT_PROPOSAL: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+
 struct Slot {
     handle: SecretHandleId,
     generation: Generation,

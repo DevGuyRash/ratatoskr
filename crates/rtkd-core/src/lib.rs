@@ -33,6 +33,8 @@ pub mod identity;
 mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
+#[cfg(unix)]
+pub mod link_duties;
 #[cfg(any(unix, windows))]
 pub mod monitoring;
 #[cfg(all(unix, feature = "notify"))]

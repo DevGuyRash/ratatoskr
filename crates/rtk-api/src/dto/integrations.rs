@@ -35,6 +35,40 @@ pub struct LinkCreateRequest {
     pub gateway: Option<PrincipalId>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For an L3 link: where the named gateway serves, and who operates it (§13.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_endpoint: Option<LinkGatewayInput>,
+    /// For a secret drop box (`verb = post`): the handle and use policy each deposit is imported
+    /// under (§13.5, §7.11). Its origin is `import` and it names no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_intake: Option<Box<crate::dto::SecretMetadataInput>>,
+}
+
+/// The gateway an L3 link is served through, as the creator declares it. An operator and
+/// infrastructure independent of the host are what keep it from being host-operated (§13.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayInput {
+    /// The gateway's HTTPS origin.
+    pub origin: String,
+    pub operator: Option<String>,
+    pub infrastructure: Option<String>,
+    /// Whether the operator and infrastructure are independent of the space's host.
+    pub host_independent: bool,
+}
+
+/// What the gateway operator needs to serve a new L3 link: the creator-signed creation, and
+/// the reader's generated credential, which the creator also hands to its readers. It is
+/// delivered only in the caller's own staging namespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayHandoff {
+    /// The URL readers fetch with the credential.
+    pub public_url: String,
+    /// The `Authorization` header value, `Bearer …`.
+    pub authorization: String,
+    /// The signed creation the gateway imports, as its configuration file holds it.
+    pub creation: serde_json::Value,
 }
 
 /// Address a link by its public non-credential ID.
@@ -108,6 +142,14 @@ pub struct LinkView {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub credential_proposal: Option<ProposalId>,
     pub revoked: bool,
+    /// The short URL a shortener released for the link (§13.7). The key is appended to it as
+    /// its fragment, which the shortener never sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_url: Option<String>,
+    /// Why a requested short URL is missing: the link itself is live without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub shortener_outcome: Option<rtk_types::Outcome>,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.

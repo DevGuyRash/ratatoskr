@@ -1,6 +1,13 @@
 //! Links and pastes through the shipped binaries (PRD §13.4, §13.5, §13.10): `rtk` talks to
 //! `rtkd`, whose embedded broker serves the box, and a holder opens it with only the URL.
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // The fixture of the secret suite; one test here needs part of it.
+#[path = "support/secret.rs"]
+mod secret;
 mod support;
 
 use rtk_api::{dto::*, ops};
@@ -25,6 +32,10 @@ async fn bootstrap() -> (Daemon, UpResult) {
 
 /// A holder's network: only the broker's own pinned certificate is trusted.
 fn holder(state: &std::path::Path, origin: &str) -> Network {
+    holder_trusting(std::fs::read(state.join("broker/tls.der")).unwrap(), origin)
+}
+
+fn holder_trusting(ca: Vec<u8>, origin: &str) -> Network {
     let destination = Destination::parse(origin).unwrap();
     let mut policy = NetworkPolicy::default();
     policy.allowed_origins.insert(destination.origin().clone());
@@ -35,7 +46,6 @@ fn holder(state: &std::path::Path, origin: &str) -> Network {
         origin: destination.origin().clone(),
         addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
     });
-    let ca = std::fs::read(state.join("broker/tls.der")).unwrap();
     let tls = rtk_net::tls::ClientTls::new(
         rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
         None,
@@ -178,11 +188,8 @@ async fn deposit(
     link: rtk_types::LinkId,
     content: &[u8],
 ) -> Result<u16, Outcome> {
-    let mut open = OpenUrl::parse(url).unwrap();
+    let open = OpenUrl::parse(url).unwrap();
     let network = holder(daemon.state.path(), open.fragment.origin().as_str());
-    let boxed = rtk_links::client::fetch_box(&network, &mut open, false)
-        .await
-        .map_err(|error| rtk_types::HasOutcome::outcome(&error))?;
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -193,8 +200,27 @@ async fn deposit(
             .await,
     );
     let certificate = devices.items[0].certificate.decode().unwrap().statement;
+    post_to_box(&network, &certificate, url, link, |descriptor| {
+        descriptor.seal_external(content).unwrap().ciphertext
+    })
+    .await
+}
+
+/// A stranger's post to the box at `url`, sealed as `seal` says from the descriptor that
+/// `certificate`'s device signed.
+async fn post_to_box(
+    network: &Network,
+    certificate: &rtk_identity::DeviceCertificate,
+    url: &str,
+    link: rtk_types::LinkId,
+    seal: impl FnOnce(&rtk_links::dropbox::OpenedDropBox) -> Vec<u8>,
+) -> Result<u16, Outcome> {
+    let mut open = OpenUrl::parse(url).unwrap();
+    let boxed = rtk_links::client::fetch_box(network, &mut open, false)
+        .await
+        .map_err(|error| rtk_types::HasOutcome::outcome(&error))?;
     let descriptor =
-        rtk_links::dropbox::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
+        rtk_links::dropbox::open_box(&boxed, &open.fragment, None, certificate, link).unwrap();
     let bearer = descriptor.credential.expose_for_redemption();
     let post = format!(
         "{}/l/{}",
@@ -204,7 +230,7 @@ async fn deposit(
     let mut request = rtk_net::HttpRequest::new(
         http::Method::POST,
         Destination::parse(&post).unwrap(),
-        zeroize::Zeroizing::new(descriptor.seal_external(content).unwrap().ciphertext),
+        zeroize::Zeroizing::new(seal(&descriptor)),
     );
     request.headers.insert(
         http::header::AUTHORIZATION,
@@ -244,6 +270,8 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         rights: vec![],
         gateway: None,
         approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
     };
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
@@ -289,4 +317,201 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         deposit(&daemon, principal, url, link, b"after the revocation").await,
         Err(Outcome::NotFound)
     );
+}
+
+/// Wait for the messages `query` finds in `space`.
+#[cfg(target_os = "linux")]
+async fn search(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> Vec<MessageView> {
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let found = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(space),
+                        query: query.into(),
+                        page: PageRequest {
+                            space: Some(space),
+                            cursor: None,
+                            limit: 10,
+                        },
+                    })
+                    .await,
+            );
+            if !found.items.is_empty() {
+                break found.items;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no message matches {query:?}"))
+}
+
+/// §13.5, §7.11: a stranger's sealed secret goes to the receiver's custodian, never into the
+/// daemon's messages, and is usable only after the creator activates it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_activates_it() {
+    use rtk_testkit::canary::Canary;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let space = fixture.up.solo.space;
+    let principal = fixture.up.principal;
+    let metadata: SecretMetadataInput =
+        serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: Some(2),
+        shortener: None,
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::Post,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![],
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: None,
+        approval: None,
+        gateway_endpoint: None,
+        secret_intake: Some(Box::new(metadata)),
+    };
+    let args = serde_json::to_string(&request).unwrap();
+    let (status, created) = fixture
+        .daemon
+        .cli(&["link", "create", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{created}");
+    let url = created["reply"]["result"]["share_url"].as_str().unwrap();
+    let link: rtk_types::LinkId =
+        serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
+
+    let certificates: Vec<rtk_identity::DeviceCertificate> = completed(
+        fixture
+            .daemon
+            .call::<ops::DeviceList>(&PrincipalPageRequest {
+                principal,
+                cursor: None,
+                limit: 64,
+            })
+            .await,
+    )
+    .items
+    .into_iter()
+    .map(|view| view.certificate.decode().unwrap().statement)
+    .collect();
+    let device = |id| {
+        certificates
+            .iter()
+            .find(|certificate| certificate.device == id)
+            .unwrap()
+    };
+    // The depositor is a device the receiver can authenticate; it seals the value to the box's
+    // custodian key, so nothing between the two can read it.
+    let depositor = device(fixture.confirming);
+    let origin = OpenUrl::parse(url)
+        .unwrap()
+        .fragment
+        .origin()
+        .as_str()
+        .to_owned();
+    let network = holder_trusting(fixture.env.ca.cert_der().to_vec(), &origin);
+    let status = post_to_box(
+        &network,
+        device(fixture.importing),
+        url,
+        link,
+        |descriptor| {
+            let recipient: age::x25519::Recipient =
+                descriptor.receiver.age_recipient.parse().unwrap();
+            let deposit = rtk_links::dropbox::Deposit {
+                link,
+                receiver: descriptor.receiver.principal,
+                depositor: Some(principal),
+                secret: true,
+                ciphertext: age::encrypt(&recipient, canary.value()).unwrap(),
+            };
+            let authorization = deposit
+                .authorize(depositor, &fixture.keys.confirming_device)
+                .unwrap();
+            rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+                deposit,
+                authorization,
+            })
+            .unwrap()
+        },
+    )
+    .await;
+    let diagnostics =
+        || String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr()).into_owned();
+    assert_eq!(status, Ok(200), "{}", diagnostics());
+
+    // The room learns that a value is held and which proposal activates it, never the value.
+    let notices = search(&fixture.daemon, space, "custodian").await;
+    let text = notices[0].text.clone().unwrap();
+    assert!(
+        !text
+            .as_bytes()
+            .windows(canary.value().len())
+            .any(|w| w == canary.value())
+    );
+    let proposal: rtk_types::ProposalId = text
+        .split(|c: char| c.is_whitespace())
+        .find(|word| word.starts_with("proposal:"))
+        .expect("the notice ends with the activation it needs")
+        .parse()
+        .unwrap();
+    let proposal = completed(
+        fixture
+            .daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let handle = policy.handle;
+    let confirmation = fixture.confirm(&proposal).await;
+    let activated = completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    assert_eq!(activated.generation, rtk_types::Generation(1));
+    let held = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(held.handle.decode().unwrap().id(), handle);
+    // The final effect: the deposited value is the one the receiver's custodian now uses.
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let (status, reply) = fixture
+        .daemon
+        .cli(
+            &[
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"",
+                "sh",
+                &pinned,
+            ],
+            None,
+        )
+        .await;
+    assert!(
+        status.success(),
+        "{reply}; {}",
+        diagnostics_of(&fixture.daemon)
+    );
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+fn diagnostics_of(daemon: &Daemon) -> String {
+    String::from_utf8_lossy(&daemon.process.as_ref().unwrap().stderr()).into_owned()
 }

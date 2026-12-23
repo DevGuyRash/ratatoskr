@@ -100,6 +100,15 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
 pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
     save_in(state, ROTATIONS, record)
 }
+/// Drop the record of a secret that was never created: its value was refused.
+pub(crate) fn remove(state: &Path, handle: SecretHandleId) -> Result<()> {
+    let directory = state.join(RECORDS);
+    match std::fs::remove_file(directory.join(format!("{handle}.rce"))) {
+        Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
 /// Drop a rotation once its generation is the active record.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
