@@ -148,6 +148,26 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
+### Expel somebody
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
+```
+
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
+
 ### Somebody who lost their computer
 
 They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:

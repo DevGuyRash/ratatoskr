@@ -24,6 +24,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     .decode()
     .unwrap();
     assert_eq!(Some(proposal.id), up.recovery_proposal);
+    assert_eq!(up.recovery_note, None);
     assert_eq!(proposal.principal, up.principal);
     assert_eq!(
         proposal.class,

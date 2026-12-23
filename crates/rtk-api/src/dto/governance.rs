@@ -21,10 +21,11 @@ pub struct UpResult {
     pub device: DeviceId,
     pub solo: SpaceView,
     pub embedded_broker: bool,
-    /// Under which this device hands over the recovery code it made; none where the principal's
-    /// recovery signer was made elsewhere.
+    /// Releases the recovery code this device made. None where the identity already has a code that
+    /// is not kept here; `recovery_note` says so.
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub recovery_proposal: Option<ProposalId>,
+    pub recovery_note: Option<String>,
     pub consent: ConsentStanding,
     pub classes: ClassReport,
 }

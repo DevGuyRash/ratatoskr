@@ -43,7 +43,7 @@ use rtk_proto::{
     SignedControllerStatement, Statement,
 };
 use rtk_sdk::{ControllerWrite, IdentityOutcome, LinkProposal};
-use rtk_types::{Outcome, PrincipalId};
+use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 

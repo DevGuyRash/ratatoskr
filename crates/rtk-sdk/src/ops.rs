@@ -451,7 +451,6 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
-        // Also one read as history: it can be the newer generation that ends an older one here.
         Payload::Secret(_) if !own => {
             crate::secret_consent::hold(ctx, message)?;
         }
@@ -2894,11 +2893,13 @@ pub(crate) struct NoticeRecord {
 }
 
 /// Whether the alarm or the cancellation in this message was applied when it was sequenced.
+#[cfg(feature = "surface")]
 pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     tx.exists(kind::TOOK_EFFECT, &seq_key(message.space, message.seq))
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).
+#[cfg(feature = "surface")]
 pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     Ok(tx
         .get::<NoticeRecord>(kind::NOTICE, &seq_key(message.space, message.seq))?

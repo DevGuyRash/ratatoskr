@@ -45,6 +45,22 @@ const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
 const PERSON: Duration = Duration::from_secs(15 * 60);
 
+/// What a person reads where the code of their identity is not kept on this device.
+pub(crate) const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
+/// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
+/// it, a recovery brings a device and never a controller.
+const REPLACES_DECIDING_DEVICE: bool = true;
+/// Refuse a recovery that brings controllers where this build does not offer it.
+pub(crate) fn offered() -> Result<()> {
+    if REPLACES_DECIDING_DEVICE {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "this version cannot replace the device that decides for you: the recovery code brings back your computer, and whoever runs your organization can issue your identity anew",
+    ))
+}
+
 /// The code as a person writes it down: its 128 bits and a check byte, in groups of four.
 pub fn written(code: &[u8; CODE_BYTES]) -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0; CODE_BYTES + 1]);
@@ -365,6 +381,7 @@ struct Recovered {
 
 /// On the daemon: the text to carry to the device that takes the place of the person's lost one.
 pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
+    offered()?;
     if runtime.endpoint().controller_set().await.is_err() {
         return Err(Error::refused(
             Outcome::NotFound,
@@ -424,6 +441,7 @@ pub(crate) async fn admitted(
 /// names them, and print the admission to carry to the daemon. Once printed it is printed again,
 /// because the code signs no second one after it was used.
 pub async fn replace(state: &Path) -> Result<()> {
+    offered()?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
     let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;

@@ -9,7 +9,7 @@ use rtk_proto::{
     AuthorityEvent, BurnNotice, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement,
 };
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Outcome, SecretHandleId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +68,8 @@ pub struct RevokedSecret {
     pub handle: SecretHandleId,
     /// The principal whose verified credential the request carried.
     pub issuer: rtk_types::PrincipalId,
+    /// Only the generations up to this one ended; none means the secret, for good.
+    pub through: Option<Generation>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct FeedSnapshot {
@@ -85,6 +87,10 @@ pub struct FeedSnapshot {
     pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
     pub burns: Vec<BurnNotice>,
+    /// The last sequenced position of each queried space's log, read after the time the signed
+    /// heads carry: who has applied the log up to there has missed no removal and no rotation
+    /// sequenced by that time (§3.9, §4.7).
+    pub logs: Vec<(SpaceId, Seq)>,
 }
 impl Statement for FeedSnapshot {
     fn statement_class(&self) -> StatementClass {
@@ -141,6 +147,7 @@ where
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let at = shared.now();
+    let mut logs = Vec::with_capacity(query.spaces.len());
     let mut scopes = BTreeMap::from([
         (Scope::Principal(caller.principal), None),
         (Scope::Org(caller.org), None),
@@ -150,6 +157,15 @@ where
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
         let head = member_head(shared, *space, caller.device).await?;
+        let state: crate::journal::SpaceState = crate::wire::decode(
+            &shared
+                .journals
+                .primary
+                .read_register(*space, crate::journal::space_state_key())
+                .await?
+                .ok_or_else(BrokerError::not_found)?,
+        )?;
+        logs.push((*space, Seq(state.next_seq.0.saturating_sub(1))));
         scopes.insert(scope, Some(head));
     }
     let mut after = BTreeMap::new();
@@ -246,15 +262,26 @@ where
                     continue;
                 };
                 match event {
-                    AuthorityEvent::Revocation {
-                        target: rtk_proto::RevocationTarget::Secret { space, handle },
-                        ..
-                    } if scope == Scope::Space(space) => {
-                        if let Some(credential) = data.credential {
+                    AuthorityEvent::Revocation { target, .. } => {
+                        let (space, handle, through) = match target {
+                            rtk_proto::RevocationTarget::Secret { space, handle } => {
+                                (space, handle, None)
+                            }
+                            rtk_proto::RevocationTarget::SecretThrough {
+                                space,
+                                handle,
+                                through,
+                            } => (space, handle, Some(through)),
+                            _ => continue,
+                        };
+                        if scope == Scope::Space(space)
+                            && let Some(credential) = data.credential
+                        {
                             revoked_secrets.insert(RevokedSecret {
                                 space,
                                 handle,
                                 issuer: credential.statement.principal_id,
+                                through,
                             });
                         }
                     }
@@ -308,6 +335,7 @@ where
             feeds,
             revoked_secrets: revoked_secrets.into_iter().collect(),
             burns,
+            logs,
         },
         shared.keys.signing(),
     )?;

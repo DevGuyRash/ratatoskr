@@ -533,6 +533,7 @@ fn revalidate_at(
         Err(outcome) => return Ok(Err(outcome)),
     };
     let damaged = || crate::store::undecodable("held message");
+    let plaintext = receive::as_sent(&held.header.statement, &plaintext).ok_or_else(damaged)?;
     // Every validated or own message is stored with its sender's certificate.
     let sender = held.sender_certificate.clone().ok_or_else(damaged)?;
     let aad = held.header.aad().map_err(|_| damaged())?;
@@ -1687,6 +1688,7 @@ impl SealedBodyView {
                 handle: secret.handle.clone(),
                 envelopes: Vec::new(),
                 policy: Vec::new(),
+                authority: None,
             }),
             other => other.clone(),
         };

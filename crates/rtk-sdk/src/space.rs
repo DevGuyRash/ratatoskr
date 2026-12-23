@@ -2558,6 +2558,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
+    crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
@@ -2747,7 +2748,7 @@ pub(crate) fn invite(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
-    let way = Way::Person { note, until: None };
+    let way = Way::Person { note, renews: None };
     invite_by(ctx, space, invitee, way)
 }
 /// Say what `invitation` said to `invitee` again, to what the space is now. Nobody decides anything
@@ -2759,14 +2760,14 @@ pub(crate) fn invite_again(
     note: Option<String>,
     invitation: &InvitationDigest,
 ) -> Result<Signed<Invitation>> {
-    let until = permission::open_until(ctx, space, invitee, invitation)?;
-    let until = Some(until.ok_or(Outcome::NotAdmitted)?);
+    let renews = permission::open_until(ctx, space, invitee, invitation)?;
+    let renews = Some(renews.ok_or(Outcome::NotAdmitted)?);
     permission::end(
         ctx,
         space,
         permission::Which::Invitation(invitee, invitation),
     )?;
-    let way = Way::Person { note, until };
+    let way = Way::Person { note, renews };
     invite_by(ctx, space, invitee, way)
 }
 /// The invitation that answers a redemption of a join link, in the exchange `of`: into the link's
@@ -2856,13 +2857,35 @@ pub(crate) fn readmit(
         true,
     )
 }
+/// This device's removal of a device of `person` that is not applied yet.
+fn removal_under_way(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+) -> Result<Option<OutboxId>> {
+    let Some(commit) = record.pending_commit else {
+        return Ok(None);
+    };
+    let Some(outbox::EntryKind::Commit(purpose)) =
+        outbox::load(ctx.tx, commit)?.map(|entry| entry.kind)
+    else {
+        return Ok(None);
+    };
+    let CommitPurpose::Remove { device } = *purpose else {
+        return Ok(None);
+    };
+    let theirs = roster(ctx, record.space)?
+        .iter()
+        .any(|member| member.device == device && member.principal == person);
+    Ok(theirs.then_some(commit))
+}
 /// By which way an invitation lets its invitee in.
 enum Way {
     /// It goes to the person, whichever of its devices answers.
     Person {
         note: Option<String>,
-        /// When it runs out, where that is decided already.
-        until: Option<Timestamp>,
+        /// When it runs out, and which removal it outlasts, where that is decided already.
+        renews: Option<(Timestamp, Option<OutboxId>)>,
     },
     Request(Box<crate::join::PendingJoinRequest>),
     Link(permission::Exchange),
@@ -2899,11 +2922,18 @@ fn invite_by(
     crate::identity_journal::require_high_risk(ctx)?;
     let recorded = !matches!(way, Way::Return);
     let mut expires = ctx.now.saturating_add(ctx.operational()?.airlock_window);
-    let (mut note, mut join_intent, mut link) = (None, None, None);
+    let (mut note, mut join_intent, mut link, mut ordered) = (None, None, None, None);
     match way {
-        Way::Person { note: said, until } => {
+        Way::Person { note: said, renews } => {
             note = said;
-            expires = until.map_or(expires, |until| until.min(expires));
+            ordered = match renews {
+                Some((until, ordered)) => {
+                    expires = expires.min(until);
+                    ordered
+                }
+                // This is the later decision, and a removal that is under way is what comes first.
+                None => removal_under_way(ctx, &record, invitee)?,
+            };
         }
         Way::Request(asked) => join_intent = Some(asked.intent),
         Way::Link(of) => link = of.link,
@@ -2949,7 +2979,7 @@ fn invite_by(
     };
     let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
     if recorded {
-        permission::give(ctx, &invitation, exchange, by_rule)?;
+        permission::give(ctx, &invitation, exchange, by_rule, ordered)?;
     }
     Ok(invitation)
 }
@@ -2962,6 +2992,9 @@ fn propose_direct(
     peer: PrincipalId,
     note: Option<String>,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
+    // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
+    // the peer has answered.
+    crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
     let invitation = invite_planned(ctx, &planned, peer, note)?;
     ctx.tx
@@ -3001,7 +3034,7 @@ pub(crate) fn invite_planned(
         link: None,
     };
     let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
-    permission::give(ctx, &invitation, None, false)?;
+    permission::give(ctx, &invitation, None, false, None)?;
     Ok(invitation)
 }
 
@@ -3700,7 +3733,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
-pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
     for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
@@ -3728,8 +3761,13 @@ pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 impl Endpoint {
     /// Decide again what waits in the airlock after the consent in force changed.
-    pub async fn reconsider_airlock(&self) -> Result<()> {
-        self.run_changed(reconsider_airlock).await
+    ///
+    /// The consent it follows from stands already: an invitation this endpoint can no longer read
+    /// goes on waiting, and never keeps a person from blocking somebody.
+    pub async fn reconsider_airlock(&self) {
+        if let Err(error) = self.run_changed(reconsider_airlock).await {
+            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "what waits in the airlock could not be decided again");
+        }
     }
 }
 
@@ -4689,6 +4727,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
+    crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
     crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
     if rejoined {

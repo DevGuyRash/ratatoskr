@@ -658,9 +658,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
         None => default_burn,
     };
+    // The space says which triggers its members may choose. What a message inherits from its
+    // sources, the time their own ceiling leaves among it, is no choice, and is checked where the
+    // sources were sent.
+    crate::space_management::check_send(&record, &burn_class)?;
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
-    crate::space_management::check_send(&record, &burn_class)?;
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
     if let Some(retention) = compose.retention {
         envelope.retention =
@@ -1535,6 +1538,24 @@ fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
     Ok(None)
 }
 
+/// A waiting `secret` message whose secret ended since it was queued is not sent (§7.11). One that
+/// was handed to the broker before may be sequenced already, so it stays in the sender chain and
+/// goes out again: its readers learn the end from the journal.
+fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
+    if entry.meta.kind != Kind::Secret
+        || !matches!(entry.kind, EntryKind::Message)
+        || crate::transmission::attempted(ctx, entry.id)?
+    {
+        return Ok(None);
+    }
+    let body = crate::store::stored_body(&pending_body(ctx.tx, entry)?)?;
+    let Payload::Secret(secret) = &body.payload else {
+        return Ok(None);
+    };
+    Ok(crate::secret_standing::over_unsent(ctx, secret)?
+        .then_some(Outcome::SecretUseDenied { reason: None }))
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1544,7 +1565,10 @@ pub(crate) fn for_release(
     if crate::contradiction::lost(ctx.tx, entry.space)? {
         return Ok(None);
     }
-    let mut refusal = burn_refusal(ctx.tx, &entry)?;
+    let mut refusal = match burn_refusal(ctx.tx, &entry)? {
+        Some(outcome) => Some(outcome),
+        None => secret_refusal(ctx, &entry)?,
+    };
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
@@ -1875,6 +1899,7 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
 
 /// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
 /// more. `false` if it may have been sequenced.
+#[cfg(feature = "calls")]
 pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Result<bool> {
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(false);

@@ -78,6 +78,7 @@ async fn backups<P, J>(
                 handle,
                 envelopes: Vec::new(),
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await
@@ -88,7 +89,7 @@ async fn backups<P, J>(
     let plan = BackupPlan {
         space,
         history: vec![retained, excluded, secret],
-        recovery: recovery.public_key(),
+        recovery: Some(recovery.public_key()),
         expires: pki.now().saturating_add(DurationMs::from_days(2)),
     };
     let passphrase = Passphrase::generate(&mut SeededRng::from_u64(6303), 128).unwrap();
@@ -417,15 +418,21 @@ fn rewritten(
     use rtk_crypto::AeadNonce;
     const INFO: &[u8] = b"ratatoskr.endpoint-backup";
     let bound = rtk_codec::to_vec(&genuine.plan).unwrap();
-    let key = rtk_crypto::hpke_open(recovery, INFO, &bound, &genuine.recovery_wrap).unwrap();
+    let key = rtk_crypto::hpke_open(
+        recovery,
+        INFO,
+        &bound,
+        genuine.recovery_wrap.as_ref().unwrap(),
+    )
+    .unwrap();
     let key = AeadKey::from_bytes(Zeroizing::new(key.as_slice().try_into().unwrap()));
     let nonce = AeadNonce(genuine.nonce);
     let mut plaintext = key.open(&nonce, &bound, &genuine.ciphertext).unwrap();
     edit(&mut plaintext);
     let own = [31; 32];
     let mut forged = genuine.clone();
-    forged.recovery_wrap =
-        rtk_crypto::hpke_seal(&genuine.plan.recovery, INFO, &bound, &own).unwrap();
+    let public = genuine.plan.recovery.unwrap();
+    forged.recovery_wrap = Some(rtk_crypto::hpke_seal(&public, INFO, &bound, &own).unwrap());
     forged.ciphertext = AeadKey::from_bytes(Zeroizing::new(own))
         .seal(&nonce, &bound, &plaintext)
         .unwrap();
@@ -497,10 +504,15 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
     let plan = BackupPlan {
         space,
         history,
-        recovery: recovery().public_key(),
+        recovery: Some(recovery().public_key()),
         expires: pki.now().saturating_add(DurationMs::from_days(20)),
     };
-    let (genuine, _) = alice.endpoint.create_backup(plan, None).await.unwrap();
+    let genuine = alice
+        .endpoint
+        .create_backup(plan, None)
+        .await
+        .unwrap()
+        .envelope;
     let backup = rewritten(&genuine, &recovery(), |plaintext| {
         let (from, to) = (b"the original", b"the ORIGINAL");
         let at = plaintext.windows(from.len()).rposition(|w| w == from);

@@ -409,11 +409,11 @@ async fn a_comparison_restored_from_a_backup_verifies_nothing() {
     let plan = rtk_sdk::BackupPlan {
         space: t.space,
         history: Vec::new(),
-        recovery: recovery.public_key(),
+        recovery: Some(recovery.public_key()),
         expires: t.pki.now().saturating_add(DurationMs::from_days(2)),
     };
     let alice = t.alice.endpoint.clone();
-    let (backup, _) = alice.create_backup(plan, None).await.unwrap();
+    let backup = alice.create_backup(plan, None).await.unwrap().envelope;
     t.away().await;
     t.clock.advance(DurationMs::from_mins(61));
     t.witness(true, true).await;

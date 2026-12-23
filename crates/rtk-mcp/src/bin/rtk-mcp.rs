@@ -153,3 +153,14 @@ fn serve() -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        super::Options::command().debug_assert();
+    }
+}

@@ -2243,10 +2243,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
             member_of(shared, &caller, expire.space).await?;
-            shared
-                .blobs
-                .expire(caller.device, &expire)
-                .await?;
+            shared.blobs.expire(caller.device, &expire).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2644,7 +2641,9 @@ where
         }
         (AUTHORITY_CAP, wire::ops::REVOKE) => {
             let revoke: wire::RevokeSubmit = frame.open()?;
-            if let rtk_proto::RevocationTarget::Secret { space, .. } = &revoke.target {
+            if let rtk_proto::RevocationTarget::Secret { space, .. }
+            | rtk_proto::RevocationTarget::SecretThrough { space, .. } = &revoke.target
+            {
                 if shared
                     .now()
                     .as_millis()
@@ -3094,7 +3093,8 @@ where
         }
         (AUTHORITY_CAP, wire::ops::REVOKE) => match frame.open::<wire::RevokeSubmit>().ok()?.target
         {
-            rtk_proto::RevocationTarget::Secret { space, .. } => space,
+            rtk_proto::RevocationTarget::Secret { space, .. }
+            | rtk_proto::RevocationTarget::SecretThrough { space, .. } => space,
             _ => return None,
         },
         _ => return None,

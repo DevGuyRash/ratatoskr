@@ -677,17 +677,23 @@ impl Endpoint {
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
     /// work in the others. It is the way out of a space that nobody is left to readmit it to.
-    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<()> {
+    ///
+    /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
+    /// and so does what it gave there after the backup it was restored from, which it knows nothing
+    /// of.
+    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
-            ctx.tx.delete(FLOW, space.as_bytes())
+            ctx.tx.delete(FLOW, space.as_bytes())?;
+            Ok(alone)
         })
         .await
     }

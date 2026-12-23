@@ -79,12 +79,14 @@ A message belongs to a request when its signed header names it: the request itse
 | Dead-letter | The holder, as above | Operational close. The holder may redrive it | The same rule | Operational close until it is redriven |
 | Redrive | The holder | Not stated in the header | Unknown | Open again. What burned stays burned |
 | Accept | The requester, or the acceptance authority the sealed request names | Counts from the requester only | The same rule | Counts from both |
-| Dispute | The requester or that authority | Counts from anybody, because it only keeps evidence longer | The same rule | Counts from both |
+| Dispute | The requester or that authority | Counts from anybody, because the broker cannot see whom the sealed request names | The same rule, for the same reason | Counts from those two only |
 | Resolve a dispute | The requester or that authority | Counts from the requester only | The same rule | Counts from both |
 | Lapse | Time: no acceptance, or the end of the dispute window | Follows from the times above | The same rule | The same |
 | Force-close | A holder of `space:admin` | Not a close for burns | Unknown without the request | Operational close |
 
 The operational close burns `on-operational-close`: the inputs. A result never carries that trigger, because it is what the close brings. The end of the dispute burns `on-dispute-close`: the evidence. `RequestParties` in `rtk-retention` holds the rule for headers, so a member never deletes on a statement of somebody who may not make it, also when the sequencer let it through.
+
+A dispute by anybody else therefore keeps something only where the request cannot be read: the ciphertext at the broker, and the copy of a member that does not hold the request. It never deletes anything. It lasts until the requester resolves it, and at most until the space's retention ceiling. There always is one, because a space without a finite ceiling takes no trigger that waits for a request (§8.1). A member that holds the request deletes when its own lifecycle says so.
 
 A member deletes when a closure happens, not when somebody reads. For a closure by time alone the daemon looks once a minute.
 

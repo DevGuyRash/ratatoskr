@@ -295,7 +295,9 @@ enum Command {
     /// or the registered user service's own.
     #[cfg(any(unix, windows))]
     Token {
-        #[arg(long, required_unless_present = "service")]
+        #[arg(long)]
+        #[cfg_attr(target_os = "linux", arg(required_unless_present = "service"))]
+        #[cfg_attr(not(target_os = "linux"), arg(required = true))]
         state_dir: Option<PathBuf>,
         /// Administer this installed service (`endpoint`, `bridge-<platform>`) with the
         /// operator's own credential instead of a seed on stdin (§17.5 system install).
@@ -313,7 +315,9 @@ enum Command {
     },
     /// Supervise local roles and serve the credential-checked HTTP API.
     Run {
-        #[arg(long, required_unless_present = "service")]
+        #[arg(long)]
+        #[cfg_attr(target_os = "linux", arg(required_unless_present = "service"))]
+        #[cfg_attr(not(target_os = "linux"), arg(required = true))]
         state_dir: Option<PathBuf>,
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
@@ -2095,4 +2099,15 @@ async fn run(
         None => Ok(()),
     };
     result.and(cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        super::Cli::command().debug_assert();
+    }
 }

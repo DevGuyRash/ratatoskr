@@ -166,6 +166,9 @@ impl Machine {
     fn review_consent(&self, agent: &[&str]) {
         let shown = self.rtk(&[agent, &["consent", "review"]].concat());
         let decision = shown["reply"]["reason"].as_str().unwrap().to_owned();
+        // The daemon approved nothing in their name, however often it renewed.
+        let unsigned = "No controller has signed this version";
+        assert!(decision.contains(unsigned), "{decision}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
@@ -559,6 +562,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
     let refused = ada.rtk(&["--agent", "carol", "up"]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    let made = std::fs::read_dir(ada.state.join("agents")).unwrap().count();
+    assert_eq!(made, 0);
     let invitation = ada.disk.path().join("invitation");
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
@@ -996,11 +1001,17 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     let new = server.recover(&petra_id, &written);
     let (new_daemon, principal) = new.up();
     assert_eq!(principal, petra_id);
-    let space = open_direct(&new, &ada_id);
-    say(&new, &space, "I am back");
-    hears(&ada, "I am back");
-    say(&ada, &space, "welcome back");
-    hears(&new, "welcome back");
+    // The code is on the paper they wrote, and not on this computer.
+    let up = new.done(&["up"]);
+    assert!(up["recovery_proposal"].is_null(), "{up}");
+    let note = up["recovery_note"].as_str().unwrap();
+    assert!(note.contains("already has a recovery code"), "{note}");
+    // For 72 hours their other devices could object, so nothing is started in their name until then,
+    // and they are told until when.
+    let refused = new.rtk(&["dm", &ada_id]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let reason = refused["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("the time to object is over at"), "{reason}");
     // Whoever has the lost computer gets nothing with it any more.
     let devices = || {
         let listed = new.done(&["device", "list", &petra_id]);
@@ -1054,6 +1065,110 @@ fn a_person_whose_code_was_stolen_objects_from_the_computer_that_was_removed() {
     assert_ne!(again["reply"]["outcome"], "durably-queued", "{again}");
     thief_daemon.stop();
     petra_daemon.stop();
+    running.stop();
+}
+
+/// §7.9: a person backs up with a passphrase, loses their computer and reads the history again on
+/// another one. What a burn class keeps out of a backup is named, when it is made and when it is
+/// restored.
+#[test]
+fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (_cleo, cleo_daemon, cleo_id) = server.enroll_agent();
+    let kept = open_direct(&petra, &ada_id);
+    say(&petra, &kept, "worth keeping");
+    hears(&ada, "worth keeping");
+    say(&ada, &kept, "worth keeping too");
+    hears(&petra, "worth keeping too");
+    let burning = open_direct(&petra, &cleo_id);
+    let once = json!({
+        "space": burning, "thread": null, "text": "for one pair of eyes",
+        "idempotency_key": rtk_types::RequestId::from_bytes([7; 16]),
+        "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
+        "burn": ["view-once"],
+    });
+    petra.done(&["send", "--args", &once.to_string()]);
+
+    // Nothing makes a recovery key, so the command asks for none and names what does work.
+    let demanded = petra
+        .command(rtk())
+        .arg("--state-dir")
+        .arg(&petra.state)
+        .args(["backup", "create", "--with-history", "--output-dir", "none"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&demanded.stderr).into_owned()
+        + &String::from_utf8_lossy(&demanded.stdout);
+    assert!(!demanded.status.success(), "{said}");
+    assert!(said.contains("--passphrase-file"), "{said}");
+
+    let phrase = |machine: &Machine| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(machine.disk.path().join("passphrase"))
+            .unwrap();
+        writeln!(file, "lantern orbit canyon velvet harbor meadow").unwrap();
+    };
+    phrase(&petra);
+    let made = petra.done(&[
+        "backup",
+        "create",
+        "--with-history",
+        "--passphrase-file",
+        "../../passphrase",
+        "--output-dir",
+        "../../backup",
+    ]);
+    let of = |result: &Value, space: &str| -> Value {
+        let spaces = result["spaces"].as_array().unwrap();
+        spaces
+            .iter()
+            .find(|held| held["space"] == space)
+            .unwrap_or_else(|| panic!("{space} is not named: {result}"))
+            .clone()
+    };
+    let burnt = json!([{ "reason": "burn-class", "messages": 1 }]);
+    assert_eq!(of(&made, &kept)["messages"], 2, "{made}");
+    assert_eq!(of(&made, &burning)["messages"], 0, "{made}");
+    assert_eq!(of(&made, &burning)["omitted"], burnt, "{made}");
+
+    let carried = petra.disk.path().join("backup").join("000001.rtk");
+    petra_daemon.stop();
+    let new = server.recover(&petra_id, &written);
+    // What `create` wrote is a directory, and the person carries all of it.
+    std::fs::create_dir(new.disk.path().join("carried")).unwrap();
+    std::fs::copy(carried, new.disk.path().join("carried").join("000001.rtk")).unwrap();
+    phrase(&new);
+    drop(petra);
+    let (new_daemon, principal) = new.up();
+    assert_eq!(principal, petra_id);
+
+    let restored = new.done(&[
+        "backup",
+        "restore",
+        "--backup",
+        "../../carried",
+        "--passphrase-file",
+        "../../passphrase",
+    ]);
+    assert_eq!(restored["messages"], 2, "{restored}");
+    assert_eq!(of(&restored, &kept)["messages"], 2, "{restored}");
+    assert_eq!(of(&restored, &burning)["omitted"], burnt, "{restored}");
+    let read = new
+        .done(&["backup", "read", "--args", r#"{"limit":16}"#])
+        .to_string();
+    assert!(read.contains("worth keeping too"), "{read}");
+    assert!(!read.contains("one pair of eyes"), "{read}");
+
+    for daemon in [new_daemon, ada_daemon, cleo_daemon] {
+        daemon.stop();
+    }
     running.stop();
 }
 

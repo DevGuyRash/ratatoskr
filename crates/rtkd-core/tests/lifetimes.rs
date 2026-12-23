@@ -432,7 +432,7 @@ fn key_of(state: &Path, name: &str) -> SigningKey {
 async fn recovery_code(home: &Installation) -> RecoveryCode {
     let endpoint = home.founder.endpoint();
     let now = home.clock.now();
-    let id = endpoint.prepare_recovery_handoff().await.unwrap();
+    let id = endpoint.prepare_recovery_handoff().await.unwrap().unwrap();
     let proposal = endpoint.proposal(id).await.unwrap();
     let separation = rtk_types::ControllerSeparation::Cc1;
     let identity = endpoint.identity().await.unwrap();

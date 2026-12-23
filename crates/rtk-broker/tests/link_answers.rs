@@ -547,13 +547,16 @@ async fn uploads(env: Env) {
 }
 
 /// The broker's transparency log shows the principal with these `devices`.
-fn show_in_log(broker: &TestBroker, devices: &[&Identity]) {
+async fn show_in_log(broker: &TestBroker, devices: &[&Identity]) {
     let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
     let principal = devices[0].principal;
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(principal),
-        kt_entry_of(principal, &devices[0].credential, &certificates),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            kt_entry_of(principal, &devices[0].credential, &certificates),
+        )
+        .await;
 }
 
 async fn unreadable_log(env: Env) {
@@ -562,7 +565,7 @@ async fn unreadable_log(env: Env) {
     let alice = env.org.identity();
     let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
     let depositor = env.org.identity();
-    show_in_log(&broker, &[&depositor]);
+    show_in_log(&broker, &[&depositor]).await;
     let body = made.secret(&depositor, b"signed by somebody");
     failpoints::set("kt.lookup", Action::Error);
     let https = Https::new(broker.addr, &env.ca);
@@ -584,7 +587,7 @@ async fn revoked_depositor(env: Env) {
     let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
     let laptop = env.org.identity();
     let phone = env.org.device_of(laptop.principal);
-    show_in_log(&broker, &[&laptop, &phone]);
+    show_in_log(&broker, &[&laptop, &phone]).await;
     let secret = |value: &[u8]| made.secret(&phone, value);
     let https = || Https::new(broker.addr, &env.ca);
     let (redeemed, waiting) = (secret(b"redeemed"), secret(b"waiting"));

@@ -59,30 +59,29 @@ pub(crate) fn unreleased(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> 
 impl Endpoint {
     /// Idempotently create a recovery signer and keep its code sealed under the endpoint wrap
     /// key until a separated ceremony hands it to the human. The proposal contains no code.
-    pub async fn prepare_recovery_handoff(&self) -> Result<ProposalId> {
-        self.recovery_handoff()
-            .await?
-            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
-    }
-
-    /// The same, or `None` where the principal has a recovery signer that this device did not make,
-    /// as after its person came back with their code: there is nothing here to hand over.
-    pub async fn recovery_handoff(&self) -> Result<Option<ProposalId>> {
+    /// `None` where the principal has a code that this device does not hold: it was handed over, or
+    /// made on another device or by a recovery.
+    pub async fn prepare_recovery_handoff(&self) -> Result<Option<ProposalId>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
-            let made_here = ctx.tx.exists(kind::SINGLETON, &marker(principal))?;
-            if !made_here {
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                if facts.recovery_key.is_some() || facts.chain.len() != 1 {
-                    return Ok(None);
+            let made = ctx
+                .tx
+                .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?;
+            let current = in_force(ctx, principal)?;
+            let key = match (made, current) {
+                (Some(made), current)
+                    if current.is_none_or(|current| current == made)
+                        && unreleased(ctx, principal)? =>
+                {
+                    made
                 }
-            }
-            let key = match generate(ctx, principal)? {
-                (key, false) => key,
-                (key, true) => {
+                (None, None) => {
+                    let (key, _) = generate(ctx, principal)?;
                     let mut facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                    if facts.recovery_key.is_some() || facts.chain.len() != 1 {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
                     facts.recovery_key = Some(key);
                     facts.recovery_binding = Some(Signed::sign(
                         crate::RecoveryBinding {
@@ -96,6 +95,7 @@ impl Endpoint {
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
                 }
+                _ => return Ok(None),
             };
             Ok(Some(setup(ctx, principal, key, None)?.id))
         })

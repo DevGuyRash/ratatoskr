@@ -252,6 +252,7 @@ pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
+mod secret_standing;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
@@ -276,13 +277,13 @@ pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
-    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupOmission, BackupPlan, BackupRestored,
+    BackupSystem, CreatedBackup, MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    SpaceContents,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
-pub use who::{Name, Who};
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
     EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
@@ -311,7 +312,7 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{Result, SdkError};
+pub use error::{Result, SdkError, Withheld};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
@@ -369,12 +370,13 @@ pub use reputation::{
     ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
-pub use rtk_broker::wire::PostOrder;
+pub use rtk_broker::wire::{PostOrder, SecretRevocationAck};
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
-pub use secret_gate::SecretStanding;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_gate::SecretGateState;
+pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
@@ -382,4 +384,5 @@ pub use space::{
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;
+pub use who::{Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

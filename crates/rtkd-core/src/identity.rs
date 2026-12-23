@@ -1758,6 +1758,9 @@ pub(crate) async fn enroll_link(
             let principal = admission.certificate.statement.principal;
             // The person's own device reads no broker, so what it needs comes with the approval.
             let own_device = admission.controllers.is_some();
+            if own_device {
+                crate::recovery::offered()?;
+            }
             let own_principal = principal == runtime.principal();
             if own_principal {
                 let client = runtime.sequencer().await?;

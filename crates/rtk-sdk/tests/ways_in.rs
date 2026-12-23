@@ -206,6 +206,29 @@ impl Asking {
     }
 }
 
+/// A session of `other`, which is another device of `member`'s.
+async fn second_session(world: &World, member: &Member, other: &Member) -> BrokerClient {
+    let mut devices = Vec::new();
+    for endpoint in [&member.endpoint, &other.endpoint] {
+        devices.push(endpoint.identity().await.unwrap().certificate.statement);
+    }
+    let credential = &member.facts.credential.statement;
+    let entry = rtk_kt::KtEntry {
+        principal: member.principal,
+        devices,
+        custodian_keys: Vec::new(),
+        credentials: vec![credential.clone()],
+        controller_set: credential.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    let of = rtk_kt::LookupIdentifier::Principal(member.principal);
+    let listed = world.broker.kt_append(of, entry, world.pki.now()).await;
+    listed.unwrap();
+    let client = connect(world, other);
+    client.connected(WAIT).await.unwrap();
+    client
+}
+
 async fn offer(who: &Member, invitation: Signed<Invitation>) -> JoinOffer {
     let space = invitation.statement.space;
     match who.endpoint.consider_invitation(invitation).await.unwrap() {
@@ -445,8 +468,7 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
         let phone = bob.link_device(&world.pki, 313).await;
         let facts = bob.facts.clone();
         alice.record_principal(facts).await.unwrap();
-        let phone_client = connect(&world, &phone);
-        phone_client.connected(WAIT).await.unwrap();
+        let phone_client = second_session(&world, &bob, &phone).await;
         common::join(&world.pki, &world.alice, &world.client, &phone, space).await;
         let carol = Member::enroll(&world.pki, 314, PrincipalKind::Human).await;
         let carol_client = session(&world, &carol).await;
@@ -514,6 +536,30 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
         }
         shutdown(world).await;
     }
+}
+
+/// Carol asked to come in, and was invited as well. The invitation is withdrawn; what she asked was
+/// decided by nobody yet, so it waits on, and can be approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_leaves_an_undecided_request_to_be_decided() {
+    let asking = Asking::new(9861).await;
+    let (_bob, bob_client) = second_member(&asking.world, asking.space, 312).await;
+    let alice = asking.alice();
+    let request = asking.asked(1).await;
+    let person = asking.carol.principal;
+    let invitation = alice.invite(asking.space, person).await.unwrap();
+    let held = asking.offer(&invitation).await;
+    let withdrawn = alice.withdraw_invitation(asking.space, person).await;
+    assert_eq!(withdrawn.unwrap(), rtk_sdk::Withdrawn::OnItsWay);
+    let refused = alice.admit(held).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    alice.queue_join_decision(request, true).await.unwrap();
+    let invitation = asking.invited(request).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    asking.welcomed(request).await;
+    bob_client.stop().await.ok();
+    asking.close().await;
 }
 
 /// Who may not end what others permitted is told so, and nothing ends.

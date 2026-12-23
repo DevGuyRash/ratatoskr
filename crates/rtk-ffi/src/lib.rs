@@ -225,7 +225,7 @@ pub fn prepare_enrollment_token(token: Arc<EnrollmentToken>) -> Result<u64, Outc
 #[cfg(any(unix, windows))]
 fn open_bootstrapped_endpoint(path: &Path) -> Result<Endpoint, Outcome> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(rtk_env::STACK)
+        .thread_stack_size(rtk_sdk::services::env::STACK)
         .worker_threads(1)
         .max_blocking_threads(2)
         .enable_all()
@@ -346,7 +346,7 @@ pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
         };
         let slot = handles::Reservation::new()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_stack_size(rtk_env::STACK)
+            .thread_stack_size(rtk_sdk::services::env::STACK)
             .worker_threads(1)
             .max_blocking_threads(2)
             .enable_all()

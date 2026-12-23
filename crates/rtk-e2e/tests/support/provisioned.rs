@@ -12,6 +12,8 @@ use rtk_sdk::{MemberPosture, PrincipalFacts};
 use rtk_types::{DurationMs, Generation, Timestamp};
 use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use std::path::Path;
+#[path = "../../../rtkd-core/tests/support/static_kt.rs"]
+mod static_kt;
 
 /// The keys of the org, which its first daemon made and every other one of it is given.
 const ORG_KEYS: [&str; 3] = [
@@ -90,8 +92,8 @@ fn entry(identity: &rtk_sdk::Identity) -> KtEntry {
     }
 }
 
-/// What the org's directory says of `identities`, with each one's place in the log the daemons pin
-/// ([`rtkd_core::endpoint::local_kt_trust`]), co-signed by its witnesses.
+/// What the org's directory says of `identities`, with each one's place in the log that
+/// [`static_kt::pin`] has the daemons pin, co-signed by its witnesses.
 fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalFacts> {
     use rtk_kt::{CheckpointNote, Cosignature, LookupResult, NoteRole, TransparencyLog, VrfKey};
     let vrf = VrfKey::from_secret(&[0x32; 32]);
@@ -313,6 +315,9 @@ async fn deployment(
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
+        if !known.is_empty() {
+            static_kt::pin(state.path());
+        }
         drop(keys(state.path()).await);
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
