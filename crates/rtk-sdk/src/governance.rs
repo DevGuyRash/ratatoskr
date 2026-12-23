@@ -418,7 +418,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                 });
             rtk_policy::validate_narrowing(&old, &manifest)?;
-            publish_narrowing(ctx, &old, &manifest)?;
+            publish_narrowing(ctx, Some(&old), &manifest)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -847,14 +847,18 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .cloned()
         .collect()
 }
-fn publish_narrowing(
+pub(crate) fn publish_narrowing(
     ctx: &mut Ctx<'_>,
-    old: &ConsentManifest,
+    old: Option<&ConsentManifest>,
     manifest: &ConsentManifest,
 ) -> Result<()> {
+    use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
         let rules = derivative_rules(manifest, record.space);
-        if rules == derivative_rules(old, record.space) {
+        let unchanged =
+            old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
+        // A space this device sends nothing to any more holds up no narrowing elsewhere.
+        if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
             continue;
         }
         let projection = rtk_proto::Signed::sign(

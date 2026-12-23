@@ -3643,11 +3643,13 @@ pub(crate) fn commit_accepted(
             welcome,
             invitation,
             candidate,
-            replaces: _,
+            replaces,
         } => {
-            record.membership_generation = record.membership_generation.saturating_add(1);
-            if !held_growth {
-                record.acknowledged_generation = record.membership_generation;
+            if replaces.is_none() {
+                record.membership_generation = record.membership_generation.saturating_add(1);
+                if !held_growth {
+                    record.acknowledged_generation = record.membership_generation;
+                }
             }
             let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
             let data: AdmissionData = ctx
@@ -3794,14 +3796,11 @@ pub(crate) fn process_commit(
         )?;
         consents.push(data.consent);
     }
+    let readmitted = readmitted(summary);
     for removed in &summary.removes {
-        // A readmission replaces a device's own leaf: the Add it belongs to was judged above, on
-        // that device's consent, and MLS holds one leaf for each device.
-        let readmitted = summary.adds.iter().any(|added| {
-            added.certificate.device == removed.device
-                && added.certificate.principal == removed.principal
-        });
-        if !readmitted
+        // The Add that replaces a readmitted device's leaf was judged above, on that device's
+        // consent, and MLS holds one leaf for each device.
+        if !readmitted.contains(&removed.device)
             && removed.principal != summary.committer.principal
             && !crate::space_management::self_remove_requested(
                 tx,
@@ -3829,6 +3828,20 @@ fn admission_path(requested: bool) -> &'static str {
     }
 }
 
+/// The member devices whose leaf a commit replaces with a fresh one of theirs (§4.6 step 4).
+fn readmitted(summary: &CommitSummary) -> BTreeSet<DeviceId> {
+    let removed = summary.removes.iter();
+    removed
+        .filter(|removed| {
+            summary.adds.iter().any(|added| {
+                added.certificate.device == removed.device
+                    && added.certificate.principal == removed.principal
+            })
+        })
+        .map(|removed| removed.device)
+        .collect()
+}
+
 /// Record a merged commit's effects on the space: new members' default rights and the
 /// membership generation, this device's own removal, and the cursor.
 pub(crate) fn record_commit(
@@ -3840,8 +3853,13 @@ pub(crate) fn record_commit(
 ) -> Result<()> {
     let mut record = load(ctx.tx, space)?;
     if !summary.adds.is_empty() {
-        record.membership_generation = record.membership_generation.saturating_add(1);
-        record.grown_at = Some(ctx.now);
+        // A member device's fresh leaf is no growth (§4.3): nobody new receives anything.
+        let readmitted = readmitted(summary);
+        let mut added = summary.adds.iter().map(|added| added.certificate.device);
+        if added.any(|device| !readmitted.contains(&device)) {
+            record.membership_generation = record.membership_generation.saturating_add(1);
+            record.grown_at = Some(ctx.now);
+        }
         for added in &summary.adds {
             let data: AdmissionData = ctx
                 .tx

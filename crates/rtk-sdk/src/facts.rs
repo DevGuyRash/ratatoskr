@@ -815,6 +815,26 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
 }
 
 pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, advance)
+}
+
+/// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
+/// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
+/// against a head over others; only its time may not go back.
+pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, |old, new| {
+        if old.is_some_and(|(_, at)| new.1 < at) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    })
+}
+
+fn apply_heads(
+    ctx: &Ctx<'_>,
+    signed: Signed<AuthorityFeeds>,
+    advance: impl Fn(Option<(FeedHead, Timestamp)>, (FeedHead, Timestamp)) -> Result<()>,
+) -> Result<()> {
     let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
     if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
