@@ -860,7 +860,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/6"
+    "schema": "cli.json.dm/7"
   },
   "egress.acknowledge": {
     "operation": "egress.acknowledge",
