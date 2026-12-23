@@ -393,7 +393,7 @@ pub struct InstallArgs {
     /// Install, upgrade or remove the Linux system install, as root. The options after it are
     /// those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
-    /// `--uninstall`.
+    /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     #[arg(long = "args")]

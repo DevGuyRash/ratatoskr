@@ -266,6 +266,9 @@ struct InstallArgs {
     /// A service's remote broker and its pinned trust.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
+    /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
+    #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
+    kt_trust: Vec<String>,
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -804,6 +807,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     let state = service.state();
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
     rtkd_core::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
+    rtkd_core::service::adopt(service, "kt-trust", &state.join("kt-trust.rce"))?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
@@ -890,6 +894,7 @@ fn install(args: InstallArgs) -> Result<()> {
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
+            kt_trust: named(args.kt_trust, Service::parse)?,
         }
         .apply()
     }

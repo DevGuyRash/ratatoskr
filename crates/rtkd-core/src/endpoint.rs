@@ -49,7 +49,8 @@ const ORG_FILE: &str = "daemon.org";
 pub struct EndpointRuntime {
     endpoint: Endpoint,
     principal: PrincipalId,
-    enrollment: Option<Arc<RemoteBrokerProvision>>,
+    /// The organization this device may ask for an identity, and what it asks to be.
+    enrollment: Option<Arc<(RemoteBrokerProvision, EnrollAs)>>,
     device: DeviceId,
     release: SigningKey,
     state_dir: PathBuf,
@@ -164,6 +165,25 @@ pub enum EnrollAs {
     /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
     /// never be a member of a direct or note-to-self space.
     Bridge(rtk_types::OperatingParty),
+}
+impl EnrollAs {
+    fn kind(&self) -> PrincipalKind {
+        match self {
+            Self::Agent => PrincipalKind::Agent,
+            Self::Bridge(_) => PrincipalKind::Service,
+        }
+    }
+    fn key_custody(&self) -> KeyCustody {
+        match self {
+            Self::Agent => KeyCustody::PrincipalHeld,
+            Self::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
+        }
+    }
+    /// Whether an identity another organization made for this device is the one it asked for: a
+    /// bridge takes only one that tells every member who operates it (§17.6).
+    pub(crate) fn accepts(&self, kind: PrincipalKind, custody: &KeyCustody) -> bool {
+        kind == self.kind() && (*self == Self::Agent || *custody == self.key_custody())
+    }
 }
 
 impl EndpointRuntime {
@@ -329,10 +349,7 @@ impl EndpointRuntime {
                     &claim,
                     principal,
                     ClientClass::Native,
-                    match who {
-                        EnrollAs::Agent => KeyCustody::PrincipalHeld,
-                        EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
-                    },
+                    who.key_custody(),
                     now,
                     Some(endpoint.device()),
                 )
@@ -348,10 +365,7 @@ impl EndpointRuntime {
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: match who {
-                        EnrollAs::Agent => PrincipalKind::Agent,
-                        EnrollAs::Bridge(_) => PrincipalKind::Service,
-                    },
+                    kind: who.kind(),
                     org,
                     handle: None,
                     controller_set: Some(
@@ -406,7 +420,7 @@ impl EndpointRuntime {
             runtime.save_bootstrap(identity)?;
         }
         if enrollment.is_some() {
-            runtime.enrollment = remote.map(Arc::new);
+            runtime.enrollment = remote.map(|remote| Arc::new((remote, who.clone())));
         }
         if let Some(config) = monitoring {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
@@ -622,7 +636,7 @@ impl EndpointRuntime {
             )
         })
     }
-    pub(crate) fn enrollment(&self) -> Result<&RemoteBrokerProvision> {
+    pub(crate) fn enrollment(&self) -> Result<&(RemoteBrokerProvision, EnrollAs)> {
         self.enrollment.as_deref().ok_or_else(|| {
             Error::refused(
                 Outcome::PolicyInputStale,

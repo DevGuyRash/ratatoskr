@@ -87,7 +87,13 @@ pub fn read_trust_bundle(
     file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Outcome::PolicyInputStale)?;
-    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+    decode_trust_bundle(&bytes)
+}
+
+/// [`read_trust_bundle`] for a caller that already read the bytes.
+fn decode_trust_bundle(bytes: &[u8]) -> std::result::Result<rtk_sdk::KtTrust, rtk_types::Outcome> {
+    use rtk_types::Outcome;
+    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(bytes).map_err(|_| Outcome::Malformed)?;
     rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
     rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
     trust

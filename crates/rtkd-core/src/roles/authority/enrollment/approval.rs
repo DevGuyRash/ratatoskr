@@ -46,14 +46,14 @@ async fn approve(
     }
     let runtime = EndpointRuntime::open(state).await?;
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
-    let provision = runtime.enrollment()?;
+    let (provision, _) = runtime.enrollment()?;
     let now = runtime.endpoint().now();
     if identity.credential.statement.kind != PrincipalKind::Human
         || identity.credential.statement.org != provision.anchor.org
         || identity.credential.statement.expiry <= now
         || !provision.anchor.authorities.contains(&identity.authority)
         || selection.device == runtime.device()
-        || selection.plan.kind != PrincipalKind::Agent
+        || !selection.plan.is_headless()
     {
         return Err(denied());
     }

@@ -106,6 +106,7 @@ fn named(name: &str) -> SystemInstaller {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        kt_trust: Default::default(),
     }
 }
 
