@@ -200,7 +200,8 @@ pub use archive::{
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
 pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
+    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};

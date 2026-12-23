@@ -2016,14 +2016,15 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     {
         burn_copy(ctx, notice.space, notice.seq)?;
     }
-    crate::burn::redact_quotes_of(
-        ctx.tx,
-        MessageRef {
-            space: notice.space,
-            seq: notice.seq,
-            header_digest: notice.header_digest,
-        },
-    )
+    let message = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    // An archived copy of a message sent before this endpoint joined has no row of its own.
+    crate::archive::burn(ctx.tx, message)?;
+    crate::backup::burn(ctx.tx, message)?;
+    crate::burn::redact_quotes_of(ctx.tx, message)
 }
 
 /// How a held message stands in this endpoint's history.
