@@ -185,6 +185,34 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // Accepting a larger audience (§4.3) sends nothing: it releases what was held for it.
+            if let rtk_sdk::TypedDecision::DestinationGrowth(growth) =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .acknowledge_membership(growth.space, Some(confirmation))
+                    .await
+                    .map_err(domain)?;
+                if let Ok(client) = endpoint.sequencer().await {
+                    client.flush();
+                }
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                let info = endpoint
+                    .endpoint()
+                    .space_info(growth.space)
+                    .await
+                    .map_err(domain)?;
+                return crate::api::completed(
+                    operation,
+                    rtk_api::dto::Committed {
+                        generation: info.policy_generation,
+                        seq: info.cursor,
+                    },
+                );
+            }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
