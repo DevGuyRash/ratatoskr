@@ -816,19 +816,11 @@ pub fn verify_custodian_key_certificate(
     signed: &Signed<CustodianKeyCertificate>,
     device: &DeviceCertificate,
 ) -> Result<CustodianKeyCertificate, IdentityError> {
-    verify_custodian_key_certificate_with_key(signed, device.device, &device.device_key)
-}
-
-pub(crate) fn verify_custodian_key_certificate_with_key(
-    signed: &Signed<CustodianKeyCertificate>,
-    device: DeviceId,
-    key: &VerifyingKey,
-) -> Result<CustodianKeyCertificate, IdentityError> {
     let certificate = signed
-        .verify(key)
+        .verify(&device.device_key)
         .map_err(|_| IdentityError::SignatureInvalid)?
         .clone();
-    if certificate.device != device {
+    if certificate.device != device.device {
         return Err(IdentityError::Invalid("custodian certificate device"));
     }
     Ok(certificate)
