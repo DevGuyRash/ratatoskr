@@ -100,6 +100,20 @@ pub(super) async fn dispatch(
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
             compose.derivative_policy = input.derivative_policy.unwrap_or_default();
+            if input.burn.as_ref().is_some_and(|burn| {
+                burn.triggers.iter().any(|trigger| {
+                    matches!(
+                        trigger,
+                        rtk_types::BurnTrigger::OnOperationalClose
+                            | rtk_types::BurnTrigger::OnDisputeClose
+                    )
+                })
+            }) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "this message belongs to no request whose close could burn it",
+                ));
+            }
             compose.burn = input.burn.map(|burn| rtk_proto::HeaderBurnClass {
                 triggers: rtk_types::BurnClass::new(burn.triggers),
                 hide_until_floor: burn.hide_until_floor,

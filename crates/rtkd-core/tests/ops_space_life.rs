@@ -584,6 +584,25 @@ async fn a_result_outlives_the_close_that_burns_its_inputs() {
     life.close().await;
 }
 
+/// PRD §8.3, §8.4: a trigger that could never fire is refused, not accepted in silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_without_a_request_waits_for_none() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
+    for trigger in [BurnTrigger::OnOperationalClose, BurnTrigger::OnDisputeClose] {
+        let refused = life.message("never burns", burn(trigger, false));
+        assert_outcome(
+            &life.api[0].call::<ops::MessageSend>(&refused).await,
+            Outcome::PolicyDenied,
+        );
+    }
+    let plain = life.send(0, life.message("an ordinary one", None)).await;
+    let class = life.host(plain).await.unwrap().header.statement.burn_class;
+    assert_eq!(class, Default::default());
+    life.close().await;
+}
+
 /// PRD §8.1: a closure the sequencer cannot burn by deletes at the members when it happens,
 /// whether or not anybody reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

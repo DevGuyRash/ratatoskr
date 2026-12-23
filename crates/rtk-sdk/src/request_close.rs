@@ -6,11 +6,12 @@
 //! a tombstone is checked against those. Where the two differ, because a named authority accepted
 //! or an operator force-closed, a tombstone from the sequencer deletes nothing here and the
 //! lifecycle decides alone.
-use rtk_proto::{PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
+use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
 use rtk_retention::integrity::RequestClosure;
 use rtk_retention::request::{Author, RequestParties, RequestTimeline};
 use rtk_types::{
-    BurnTrigger, DeviceId, HeaderDigest, Kind, PrincipalId, RequestId, Seq, SpaceId, Timestamp,
+    BurnClass, BurnTrigger, DeviceId, HeaderDigest, Kind, PrincipalId, RequestId, Seq, SpaceId,
+    Timestamp,
 };
 
 use crate::Result;
@@ -119,9 +120,12 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
 }
 
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
-    header
-        .burn_class
-        .triggers
+    waits(&header.burn_class.triggers)
+}
+
+/// Whether one of `triggers` waits for a request.
+pub(crate) fn waits(triggers: &BurnClass) -> bool {
+    triggers
         .triggers()
         .iter()
         .any(|trigger| waits_for_a_request(*trigger))
@@ -131,6 +135,34 @@ pub(crate) fn waits_for_a_request(trigger: BurnTrigger) -> bool {
     matches!(
         trigger,
         BurnTrigger::OnOperationalClose | BurnTrigger::OnDisputeClose
+    )
+}
+
+/// What `class` asks of a message of `kind`. The operational close is what a result brings, so the
+/// trigger for a request's inputs never applies to one, whether its sender, the space's default or
+/// a source it was made from names it (§8.4).
+pub(crate) fn applicable(kind: &Kind, mut class: HeaderBurnClass) -> HeaderBurnClass {
+    if *kind == Kind::Result {
+        class.triggers = without(&class, |t| t == BurnTrigger::OnOperationalClose);
+    }
+    class
+}
+
+/// `class` without the triggers that wait for a request: what a space's default asks of a message
+/// that belongs to none.
+pub(crate) fn without_request(mut class: HeaderBurnClass) -> HeaderBurnClass {
+    class.triggers = without(&class, waits_for_a_request);
+    class
+}
+
+fn without(class: &HeaderBurnClass, which: impl Fn(BurnTrigger) -> bool) -> BurnClass {
+    BurnClass::new(
+        class
+            .triggers
+            .triggers()
+            .iter()
+            .copied()
+            .filter(|trigger| !which(*trigger)),
     )
 }
 

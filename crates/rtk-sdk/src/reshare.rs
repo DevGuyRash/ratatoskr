@@ -12,6 +12,8 @@
 //! - a message addressed to named members stays with them, unless its author shares it;
 //! - a view-once or read-limited message is not shared: a copy would be one more view;
 //! - secrets are never shared. They are relayed under their own policy (§7.11);
+//! - a message that burns with a request, or hides once everybody acknowledged it, is not shared:
+//!   its copy could not follow it;
 //! - a typed request is not shared either: it is something to execute, not history;
 //! - a copy inherits every remaining limit of the original, and burns with it. If the original
 //!   quotes a message, the copy burns with that one too.
@@ -58,7 +60,17 @@ fn shareable(
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
     let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
+    // The copy belongs to no request, and its readers are not told of the original's
+    // acknowledgments, so it could not follow an original that burns or hides by either.
+    let unfollowed = crate::request_close::burns_with_request(header)
+        || (header.burn_class.hide_until_floor
+            && header
+                .burn_class
+                .triggers
+                .triggers()
+                .contains(&rtk_types::BurnTrigger::AfterAck));
     if header.burn_class.is_per_principal()
+        || unfollowed
         || copy
         || !matches!(
             header.kind,
