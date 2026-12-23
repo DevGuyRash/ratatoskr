@@ -145,6 +145,18 @@ impl Member {
     async fn root(&self) -> Value {
         done(&self.daemon, &["org-root", "get"]).await
     }
+    async fn opens(&self, with: &str) -> String {
+        // The first contact travels through the peer's airlock, so it may take a moment.
+        let mut last = Value::Null;
+        for _ in 0..60 {
+            last = reply(&self.daemon, &["dm", with]).await;
+            if last["status"] == "completed" {
+                return text(&last["result"]["space"]).to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("a direct space with {with}: {last}");
+    }
     /// Stop, pin what the operator handed out, and start again.
     async fn repin(&mut self, rtkd: &Path, pin: &Value, told: &str) -> Result<(), String> {
         drop(self.daemon.process.take());
@@ -154,6 +166,19 @@ impl Member {
         self.daemon.restart().await;
         result
     }
+}
+
+/// `words`, sent in `space` by `from`, arrive at `to`.
+async fn hears(from: &Daemon, to: &Daemon, space: &str, words: &str) {
+    done(from, &["send", "--space", space, "--text", words]).await;
+    for _ in 0..120 {
+        let inbox = done(to, &["inbox"]).await;
+        if inbox.to_string().contains(words) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{words:?} does not arrive");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -167,6 +192,9 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let mut intruder = Member::enroll(&operator).await;
     let first = prompt.root().await;
     assert_eq!(first["generation"], 0);
+    let space = prompt.opens(&late.principal).await;
+    assert_eq!(late.opens(&prompt.principal).await, space);
+    hears(&prompt.daemon, &late.daemon, &space, "before the theft").await;
 
     // The operator declares the root stolen; the members who are connected learn of it.
     let state = operator.state.path().to_str().unwrap().to_owned();
@@ -263,10 +291,29 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(late.root().await["root"], second["root"]);
 
+    // Both pinned the new root: the space they shared goes on.
+    hears(&prompt.daemon, &late.daemon, &space, "we are still a team").await;
+    hears(
+        &late.daemon,
+        &prompt.daemon,
+        &space,
+        "and under our own root",
+    )
+    .await;
+
     // The intruder pins the same text and still belongs to nobody. Somebody new is enrolled.
     let _ = intruder.repin(&rtkd, pin, told).await;
     let up = intruder.up().await;
     assert_ne!(up["status"], "completed", "{up}");
     let newcomer = Member::enroll(&operator).await;
     assert_eq!(newcomer.root().await["root"], second["root"]);
+    let space = prompt.opens(&newcomer.principal).await;
+    assert_eq!(newcomer.opens(&prompt.principal).await, space);
+    hears(
+        &newcomer.daemon,
+        &prompt.daemon,
+        &space,
+        "hello, I am new here",
+    )
+    .await;
 }
