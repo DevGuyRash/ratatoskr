@@ -34,6 +34,8 @@ pub mod extension;
 pub mod forms;
 pub mod frontend;
 #[cfg(any(unix, windows))]
+pub mod first_device;
+#[cfg(any(unix, windows))]
 pub mod identity;
 #[cfg(any(unix, windows))]
 mod identity_authority;
@@ -71,6 +73,7 @@ pub mod supervisor;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;
 pub use error::{Error, Result};
+pub use rtk_sdk::provision::Connection;
 
 #[cfg(any(unix, windows))]
 pub mod ingest_http;

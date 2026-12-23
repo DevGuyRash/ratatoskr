@@ -18,7 +18,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod upkeep;
+
 const CONNECTION: &str = "connection.toml";
+/// What a new server says about a practice its operator has not declared yet.
+const UNDECLARED: &str = "not declared by the operator";
 /// How long a certificate of the server's own authority is valid: within what public ones may be.
 const CERTIFICATE_DAYS: i64 = 397;
 const AUTHORITY_DAYS: i64 = 3650;
@@ -152,6 +156,14 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     enter_operator(&layout, &runtime).await?;
     drop(runtime);
     crate::connection::write(&layout.operator(), &connection)?;
+    // People enroll with a passkey made on their own computer, which this daemon verifies.
+    let daemon = crate::config::DaemonConfig::load(layout.operator().join("daemon.toml"))?
+        .with_webauthn(crate::first_device::RELYING_PARTY)?;
+    crate::connection::replace(
+        &layout.operator(),
+        "daemon.toml",
+        daemon.to_toml()?.as_bytes(),
+    )?;
     // The daemon has to accept what it will start with.
     EndpointRuntime::open(&layout.operator()).await?;
     crate::connection::replace(&layout.root, CONNECTION, text.as_bytes())?;
@@ -406,7 +418,7 @@ pub fn issue(broker: &Path, host: &str) -> Result<Vec<u8>> {
 }
 
 fn configuration(setup: &Setup, broker: &Path, tls: &Tls) -> Result<String> {
-    let undeclared = "not declared by the operator";
+    let undeclared = UNDECLARED;
     let text = format!(
         "# The broker of this server. `rtkd server init` wrote it; edit it freely, then run\n\
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
