@@ -616,6 +616,154 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
+/// Take on the identity `approval` admits this device to.
+async fn take_identity(
+    runtime: &EndpointRuntime,
+    shutdown: &CancellationToken,
+    approval: Rce<rtk_identity::LinkApproval>,
+) -> Result<Value> {
+    let approval = approval
+        .decode()
+        .map_err(|_| Error::malformed("link approval"))?;
+    let identity = runtime
+        .endpoint()
+        .install_link(approval)
+        .await
+        .map_err(domain)?;
+    // The running daemon was assembled around its first identity; it stops so that its
+    // next start serves the linked one.
+    shutdown.cancel();
+    completed(
+        OperationId::Enroll,
+        EnrollmentResult {
+            credential: Some(artifact(&identity.credential, "credential")?),
+            ..result(runtime)
+        },
+    )
+}
+
+/// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
+/// the broker relays the request and its answer, which prove themselves.
+pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
+    let unavailable = || {
+        Error::refused(
+            Outcome::TargetUnavailable,
+            "the organization's identity authority did not answer; nothing was spent, so try again or carry the claim to its operator",
+        )
+    };
+    let provision = runtime.enrollment()?;
+    let destination = rtk_net::Destination::parse(&format!(
+        "{}/v1/enrollment/request",
+        provision.origin()
+    ))
+    .map_err(domain)?;
+    let network = crate::endpoint::pinned_network(
+        &destination,
+        provision.ca.clone(),
+        provision.addresses.clone(),
+    )?;
+    let body = rtk_codec::to_vec(&rtk_broker::wire::EnrollmentPost {
+        org: provision.anchor.org,
+        body: serde_json::to_vec(step).map_err(|_| Error::malformed("enrollment request"))?,
+    })
+    .map_err(domain)?;
+    let response = network
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::POST,
+                destination,
+                zeroize::Zeroizing::new(body),
+            ),
+            rtk_net::Limits {
+                absolute: rtk_types::DurationMs::from_secs(40),
+                request_bytes: 128 * 1024,
+                response_bytes: 128 * 1024,
+                ..Default::default()
+            },
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if response.status != http::StatusCode::OK {
+        return Err(unavailable());
+    }
+    serde_json::from_slice(&response.body)
+        .map_err(|_| Error::malformed("identity authority answer"))
+}
+
+/// How often an identity authority looks for enrollment requests its broker holds.
+const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
+
+/// As the identity authority of an org on a standalone broker, answer what devices without an
+/// identity ask through it, until `stop` is cancelled. Only the two requests that prove themselves
+/// are answered: a ticket's claim and a recovery's admission.
+pub async fn serve_enrollment(runtime: Arc<EndpointRuntime>, stop: CancellationToken) {
+    let mut answers = Vec::new();
+    loop {
+        if answers.is_empty() {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(ENROLLMENT_POLL) => {}
+            }
+        }
+        // Answers that do not reach the broker are given again when the device asks again.
+        let requests = match exchange_enrollment(&runtime, std::mem::take(&mut answers)).await {
+            Ok(requests) => requests,
+            Err(_) => continue,
+        };
+        for request in requests {
+            let answer = answer_enrollment(&runtime, &stop, &request.body).await;
+            if let Ok(body) = serde_json::to_vec(&answer) {
+                answers.push(rtk_broker::wire::EnrollmentAnswer {
+                    id: request.id,
+                    body,
+                });
+            }
+        }
+    }
+}
+
+async fn exchange_enrollment(
+    runtime: &EndpointRuntime,
+    answers: Vec<rtk_broker::wire::EnrollmentAnswer>,
+) -> Result<Vec<rtk_broker::wire::EnrollmentRequest>> {
+    let authority = org_authority(runtime).await?;
+    let client = runtime.sequencer().await?;
+    let access = authority_access(runtime.endpoint(), &authority, runtime.principal()).await?;
+    let page: rtk_broker::wire::EnrollmentPage = client
+        .request(
+            &rtk_broker::wire::EnrollmentExchange { access, answers },
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(domain)?;
+    Ok(page.requests)
+}
+
+async fn answer_enrollment(
+    runtime: &EndpointRuntime,
+    stop: &CancellationToken,
+    body: &[u8],
+) -> Value {
+    let answer = match serde_json::from_slice::<EnrollLink>(body) {
+        Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
+            // Boxed: this is itself reached from a step.
+            Box::pin(enroll_link(runtime, stop, step)).await
+        }
+        _ => Err(Error::malformed("relayed enrollment request")),
+    };
+    answer
+        .or_else(|error| {
+            reported(
+                OperationId::Enroll,
+                error.outcome(),
+                None,
+                error.context(),
+            )
+        })
+        .unwrap_or(Value::Null)
+}
+
 /// One step of an out-of-band device link (§4.3).
 pub(crate) async fn enroll_link(
     runtime: &EndpointRuntime,
@@ -1013,22 +1161,17 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::Install { approval } => {
-            let approval = approval
-                .decode()
-                .map_err(|_| Error::malformed("link approval"))?;
-            let identity = endpoint.install_link(approval).await.map_err(domain)?;
-            // The running daemon was assembled around its first identity; it stops so that its
-            // next start serves the linked one.
-            shutdown.cancel();
-            completed(
-                operation,
-                EnrollmentResult {
-                    credential: Some(artifact(&identity.credential, "credential")?),
-                    ..result(runtime)
-                },
-            )
+        EnrollLink::SubmitClaim { claim } => {
+            let answer = ask_authority(runtime, &EnrollLink::RedeemTicket { claim }).await?;
+            if answer["reply"]["status"] != "completed" {
+                return Ok(answer);
+            }
+            let approval: Rce<rtk_identity::LinkApproval> =
+                serde_json::from_value(answer["reply"]["result"]["approval"].clone())
+                    .map_err(|_| Error::malformed("identity authority answer"))?;
+            take_identity(runtime, shutdown, approval).await
         }
+        EnrollLink::Install { approval } => take_identity(runtime, shutdown, approval).await,
     }
 }
 

@@ -951,13 +951,14 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    /// Keep reading the log this machine was given with its remote broker, and its witnesses
-    /// directly (§7.6): without that nothing the log says is ever fresh here.
-    async fn observe_remote_log(&self) -> Result<()> {
+    /// Keep reading the log that `installation`, this machine's state directory, was given with its
+    /// remote broker, and its witnesses directly (§7.6): without that nothing the log says is ever
+    /// fresh here, and nobody would notice an entry about this principal that it did not make.
+    async fn observe_remote_log(&self, installation: &Path) -> Result<()> {
         if self.state_dir.join("monitoring.rce").try_exists()? {
             return Ok(());
         }
-        let Some(connection) = crate::connection::pinned(&self.state_dir)? else {
+        let Some(connection) = crate::connection::pinned(installation)? else {
             return Ok(());
         };
         let mut monitor = self.monitor.lock().await;
@@ -1100,7 +1101,10 @@ impl EndpointRuntime {
             .record_member_embedded_sequencer(local.is_some())
             .await
             .map_err(domain)?;
-        self.observe_local_log(local.as_ref()).await?;
+        match &local {
+            Some(local) => self.observe_local_log(Some(local)).await?,
+            None => self.observe_remote_log(&owner.state_dir).await?,
+        }
         self.prepare_broker_spaces(&client).await?;
         client.flush();
         *slot = Some(BrokerSession::new(
@@ -1160,7 +1164,7 @@ impl EndpointRuntime {
             .record_member_embedded_sequencer(false)
             .await
             .map_err(domain)?;
-        self.observe_remote_log().await?;
+        self.observe_remote_log(&self.state_dir).await?;
         self.prepare_broker_spaces(&client).await?;
         if let Some(display_name) = load_display_name(&self.state_dir)? {
             client

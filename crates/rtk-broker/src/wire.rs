@@ -179,6 +179,10 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`EnrollmentExchange`](super::EnrollmentExchange).
+    pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
+    /// [`EnrollmentPage`](super::EnrollmentPage).
+    pub const ENROLLMENT_PAGE: &str = "authority.enrollment-page";
 }
 
 /// The capability authority submissions travel under.
@@ -1264,6 +1268,8 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
+frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
@@ -1635,6 +1641,53 @@ pub struct KtCurrent {
     pub entry: Option<rtk_kt::KtEntry>,
     /// The log's size.
     pub size: u64,
+}
+
+/// What a device without an identity posts to `/v1/enrollment/request` for its org's identity
+/// authority (§4.2, §4.6). The broker relays the body and reads none of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPost {
+    /// The org whose authority is asked.
+    pub org: OrgId,
+    /// The request, between the device and the authority.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// One relayed request, as the authority takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentRequest {
+    /// Names the request in the authority's answer.
+    pub id: u64,
+    /// The request.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// The authority's answer to one relayed request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentAnswer {
+    /// The request it answers.
+    pub id: u64,
+    /// The answer.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// An org's identity authority delivers its answers and takes the requests that wait for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentExchange {
+    /// Signed by the authority, for the principal whose session this is.
+    pub access: AuthorityAccess,
+    /// Answers to requests taken before.
+    pub answers: Vec<EnrollmentAnswer>,
+}
+
+/// Requests waiting for an identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPage {
+    /// The requests, oldest first.
+    pub requests: Vec<EnrollmentRequest>,
 }
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials

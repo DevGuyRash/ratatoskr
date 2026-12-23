@@ -436,6 +436,7 @@ where
         };
         let shared = Arc::new(Shared {
             enrollment: self.enrollment,
+            enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
             metadata: self.metadata,
             journals,

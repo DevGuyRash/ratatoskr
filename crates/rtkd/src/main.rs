@@ -1131,6 +1131,16 @@ async fn run(
                 context.lifecycle.shutdown.clone(),
             ))
         });
+        let enrollment = context
+            .endpoint
+            .clone()
+            .filter(|_| config.broker_endpoint().is_some())
+            .map(|runtime| {
+                tokio::spawn(rtkd_core::identity::serve_enrollment(
+                    runtime,
+                    context.lifecycle.shutdown.clone(),
+                ))
+            });
         let executor = Arc::new(Control {
             context: context.clone(),
             authority_refusal: authority.err(),
@@ -1234,8 +1244,8 @@ async fn run(
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }
-        if let Some(reattach) = reattach {
-            let _ = reattach.await;
+        for task in [reattach, enrollment].into_iter().flatten() {
+            let _ = task.await;
         }
         context.gateway.shutdown().await;
         operator_runtime.stop_monitoring().await;
