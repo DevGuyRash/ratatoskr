@@ -940,7 +940,8 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     assert_eq!(d_runtime.principal(), first.principal());
 
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
+        link: None,
         note: "my laptop".into(),
         introduction: None,
     };

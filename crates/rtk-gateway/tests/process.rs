@@ -1779,6 +1779,7 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
             new_root: root.verifying_key(),
             generation: 1,
             issued_at: now,
+            agreed_by: pki.signers(),
             signers: pki.signers(),
             authorities: vec![authority],
         },

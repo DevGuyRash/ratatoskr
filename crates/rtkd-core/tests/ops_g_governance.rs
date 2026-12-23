@@ -2630,7 +2630,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     })
     .await;
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
+        link: None,
         note: "once more".into(),
         introduction: None,
     };
