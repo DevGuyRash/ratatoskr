@@ -2488,7 +2488,7 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
 async fn members_that_each_missed_a_control_settle_it_between_them() {
     for (seed, role) in [(10_171, false), (10_181, true)] {
         let clock = clock_at(0);
-        let t = team_on(Pki::new(clock.clone()), seed).await;
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
         t.away().await;
         let hers = if role {
             let write = write("unheard", 0, &["send"], &[t.alice.principal]);
@@ -2737,7 +2737,7 @@ async fn a_newcomer_counts_a_role_from_before_a_root_rotation() {
 /// certifies the authority of the editor again, from then on, or gives that authority up.
 async fn counts_a_departed_editor(seed: u64, rotated: Option<bool>) {
     let clock = clock_at(-60 * 60 * 1000);
-    let mut t = team_on(Pki::new(clock.clone()), seed).await;
+    let t = team_on(Pki::new(clock.clone()), seed).await;
     let mut editor = Member::enroll(&t.pki, seed + 3, PrincipalKind::Human).await;
     let mut credential = editor.facts.credential.statement.clone();
     credential.expiry = t.pki.now().saturating_add(DurationMs::from_mins(30));
