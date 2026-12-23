@@ -190,6 +190,8 @@ fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &Wor
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -699,6 +701,8 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
             secret_receiver: None,
         }),
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -1967,6 +1971,86 @@ async fn revoking_a_box_ends_what_waits_on_it() {
     shutdown(world).await;
 }
 
+/// §13.5, §4.3: while a space takes no message of the creator, its boxes redeem nothing: what a
+/// deposit would say has to reach the space before its use of the link counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_redeems_nothing_its_space_could_not_take() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (secrets, custodian) = secret_box(&world, space, 2).await;
+    let plain = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let descriptor = world.descriptor(&plain).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let sealed = age::encrypt(&custodian, b"in between").unwrap();
+    assert_eq!(post_and_leave(&world, secrets.link, &sealed).await, None);
+    let importing = world.client.secret_deposits().await.unwrap().remove(0);
+    // Somebody joins. The creator is a human, who is asked before anything new reaches them.
+    let (_bob, bob_client) = second_member(&world, space, 317).await;
+    let changes = world.alice.endpoint.membership_changes(space).await;
+    assert!(changes.unwrap().proposal.is_some());
+
+    let proposal = rtk_types::ProposalId::from_bytes([1; 16]);
+    world
+        .client
+        .take_secret_deposit(importing, "token".into(), proposal)
+        .await
+        .unwrap();
+    let later = descriptor.seal_external(b"meanwhile").unwrap().ciphertext;
+    let early = world
+        .deposit(plain.link, Some(bearer.as_str()), later.clone())
+        .await;
+    assert_eq!(early.status, 404);
+    for boxed in [&secrets, &plain] {
+        assert_eq!(world.redemptions(boxed).await, 0);
+    }
+    // A pass that can do nothing wakes nobody, so the driver does not run in circles.
+    let mut signal = world.alice.endpoint.changes();
+    let mut quiet = 0;
+    for _ in 0..5 {
+        signal.mark_unchanged();
+        world.client.drive_deposits().await.unwrap();
+        quiet += u32::from(!signal.has_changed().unwrap());
+    }
+    assert!(quiet > 0);
+
+    common::confirm_growth(&world.alice, space).await;
+    world.client.drive_deposits().await.unwrap();
+    assert_eq!(world.redemptions(&secrets).await, 1);
+    let answer = world
+        .deposit(plain.link, Some(bearer.as_str()), later)
+        .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(world.redemptions(&plain).await, 1);
+    assert_eq!(world.externals(space).await, 2);
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// A broker that stops under a waiting poster has not refused its deposit: the receiver may still
+/// take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poster_is_not_refused_by_a_broker_that_stops() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (boxed, custodian) = secret_box(&world, space, 2).await;
+    let sealed = age::encrypt(&custodian, b"still waiting").unwrap();
+    let (endpoint, network) = (world.alice.endpoint.clone(), world.holder());
+    let ciphertext = sealed.clone();
+    let post = tokio::spawn(async move {
+        endpoint
+            .post_deposit(boxed.link, ciphertext, &network)
+            .await
+    });
+    while !waiting(&world, &sealed).await {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    shutdown(world).await;
+    assert!(matches!(
+        post.await.unwrap().unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { .. }
+    ));
+}
+
 /// §13.5: two honest posters at one box at the same time both get their receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn posters_at_the_same_time_are_all_served() {
@@ -2062,6 +2146,8 @@ fn handle_input(space: SpaceId, world: &World) -> LinkCreate {
         paste: false,
         drop: None,
         shortener: None,
+        join: None,
+        enroll: None,
     }
 }
 
@@ -3846,6 +3932,8 @@ mod shortener {
         // A link made without a shortener cannot be shortened later, and nothing reached one.
         let plain = LinkCreate {
             shortener: None,
+            join: None,
+            enroll: None,
             ..shop.input(LinkLevel::L1)
         };
         let created = shop.created(plain).await;

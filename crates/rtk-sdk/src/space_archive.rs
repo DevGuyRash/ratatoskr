@@ -210,6 +210,8 @@ pub struct ArchivedMessage {
     pub thread: ThreadId,
     pub kind: Kind,
     pub at: Timestamp,
+    /// Whether the host could read it where it was sent (§6.2).
+    pub host_readable: bool,
     pub body: crate::SealedBodyView,
 }
 /// This endpoint's archive of a space.
@@ -1176,6 +1178,7 @@ impl Endpoint {
                     thread: header.thread,
                     kind: header.kind.clone(),
                     at: entry.annotation.statement.delivered_at,
+                    host_readable: crate::transparent::travels(&record, &header.kind)?,
                     body: crate::SealedBodyView::of(&body, None, None),
                 });
                 Ok(true)

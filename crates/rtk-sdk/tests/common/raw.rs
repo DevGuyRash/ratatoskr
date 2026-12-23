@@ -156,6 +156,7 @@ impl RawDevice {
                 key_package_ref: reference,
                 inviter_principal: invitation.statement.inviter,
                 expiry: pki.now().saturating_add(DurationMs::from_hours(1)),
+                redemption: None,
             })
             .unwrap();
         self.kp = Some((bytes.clone(), consent.clone()));

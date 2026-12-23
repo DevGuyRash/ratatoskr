@@ -14,11 +14,9 @@ use rtk_crypto::X25519Public;
 use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest, SecretEnvelope, Signed};
 use rtk_secrets::custody::{CarryMode, RecipientPath};
 use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrant, PolicyCredential, PolicyVerification, UsePolicy,
-    VerifiedControllerGrant,
+    ControllerEvidence, ControllerGrant, PolicyVerification, UsePolicy, VerifiedControllerGrant,
 };
 use rtk_types::{DeviceId, EnforcementClass, Outcome, PrincipalId};
-use std::collections::BTreeMap;
 
 /// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
 pub const REVEAL_INFO: &[u8] = b"ratatoskr.secret.reveal";
@@ -149,22 +147,11 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
-                let signers: BTreeMap<_, _> = record
-                    .relay_signers
-                    .iter()
-                    .map(|(k, v)| (rtk_secrets::CustodianId::from(*k), *v))
-                    .collect();
-                let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
-                let credential = match &record.bundle.root {
-                    Some(root) => PolicyCredential::from_relay(
-                        root.clone(),
-                        record.bundle.relays.clone(),
-                        token,
-                    )?,
-                    None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
-                };
+                let signers = record.signers();
+                let (credential, root) =
+                    record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
                 let verified = credential.verify(
-                    record.creator_root,
+                    root,
                     &PolicyVerification {
                         caller_is_agent: call.facts.caller_is_agent,
                         relay_signers: &signers,

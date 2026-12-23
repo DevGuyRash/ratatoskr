@@ -25,6 +25,38 @@ pub struct JournalWitnessing {
     pub network: WitnessNetwork,
 }
 
+/// Where the audit log lives: beside the retained heads that anchor it, when there are any. Were
+/// it in the broker's state, restoring that state would rewind the log to before its witnessed
+/// heads, which is what a rewritten log looks like (§9.3), and the broker could never start.
+pub(crate) fn audit_database(
+    configuration: Option<&JournalWitnessing>,
+    state: &std::path::Path,
+) -> BrokerResult<PathBuf> {
+    let inside = state.join("audit.db");
+    let Some(configuration) = configuration else {
+        return Ok(inside);
+    };
+    let path = configuration.retained_heads.with_extension("audit.db");
+    let failed = |error: &dyn std::fmt::Display| BrokerError::Config(format!("audit log: {error}"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| failed(&e))?;
+    }
+    // A log from before the broker was witnessed, or from a release that kept it in the state.
+    if !path.exists() && inside.exists() {
+        let mut pending = path.clone().into_os_string();
+        pending.push(".pending");
+        let _ = std::fs::remove_file(&pending);
+        rusqlite::Connection::open(&inside)
+            .and_then(|db| db.execute("VACUUM INTO ?1", [pending.to_string_lossy()]))
+            .map_err(|e| failed(&e))?;
+        std::fs::File::open(&pending)
+            .and_then(|file| file.sync_all())
+            .and_then(|()| std::fs::rename(&pending, &path))
+            .map_err(|e| failed(&e))?;
+    }
+    Ok(path)
+}
+
 /// Consume the external audit anchors before a restore or publication can replace them.
 pub(crate) fn verify_audit(
     audit: &crate::audit::AuditStore,

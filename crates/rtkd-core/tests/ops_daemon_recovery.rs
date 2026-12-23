@@ -97,9 +97,10 @@ async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api
     let pending = api::completed(
         requester
             .call::<ops::Join>(&JoinRequest {
-                space,
+                space: Some(space),
                 note: "restart while awaiting admission".into(),
                 introduction: None,
+                link: None,
             })
             .await,
     );

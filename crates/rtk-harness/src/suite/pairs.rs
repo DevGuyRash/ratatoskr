@@ -471,6 +471,47 @@ pub(super) fn dispatch(
                 violations.insert("PC-28");
                 None
             }
+            "space.transparent" => {
+                // Prose travels in the clear, bound to its device; the same header with another
+                // body, and a control, do not (§6.2).
+                let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+                let mut clear = |kind: rtk_types::Kind, said: &str| -> Result<_, Error> {
+                    let body = rtk_proto::SealedBody::new(
+                        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                            text: said.into(),
+                            supersedes: None,
+                        }),
+                        rtk_crypto::FrankingKey::from_bytes(digest),
+                    );
+                    let (bucket, padded) = body.to_plaintext(&[])?;
+                    let mut header = super::retention::request_header(&mut rng, now)?;
+                    header.space = group.space;
+                    header.kind = kind;
+                    header.effect_class = None;
+                    header.size_bucket = bucket;
+                    header.content_commitment = rtk_crypto::commit(
+                        &body.franking_key,
+                        &header.commitment_input()?,
+                        &body.encode()?,
+                    );
+                    let header = rtk_proto::Signed::sign(header, &key)?;
+                    let sent =
+                        rtk_proto::ClearMessage::sign(&header, group.epoch, padded.to_vec(), &key)?;
+                    Ok((header, sent))
+                };
+                let (header, said) = clear(rtk_types::Kind::Text, "said")?;
+                let (_, other) = clear(rtk_types::Kind::Text, "not said")?;
+                let (control, hidden) = clear(rtk_types::Kind::Control, "said")?;
+                let key = key.verifying_key();
+                if !group.policy.is_transparent()
+                    || said.open(&header, &key).is_err()
+                    || other.open(&header, &key).is_ok()
+                    || hidden.open(&control, &key).is_ok()
+                {
+                    return Err(Error::Malformed);
+                }
+                None
+            }
             "space.direct" => {
                 facts.direct_space_bridge = true;
                 violations.insert("PC-27");

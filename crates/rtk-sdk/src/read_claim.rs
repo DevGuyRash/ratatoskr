@@ -1,7 +1,7 @@
 //! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted
 //! ordinal before returning its signed grant; losing that response consumes the ordinal.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind, seq_key};
+use crate::store::{kind, seq_key};
 use crate::{InboxState, Result, SdkError};
 pub use rtk_broker::read_claim::{ReadClaimGrant, ReadClaimRequest};
 use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
@@ -30,29 +30,6 @@ pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClai
     }
     Ok(grant)
 }
-pub(crate) fn recover(tx: &Tx<'_>) -> Result<()> {
-    let mut after = None;
-    loop {
-        let page = tx.scan_after::<ReadClaimGrant>(GRANT, &[], after.as_deref(), 128)?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, grant) in page {
-            let message = grant.prior.target();
-            let mut claims = grant.prior;
-            claims.attempt_lost();
-            tx.put(kind::CLAIM, &key, &claims)?;
-            if let Some(mut entry) = crate::dispatch::inbox_entry(tx, message)? {
-                entry.state = InboxState::ViewConsumedUnconfirmed;
-                crate::dispatch::store_entry(tx, &entry)?;
-                crate::receive::queue_denial(tx, message, Outcome::ViewConsumedUnconfirmed)?;
-            }
-            after = Some(key);
-        }
-    }
-    tx.delete_prefix(GRANT, &[])?;
-    tx.delete_prefix(INTENT, &[])
-}
 impl Endpoint {
     /// Prepare the exact receipt a broker claim service must serialize for this principal.
     pub async fn request_read_claim(&self, message: MessageRef) -> Result<ReadClaimRequest> {
@@ -65,6 +42,16 @@ impl Endpoint {
             }
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
+            // A view is not counted for a refusal this device already knows. A grant in hand means
+            // it was counted.
+            if ctx
+                .tx
+                .exists(kind::CO_DEVICES, &seq_key(message.space, message.seq))?
+                && !ctx.tx.exists(GRANT, &seq_key(message.space, message.seq))?
+                && let Err(outcome) = crate::dispatch::claimable(ctx, message)?
+            {
+                return Err(outcome.into());
+            }
             // An intent that is still here was never used: its grant, if any, was lost on the
             // way. Asking with the same receipt returns that grant instead of losing the view.
             let key = seq_key(message.space, message.seq);

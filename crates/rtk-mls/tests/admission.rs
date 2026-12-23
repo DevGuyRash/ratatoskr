@@ -332,6 +332,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
             key_package_ref: kp.reference(),
             inviter_principal: PrincipalId::from_bytes([1; 16]),
             expiry: w.now,
+            redemption: None,
         },
         signature: rtk_crypto::Signature::from_bytes(&[0; 64]),
     };

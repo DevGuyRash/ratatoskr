@@ -1,0 +1,608 @@
+//! What the broker does with the posts of a transparent space, which it can read (§6.2): it
+//! searches them for whoever may read them (§6.10, §13.1), counts reactions and ranks posts by
+//! them where the space is Listed (§6.9), serves the newest in a feed (§17.5), and leaves out what
+//! the operator's moderators hide (§13.1).
+//!
+//! A sealed space has no posts. Every function here answers for one exactly as for a space that
+//! does not exist.
+//!
+//! Reactions and edits come after the post they are about, so what they add up to is kept beside
+//! the log, in the transaction that sequences or burns them: a [`Standing`] for each post, filed
+//! under its first version, and one ranking for the space.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rtk_proto::{Card, Payload, ReactionToken, SealedBody, Signed, SignedHeader};
+use rtk_store::{
+    ApplyTxn, JournalApplier, JournalStore, PrimaryStore, SequencedItem, SequencedTxn, StateTable,
+    StoreResult,
+};
+use rtk_types::{
+    Generation, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq, SpaceId, Timestamp, WakeLevel,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::context::{Caller, Shared};
+use crate::error::{BrokerError, BrokerResult};
+use crate::session::ask;
+use crate::space::{Command, handle, run_compute};
+use crate::wire::{
+    FoundPost, LogRecord, MessageRecord, PostOrder, SpaceSearch, SpaceSearchResults, decode,
+    encode, state_key,
+};
+
+/// The most posts a feed carries.
+const FEED_POSTS: usize = 50;
+/// The most posts one search answers with.
+const SEARCH_POSTS: usize = 50;
+/// The most log positions one search reads; the reader continues from where it stopped.
+const SEARCH_WINDOW: u64 = 4096;
+/// The most posts a space ranks. A post that drops out returns with its next reaction, because
+/// its own standing keeps the count.
+const RANKED: usize = 1024;
+/// The most versions of one post that are told apart; the newest always counts.
+const VERSIONS: usize = 64;
+
+/// Where a post, an edit or a reaction belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Place {
+    digest: HeaderDigest,
+    /// The first version of the post it is, or is about.
+    root: Seq,
+}
+
+/// What came after a post's first version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Standing {
+    author: PrincipalId,
+    /// The first version is gone.
+    burned: bool,
+    /// A moderator the operator named took it out of what the broker shows.
+    hidden: bool,
+    edits: BTreeSet<Seq>,
+    /// Each principal's current reaction and where it was sequenced.
+    reactions: BTreeMap<PrincipalId, (ReactionToken, Seq)>,
+}
+
+impl Standing {
+    /// The version to show: an edit replaces what came before it (§6.10).
+    fn current(&self, root: Seq) -> Seq {
+        self.edits.last().copied().unwrap_or(root)
+    }
+
+    fn counts(&self) -> BTreeMap<ReactionToken, u32> {
+        let mut counts = BTreeMap::new();
+        for (token, _) in self.reactions.values() {
+            *counts.entry(*token).or_default() += 1;
+        }
+        counts
+    }
+}
+
+fn place_key(seq: Seq) -> rtk_proto::DedupKey {
+    state_key("post-place", &seq.0.to_be_bytes())
+}
+
+fn standing_key(root: Seq) -> rtk_proto::DedupKey {
+    state_key("post-standing", &root.0.to_be_bytes())
+}
+
+fn ranking_key() -> rtk_proto::DedupKey {
+    state_key("post-ranking", &[])
+}
+
+/// Put `root` in the ranking with `count` reactions, or out of it without any.
+fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    if count == 0 {
+        ranking.remove(&root);
+        return;
+    }
+    ranking.insert(root, count);
+    if ranking.len() > RANKED
+        && let Some(last) = ranking
+            .iter()
+            .min_by_key(|(seq, count)| (**count, **seq))
+            .map(|(seq, _)| *seq)
+    {
+        ranking.remove(&last);
+    }
+}
+
+/// Take a clear message into account, in the transaction that sequences it at `seq`.
+pub(crate) async fn sequenced<T: SequencedTxn>(
+    txn: &mut T,
+    seq: Seq,
+    digest: HeaderDigest,
+    author: PrincipalId,
+    body: &SealedBody,
+) -> BrokerResult<()> {
+    const TABLE: StateTable = StateTable::Registers;
+    let about = match &body.payload {
+        Payload::Reaction(reaction) => Some(reaction.target),
+        Payload::Text(text) => text.supersedes,
+        _ => None,
+    };
+    let reaction = match &body.payload {
+        Payload::Reaction(reaction) => Some(reaction.token),
+        _ => None,
+    };
+    let target = match about {
+        Some(target) => txn
+            .get(TABLE, place_key(target.seq))
+            .await?
+            .map(|bytes| decode::<Place>(&bytes))
+            .transpose()?
+            .filter(|place| place.digest == target.header_digest),
+        None => None,
+    };
+    if let Some(target) = target
+        && let Some(bytes) = txn.get(TABLE, standing_key(target.root)).await?
+    {
+        let mut standing: Standing = decode(&bytes)?;
+        if let Some(token) = reaction {
+            standing.reactions.insert(author, (token, seq));
+            let mut ranking = match txn.get(TABLE, ranking_key()).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => BTreeMap::new(),
+            };
+            rank(&mut ranking, target.root, standing.reactions.len());
+            txn.put(TABLE, ranking_key(), encode(&ranking)?).await?;
+        } else if standing.author == author {
+            standing.edits.insert(seq);
+            if standing.edits.len() > VERSIONS {
+                standing.edits.pop_first();
+            }
+        } else {
+            // Only the author's principal supersedes a post (§6.10). The members refuse this one;
+            // here it is nothing but a message of its own.
+            return first(txn, seq, digest, author).await;
+        }
+        txn.put(TABLE, standing_key(target.root), encode(&standing)?)
+            .await?;
+        let place = Place {
+            digest,
+            root: target.root,
+        };
+        txn.put(TABLE, place_key(seq), encode(&place)?).await?;
+        return Ok(());
+    }
+    if reaction.is_some() {
+        return Ok(());
+    }
+    first(txn, seq, digest, author).await
+}
+
+/// File a post under itself.
+async fn first<T: SequencedTxn>(
+    txn: &mut T,
+    seq: Seq,
+    digest: HeaderDigest,
+    author: PrincipalId,
+) -> BrokerResult<()> {
+    let standing = Standing {
+        author,
+        burned: false,
+        hidden: false,
+        edits: BTreeSet::new(),
+        reactions: BTreeMap::new(),
+    };
+    txn.put(
+        StateTable::Registers,
+        place_key(seq),
+        encode(&Place { digest, root: seq })?,
+    )
+    .await?;
+    txn.put(StateTable::Registers, standing_key(seq), encode(&standing)?)
+        .await?;
+    Ok(())
+}
+
+/// Hide a post from what the broker shows, or show it again.
+pub(crate) async fn moderate<T: SequencedTxn>(
+    txn: &mut T,
+    post: MessageRef,
+    hidden: bool,
+) -> BrokerResult<()> {
+    const TABLE: StateTable = StateTable::Registers;
+    let place: Place = txn
+        .get(TABLE, place_key(post.seq))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .filter(|place: &Place| place.digest == post.header_digest)
+        .ok_or_else(BrokerError::not_found)?;
+    let mut standing: Standing = txn
+        .get(TABLE, standing_key(place.root))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .ok_or_else(BrokerError::not_found)?;
+    standing.hidden = hidden;
+    txn.put(TABLE, standing_key(place.root), encode(&standing)?)
+        .await?;
+    Ok(())
+}
+
+/// The message at `seq` burned: a post goes with its reactions, an edit gives way to the version
+/// before it, and a reaction no longer counts. Part of the transaction that removes its content,
+/// whatever burned it.
+pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()> {
+    const TABLE: StateTable = StateTable::Registers;
+    let invalid = |e: rtk_codec::Error| rtk_store::StoreError::Invalid(e.to_string());
+    let Some(bytes) = tx.get_sequenced(TABLE, place_key(seq)).await? else {
+        return Ok(());
+    };
+    let place: Place = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+    tx.delete_sequenced(TABLE, place_key(seq)).await?;
+    let Some(bytes) = tx.get_sequenced(TABLE, standing_key(place.root)).await? else {
+        return Ok(());
+    };
+    let mut standing: Standing = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+    if seq == place.root {
+        standing.burned = true;
+    } else if !standing.edits.remove(&seq) {
+        standing.reactions.retain(|_, (_, at)| *at != seq);
+    }
+    let gone = standing.burned && standing.edits.is_empty();
+    if gone {
+        tx.delete_sequenced(TABLE, standing_key(place.root)).await?;
+    } else {
+        let bytes = rtk_codec::to_vec(&standing).map_err(invalid)?;
+        tx.put_sequenced(TABLE, standing_key(place.root), bytes)
+            .await?;
+    }
+    if let Some(bytes) = tx.get_sequenced(TABLE, ranking_key()).await? {
+        let mut ranking: BTreeMap<Seq, u32> = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+        let before = ranking.clone();
+        rank(
+            &mut ranking,
+            place.root,
+            if gone { 0 } else { standing.reactions.len() },
+        );
+        if ranking != before {
+            let bytes = rtk_codec::to_vec(&ranking).map_err(invalid)?;
+            tx.put_sequenced(TABLE, ranking_key(), bytes).await?;
+        }
+    }
+    Ok(())
+}
+
+/// What someone may read of a transparent space at the broker, decided by its actor.
+#[derive(Clone, Debug)]
+pub(crate) struct Reading {
+    /// Whether the space is Listed: anyone may read it, and its posts are ranked.
+    pub(crate) listed: bool,
+    pub(crate) card: Option<Signed<Card>>,
+    /// The reader, when it is a member: what is addressed to it counts too.
+    pub(crate) member: Option<PrincipalId>,
+    /// The first position the reader may see.
+    pub(crate) since: Seq,
+    /// The first position nothing was sequenced at yet.
+    pub(crate) next: Seq,
+}
+
+/// A readable post, in its current version.
+pub(crate) struct Post {
+    pub(crate) seq: Seq,
+    pub(crate) generation: Generation,
+    pub(crate) record: MessageRecord,
+    pub(crate) text: String,
+    pub(crate) reactions: BTreeMap<ReactionToken, u32>,
+}
+
+/// A feed's source: the space's card and its newest posts, newest first.
+pub(crate) struct Feed {
+    pub(crate) card: Option<Signed<Card>>,
+    pub(crate) posts: Vec<FeedPost>,
+}
+
+pub(crate) struct FeedPost {
+    pub(crate) seq: Seq,
+    pub(crate) at: Timestamp,
+    pub(crate) header: SignedHeader,
+    pub(crate) text: String,
+    pub(crate) reactions: BTreeMap<ReactionToken, u32>,
+}
+
+impl Reading {
+    /// Whether the reader may see a message with this header in a list. One that burns when it is
+    /// read, or that its sender hides, is shown only by the endpoints that count its reads (§8.4).
+    fn shows(&self, header: &rtk_proto::PublicHeader) -> bool {
+        let addressed = match &header.audience {
+            rtk_proto::Audience::ThreadSubscribers => true,
+            rtk_proto::Audience::Principals(named) => {
+                self.member.is_some_and(|member| named.contains(&member))
+            }
+        };
+        addressed && !header.burn_class.is_per_principal() && !header.burn_class.hide_until_floor
+    }
+
+    /// The post `item` is, if the reader may see it and it is its current version.
+    async fn post<P: PrimaryStore>(
+        &self,
+        primary: &P,
+        space: SpaceId,
+        item: SequencedItem,
+        wanted: impl Fn(&str) -> bool,
+    ) -> BrokerResult<Option<Post>> {
+        if item.seq < self.since {
+            return Ok(None);
+        }
+        let LogRecord::Message(record) = LogRecord::decode(&item.ciphertext)? else {
+            return Ok(None);
+        };
+        // The space is transparent, or there would be no `Reading` of it.
+        let header = &record.header.statement;
+        if !rtk_proto::travels_clear(&header.kind) || !self.shows(header) {
+            return Ok(None);
+        }
+        let clear = rtk_proto::ClearMessage::decode(&record.mls)?;
+        let body = SealedBody::from_plaintext(clear.plaintext())?;
+        // A copy that is not what it claims is no post; the members refuse it as well.
+        let Ok(Some(text)) = rtk_delivery::readable_text(&body.payload) else {
+            return Ok(None);
+        };
+        if !wanted(&text) {
+            return Ok(None);
+        }
+        let Some(place) = primary.read_register(space, place_key(item.seq)).await? else {
+            return Ok(None);
+        };
+        let place: Place = decode(&place)?;
+        let Some(standing) = primary
+            .read_register(space, standing_key(place.root))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let standing: Standing = decode(&standing)?;
+        if standing.hidden || standing.current(place.root) != item.seq {
+            return Ok(None);
+        }
+        Ok(Some(Post {
+            seq: item.seq,
+            generation: item.generation,
+            record,
+            text,
+            reactions: if self.listed {
+                standing.counts()
+            } else {
+                BTreeMap::new()
+            },
+        }))
+    }
+}
+
+/// The newest posts below `before` that are `wanted`, newest first, and where the search stopped
+/// when it did not reach the reader's first position.
+async fn newest<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    reading: &Reading,
+    before: Option<Seq>,
+    limit: usize,
+    (page, budget): (usize, usize),
+    wanted: impl Fn(&str) -> bool,
+) -> BrokerResult<(Vec<Post>, Option<Seq>)> {
+    let first = reading.since.max(Seq(1));
+    let mut end = before.map_or(reading.next, |before| before.min(reading.next));
+    let stop = Seq(end.0.saturating_sub(SEARCH_WINDOW)).max(first);
+    let mut posts = Vec::new();
+    let mut size = 0usize;
+    while end > stop {
+        let from = Seq(end.0.saturating_sub(page as u64)).max(stop);
+        let items = primary.read_space_from(space, from, page).await?;
+        for item in items.into_iter().rev().filter(|item| item.seq < end) {
+            let (seq, bytes) = (item.seq, item.ciphertext.len());
+            if let Some(post) = reading.post(primary, space, item, &wanted).await? {
+                if !posts.is_empty() && size.saturating_add(bytes) > budget {
+                    return Ok((posts, Some(Seq(seq.0 + 1))));
+                }
+                size = size.saturating_add(bytes);
+                posts.push(post);
+                if posts.len() == limit {
+                    return Ok((posts, (seq > first).then_some(seq)));
+                }
+            }
+        }
+        end = from;
+    }
+    Ok((posts, (stop > first).then_some(stop)))
+}
+
+/// The posts with the most reactions that are `wanted`, most first; of two with as many, the newer.
+async fn ranked<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    reading: &Reading,
+    limit: usize,
+    budget: usize,
+    wanted: impl Fn(&str) -> bool,
+) -> BrokerResult<Vec<Post>> {
+    let Some(ranking) = primary.read_register(space, ranking_key()).await? else {
+        return Ok(Vec::new());
+    };
+    let mut order: Vec<(Seq, u32)> = decode::<BTreeMap<Seq, u32>>(&ranking)?
+        .into_iter()
+        .collect();
+    order.sort_by_key(|(seq, count)| std::cmp::Reverse((*count, *seq)));
+    let mut posts = Vec::new();
+    let mut size = 0usize;
+    for (root, _) in order {
+        let Some(standing) = primary.read_register(space, standing_key(root)).await? else {
+            continue;
+        };
+        let seq = decode::<Standing>(&standing)?.current(root);
+        let item = primary
+            .read_space_from(space, seq, 1)
+            .await?
+            .into_iter()
+            .next();
+        let Some(item) = item.filter(|item| item.seq == seq) else {
+            continue;
+        };
+        let bytes = item.ciphertext.len();
+        if let Some(post) = reading.post(primary, space, item, &wanted).await? {
+            if !posts.is_empty() && size.saturating_add(bytes) > budget {
+                break;
+            }
+            size = size.saturating_add(bytes);
+            posts.push(post);
+            if posts.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(posts)
+}
+
+async fn reading<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    caller: Option<Caller>,
+) -> BrokerResult<Reading>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
+    ask(retry, handle(shared, space), |reply| Command::Reading {
+        caller,
+        reply,
+    })
+    .await
+}
+
+/// Search a transparent space (§6.10). Every word of the query occurs in a post it finds; an empty
+/// query finds every post.
+pub(crate) async fn search<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    search: SpaceSearch,
+) -> BrokerResult<SpaceSearchResults>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let query: BTreeSet<String> = rtk_delivery::words(&search.query).collect();
+    if search.query.len() > 1024
+        || query.len() > 32
+        || (query.is_empty() && !search.query.trim().is_empty())
+    {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    if !shared.limiter.allow_identity(
+        "space-search",
+        caller,
+        shared.rates.space_searches,
+        &shared.rates,
+        shared.now(),
+    ) {
+        return Err(BrokerError::Overloaded {
+            retry_after: rtk_types::DurationMs::from_millis(shared.rates.space_searches.per_ms),
+        });
+    }
+    let reading = reading(shared, search.space, Some(caller.clone())).await?;
+    let wanted = |text: &str| {
+        query.is_empty() || {
+            let mut missing = query.clone();
+            for word in rtk_delivery::words(text) {
+                missing.remove(&word);
+            }
+            missing.is_empty()
+        }
+    };
+    let limit = usize::try_from(search.limit)
+        .unwrap_or(usize::MAX)
+        .clamp(1, SEARCH_POSTS);
+    // One answer is one frame.
+    let budget = shared.limits.max_frame_bytes / 2;
+    let primary = &shared.journals.primary;
+    let (posts, more) = match search.order {
+        PostOrder::Newest => {
+            newest(
+                primary,
+                search.space,
+                &reading,
+                search.before,
+                limit,
+                (shared.limits.catch_up_page, budget),
+                wanted,
+            )
+            .await?
+        }
+        // The broker ranks Listed spaces only (§6.9).
+        PostOrder::Reactions if !reading.listed => {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        PostOrder::Reactions => (
+            ranked(primary, search.space, &reading, limit, budget, wanted).await?,
+            None,
+        ),
+    };
+    let keys = shared.keys.clone();
+    let space = search.space;
+    let posts = run_compute(shared, move || {
+        let signer = keys.signer();
+        posts
+            .iter()
+            .map(|post| {
+                Ok(FoundPost {
+                    post: rtk_proto::Deliver {
+                        annotation: signer.annotation(
+                            space,
+                            post.seq,
+                            post.generation,
+                            &LogRecord::Message(post.record.clone()),
+                            WakeLevel::None,
+                        )?,
+                        header: post.record.header.clone(),
+                        mls: post.record.mls.clone(),
+                    },
+                    reactions: post.reactions.clone(),
+                })
+            })
+            .collect::<BrokerResult<Vec<_>>>()
+    })
+    .await?;
+    Ok(SpaceSearchResults {
+        posts,
+        continue_before: more,
+    })
+}
+
+/// A Listed transparent space's newest posts (§17.5), for anyone. Every other space, existing or
+/// not, is not found.
+pub(crate) async fn feed<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Feed>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let reading = reading(shared, space, None).await?;
+    let (posts, _) = newest(
+        &shared.journals.primary,
+        space,
+        &reading,
+        None,
+        FEED_POSTS,
+        (shared.limits.catch_up_page, shared.limits.max_body_bytes),
+        |_| true,
+    )
+    .await?;
+    Ok(Feed {
+        card: reading.card,
+        posts: posts
+            .into_iter()
+            .map(|post| FeedPost {
+                seq: post.seq,
+                at: post.record.accepted_at,
+                header: post.record.header,
+                text: post.text,
+                reactions: post.reactions,
+            })
+            .collect(),
+    })
+}

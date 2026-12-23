@@ -171,7 +171,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.authority.get/2"
+    "schema": "cli.json.authority.get/3"
   },
   "authority.set": {
     "operation": "authority.set",
@@ -1258,7 +1258,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/6"
+    "schema": "cli.json.enroll/7"
   },
   "evidence": {
     "operation": "evidence",
@@ -7683,6 +7683,7 @@
               "seq": 9,
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7721,6 +7722,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7745,6 +7747,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -7831,6 +7834,7 @@
               "seq": 9,
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7869,6 +7873,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7893,6 +7898,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -7943,20 +7949,16 @@
     "reply": {
       "result": {
         "accepted": false,
+        "code": "ABCD-EFGH-JKMN-PQRS",
         "deadline": 5000,
         "outcome": null,
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "result": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "state": "operationally-closed"
       },
       "status": "completed"
     },
-    "schema": "cli.json.join/3"
+    "schema": "cli.json.join/4"
   },
   "join.approve": {
     "operation": "join.approve",
@@ -8025,7 +8027,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/4"
+    "schema": "cli.json.link.create/5"
   },
   "link.get": {
     "operation": "link.get",
@@ -8042,7 +8044,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/4"
+    "schema": "cli.json.link.get/5"
   },
   "link.list": {
     "operation": "link.list",
@@ -8064,7 +8066,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/4"
+    "schema": "cli.json.link.list/5"
   },
   "link.open": {
     "operation": "link.open",
@@ -8106,6 +8108,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8166,6 +8169,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8184,7 +8188,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.revoke/2"
+    "schema": "cli.json.link.revoke/3"
   },
   "locate": {
     "operation": "locate",
@@ -8237,6 +8241,7 @@
           "mentions": [],
           "supersedes": null,
           "superseded_by": null,
+          "host_readable": false,
           "provenance": null
         },
         "edited": null
@@ -8400,7 +8405,7 @@
           "seq": 9,
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "provenance": null
+        "host_readable": true, "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
@@ -8446,6 +8451,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -8476,6 +8482,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": "asserted by the member that brought it in, not by its author"
           }
         ],
@@ -8559,6 +8566,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8704,7 +8712,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/5"
+    "schema": "cli.json.paste/6"
   },
   "preflight": {
     "operation": "preflight",
@@ -9299,6 +9307,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         },
@@ -10419,7 +10428,7 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true,
+            "direct": true, "confidentiality": "sealed",
             "note": "hello",
             "until": 5000,
             "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -10497,6 +10506,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -10587,6 +10597,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -10595,5 +10606,67 @@
       "status": "completed"
     },
     "schema": "cli.json.backup.read/2"
+  },
+  "gateway.install": {
+    "operation": "gateway.install",
+    "reply": {
+      "result": {
+        "version": 1,
+        "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "restart_required": false
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.gateway.install/1"
+  },
+  "gateway.examine": {
+    "operation": "gateway.examine",
+    "reply": {
+      "result": {
+        "assistant": "muse",
+        "reach": "not shown (2026-12-23T00:00:00Z)",
+        "enforcement": "not yet examined",
+        "wake": "not yet examined",
+        "delegates_permitted": false,
+        "demoted_at": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.gateway.examine/1"
+  },
+  "space.search": {
+    "operation": "space.search",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "text": "completed surface response",
+            "at": 1000,
+            "reactions": {
+              "thanks": 2
+            }
+          }
+        ],
+        "next_cursor": "7"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.search/1"
+  },
+  "message.moderate": {
+    "operation": "message.moderate",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.message.moderate/1"
   }
 }

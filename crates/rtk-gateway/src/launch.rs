@@ -89,6 +89,13 @@ pub struct GatewayConfig {
     pub delegates: Vec<DelegateFile>,
     #[serde(default)]
     pub links: Vec<LinkFile>,
+    /// The pinned release authority whose records can classify an assistant (§25 A1).
+    #[serde(default)]
+    pub release_trust: Option<kt::ReleaseTrust>,
+    /// [`crate::classification::ExaminationRecord`] files, imported at start before the
+    /// delegates that depend on them.
+    #[serde(default)]
+    pub examinations: Vec<PathBuf>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -440,6 +447,9 @@ async fn run_owned(
         .map_err(|e| Error::new(e.outcome(), "gateway authority feeds are stale"))?;
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
     let auth = AuthStore::new(store, pool.clone(), endpoint.clone());
+    for path in &config.examinations {
+        examine(&auth, &config, public_file(path)?).await?;
+    }
     for delegate in &config.delegates {
         let token = private_file(&delegate.token_file)?;
         let token = policy::CapabilityToken::from_bytes(token.to_vec())
@@ -587,7 +597,7 @@ async fn run_owned(
     let result = tokio::select! {
         result = async {
             match parent.as_mut() {
-                Some(parent) => parent.serve(&gateway, &config.state).await,
+                Some(parent) => parent.serve(&gateway, &config).await,
                 None => std::future::pending().await,
             }
         } => result,
@@ -614,6 +624,21 @@ async fn run_owned(
             .await?;
     }
     result
+}
+/// Accept a signed examination record under the configured release authority.
+pub(crate) async fn examine(
+    auth: &AuthStore,
+    config: &GatewayConfig,
+    record: crate::classification::ExaminationRecord,
+) -> Result<()> {
+    let trust = config.release_trust.clone().ok_or_else(|| {
+        Error::new(
+            Outcome::CapabilityAbsent,
+            "no release_trust is configured to verify examination records",
+        )
+    })?;
+    auth.record_classification(record.classification, trust, record.release)
+        .await
 }
 pub fn load(path: &Path) -> Result<GatewayConfig> {
     public_file(path)

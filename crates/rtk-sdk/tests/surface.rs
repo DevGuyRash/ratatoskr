@@ -140,6 +140,7 @@ async fn each_kind_is_shown_with_its_typed_content() {
     assert_eq!(
         view.content,
         Some(MessageContent::ApprovalRequest {
+            check: ApprovalRequestCheck::RequestNotHeld,
             request,
             request_generation: Generation(1),
             operation: "example.deploy".into(),
@@ -249,15 +250,11 @@ async fn each_kind_is_shown_with_its_typed_content() {
         }
     }
     assert!(internal > 0);
+    // This build acts on no bare cancel, so it is not shown as one.
     let view = w
         .shown(Payload::Control(ControlPayload::Cancel { request }))
         .await;
-    assert_eq!(
-        view.content,
-        Some(MessageContent::Control {
-            control: ControlView::Cancel { request }
-        })
-    );
+    assert_eq!(view.content, Some(MessageContent::Unverified));
     w.close().await;
 }
 
@@ -381,8 +378,215 @@ async fn after_n_reads_takes_one_acknowledged_view_at_a_time() {
     w.close().await;
 }
 
+/// Alice's device signs `statement` as an approval, whatever it says.
+async fn signed_by_alice(w: &World, statement: rtk_proto::Approval) -> Payload {
+    let key = rtk_crypto::KeyStore::signing_key(&*w.alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Payload::Approval(rtk_proto::Signed::sign(statement, &key).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_agent_does_not_read_an_introductions_note() {
+async fn an_approval_is_shown_only_when_its_author_signed_it_for_this_space() {
+    let w = World::new(9451, PrincipalKind::Human).await;
+    let request = RequestId::from_bytes([43; 16]);
+    let now = w.alice.endpoint.now();
+    let approval = rtk_proto::Approval {
+        space_id: w.space,
+        policy_generation: Generation(1),
+        op_id: "example.deploy".into(),
+        op_digest: [1; 32],
+        args_digest: [2; 32],
+        scope_digest: [3; 32],
+        request_id: request,
+        request_generation: Generation(1),
+        approver_principal: w.alice.principal,
+        decision: rtk_proto::ApprovalDecision::Approve,
+        not_before: now,
+        expiry: now.saturating_add(DurationMs::from_mins(5)),
+    };
+    let genuine = w.shown(signed_by_alice(&w, approval.clone()).await).await;
+    assert!(matches!(
+        genuine.content,
+        Some(MessageContent::Approval { approver, decision: ApprovalDecisionView::Approve, .. })
+            if approver == w.alice.principal
+    ));
+    let elsewhere = rtk_proto::Approval {
+        space_id: SpaceId::from_bytes([44; 16]),
+        ..approval.clone()
+    };
+    let for_bob = rtk_proto::Approval {
+        approver_principal: w.bob.principal,
+        ..approval.clone()
+    };
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(45),
+        rtk_crypto::KeyClass::Device,
+    );
+    for forged in [
+        signed_by_alice(&w, for_bob).await,
+        signed_by_alice(&w, elsewhere).await,
+        Payload::Approval(rtk_proto::Signed::sign(approval, &stranger).unwrap()),
+    ] {
+        let view = w.shown(forged).await;
+        assert_eq!(view.content, Some(MessageContent::Unverified));
+        assert_eq!(view.author, w.alice.principal);
+    }
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_request_says_whether_it_asks_for_the_request_it_names() {
+    let w = World::new(9461, PrincipalKind::Human).await;
+    let capability = w
+        .alice
+        .endpoint
+        .request_capability(w.space, "send".into(), DurationMs::from_mins(5))
+        .await
+        .unwrap();
+    let args = encode_json(&json!({"to": "staging"})).unwrap();
+    let (id, request) = w
+        .alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space: w.space,
+            thread: w.thread,
+            op: "send".into(),
+            args,
+            capability,
+            deadline: w
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    w.a.wait_accepted(id, WAIT).await.unwrap();
+    let asked = w
+        .alice
+        .endpoint
+        .approval_request(w.space, request)
+        .await
+        .unwrap();
+    let ask = |args: Vec<u8>| {
+        Payload::ApprovalRequest(ApprovalRequestPayload {
+            op: asked.op.clone(),
+            args,
+            scope: asked.scope.clone(),
+            request_id: request,
+            request_generation: asked.request_generation,
+        })
+    };
+    let other = encode_json(&json!({"to": "production"})).unwrap();
+    for (args, expected) in [
+        (asked.args.clone(), ApprovalRequestCheck::MatchesRequest),
+        (other, ApprovalRequestCheck::DiffersFromRequest),
+    ] {
+        let view = w.shown(ask(args)).await;
+        assert!(matches!(
+            view.content,
+            Some(MessageContent::ApprovalRequest { check, .. }) if check == expected
+        ));
+    }
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
+    let w = World::new(9471, PrincipalKind::Human).await;
+    let id = w
+        .bob
+        .endpoint
+        .send_text(w.space, w.thread, "meet at noon".into())
+        .await
+        .unwrap();
+    w.b.wait_accepted(id, WAIT).await.unwrap();
+    let bobs = w.bob.endpoint.sent_ref(id).await.unwrap();
+    eventually(&w.alice.endpoint, || async {
+        w.alice.endpoint.message_view(bobs).await.is_ok()
+    })
+    .await;
+    let view = w
+        .shown(Payload::Text(TextPayload {
+            text: "meet at midnight".into(),
+            supersedes: Some(bobs),
+        }))
+        .await;
+    assert_eq!(view.supersedes, None);
+    let original = w.bob.endpoint.message_view(bobs).await.unwrap();
+    assert_eq!(original.superseded_by, None);
+    // A notice that names a message that is no notice cancels nothing.
+    let view = w
+        .shown(Payload::Notice(rtk_proto::NoticePayload {
+            text: String::new(),
+            scope: "space".into(),
+            expiry: Timestamp::from_millis(1),
+            supersedes: Some(bobs),
+        }))
+        .await;
+    assert_eq!(view.content, Some(MessageContent::Unverified));
+    w.close().await;
+}
+
+/// PRD §8.4: a copy of a message whose views are counted would be the copier's own message and
+/// readable without end, so only the device that wrote it may copy it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
+    let w = World::new(9481, PrincipalKind::Human).await;
+    let mut sent = Vec::new();
+    for burn in [None, Some(BurnTrigger::ViewOnce)] {
+        let mut compose = w.compose(text("copy me if you may"));
+        compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+        compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+        compose.burn = burn.map(|trigger| HeaderBurnClass {
+            triggers: BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let id = w.bob.endpoint.send(compose).await.unwrap();
+        w.b.wait_accepted(id, WAIT).await.unwrap();
+        let message = w.bob.endpoint.sent_ref(id).await.unwrap();
+        eventually(&w.alice.endpoint, || async {
+            w.alice.endpoint.message_view(message).await.is_ok()
+        })
+        .await;
+        sent.push(message);
+    }
+    let fork = async |source| {
+        w.alice
+            .endpoint
+            .fork_space(
+                vec![source],
+                w._pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::space_management::CreationOptions {
+                    name: "copy".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    retention: None,
+                    group: rtk_mls::GroupPolicy::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+                false,
+            )
+            .await
+    };
+    fork(sent[0]).await.expect("an ordinary message is forked");
+    assert_eq!(
+        fork(sent[1]).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_never_shows_an_introductions_note() {
     for (seed, kind) in [(9431, PrincipalKind::Agent), (9441, PrincipalKind::Human)] {
         let w = World::new(seed, kind).await;
         let view = w
@@ -395,14 +599,12 @@ async fn an_agent_does_not_read_an_introductions_note() {
                 .unwrap(),
             ))
             .await;
-        let human = kind == PrincipalKind::Human;
-        assert_eq!(view.text.is_some(), human);
+        assert_eq!(view.text, None);
         assert_eq!(
             view.content,
             Some(MessageContent::Introduction {
                 subject: w.alice.principal,
                 proposed_space: w.space,
-                note_withheld: !human,
             })
         );
         w.close().await;

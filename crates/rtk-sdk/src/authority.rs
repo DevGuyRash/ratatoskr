@@ -114,6 +114,8 @@ pub struct AuthorityView {
     pub roles: Vec<(String, Generation)>,
     /// The space's authority generation (§12.2).
     pub authority_generation: Generation,
+    /// The join link it came by and the threads it may send in, while it is a guest (§13.5).
+    pub guest: Option<crate::Guest>,
     /// For an operation the caller named, the effective-authority decision at a dispatch
     /// boundary now: `None` when it is allowed, else the typed denial.
     pub decision: Option<(String, Option<Outcome>)>,
@@ -213,6 +215,9 @@ fn validate_rules(
     }
     let previous = record.policy.rights_at(principal, ctx.now);
     granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
+    if !granted.is_empty() {
+        crate::join_link::require_no_guest(&record.policy, principal)?;
+    }
     Ok(BTreeMap::from([(principal, granted)]))
 }
 
@@ -488,12 +493,23 @@ pub(crate) fn decide(
 ) -> Result<rtk_policy::AuthorizationDecision> {
     let rules = rules_of(record, principal).unwrap_or_default();
     let member = rules.member.as_ref();
+    let mut rights = record.policy.rights_at(principal, ctx.now);
+    // A guest's `send` is in the threads its link names (§13.5).
+    if operation.op == "send"
+        && record.policy.is_guest(principal)
+        && operation.thread.is_some_and(|thread| {
+            let kind = rtk_types::Kind::Text;
+            record.policy.posts(principal, &kind, thread, ctx.now)
+        })
+    {
+        rights.extend(rtk_policy::guest_rights());
+    }
     Ok(rtk_policy::effective_authority(
         &rtk_policy::AuthorityInput {
             registry: &ctx.inner.registry,
             principal,
             operation,
-            role_rights: &record.policy.rights_at(principal, ctx.now),
+            role_rights: &rights,
             grants: &grants_for(ctx, record, principal, operation, boundary, member)?,
             token: None,
             inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
@@ -600,6 +616,7 @@ impl Endpoint {
                 None => None,
             };
             Ok(AuthorityView {
+                guest: record.policy.guest(principal).cloned(),
                 rules: rules_of(&record, principal)
                     .unwrap_or_default()
                     .into_owned(),

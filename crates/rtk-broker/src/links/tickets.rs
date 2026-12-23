@@ -1,0 +1,157 @@
+//! Join and enrollment tickets on the broker (PRD §13.5, §13.8; docs/notes/join-links.md): the
+//! public `POST` that redeems one, and the ops of the device that created it. The store owns the
+//! reservation ([`rtk_links::tickets`]); this module binds it to the caller, to the action-time
+//! facts, and to the exchange a join continues in.
+use super::{Handler, facts, verified};
+use crate::context::Shared;
+use crate::{BrokerError, BrokerResult, ServiceRequest};
+use rtk_links::{
+    LinkVerb,
+    machine::{IpClass, LinkRecord},
+    serving::{BrokerSigner, LinkStore},
+    tickets::{CONSUME, POLL, REFUSE, TicketConsume, TicketPoll, TicketRefuse, TicketSubmission},
+};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{LinkId, Outcome, SpaceId};
+use std::sync::Arc;
+
+impl<P, J> Handler<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// Reserve the ticket for the redeemer, and open the exchange a join continues in: the
+    /// redeemer's authenticated session and the link's creator, and nobody else, use it.
+    pub(super) async fn redeem_ticket(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        store: &LinkStore<'_, P, J>,
+        signer: &BrokerSigner<'_>,
+        row: &LinkRecord,
+        submission: TicketSubmission,
+        ip: IpClass,
+    ) -> BrokerResult<Vec<u8>> {
+        let refused = |error: rtk_links::Error| BrokerError::from_outcome(&error);
+        let redemption = submission.redemption.statement.clone();
+        let declaration = row.declaration();
+        if redemption.link != declaration.link {
+            return Err(BrokerError::not_found());
+        }
+        let facts = facts(shared, declaration).await?;
+        let answer = store
+            .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
+            .await
+            .map_err(refused)?;
+        if declaration.verb == LinkVerb::JoinGuest {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            crate::space::handle(shared, declaration.space).submit(
+                crate::space::Command::OpenJoinExchange {
+                    request: redemption.exchange().map_err(refused)?,
+                    requester: (redemption.principal, redemption.device),
+                    approver: declaration.creator,
+                    expires: declaration.expiry,
+                    reply,
+                },
+                rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+            )?;
+            response
+                .await
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+        }
+        Ok(rtk_codec::to_vec(&answer)?)
+    }
+
+    /// The redemption of a device that holds a session: its own, and nobody else's. The redeemer
+    /// is no member, so nothing but the uniform not-found tells it about the space.
+    pub(super) async fn redeem_in_session(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        request: &ServiceRequest,
+        restore: &rtk_store::RestoreDecision,
+        signer: &BrokerSigner<'_>,
+    ) -> BrokerResult<Vec<u8>> {
+        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+        let answer = async {
+            let submission = verified::<TicketSubmission>(request)?;
+            let redemption = &submission.redemption.statement;
+            let caller = &request.caller;
+            if redemption.principal != caller.principal
+                || redemption.device != caller.device
+                || redemption.public_key != caller.key
+                || !shared.limiter.allow_identity(
+                    "links.redeem",
+                    caller,
+                    shared.rates.link_fetches,
+                    &shared.rates,
+                    shared.now(),
+                )
+            {
+                return Err(BrokerError::not_found());
+            }
+            let space = self.space_of(shared, redemption.link).await?;
+            self.warm(shared, space).await?;
+            let store = super::store(shared, space, restore)?;
+            let row = store
+                .inspect(redemption.link)
+                .await
+                .map_err(|error| BrokerError::from_outcome(&error))?;
+            self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
+                .await
+        }
+        .await;
+        tokio::time::sleep_until(release).await;
+        answer
+    }
+
+    /// The ops of the device that created a ticket. The store answers for that device's links only.
+    pub(super) async fn ticket_op(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        request: &ServiceRequest,
+        restore: &rtk_store::RestoreDecision,
+        signer: &BrokerSigner<'_>,
+    ) -> BrokerResult<Vec<u8>> {
+        let caller = &request.caller;
+        let refused = |error: rtk_links::Error| BrokerError::from_outcome(&error);
+        let open = |space: SpaceId| self.member_store(shared, caller, space, restore);
+        match request.frame.op.as_str() {
+            POLL => {
+                let poll = verified::<TicketPoll>(request)?;
+                let store = open(poll.space).await?;
+                let waiting = store
+                    .waiting_tickets(caller.device, poll.after)
+                    .await
+                    .map_err(refused)?;
+                Ok(rtk_codec::to_vec(&waiting)?)
+            }
+            CONSUME => {
+                let consume = verified::<TicketConsume>(request)?;
+                let grant = &consume.consume.statement;
+                let store = open(grant.space).await?;
+                let link: LinkId = grant.redemption.link;
+                let row = store.inspect(link).await.map_err(refused)?;
+                let facts = facts(shared, row.declaration()).await?;
+                store
+                    .consume_ticket(
+                        consume,
+                        caller.certificate.statement.clone(),
+                        async { Ok(facts) },
+                        signer,
+                    )
+                    .await
+                    .map_err(refused)?;
+                Ok(rtk_codec::to_vec(&())?)
+            }
+            REFUSE => {
+                let refuse = verified::<TicketRefuse>(request)?;
+                let store = open(refuse.space).await?;
+                store
+                    .refuse_ticket(&refuse, caller.device)
+                    .await
+                    .map_err(refused)?;
+                Ok(rtk_codec::to_vec(&())?)
+            }
+            _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+        }
+    }
+}

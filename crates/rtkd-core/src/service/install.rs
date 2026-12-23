@@ -5,7 +5,8 @@
 //! channel ([`crate::release`], §7.8) under the trust the first installation pinned, and the
 //! receipt is written before anything else, so that an interrupted run is finished by the next one
 //! or removed by `uninstall`. An upgrade that fails before any service serves puts the previous
-//! version back, with the state its stores had.
+//! version back, with the state its stores had; what that needs is on disk before the upgrade
+//! touches anything, so a run that is cut off while it goes back is finished by the next one too.
 use super::{
     CONFIGURATION, CUSTODIAN_USER, PREFIX, Service, SystemInstall, SystemInstallRequest,
     custody_root,
@@ -408,7 +409,7 @@ impl SystemInstaller {
         let root = self.root.as_path();
         privilege(root)?;
         let _lock = lock(root)?;
-        let old = read_receipt(root)?;
+        let mut old = read_receipt(root)?;
         if old
             .as_ref()
             .is_some_and(|old| old.progress == Progress::Removing)
@@ -416,6 +417,13 @@ impl SystemInstaller {
             return Err(Error::denied(
                 "a removal was interrupted; run uninstall again first",
             ));
+        }
+        if let Some(cut_off) = old.as_ref().filter(|old| old.restoring.is_some()) {
+            eprintln!(
+                "rtkd: an earlier run was cut off while it put the previous version back; finishing that first"
+            );
+            go_back(root, cut_off)?;
+            old = read_receipt(root)?;
         }
         let mut channel = self.channel(old.as_ref())?;
         let operator = self
@@ -480,10 +488,9 @@ impl SystemInstaller {
         let upgrade = old
             .as_ref()
             .filter(|old| old.progress == Progress::Complete);
-        let saved = match upgrade {
-            Some(old) => save(root, old)?,
-            None => BTreeMap::new(),
-        };
+        if let Some(old) = upgrade {
+            save(root, old)?;
+        }
         write_receipt(root, &receipt)?;
         rtk_env::failpoint!("install.receipt_written").map_err(|_| {
             Error::refused(Outcome::Failed, "installation interrupted before its files")
@@ -492,10 +499,18 @@ impl SystemInstaller {
             // Units an interrupted first run never wrote cannot be stopped.
             let _ = systemctl(root, "stop", &units(&known));
         }
-        if upgrade.is_some() {
-            // Its stores as the previous version left them: a later one may write what the
-            // previous cannot read.
-            save_state(root, &known)?;
+        // Its stores as the previous version left them: a later one may write what the previous
+        // cannot read. Without a whole copy, on a full disk, the previous version goes on.
+        if let Some(old) = upgrade
+            && let Err(error) = save_state(root, &known)
+        {
+            remove_tree(&saved_state(root))?;
+            write_receipt(root, old)?;
+            forget(root)?;
+            if live {
+                start(root, &known, &mut false)?;
+            }
+            return Err(error);
         }
         let mut serving = false;
         let applied = self
@@ -511,15 +526,11 @@ impl SystemInstaller {
                 }
             });
         match (applied, upgrade) {
-            (Ok(()), _) => {
-                remove(&previous(root))?;
-                remove_tree(&saved_state(root))
-            }
+            (Ok(()), _) => forget(root),
             // What a service did since it began to serve cannot be taken back, and its stores
             // may hold what the previous version cannot read: this version stays.
             (Err(error), Some(_)) if serving => {
-                remove(&previous(root))?;
-                remove_tree(&saved_state(root))?;
+                forget(root)?;
                 eprintln!(
                     "rtkd: the new version is installed and serving, but not every service started ({error})"
                 );
@@ -530,7 +541,17 @@ impl SystemInstaller {
             }
             (Err(error), Some(old)) => {
                 eprintln!("rtkd: the upgrade failed ({error}); putting the previous version back");
-                self.roll_back(old, &receipt, saved, live)?;
+                for (path, digest) in &old.files {
+                    receipt
+                        .previous
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(digest.clone());
+                }
+                receipt.progress = Progress::Installing;
+                receipt.restoring = Some(Box::new(old.clone()));
+                write_receipt(root, &receipt)?;
+                go_back(root, &receipt)?;
                 Err(Error::refused(
                     rtk_types::HasOutcome::outcome(&error),
                     "the upgrade failed; the previous version is installed again",
@@ -676,62 +697,58 @@ impl SystemInstaller {
         }
         systemctl(root, "enable", &units(services))
     }
+}
 
-    /// Put `old` back after an upgrade that did not come up.
-    fn roll_back(
-        &self,
-        old: &Receipt,
-        failed: &Receipt,
-        saved: BTreeMap<PathBuf, Put>,
-        live: bool,
-    ) -> Result<()> {
-        let root = self.root.as_path();
-        let services = failed.services()?;
-        let kept = old.services()?;
-        if live {
-            let _ = systemctl(root, "stop", &units(&services));
-        }
-        let mut interrupted = failed.clone();
-        interrupted.progress = Progress::Installing;
-        for (path, digest) in &old.files {
-            interrupted
-                .previous
-                .entry(path.clone())
-                .or_default()
-                .insert(digest.clone());
-        }
-        write_receipt(root, &interrupted)?;
-        let added: BTreeSet<_> = services.difference(&kept).copied().collect();
-        if !added.is_empty() {
-            let _ = systemctl(root, "disable", &units(&added));
-        }
-        for path in failed.files.keys() {
-            if !old.files.contains_key(path) {
-                remove(&within(root, path))?;
-            }
-        }
-        for (path, put) in saved {
-            replace(&within(root, &path), &put.bytes, put.mode, 0)?;
-        }
-        match fs::rename(previous(root), within(root, &executable())) {
-            // It was missing before the upgrade too.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            renamed => renamed?,
-        }
-        restore_state(root, &kept)?;
-        credentials(root, &kept, operator_account(root, &old.operator)?)?;
-        if live {
-            systemctl(root, "daemon-reload", &[])?;
-        }
-        for service in &added {
-            remove_service(root, *service)?;
-        }
-        write_receipt(root, old)?;
-        if live {
-            start(root, &kept, &mut false)?;
-        }
-        Ok(())
+/// Put back what `failed`, the receipt of an upgrade that did not come up, replaced. Every step
+/// can be repeated: nothing that was saved is given up before it is in place again.
+fn go_back(root: &Path, failed: &Receipt) -> Result<()> {
+    let old = failed
+        .restoring
+        .as_deref()
+        .ok_or_else(|| Error::malformed("installation receipt"))?;
+    let live = root == Path::new("/");
+    let services = failed.services()?;
+    let kept = old.services()?;
+    if live {
+        let _ = systemctl(root, "stop", &units(&services));
     }
+    let added: BTreeSet<_> = services.difference(&kept).copied().collect();
+    if !added.is_empty() {
+        let _ = systemctl(root, "disable", &units(&added));
+    }
+    for path in failed.files.keys() {
+        if !old.files.contains_key(path) {
+            remove(&within(root, path))?;
+        }
+    }
+    for path in old.files.keys().filter(|path| **path != executable()) {
+        match read_root_owned(&saved_file(root, path), MAX_EXECUTABLE) {
+            Ok(bytes) => replace(&within(root, path), &bytes, mode(path), 0)?,
+            // It was missing before the upgrade too.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match fs::rename(previous(root), within(root, &executable())) {
+        // It was missing before the upgrade too, or is back already.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        renamed => renamed?,
+    }
+    restore_state(root, &kept)?;
+    credentials(root, &kept, operator_account(root, &old.operator)?)?;
+    if live {
+        systemctl(root, "daemon-reload", &[])?;
+    }
+    for service in &added {
+        remove_service(root, *service)?;
+    }
+    // From here on the previous version is the installation, and what was saved is spare.
+    write_receipt(root, old)?;
+    forget(root)?;
+    if live {
+        start(root, &kept, &mut false)?;
+    }
+    Ok(())
 }
 
 /// The executable an upgrade replaced, until the new one is up.
@@ -742,6 +759,26 @@ fn previous(root: &Path) -> PathBuf {
 /// Where the services' stores are kept while an upgrade can still go back.
 fn saved_state(root: &Path) -> PathBuf {
     within(root, &Path::new(STATE).join("state"))
+}
+
+/// Where a small file an upgrade replaces is kept while it can still go back.
+fn saved_file(root: &Path, path: &Path) -> PathBuf {
+    within(&within(root, &Path::new(STATE).join("files")), path)
+}
+
+/// Give up what an upgrade could have gone back to.
+fn forget(root: &Path) -> Result<()> {
+    remove(&previous(root))?;
+    remove_tree(&within(root, &Path::new(STATE).join("files")))?;
+    remove_tree(&saved_state(root))
+}
+
+fn mode(path: &Path) -> u32 {
+    if path == executable() || path == cell_init() {
+        0o755
+    } else {
+        0o644
+    }
 }
 
 /// Each directory a service and its custodian keep their stores in, and its copy.
@@ -774,6 +811,14 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     )
 }
 
+/// Everything written below `path` so far is on the disk before anything that replaces it.
+fn settle(path: &Path) -> Result<()> {
+    tool(
+        "sync",
+        &["--file-system".into(), path.as_os_str().to_owned()],
+    )
+}
+
 fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     remove_tree(&saved_state(root))?;
     mkdir(&saved_state(root), 0o700)?;
@@ -782,17 +827,38 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
             copy_tree(&state, &copy)?;
         }
     }
-    Ok(())
+    rtk_env::failpoint!("install.stores_saved")
+        .map_err(|_| Error::refused(Outcome::Failed, "saving the services' stores"))?;
+    settle(&saved_state(root))
 }
 
+/// Put each saved store in place of the one the failed version left. The saved one is moved, never
+/// deleted, so that until it is in place it is still where the next run looks for it.
 fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     for (state, copy) in stores(root, services) {
-        if copy.exists() {
-            remove_tree(&state)?;
-            copy_tree(&copy, &state)?;
+        if !copy.exists() {
+            continue;
+        }
+        remove_tree(&state)?;
+        rtk_env::failpoint!("install.store_removed").map_err(|_| {
+            Error::refused(Outcome::Failed, "going back interrupted between its stores")
+        })?;
+        match fs::rename(&copy, &state) {
+            // Another file system: the copy stays whole until the receipt names the version it
+            // belongs to.
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                copy_tree(&copy, &state)?;
+                settle(&state)?;
+            }
+            renamed => {
+                renamed?;
+                if let Some(parent) = state.parent() {
+                    rtk_crypto::private_fs::sync_directory(parent)?;
+                }
+            }
         }
     }
-    remove_tree(&saved_state(root))
+    Ok(())
 }
 
 /// The operator's credential for each service, readable by that account alone.
@@ -813,34 +879,31 @@ fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Resu
     Ok(())
 }
 
-/// Keep what an upgrade replaces: the executable beside itself, the small files in memory. A file
-/// that is missing has nothing to keep; this run puts it back.
-fn save(root: &Path, old: &Receipt) -> Result<BTreeMap<PathBuf, Put>> {
-    let mut saved = BTreeMap::new();
+/// Keep what an upgrade replaces: the executable beside itself, the small files with the
+/// installer's own state. A file that is missing has nothing to keep; this run puts it back.
+fn save(root: &Path, old: &Receipt) -> Result<()> {
+    forget(root)?;
     for path in old.files.keys() {
         let target = within(root, path);
         if *path == executable() {
-            remove(&previous(root))?;
             match fs::hard_link(&target, previous(root)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 linked => linked?,
             }
             continue;
         }
-        let (limit, mode) = if *path == cell_init() {
-            (MAX_EXECUTABLE, 0o755)
+        let limit = if *path == cell_init() {
+            MAX_EXECUTABLE
         } else {
-            (MAX_FILE, 0o644)
+            MAX_FILE
         };
         match read_root_owned(&target, limit) {
-            Ok(bytes) => {
-                saved.insert(path.clone(), Put { bytes, mode });
-            }
+            Ok(bytes) => replace(&saved_file(root, path), &bytes, 0o600, 0)?,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(saved)
+    Ok(())
 }
 
 fn write_receipt(root: &Path, receipt: &Receipt) -> Result<()> {

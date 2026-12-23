@@ -52,24 +52,8 @@ impl PreparedAttachment {
         AttachmentInfo::of(&self.attachment)
     }
 }
-/// Attachment metadata, without its key.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AttachmentInfo {
-    pub name: String,
-    pub media_type: String,
-    pub size: u64,
-    pub ciphertext_hash: [u8; 32],
-}
-impl AttachmentInfo {
-    pub(crate) fn of(value: &Attachment) -> Self {
-        Self {
-            name: value.name.clone(),
-            media_type: value.media_type.clone(),
-            size: value.size,
-            ciphertext_hash: value.sealed.ciphertext_hash,
-        }
-    }
-}
+pub use rtk_delivery::AttachmentInfo;
+
 fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
     if name.len() > 255
         || media_type.len() > 255
