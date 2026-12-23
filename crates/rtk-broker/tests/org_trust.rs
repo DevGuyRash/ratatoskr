@@ -15,7 +15,7 @@ use rtk_identity::{
     SignedOrgRootRotation,
 };
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, Timestamp};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -150,18 +150,30 @@ async fn altered_copies(mut env: Env) {
     assert_eq!(kept(&mut client, &env).await, [said(&genuine)]);
 
     // The new root is stolen, and its declaration outlasts the same flood.
-    let declared = OrgRootStatement::Compromise(
-        Signed::sign(
-            RootCompromiseStatement {
-                org: env.org.id,
-                root: root.verifying_key(),
-                compromised_since: now(),
-            },
-            &root,
+    let found = now().as_millis();
+    let declare = |since: u64, key: &SigningKey| {
+        OrgRootStatement::Compromise(
+            Signed::sign(
+                RootCompromiseStatement {
+                    org: env.org.id,
+                    root: root.verifying_key(),
+                    compromised_since: Timestamp::from_millis(since),
+                },
+                key,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+    };
+    submit(&mut client, declare(found, &root)).await.unwrap();
+    // They find out that it was stolen a day before. The earlier date counts, if the root says it.
+    let declared = declare(found - 86_400_000, &root);
+    submit(&mut client, declare(found - 86_400_001, &env.org.root))
+        .await
+        .unwrap_err();
     submit(&mut client, declared.clone()).await.unwrap();
+    submit(&mut client, declare(found - 1, &root))
+        .await
+        .unwrap_err();
     for copy in copies {
         let _ = submit(&mut client, copy).await;
     }

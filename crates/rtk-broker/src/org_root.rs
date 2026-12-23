@@ -15,8 +15,8 @@
 //!
 //! Every statement kept took the root's own signature, and a rotation its signers' too, so their
 //! number is the org's own doing: one for each rotation and one compromise for each root. None is
-//! ever dropped. Without one of them this broker would stand on an earlier root again, or forget
-//! that a root was stolen.
+//! ever dropped, but a declaration gives way to one of the same root with an earlier date. Without
+//! one of them this broker would stand on an earlier root again, or forget that a root was stolen.
 
 use crate::authority::{ack, scope_lease};
 use crate::context::Shared;
@@ -37,7 +37,8 @@ pub(crate) fn key(org: OrgId) -> DedupKey {
 pub(crate) struct OrgTrust {
     root: OrgRoot,
     authorities: Vec<IdentityAuthorityKeyCertificate>,
-    compromised: bool,
+    /// Since when the root is declared compromised, if it is.
+    compromised: Option<Timestamp>,
 }
 
 impl OrgTrust {
@@ -48,7 +49,7 @@ impl OrgTrust {
                 .org_root()
                 .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?,
             authorities: anchor.authorities.clone(),
-            compromised: false,
+            compromised: None,
         })
     }
 
@@ -59,13 +60,20 @@ impl OrgTrust {
         let refused = |_| BrokerError::refused(Outcome::PolicyDenied);
         match statement {
             // Kept beside the root, so what was accepted before it can still be checked.
-            OrgRootStatement::Compromise(_) => {
+            OrgRootStatement::Compromise(declared) => {
                 root.apply(statement, now).map_err(refused)?;
-                Ok(!std::mem::replace(&mut self.compromised, true))
+                // The earliest date the root itself gave counts: one declared too late would leave
+                // out what the thief did first.
+                let since = declared.statement.compromised_since;
+                let news = self.compromised.is_none_or(|held| since < held);
+                if news {
+                    self.compromised = Some(since);
+                }
+                Ok(news)
             }
             OrgRootStatement::Rotation { .. } => {
-                if self.compromised || !root.apply(statement, now).map_err(refused)? {
-                    return if self.compromised {
+                if self.compromised.is_some() || !root.apply(statement, now).map_err(refused)? {
+                    return if self.compromised.is_some() {
                         Err(BrokerError::refused(Outcome::PolicyInputStale))
                     } else {
                         Ok(false)
@@ -82,7 +90,7 @@ impl OrgTrust {
     /// signed (§4.1): what a replaced root had renewed counts no more, and a compromised one
     /// extends nothing.
     fn renew(&mut self, renewals: Vec<IdentityAuthorityKeyCertificate>) {
-        if self.compromised {
+        if self.compromised.is_some() {
             return;
         }
         for later in renewals {
@@ -101,7 +109,7 @@ impl OrgTrust {
 
     /// The root and online keys anything new is checked under.
     pub(crate) fn current(&self) -> BrokerResult<(&OrgRoot, &[IdentityAuthorityKeyCertificate])> {
-        if self.compromised {
+        if self.compromised.is_some() {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         Ok((&self.root, &self.authorities))
@@ -299,7 +307,8 @@ async fn stored<T: ApplyTxn>(tx: &mut T, org: OrgId) -> Result<Vec<OrgRootStatem
 }
 
 /// Apply a committed statement. Rotations are kept in the order they happened, so that whoever
-/// reads them can follow one after another.
+/// reads them can follow one after another. A declaration takes the place of the one about the same
+/// root, which it dates earlier.
 pub(crate) async fn apply<T: ApplyTxn>(
     tx: &mut T,
     org: OrgId,
@@ -308,6 +317,12 @@ pub(crate) async fn apply<T: ApplyTxn>(
     let invalid = |e: rtk_codec::Error| StoreError::Invalid(e.to_string());
     let mut kept = stored(tx, org).await?;
     let statement: OrgRootStatement = rtk_codec::from_slice(statement).map_err(invalid)?;
+    if let OrgRootStatement::Compromise(declared) = &statement {
+        kept.retain(|held| {
+            !matches!(held, OrgRootStatement::Compromise(held)
+                if held.statement.root == declared.statement.root)
+        });
+    }
     let later = |held: &OrgRootStatement| match (leads_to(held), leads_to(&statement)) {
         (Some(held), Some(new)) => held > new,
         _ => false,
