@@ -97,26 +97,51 @@ impl Endpoint {
     /// client's key. The code is sealed to that key, bound to the proposal, and the sealed code
     /// is kept, so a repeated request with a valid confirmation receives the same envelope and
     /// no request can redirect it.
+    ///
+    /// The confirmation counts from a device whose posture separates it from every agent (§20.1,
+    /// CC-1). A first-device enrollment happens before anybody declares that. `authentication`,
+    /// the passkey's signature over that enrollment, stands in for it: a user-verification step
+    /// that signs the decision (CC-2), checked here like the org's authority checked it.
     pub async fn seal_recovery_handoff(
         &self,
         confirmation: Signed<CeremonyConfirmation>,
+        authentication: Option<rtk_identity::EnrollmentAuthentication>,
     ) -> Result<HpkeEnvelope> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
             let id = confirmation.statement.proposal;
             let proposal = crate::ceremony::pending(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut signed_by_passkey = false;
             let (key, recipient) = match crate::ceremony::decision(&proposal)? {
                 TypedDecision::RecoverySetup(RecoverySetupDecision {
                     key,
                     recipient: Some(recipient),
                 }) => (key, recipient),
                 TypedDecision::FirstDeviceEnrollment(decision) => {
+                    if let Some(authentication) = authentication {
+                        authentication.verify(
+                            &rtk_identity::FirstDeviceAuthentication {
+                                ticket: decision.ticket,
+                                principal,
+                                device: decision.device,
+                                device_key: decision.device_key,
+                                controllers: decision.controllers,
+                                recovery_key: decision.recovery_key,
+                                proposal: id,
+                            },
+                            ctx.inner.webauthn(),
+                        )?;
+                        signed_by_passkey = true;
+                    }
                     (decision.recovery_key, decision.recipient)
                 }
                 _ => return Err(Outcome::PolicyDenied.into()),
             };
             confirmed(ctx, principal, &proposal, &confirmation)?;
+            if !signed_by_passkey {
+                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+            }
             if let Some(sealed) = ctx
                 .tx
                 .get::<HpkeEnvelope>(kind::RECOVERY_HANDOFF, id.as_bytes())?
@@ -152,6 +177,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             };
             confirmed(ctx, principal, &proposal, &confirmation)?;
+            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
             take(ctx, principal, key)
         })
         .await
@@ -197,7 +223,7 @@ fn confirmed(
         crate::ceremony::Separation::Required,
         ctx.now,
     )?;
-    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)
+    Ok(())
 }
 
 /// Open and consume the sealed recovery code of `key`.

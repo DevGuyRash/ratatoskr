@@ -127,15 +127,19 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     .map_err(domain)?;
     let authentication = authenticate(shown.proposal.principal, challenge, &code, deadline).await?;
     let TicketPresented::Presentation(presentation) =
-        present(Some(confirmation.clone()), Some(authentication)).await?
+        present(Some(confirmation.clone()), Some(authentication.clone())).await?
     else {
         return Err(Error::denied("first-device presentation"));
     };
     let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
+    crate::identity::install_webauthn(
+        endpoint,
+        WebAuthnRelyingParty::new(RELYING_PARTY.0, RELYING_PARTY.1).map_err(domain)?,
+    )?;
     println!("Asking the organization to admit you…");
     admit(&runtime, &claim).await?;
     let sealed = endpoint
-        .seal_recovery_handoff(confirmation)
+        .seal_recovery_handoff(confirmation, Some(authentication))
         .await
         .map_err(domain)?;
     let secret = rtk_crypto::hpke_open(

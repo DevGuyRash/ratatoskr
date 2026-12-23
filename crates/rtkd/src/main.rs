@@ -879,9 +879,7 @@ impl rtkd_core::api::ApiExecutor for Control {
         create: bool,
         ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<rtkd_core::api::AgentCredential> {
-        self.context
-            .named_agent(caller, name, create, ticket)
-            .await
+        self.context.named_agent(caller, name, create, ticket).await
     }
     async fn revoke_agent(
         &self,

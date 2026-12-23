@@ -2841,10 +2841,13 @@ where
         return response_exit_code(&value);
     }
     let invitation = match &cli.command {
-        Command::Up(args) => args.ticket.as_deref().map(|text| match text.strip_prefix('@') {
-            Some(path) => std::fs::read_to_string(path).map(Zeroizing::new),
-            None => Ok(Zeroizing::new(text.to_owned())),
-        }),
+        Command::Up(args) => args
+            .ticket
+            .as_deref()
+            .map(|text| match text.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map(Zeroizing::new),
+                None => Ok(Zeroizing::new(text.to_owned())),
+            }),
         _ => None,
     };
     let invitation = match invitation {
@@ -2852,7 +2855,9 @@ where
             let value = reported(
                 OperationId::Up,
                 Outcome::Malformed,
-                Some("--ticket adds an agent, so name it with --agent NAME; enroll this machine itself with `rtk enroll --ticket`"),
+                Some(
+                    "--ticket adds an agent, so name it with --agent NAME; enroll this machine itself with `rtk enroll --ticket`",
+                ),
             );
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);

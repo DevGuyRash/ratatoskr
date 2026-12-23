@@ -234,6 +234,27 @@ pub struct EnrollmentAuthentication {
     pub assertion: ControllerSignature,
 }
 
+impl EnrollmentAuthentication {
+    /// Check that a passkey signed exactly `enrollment`, with user verification.
+    pub fn verify(
+        &self,
+        enrollment: &FirstDeviceAuthentication,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
+        if !matches!(self.key, KeyMaterial::Passkey { .. }) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        crate::external::verify_webauthn(
+            verifier.ok_or(IdentityError::WebAuthnUnavailable)?,
+            &self.key,
+            FIRST_DEVICE_AUTHENTICATION,
+            enrollment,
+            &self.assertion,
+        )
+        .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 /// What a human's authenticator signs to enroll a first device: the invitation, the keys the
 /// enrollment creates and the ceremony that showed them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,14 +717,7 @@ impl EnrollmentTicket {
                 .authentication
                 .as_ref()
                 .ok_or(IdentityError::PolicyDenied)?;
-            if !matches!(authentication.key, KeyMaterial::Passkey { .. }) {
-                return Err(IdentityError::PolicyDenied);
-            }
-            let verifier = verifier.ok_or(IdentityError::WebAuthnUnavailable)?;
-            crate::external::verify_webauthn(
-                verifier,
-                &authentication.key,
-                FIRST_DEVICE_AUTHENTICATION,
+            authentication.verify(
                 &FirstDeviceAuthentication {
                     ticket: self.id,
                     principal,
@@ -713,9 +727,8 @@ impl EnrollmentTicket {
                     recovery_key: recovery.key,
                     proposal: ceremony.proposal.id,
                 },
-                &authentication.assertion,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+                verifier,
+            )?;
         }
         self.redeem(token, proof, now)
     }
