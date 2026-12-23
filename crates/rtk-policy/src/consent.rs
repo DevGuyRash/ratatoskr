@@ -142,6 +142,13 @@ pub struct AgentConsentPolicy {
     pub approved_destinations: BTreeSet<String>,
 }
 
+const KINDS: [PrincipalKind; 4] = [
+    PrincipalKind::Human,
+    PrincipalKind::Agent,
+    PrincipalKind::Service,
+    PrincipalKind::ExtensionHost,
+];
+
 /// The role a principal holds in its org by the kind its credential certifies (F3).
 pub fn org_role(kind: PrincipalKind) -> &'static str {
     match kind {
@@ -153,7 +160,8 @@ pub fn org_role(kind: PrincipalKind) -> &'static str {
 }
 
 impl AgentConsentPolicy {
-    /// Whether the operator lists a role the sender holds in its org.
+    /// Whether the operator lists a role the sender holds in its org. A role in a space that
+    /// somebody named like a kind of principal says nothing about the kind its org certified.
     fn lists(&self, world: &ConsentWorld) -> bool {
         let Some(org) = world.sender_org else {
             return false;
@@ -162,7 +170,13 @@ impl AgentConsentPolicy {
             .sender_kind
             .map(org_role)
             .into_iter()
-            .chain(world.sender_roles.iter().map(|(_, role)| role.as_str()))
+            .chain(
+                world
+                    .sender_roles
+                    .iter()
+                    .map(|(_, role)| role.as_str())
+                    .filter(|role| !KINDS.map(org_role).contains(role)),
+            )
             .any(|role| self.allowed_org_roles.contains(&(org, role.to_owned())))
     }
 }
@@ -1045,28 +1059,15 @@ fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> b
     matched.iter().all(Option::is_some)
 }
 
-/// Compare-and-set a controller-signed loosening against the manifest version it replaces.
-pub fn compare_and_set_loosen(
-    current: &ConsentManifest,
-    replacement: ConsentManifest,
-) -> Result<ConsentManifest, PolicyError> {
-    if replacement.principal != current.principal
-        || replacement.base_version != Some(current.version)
-        || replacement.version <= current.version
-    {
-        return Err(PolicyError::CasConflict);
-    }
-    Ok(replacement)
-}
-
 /// The manifest in force after a backup's one is restored over `held` (§7.9, §12.9): `held`, and
 /// what the backup restricts beyond it. A backup proves neither who wrote it nor that nothing was
 /// changed since, and only a controller's signature loosens. So the result allows nothing that
 /// `held`, or this principal's default where it holds no manifest, does not:
 ///
-/// - A deny stands, for good where the default could be looser than what its end would bring.
+/// - A deny stands, for good where the default denies what its end would let ask.
 /// - An ask stands where the default allows, takes an allow's place where it covers that whole
 ///   rule, and denies where neither says what it would otherwise loosen.
+/// - A deny that has ended says to ask, as it did where it was made.
 /// - An allow stands only where it caps a default allow.
 ///
 /// The controller loosens it again with a signed statement. The version follows `held`, the
@@ -1074,6 +1075,7 @@ pub fn compare_and_set_loosen(
 pub fn restrictions_of(
     held: Option<&ConsentManifest>,
     backed_up: &ConsentManifest,
+    kind: PrincipalKind,
     seen: u64,
     now: Timestamp,
 ) -> Result<Option<ConsentManifest>, PolicyError> {
@@ -1083,10 +1085,29 @@ pub fn restrictions_of(
     }
     let in_force = held.map_or(&[][..], |held| &held.rules);
     let mut rules = in_force.to_vec();
+    let human = kind == PrincipalKind::Human;
     for rule in backed_up.rules.iter().filter(|r| !in_force.contains(r)) {
-        let added = match (rule.action(), rule.decision()) {
-            // The default asks or denies here. Only a rule in force can allow more.
-            (ConsentAction::Contact | ConsentAction::Admission, ConsentDecision::Ask) => {
+        let ended = rule.decision() == ConsentDecision::Deny && !rule_live(rule, now);
+        let decision = if ended {
+            ConsentDecision::Ask
+        } else {
+            rule.decision()
+        };
+        let joins = matches!(
+            rule.action(),
+            ConsentAction::Contact | ConsentAction::Admission
+        );
+        let added = match (rule.action(), decision) {
+            // The default asks or denies here, or an operator's own list allows. Only a rule in
+            // force can allow more than an ask would.
+            (
+                ConsentAction::Contact
+                | ConsentAction::Admission
+                | ConsentAction::Dispatch
+                | ConsentAction::Secrets
+                | ConsentAction::SpacePosture,
+                ConsentDecision::Ask,
+            ) if joins || ended => {
                 let mut partly = false;
                 for allow in &mut rules {
                     if allow.action() != rule.action() || allow.decision() != ConsentDecision::Allow
@@ -1106,7 +1127,15 @@ pub fn restrictions_of(
                 if !partly {
                     continue;
                 }
-                denial(rule)?
+                if ended || human {
+                    decided(rule, ConsentDecision::Ask, None, None)?
+                } else {
+                    denial(rule)?
+                }
+            }
+            // Where the default asks a person, that is what the end of the deny brings.
+            (ConsentAction::Contact | ConsentAction::Admission, ConsentDecision::Deny) if human => {
+                rule.clone()
             }
             // The default may deny here, or allow only what the operator's own policy lists.
             (
@@ -1118,7 +1147,7 @@ pub fn restrictions_of(
                 ConsentDecision::Ask | ConsentDecision::Deny,
             ) => denial(rule)?,
             // The other members check that a published projection only gained denies.
-            (ConsentAction::Derivatives, ConsentDecision::Ask) => denial(rule)?,
+            (ConsentAction::Derivatives, ConsentDecision::Ask) if !ended => denial(rule)?,
             (_, ConsentDecision::Ask | ConsentDecision::Deny) => rule.clone(),
             (action, ConsentDecision::Allow) => {
                 let default_cap = match action {
@@ -1821,6 +1850,13 @@ fn stricter_derivative(left: DerivativeValue, right: DerivativeValue) -> Derivat
     }
 }
 
+/// F3: an agent's bridge opt-in names one attachment, never a whole platform, and ends within 30
+/// days.
+pub fn agent_opt_in_bounded(target: &BridgeTarget, expiry: Timestamp, now: Timestamp) -> bool {
+    !matches!(target, BridgeTarget::Platform { .. })
+        && expiry.saturating_since(now) <= rtk_types::DurationMs::from_days(30)
+}
+
 /// Validate a controller-signed bridge opt-in against the F3 product floor.
 pub fn validate_agent_bridge_opt_in(
     target: &BridgeTarget,
@@ -1829,9 +1865,7 @@ pub fn validate_agent_bridge_opt_in(
     separation: ControllerSeparation,
     ceremony_completed: bool,
 ) -> Result<(), PolicyError> {
-    if matches!(target, BridgeTarget::Platform { .. })
-        || expiry.saturating_since(now) > rtk_types::DurationMs::from_days(30)
-    {
+    if !agent_opt_in_bounded(target, expiry, now) {
         return Err(PolicyError::PolicyDenied);
     }
     if separation > ControllerSeparation::Cc2 {

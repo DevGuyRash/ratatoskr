@@ -42,6 +42,7 @@ mod openpgp;
 mod org;
 mod pairing;
 mod recovery;
+mod renewal;
 mod rotation;
 mod separation;
 mod successor;
@@ -66,17 +67,17 @@ pub use controller::{
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation,
+    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryBinding, RecoveryKeyRotation,
     verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,
     EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId,
     EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication, FirstDeviceCeremony,
-    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission,
-    RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant,
-    TicketIssuer, TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
-    validate_device_link, verify_link_offer,
+    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission, RecoveryProof,
+    RecoveryRequest, RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT,
+    TicketClaim, TicketGrant, TicketIssuer, TicketPresentation, link_comparison, link_transcript,
+    prepare_human_enrollment, validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
@@ -97,8 +98,9 @@ pub use journal::{
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
 pub use org::{
-    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
-    SignedOrgRootRotation, check_external_binding_lifetime,
+    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, OrgRootRotation,
+    OrgRootStatement, OrgSigners, RootCompromiseStatement, SignedOrgRootRotation,
+    check_external_binding_lifetime,
 };
 pub use pairing::pairing;
 pub use recovery::{
@@ -108,10 +110,13 @@ pub use recovery::{
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };
+pub use renewal::{
+    CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
+};
 pub use rotation::{
-    CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
-    RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
-    require_role, revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
+    DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
+    RevocationRecord, RevocationTarget, StatementStatus, classify_statement, require_role,
+    revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use separation::{
     CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
@@ -160,6 +165,7 @@ mod invariants {
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_NEW,
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,

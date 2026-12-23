@@ -61,7 +61,8 @@ impl Custodian {
         child_leak: SliceId,
         now: Timestamp,
     ) -> Result<Decided> {
-        let me = self.inner.keys.custodian_id();
+        // What the policy, and so every reader of the relay certificate, calls this custodian.
+        let me = self.inner.keys.named_in(&record.bundle.policy);
         if record.revoked || record.envelope.is_none() {
             return Err(Error::denied("expired, revoked or burned handle"));
         }
@@ -115,6 +116,7 @@ impl Custodian {
                 observed_capabilities: &observed,
                 leakage: LeakTransfer {
                     source: record.leak_slice,
+                    owner: self.inner.keys.ledger_owner(),
                     child: child_leak,
                     bits,
                 },
@@ -169,7 +171,6 @@ impl Custodian {
         let now = self.now();
         let child = narrowed(call)?;
         let leak = SliceId(self.random());
-        let me = self.inner.keys.custodian_id();
         let proposal = self
             .read(|state, _| {
                 let record = state
@@ -186,7 +187,7 @@ impl Custodian {
                     Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
                         let uses = u64::from(call.request.uses.unwrap_or(0));
                         Ok(Some(record.register()?.proposal(
-                            me,
+                            self.inner.keys.named_in(policy),
                             child.digest()?,
                             uses,
                         )?))
@@ -210,7 +211,6 @@ impl Custodian {
         items: &[ReserveProofItem],
     ) -> Result<ReserveProgress> {
         let now = self.now();
-        let me = self.inner.keys.custodian_id();
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
@@ -222,6 +222,7 @@ impl Custodian {
             {
                 return Err(Error::denied("expired, revoked or burned handle"));
             }
+            let me = self.inner.keys.named_in(policy);
             if record.advance_register(me, own, terminal, items)? {
                 txn.put_handle(handle, record.clone());
             }
@@ -291,7 +292,7 @@ impl Custodian {
         let parent = &record.bundle;
         let certificate = Signed::sign(
             RelayCertificate {
-                source: keys.custodian_id(),
+                source: keys.named_in(&parent.policy),
                 parent_digest: parent.policy.digest()?,
                 child: child.clone(),
                 target: call.request.to.clone(),

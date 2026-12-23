@@ -81,7 +81,7 @@ pub(crate) fn complete_link(
     crate::identity_journal::require_not_ended(ctx, principal)?;
     let mut facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let mut set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let mut set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let rendered = crate::ceremony::render(proposal)?;
     let approved = rtk_identity::validate_device_link(
         &rtk_identity::DeviceLinkRequest {
@@ -118,6 +118,7 @@ pub(crate) fn complete_link(
     };
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+    crate::transparency::expect_device(ctx, &certificate.statement)?;
     crate::identity_journal::journal_device_set(
         ctx,
         rtk_identity::DeviceSetChange::Admitted {
@@ -302,6 +303,14 @@ impl Endpoint {
                 }
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
                 ctx.tx.delete_prefix(kind::LINK_ANSWERED, &[])?;
+                for (_, presentation) in ctx
+                    .tx
+                    .scan::<rtk_identity::TicketPresentation>(kind::TICKET_PRESENTED, &[])?
+                {
+                    if presentation.certificate == approval.certificate {
+                        crate::recovery_handoff::enrolled(ctx, &presentation)?;
+                    }
+                }
                 ctx.tx.delete_prefix(kind::TICKET_PRESENTED, &[])?;
                 crate::identity_recovery::installed(ctx, &approval)?;
                 Ok(Identity {

@@ -50,8 +50,10 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                 text: text.into(),
                 idempotency_key: RequestId::from_bytes([17; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -81,7 +83,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api_call() {
-    let fixture = governance::Fixture::new().await;
+    let fixture = governance::Fixture::community().await;
     fixture.publish_card().await;
     let governance::Fixture {
         dirs,
@@ -95,9 +97,10 @@ async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api
     let pending = api::completed(
         requester
             .call::<ops::Join>(&JoinRequest {
-                space,
+                space: Some(space),
                 note: "restart while awaiting admission".into(),
                 introduction: None,
+                link: None,
             })
             .await,
     );
@@ -146,6 +149,7 @@ async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api
     assert!(matches!(
         approver
             .call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request: pending.request,
                 approve: false,
                 proposal: None,

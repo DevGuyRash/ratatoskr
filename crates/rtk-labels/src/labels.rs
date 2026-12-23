@@ -137,6 +137,11 @@ pub struct LabelDecision {
     pub operator_statements: Vec<String>,
     pub member_embedded_without_witnesses: bool,
 }
+/// What every surface says of a transparent space (§3.5).
+pub const TRANSPARENT_TEXT: &str = "The host and its moderators can read this space.";
+/// What a transparent space that is Listed says besides (§6.9, §13.1, §17.5).
+pub const PUBLIC_TEXT: &str = "It is Listed: anyone can search what was said in it since then, and read the newest posts in a public feed.";
+
 impl LabelDecision {
     /// The assurance label is withheld when a security bound it depends on is outside §3.9.
     pub fn presentable_label(&self) -> Option<ConfidentialityLabel> {
@@ -184,7 +189,7 @@ impl LabelDecision {
             ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
             ConfidentialityLabel::Sealed => format!("Encrypted between the sender's and recipients' devices. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
             ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
-            ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
+            ConfidentialityLabel::Transparent => TRANSPARENT_TEXT.into(),
         };
         if self.label != ConfidentialityLabel::Sealed {
             for note in self

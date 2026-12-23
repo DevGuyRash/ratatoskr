@@ -270,13 +270,62 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         config(2, space, principal, device, notify_mode(), now).approval_text(),
         "Activity of this space is reported to Slack for 1 member (notify)."
     );
-    assert_eq!(
-        Delivery::deletion_notice(
+    // What a person reads after a burn never says more than the platform can do (PRD §17.6).
+    use rtk_bridges::outbound::{CopyFiles, CopyState};
+    for (platform, state, files, told) in [
+        (
             Platform::Slack,
-            Timestamp::from_millis((14 * 60 + 2) * 60_000)
+            CopyState::Requested,
+            Some(0),
+            "copied to Slack at 14:02; deletion requested, not guaranteed.",
         ),
-        "copied to Slack at 14:02; deletion requested, not guaranteed. The request covers the message; attachments may remain."
-    );
+        (
+            Platform::Slack,
+            CopyState::Requested,
+            Some(2),
+            "copied to Slack at 14:02; deletion requested, not guaranteed. The request covers its files.",
+        ),
+        (
+            Platform::Slack,
+            CopyState::Trying,
+            Some(2),
+            "copied to Slack at 14:02; not deleted yet; the bridge keeps asking for it. The request covers its files.",
+        ),
+        (
+            Platform::Slack,
+            CopyState::Requested,
+            None,
+            "copied to Slack at 14:02; deletion requested, not guaranteed. It was posted before the bridge kept the names of files: any file it had stays there.",
+        ),
+        (
+            Platform::Github,
+            CopyState::Requested,
+            Some(1),
+            "copied to GitHub at 14:02; deletion requested, not guaranteed. A burn removes a file from the current state of the repository, and the file stays in the repository's history.",
+        ),
+        (
+            Platform::Teams,
+            CopyState::Requested,
+            Some(1),
+            "copied to Microsoft Teams at 14:02; deletion requested, not guaranteed. A burn does not remove files: Microsoft Teams gives a bridge no request for that, so they stay there.",
+        ),
+        (
+            Platform::Discord,
+            CopyState::Refused,
+            None,
+            "copied to Discord at 14:02; the platform refused to delete it, or a file of it. The request covers its files.",
+        ),
+    ] {
+        assert_eq!(
+            Delivery::deletion_notice(
+                platform,
+                Timestamp::from_millis((14 * 60 + 2) * 60_000),
+                state,
+                CopyFiles::of(platform, files),
+            ),
+            told
+        );
+    }
 
     let mut public_repository = c.clone();
     public_repository.id = RegistrationId::from_bytes([99; 16]);
@@ -391,6 +440,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             Platform::Slack,
             "team".into(),
             "original-post".into(),
+            0,
             mirror.config().id,
             message,
             now,
@@ -403,11 +453,6 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&delete_request.body).unwrap()["ts"],
         "original-post"
-    );
-    assert!(
-        Delivery::deletion_notice(Platform::Slack, now).ends_with(
-            "deletion requested, not guaranteed. The request covers the message; attachments may remain."
-        )
     );
     assert!(
         String::from_utf8(slack_request(&visible, &mirror).unwrap().body)
@@ -2628,7 +2673,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 .clone()
                 .with_mms_media(
                     &registration,
-                    vec!["https://media.example.test/file".into()],
+                    vec![Some("https://media.example.test/file".into())],
                 )
                 .unwrap()
                 .bound_request(&registration, "sender")
@@ -2645,17 +2690,20 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 Outcome::Malformed
             );
             assert_eq!(
-                base.with_mms_media(&registration, vec!["http://media.example.test/file".into()])
-                    .err()
-                    .unwrap()
-                    .outcome(),
+                base.with_mms_media(
+                    &registration,
+                    vec![Some("http://media.example.test/file".into())]
+                )
+                .err()
+                .unwrap()
+                .outcome(),
                 Outcome::PolicyDenied
             );
             assert_eq!(
                 delivery(String::new(), vec![], true)
                     .with_mms_media(
                         &registration,
-                        vec!["https://media.example.test/file".into()]
+                        vec![Some("https://media.example.test/file".into())]
                     )
                     .err()
                     .unwrap()

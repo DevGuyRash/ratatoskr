@@ -78,7 +78,27 @@ pub(super) async fn dispatch(
             }
         }
         Request::Run(input) => crate::secret_run::run(input, context).await,
-        Request::SecretUse(_) => crate::secret_run::use_secret(context).await,
+        Request::SecretUse(input) => {
+            #[cfg(feature = "notify")]
+            {
+                match Box::pin(crate::secret_use::use_secret(input, context)).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        crate::api::reported(operation, error.outcome(), None, error.context())
+                    }
+                }
+            }
+            #[cfg(not(feature = "notify"))]
+            {
+                let _ = input;
+                crate::api::reported(
+                    operation,
+                    Outcome::CapabilityAbsent,
+                    None,
+                    Some("bound uses through the local API are not built into this daemon"),
+                )
+            }
+        }
         Request::SecretRevoke(input) => match revoke(input.handle, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
@@ -971,6 +991,42 @@ pub(crate) async fn plan_deposit(
         Err(error) => return Err(error),
     }
     Ok((record, request))
+}
+
+/// Keep the whole time to activate a deposited secret ahead of its creator, who is told of it only
+/// once its box was redeemed and its space takes the notice: a custodian that is away or a growth
+/// nobody confirmed can take longer than that time. The proposal keeps its ID, which names the
+/// policy it decides, and the time it was made: a confirmation signed since then stays good.
+pub(crate) async fn renew_deposit(
+    handle: SecretHandleId,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<()> {
+    let _write = crate::secret_state::lock(handle).await;
+    if crate::secret_state::load_end(&context.state_dir, handle)?.is_some() {
+        return Ok(());
+    }
+    let mut record = match crate::secret_state::load(&context.state_dir, handle) {
+        Ok(record) if record.activation.is_none() => record,
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let expiry = record
+        .policy
+        .expires
+        .min(endpoint.endpoint().now().saturating_add(DEPOSIT_PROPOSAL));
+    // Once a day is enough.
+    if record
+        .proposal
+        .expiry
+        .saturating_add(rtk_types::DurationMs::from_days(1))
+        > expiry
+    {
+        return Ok(());
+    }
+    record.proposal.expiry = expiry;
+    crate::secret_state::save(&context.state_dir, &record)
 }
 
 /// Refuse a box's intake metadata at creation as `secret.put` would refuse it.
@@ -2575,8 +2631,39 @@ pub(crate) async fn post_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
-    let position = endpoint.space_position(space).await.map_err(domain)?;
+    let outbox = queue_ledger(endpoint, space, ledger).await?;
+    client
+        .wait_accepted(outbox, std::time::Duration::from_secs(30))
+        .await
+        .map_err(domain)
+}
+/// Leave a use-ledger record in the endpoint's durable outbox, for a use that decides nothing
+/// outside: it reaches the space when the broker can be reached.
+pub(crate) async fn queue_ledger(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
+    queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
+}
+/// The same for a summary of uses that judged a signature and refused it.
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) async fn queue_rejections(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    uses: &impl serde::Serialize,
+) -> Result<rtk_sdk::OutboxId> {
+    let body = rtk_codec::to_vec(uses).map_err(domain)?;
+    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
+}
+async fn queue_record(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    name: &str,
+    body: Vec<u8>,
+) -> Result<rtk_sdk::OutboxId> {
+    let position = endpoint.space_position(space).await.map_err(domain)?;
     let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
         .map_err(domain)?;
     let key = rtk_types::RequestId::from_bytes(
@@ -2584,23 +2671,19 @@ pub(crate) async fn post_ledger(
             .try_into()
             .map_err(|_| Error::malformed("use-ledger post key"))?,
     );
-    let outbox = endpoint
+    endpoint
         .send_idempotent(
             rtk_sdk::Compose::new(
                 space,
                 position.main_thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: "rtk.secret.use-ledger/1".into(),
+                    name: name.into(),
                     body,
                 }),
             ),
             key,
             intent,
         )
-        .await
-        .map_err(domain)?;
-    client
-        .wait_accepted(outbox, std::time::Duration::from_secs(30))
         .await
         .map_err(domain)
 }

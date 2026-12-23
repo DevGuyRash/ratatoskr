@@ -157,7 +157,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds_at(ctx.principal()?, "send", ctx.now) {
+            let kind = rtk_types::Kind::Text;
+            let to = thread.unwrap_or(record.main_thread);
+            if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let info = crate::space::info(ctx, space)?;
@@ -184,8 +186,8 @@ impl Endpoint {
             {
                 return Err(Outcome::NotFound.into());
             }
-            let request = rtk_wake::WakeRequest::new(wake, wake_targets)?;
-            request.validate_audience(&info.members)?;
+            crate::outbox::check_wake_targets(ctx, space, &wake_targets)?;
+            rtk_wake::WakeRequest::new(wake, wake_targets)?;
             let class = burn.unwrap_or_else(|| record.policy.default_burn.clone());
             let mut conflicts = Vec::new();
             if let Err(error) =
@@ -370,7 +372,7 @@ impl Endpoint {
                             *principal,
                             RecipientPolicy {
                                 kind,
-                                published: None,
+                                published: crate::consent::published_rules(ctx, space, *principal)?,
                                 quiet_hours_ceiling: WakeLevel::Interrupt,
                                 local_policy_ceiling: WakeLevel::Interrupt,
                             },

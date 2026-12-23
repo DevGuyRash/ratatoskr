@@ -10,7 +10,7 @@ use crate::{
 };
 use rtk_api::dto::SecretMetadataInput;
 use rtk_custodian::protocol::{GateAnswer, GateCall, IngestAnswer};
-use rtk_sdk::links::{DepositTask, ShortReleased, ShortenArgs, UnshortenArgs};
+use rtk_sdk::links::{DepositRef, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs};
 use rtk_sdk::{CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, LookupAnswer};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome, SecretHandleId};
@@ -45,10 +45,7 @@ pub(crate) fn save_intake(context: &DispatchContext, link: LinkId, intake: &Inta
     let directory = context.state_dir.join("drop-boxes");
     rtk_ipc::ensure_secure_socket_dir(&directory).map_err(domain)?;
     let bytes = serde_json::to_vec(intake).map_err(|_| Error::malformed("box intake"))?;
-    let temporary = path.with_extension("partial");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    crate::secret_state::write_durably(&directory, &path, &bytes)
 }
 
 fn custodian(context: &DispatchContext) -> Result<&CustodianPeer> {
@@ -80,11 +77,21 @@ async fn pass(
     endpoint: &Arc<EndpointRuntime>,
     uses: &BoundUses,
 ) -> Result<()> {
+    // A fault in one duty never keeps the others.
+    let taken = take_deposits(context, endpoint).await;
+    let cleared = clear_intakes(context, endpoint).await;
+    let unshortened = unshorten(context, endpoint, uses).await;
+    taken.and(cleared).and(unshortened)
+}
+
+async fn unshorten(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<EndpointRuntime>,
+    uses: &BoundUses,
+) -> Result<()> {
     let client = endpoint.sequencer().await?;
-    for task in client.pending_secret_deposits().await.map_err(domain)? {
-        if let Err(error) = import(context, endpoint, &task).await {
-            tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
-        }
+    if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
+        tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
     }
     for link in endpoint
         .endpoint()
@@ -106,26 +113,60 @@ async fn pass(
     Ok(())
 }
 
-/// Have the custodian import one deposit, then screen the notice that it is held. What the
-/// custodian or the creator's rules refuse is rejected; a custodian or store that is not there
-/// leaves it waiting.
+/// Have the custodian import the secret deposits that wait, and let go of those whose link ended
+/// first (§13.8).
+async fn take_deposits(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<EndpointRuntime>,
+) -> Result<()> {
+    let client = endpoint.sequencer().await?;
+    for deposit in client.secret_deposits().await.map_err(domain)? {
+        if let Err(error) = import(context, endpoint, deposit).await {
+            tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
+        }
+    }
+    for deposit in client.unannounced_deposits().await.map_err(domain)? {
+        let handle = deposit_handle(endpoint, &deposit)?;
+        if let Err(error) = secret::renew_deposit(handle, endpoint, context).await {
+            tracing::debug!(outcome = %error.outcome(), "deposit proposal not renewed");
+        }
+    }
+    for deposit in client.abandoned_deposits().await.map_err(domain)? {
+        if let Err(error) = discard(context, endpoint, deposit).await {
+            tracing::debug!(outcome = %error.outcome(), "abandoned deposit deferred");
+            continue;
+        }
+        client.forget_deposit(deposit).await.map_err(domain)?;
+    }
+    Ok(())
+}
+
+/// What a deposit's secret is made from, so that importing it again is the same secret.
+fn deposit_nonce(link: LinkId, digest: [u8; 32]) -> Result<[u8; 32]> {
+    rtk_proto::tagged_digest("ratatoskr.daemon.deposit-handle/1", &(link, digest)).map_err(domain)
+}
+
+/// The handle a deposit is imported under. The secret is its receiver's.
+fn deposit_handle(endpoint: &EndpointRuntime, deposit: &DepositRef) -> Result<SecretHandleId> {
+    let nonce = deposit_nonce(deposit.link, deposit.digest)?;
+    rtk_proto::secret_handle_id(endpoint.principal(), &nonce).map_err(domain)
+}
+
+/// Have the custodian import one deposit, then accept it. What the custodian refuses is rejected;
+/// a custodian or store that is not there leaves it waiting.
 async fn import(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
-    task: &DepositTask,
+    deposit: SecretDeposit,
 ) -> Result<()> {
     let client = endpoint.sequencer().await?;
+    let task = &deposit.task;
     let link = task.declaration.link;
     let intake: Intake = match std::fs::read(intake_path(context, link)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::malformed("box intake"))?,
         Err(error) => return Err(error.into()),
     };
-    let certificate = client.secret_depositor(task).await.map_err(domain)?;
-    let nonce = rtk_proto::tagged_digest(
-        "ratatoskr.daemon.deposit-handle/1",
-        &(link, task.deposit.digest().map_err(domain)?),
-    )
-    .map_err(domain)?;
+    let nonce = deposit_nonce(link, task.deposit.digest().map_err(domain)?)?;
     let handle = rtk_proto::secret_handle_id(endpoint.principal(), &nonce).map_err(domain)?;
     // Its owner ended this secret already: the deposit does not bring it back.
     if crate::secret_state::load_end(&context.state_dir, handle)?.is_some() {
@@ -137,28 +178,85 @@ async fn import(
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;
     custodian.ingests_locally()?;
+    secret::renew_deposit(handle, endpoint, context).await?;
     let (record, request) =
         secret::plan_deposit(&intake.metadata, nonce, endpoint, context).await?;
-    let answer = custodian
-        .import_deposit(
-            record.creator.clone(),
-            request,
-            intake.drop_box,
-            certificate.principal,
-            task.deposit.ciphertext.clone(),
-        )
-        .await?;
-    match answer {
-        IngestAnswer::PendingActivation { .. } => client
-            .hold_secret_deposit(task.clone(), certificate, name, record.proposal.id)
-            .await
-            .map_err(domain),
-        IngestAnswer::Refused(outcome) => {
-            crate::secret_state::remove(&context.state_dir, handle)?;
-            client.reject_deposit(task, outcome).await.map_err(domain)
+    let proposal = record.proposal.id;
+    // The creator may have activated it already, without the notice: it is held.
+    if record.activation.is_none() {
+        let answer = custodian
+            .import_deposit(
+                record.creator.clone(),
+                request,
+                intake.drop_box,
+                deposit.certificate.principal,
+                task.deposit.ciphertext.clone(),
+            )
+            .await?;
+        match answer {
+            IngestAnswer::PendingActivation { .. } => {}
+            IngestAnswer::Refused(outcome) => {
+                crate::secret_state::remove_unactivated(&context.state_dir, handle).await?;
+                return client.reject_deposit(task, outcome).await.map_err(domain);
+            }
+            _ => return Err(Error::malformed("deposit import reply")),
         }
-        _ => Err(Error::malformed("deposit import reply")),
     }
+    client
+        .take_secret_deposit(deposit, name, proposal)
+        .await
+        .map_err(domain)
+}
+
+/// Remove what the custodian and this daemon hold of a deposit that is nobody's: its link ended
+/// before it was redeemed for it, so the receiver was never told of it.
+async fn discard(
+    context: &Arc<DispatchContext>,
+    endpoint: &EndpointRuntime,
+    deposit: DepositRef,
+) -> Result<()> {
+    let handle = deposit_handle(endpoint, &deposit)?;
+    match crate::secret_state::load(&context.state_dir, handle) {
+        Ok(record) if record.activation.is_none() => {}
+        // Never planned, or activated by its creator all the same.
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match custodian(context)?.gate(GateCall::Burn { handle }).await? {
+        GateAnswer::Done | GateAnswer::Refused(Outcome::NotFound) => {}
+        GateAnswer::Refused(outcome) => {
+            return Err(Error::refused(outcome, "abandoned deposit"));
+        }
+        _ => return Err(Error::malformed("custodian burn reply")),
+    }
+    crate::secret_state::remove_unactivated(&context.state_dir, handle).await
+}
+
+/// Remove the intakes of boxes that ended.
+async fn clear_intakes(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<EndpointRuntime>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(context.state_dir.join("drop-boxes")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some(link) = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<LinkId>().ok())
+        else {
+            continue;
+        };
+        if endpoint.endpoint().link_over(link).await.map_err(domain)? {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// One bound use of the creator's shlink key: the custodian performs the adapter's `operation`

@@ -118,6 +118,25 @@ pub(crate) fn seal(
     })
 }
 
+/// `envelope`, opened with the recipient key in force and sealed again to `next`, for the same
+/// policy and device (§4.5).
+pub(crate) fn reseal(
+    keys: &CustodianKeys,
+    envelope: &SecretEnvelope,
+    policy: &UsePolicy,
+    next: X25519Public,
+) -> Result<SecretEnvelope> {
+    seal(
+        &open(keys, envelope, policy)?,
+        policy,
+        &CustodianRecipient {
+            principal: policy.creator,
+            device: envelope.device,
+            custodian_key: next,
+        },
+    )
+}
+
 /// Open the envelope sealed to this custodian for `policy`. Every failure, including a policy
 /// that is not the one the envelope was sealed for, is the same `decrypt-failed`.
 pub(crate) fn open(
@@ -125,7 +144,8 @@ pub(crate) fn open(
     envelope: &SecretEnvelope,
     policy: &UsePolicy,
 ) -> Result<SecretValue> {
-    if envelope.custodian_key != keys.custodian_key() {
+    let recipient = keys.recipient();
+    if envelope.custodian_key != recipient.public() {
         return Err(Error::new(
             Outcome::DecryptFailed,
             "envelope sealed to another custodian",
@@ -133,7 +153,7 @@ pub(crate) fn open(
     }
     let aad = binding(policy, envelope.custodian_key, envelope.device)?;
     if let Ok(plain) =
-        rtk_crypto::hpke_open(keys.hpke(), ENVELOPE_INFO_V2, &aad, &envelope.envelope)
+        rtk_crypto::hpke_open(recipient.hpke(), ENVELOPE_INFO_V2, &aad, &envelope.envelope)
     {
         let (entropy, value) = plain
             .split_first_chunk::<4>()
@@ -143,7 +163,7 @@ pub(crate) fn open(
     }
     // Historical envelopes remain readable; without source evidence a new
     // deployment cannot grant them a high-entropy budget.
-    let plain = rtk_crypto::hpke_open(keys.hpke(), ENVELOPE_INFO, &aad, &envelope.envelope)
+    let plain = rtk_crypto::hpke_open(recipient.hpke(), ENVELOPE_INFO, &aad, &envelope.envelope)
         .map_err(|_| {
             Error::new(
                 Outcome::DecryptFailed,

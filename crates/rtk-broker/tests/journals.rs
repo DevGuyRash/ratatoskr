@@ -9,17 +9,23 @@ mod common;
 
 use common::*;
 use rtk_broker::ServingMode;
-use rtk_broker::wire::{AuthorityAck, PolicyChange, RevokeSubmit, SpaceCreate};
+use rtk_broker::wire::{
+    AuthorityAck, KtPublication, KtPublish, KtPublished, MemberRevoke, PolicyChange, RevokeSubmit,
+    SpaceCreate,
+};
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
-use rtk_types::{EffectClass, Generation, Outcome, Seq, UnknownReason};
+use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
 on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
+    an_authority_expels_a_member_and_nobody_else_can => expelled;
+    a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
+    a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -33,12 +39,11 @@ impl rtk_broker::LinkService for Everything {
     fn serve(
         &self,
         _: rtk_broker::LinkRequest,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<rtk_broker::LinkResponse>> + Send + '_>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = rtk_broker::LinkAnswer> + Send + '_>>
+    {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
-            Some(rtk_broker::LinkResponse {
+            rtk_broker::LinkAnswer::Served(rtk_broker::LinkResponse {
                 content_type: "text/plain".into(),
                 body: bytes::Bytes::from_static(b"served"),
             })
@@ -488,6 +493,116 @@ async fn evidence_gap(env: Env) {
     broker.stop().await;
 }
 
+/// The identity authority that certified a principal expels it (§4.1, §4.7), and nobody else does:
+/// neither another member nor the authority of another access. The expelled one stays out over a
+/// restart.
+async fn expelled(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let operator = env.org.identity();
+    let member = env.org.identity();
+    let other = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
+    for identity in [&operator, &member, &other] {
+        let entry = kt_entry_of(
+            identity.principal,
+            &identity.credential,
+            &[&identity.certificate],
+        );
+        let publication = env.org.sign_as_authority(KtPublication {
+            org: env.org.id,
+            entry,
+            previous: None,
+            journal: 0,
+            issued_at: now(),
+        });
+        let reply = session.call(&KtPublish { publication }).await;
+        open_or_refusal::<KtPublished>(&reply).unwrap();
+    }
+    let expel = |access: PrincipalId, target: PrincipalId| MemberRevoke {
+        access: env.org.authority_access(access, now()),
+        credential: member.credential.clone(),
+        revocation: RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(target),
+            compromised_since: None,
+            requested_at: now(),
+        },
+    };
+    // Access to one principal expels no other.
+    let reply = session
+        .call(&expel(other.principal, member.principal))
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    // Another member asks without the authority's word.
+    let reply = session
+        .call(&expel(member.principal, member.principal).revocation)
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let still = Client::connect(broker.addr, &env.ca, &member).await;
+    still.close().await;
+
+    let reply = session
+        .call(&expel(member.principal, member.principal))
+        .await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    session.close().await;
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
+    broker.stop().await;
+}
+
+/// A server of its own cannot prove what a backup lacks either, and serves others (§19 step 3): a
+/// member removed after the backup would be back, so nothing is written there any more.
+async fn standalone_restore(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start(Start {
+            restored: true,
+            standalone: true,
+            ..Start::default()
+        })
+        .await;
+    assert_eq!(broker.mode, ServingMode::FailClosed);
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let reply = alice
+        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
+    );
+    let read = alice
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 16,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
+        "cursor reads are served"
+    );
+    alice.close().await;
+    broker.stop().await;
+}
+
 /// A restore from a backup over journals that live in no independent store (§5.1: an embedded
 /// broker without one) cannot prove the journals complete, so E2/E3 work and authority changes
 /// stay closed while messages flow: the restored broker serves in `evidence-gap` mode, every
@@ -591,6 +706,66 @@ async fn local_restore(env: Env) {
     );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// The KT log is no more than a projection of its journaled publications (§19): an older copy of
+/// it, or none at all, becomes the log that was served before, and the next entry extends it.
+async fn kt_log_lost(env: Env) {
+    let alice = env.org.identity();
+    let phone = env.org.device_of(alice.principal);
+    let publish = async |broker: &TestBroker, devices: &[&_]| {
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(alice.principal),
+                kt_entry_of(alice.principal, &alice.credential, devices),
+            )
+            .await;
+    };
+    let head = async |broker: &TestBroker| {
+        let reply = Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+            .await;
+        assert_eq!(reply.status, 200);
+        rtk_kt::CheckpointNote::from_note(reply.body)
+            .unwrap()
+            .head()
+            .clone()
+    };
+    let log = env.path(&Stores::main(&env).state).join("kt.db");
+    let lose = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", log.display()));
+        }
+    };
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &[&alice.certificate]).await;
+    broker.stop().await;
+    let backup = env.path("kt-backup.db");
+    rusqlite::Connection::open(&log)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &[&alice.certificate, &phone.certificate]).await;
+    let seen = head(&broker).await;
+    assert_eq!(seen.size, 2);
+    broker.stop().await;
+
+    lose();
+    std::fs::copy(&backup, &log).unwrap();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(head(&broker).await, seen, "completed from an older copy");
+    broker.stop().await;
+
+    lose();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(head(&broker).await, seen, "rebuilt from nothing");
+    let client = Client::connect(broker.addr, &env.ca, &phone).await;
+    client.close().await;
+    publish(&broker, &[&alice.certificate]).await;
+    assert_eq!(head(&broker).await.size, 3);
     broker.stop().await;
 }
 

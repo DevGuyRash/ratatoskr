@@ -23,7 +23,7 @@ use rtk_types::{
     MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 /// The control name every dialogue message carries.
 pub const DIALOGUE: &str = "rtk-bridges.dialogue";
@@ -55,11 +55,14 @@ pub enum Dialogue {
         confirmation: MessageRef,
         outcome: Option<Outcome>,
     },
-    /// Bridge to the linked principal: a typed operation a platform account sent, waiting for
-    /// confirmation on that principal's device. It carries no authority.
+    /// Bridge to whoever may confirm a typed operation a platform account sent: the linked
+    /// principal the proposal names, or, for an account nobody can confirm for, each of the
+    /// `approvers` the space's policy names, for whom the proposal reads as their own. It carries
+    /// no authority.
     OperationProposal {
         registration: RegistrationId,
         proposal: Proposal,
+        approvers: BTreeSet<PrincipalId>,
     },
     /// Bridge to the counterpart of a conversation a platform user started: the invitation into
     /// the bridged pair space (PRD §6.11). The counterpart's own `via-bridge` contact consent
@@ -86,6 +89,22 @@ pub enum Dialogue {
     PairDeclined {
         registration: RegistrationId,
         space: SpaceId,
+    },
+    /// Member to everyone: the sender's device confirmed this proposed operation and is about to
+    /// run it. The space's own order decides between two who confirmed: the first one sequenced
+    /// runs it, and nobody else does.
+    OperationTaken {
+        registration: RegistrationId,
+        proposal: ProposalId,
+    },
+    /// Bridge to everyone: what became of its copy of a burned message. The last one about a message
+    /// counts.
+    CopyBurned {
+        registration: RegistrationId,
+        message: MessageRef,
+        posted_at: rtk_types::Timestamp,
+        state: crate::outbound::CopyState,
+        files: crate::outbound::CopyFiles,
     },
 }
 
@@ -196,8 +215,25 @@ impl Dialogue {
             | Self::PairInvitation { registration, .. }
             | Self::PairOffer { registration, .. }
             | Self::PairWelcome { registration, .. }
-            | Self::PairDeclined { registration, .. } => *registration,
+            | Self::PairDeclined { registration, .. }
+            | Self::OperationTaken { registration, .. }
+            | Self::CopyBurned { registration, .. } => *registration,
         }
+    }
+    /// The operation this proposes to `principal`, if it does, as theirs to confirm.
+    pub(crate) fn operation_for(&self, principal: PrincipalId) -> Option<Proposal> {
+        let Self::OperationProposal {
+            proposal,
+            approvers,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (proposal.principal == principal || approvers.contains(&principal)).then(|| Proposal {
+            principal,
+            ..proposal.clone()
+        })
     }
 }
 
@@ -300,6 +336,10 @@ impl<T: PlatformTransport> Bridge<T> {
                     registration: pair,
                     space,
                 }) => self.pair_declined(&record, pair, space).await,
+                Some(Dialogue::OperationTaken {
+                    registration: id,
+                    proposal,
+                }) if id == config.id => self.operation_settled(id, proposal).await,
                 _ => Ok(()),
             };
             match verdict {
@@ -498,7 +538,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<EnrolledDevice> {
         let (key, valid_until) = self
             .endpoint
-            .principal_device(principal, device)
+            .confirming_device(principal, device)
             .await
             .map_err(mapped)?;
         Ok(EnrolledDevice {
@@ -776,11 +816,7 @@ impl<T: PlatformTransport> Bridge<T> {
     )> {
         let link = self.identities().linked(account).await?;
         let has_device = match &link {
-            Some(link) => self
-                .endpoint
-                .principal_device(link.principal, link.device)
-                .await
-                .is_ok(),
+            Some(link) => self.can_decide(link).await?,
             None => false,
         };
         let offer = crate::identity::start_offer(link.as_ref(), has_device);

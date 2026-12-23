@@ -1,8 +1,8 @@
 //! Key rotation, revocation scope, BYOK role matrix and continuity decisions.
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+use rtk_proto::RevocationId;
 pub use rtk_proto::RevocationTarget;
-use rtk_proto::{CustodianKeyCertificate, DeviceCertificate, RevocationId, Signed};
 use rtk_types::{DeviceId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -92,50 +92,6 @@ pub fn rotation_text(principal_name: &str, rotation: &DeviceKeyRotation) -> Stri
         "{principal_name} rotated the key of device {}; its previous key signed the new one.",
         rotation.device
     )
-}
-
-/// Custodian-key rotation authorization. Slice counters move with the envelope. Both certificates
-/// are verified under the device certificate before counters are released to the custodian.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CustodianKeyRotation {
-    /// Old signed custodian certificate.
-    pub old: Signed<CustodianKeyCertificate>,
-    /// New signed custodian certificate.
-    pub new: Signed<CustodianKeyCertificate>,
-    /// Signed device certificate that certifies both records.
-    pub device_certificate: Signed<DeviceCertificate>,
-    /// Partitioned spent counters preserved across reseal.
-    pub spent_counters: Vec<u64>,
-}
-
-impl CustodianKeyRotation {
-    /// Validates the local rotation and returns preserved slice counters.
-    pub fn apply(&self, device_set: &crate::core::DeviceSet) -> Result<Vec<u64>, IdentityError> {
-        let device_id = self.device_certificate.statement.device;
-        let current_key = device_set
-            .device(device_id)
-            .ok_or(IdentityError::NotAdmitted)?
-            .current_key();
-        let device_certificate =
-            device_set.verify_current_device(&self.device_certificate, &current_key)?;
-        let old_key = device_set
-            .device_key_at(device_id, self.old.statement.issued_at.into())
-            .ok_or(IdentityError::NotAdmitted)?;
-        let old = crate::core::verify_custodian_key_certificate_with_key(
-            &self.old,
-            device_certificate.device,
-            &old_key,
-        )?;
-        let new = crate::core::verify_custodian_key_certificate_with_key(
-            &self.new,
-            device_certificate.device,
-            &current_key,
-        )?;
-        if old.device != new.device || old.custodian_key == new.custodian_key {
-            return Err(IdentityError::PolicyDenied);
-        }
-        Ok(self.spent_counters.clone())
-    }
 }
 
 /// Key roles in the §4.11 material matrix.

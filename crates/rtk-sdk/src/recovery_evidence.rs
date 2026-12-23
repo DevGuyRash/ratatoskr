@@ -98,6 +98,17 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The highest state generation of this device the broker has confirmed.
+const CONFIRMED: &[u8] = b"broker-confirmed-generation";
+/// The broker has this device's state `generation` on record.
+pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
+    let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
+    if known.is_none_or(|known| known < generation) {
+        tx.put(kind::SINGLETON, CONFIRMED, &generation)?;
+    }
+    Ok(())
+}
+
 /// Read generation and epochs under the same endpoint transaction as their comparison
 /// (PRD §4.6). A concurrent normal write must not look like a database restore.
 fn local_state(ctx: &mut Ctx<'_>) -> Result<DeviceState> {
@@ -226,6 +237,35 @@ impl Endpoint {
                     break;
                 }
             }
+            // The device's own counter also runs ahead of the broker's record by what it did since
+            // the broker last heard of it: a commit made offline, a backup. That is no loss of the
+            // broker's while it still has all it confirmed and all that others saw.
+            let confirmed_before: Option<u64> = ctx.tx.get(kind::SINGLETON, CONFIRMED)?;
+            if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed
+                && confirmed_before.is_some_and(|known| known <= value.generation)
+                && peer_generation.is_none_or(|seen| seen <= value.generation)
+            {
+                decision = rtk_identity::SafeRejoinDecision::Normal;
+            }
+            // The broker's record of this device is older than its own state. Its human may have
+            // taken that loss already.
+            if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed {
+                let of = crate::Regression {
+                    space: None,
+                    held: local.generation,
+                    broker: value.generation,
+                };
+                if !crate::contradiction::regressed(ctx, of)? {
+                    decision = rtk_identity::SafeRejoinDecision::Normal;
+                }
+            } else if decision == rtk_identity::SafeRejoinDecision::Normal {
+                crate::contradiction::caught_up(ctx, None)?;
+                confirmed(ctx.tx, value.generation)?;
+            }
+            ctx.inner.regressed.store(
+                crate::contradiction::held(ctx.tx)?,
+                std::sync::atomic::Ordering::Release,
+            );
             let state = match decision {
                 rtk_identity::SafeRejoinDecision::Normal => {
                     if crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some() {
@@ -234,12 +274,7 @@ impl Endpoint {
                         StartupState::Normal
                     }
                 }
-                rtk_identity::SafeRejoinDecision::BrokerRegressed => {
-                    ctx.inner
-                        .regressed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    StartupState::Synchronizing
-                }
+                rtk_identity::SafeRejoinDecision::BrokerRegressed => StartupState::Synchronizing,
                 rtk_identity::SafeRejoinDecision::Restored
                 | rtk_identity::SafeRejoinDecision::ReadmissionRequired => {
                     crate::rejoin::restored_by_evidence(ctx)?;

@@ -94,6 +94,52 @@ pub async fn until(mut check: impl AsyncFnMut() -> bool) {
     .await
     .unwrap();
 }
+/// `owner` admits `joiner` to `space`, and `watching` has applied the change.
+pub async fn admit(
+    owner: &EndpointRuntime,
+    joiner: &EndpointRuntime,
+    watching: &EndpointRuntime,
+    space: SpaceId,
+) {
+    let invitation = owner
+        .endpoint()
+        .invite(space, joiner.principal())
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = joiner
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the invitee's manifest allows the join")
+    };
+    let pending = owner.endpoint().admit(*offer).await.unwrap();
+    owner
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    joiner
+        .endpoint()
+        .accept_welcome(owner.endpoint().welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    until(async || joiner.endpoint().create_space_locator(space).await.is_ok()).await;
+    until(async || {
+        watching
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&joiner.principal())
+    })
+    .await;
+}
+
 pub struct Fixture {
     pub dirs: Vec<tempfile::TempDir>,
     pub members: Vec<Arc<EndpointRuntime>>,
@@ -133,6 +179,8 @@ impl Clock for PausableClock {
     }
 }
 
+const TEAM: rtk_policy::SpaceTemplate = rtk_policy::SpaceTemplate::Team;
+
 impl Fixture {
     pub async fn new() -> Self {
         Self::with_members(3).await
@@ -141,21 +189,32 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
+    pub async fn community() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[], Arc::new(SystemClock), false, template).await
+    }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
-        Self::build(count, humans, Arc::new(SystemClock), false).await
+        Self::build(count, humans, Arc::new(SystemClock), false, TEAM).await
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
-        Self::build(count, &[], clock, false).await
+        Self::build(count, &[], clock, false, TEAM).await
     }
     /// The fixture whose last member the others never met: no identity facts of it are held
     /// anywhere but at itself, and it holds none of theirs.
     pub async fn with_stranger(count: usize) -> Self {
-        Self::build(count, &[], Arc::new(SystemClock), true).await
+        Self::build(count, &[], Arc::new(SystemClock), true, TEAM).await
     }
-    async fn build(count: usize, humans: &[usize], clock: Arc<dyn Clock>, stranger: bool) -> Self {
+    async fn build(
+        count: usize,
+        humans: &[usize],
+        clock: Arc<dyn Clock>,
+        stranger: bool,
+        template: rtk_policy::SpaceTemplate,
+    ) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -428,7 +487,10 @@ impl Fixture {
                         version: 1,
                         base_version: None,
                         rules,
-                        issued_at: now,
+                        // Standing for longer than the 30 days after which `consent.list` flags it.
+                        issued_at: rtk_types::Timestamp::from_millis(
+                            now.as_millis() - rtk_types::DurationMs::from_days(31).as_millis(),
+                        ),
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),
@@ -448,9 +510,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0]
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                members[0].release_template(template).unwrap(),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
@@ -484,6 +544,7 @@ impl Fixture {
                     },
                     SystemClock.now(),
                 )
+                .await
                 .unwrap();
         }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
@@ -555,13 +616,25 @@ impl Fixture {
         client.wait_accepted(id, WAIT).await.unwrap();
         let id = endpoint.rotate_admission_key(self.space).await.unwrap();
         client.wait_accepted(id, WAIT).await.unwrap();
-        endpoint
-            .publish_admission_card(
-                &client,
+        let base = endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let (id, _) = endpoint
+            .change_space_policy(
                 self.space,
-                "governance join tests".into(),
-                "public HPKE key".into(),
+                base,
+                rtk_sdk::space_management::PolicyChange {
+                    discoverability: Some(rtk_types::Discoverability::Listed),
+                    ..Default::default()
+                },
             )
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        endpoint
+            .publish_managed_policy(&client, self.space)
             .await
             .unwrap();
     }

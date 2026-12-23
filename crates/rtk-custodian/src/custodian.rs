@@ -88,6 +88,9 @@ pub(crate) struct Inner {
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    /// The recipient key made to follow the one in force, until its device certifies it (§4.5).
+    pub next_recipient:
+        tokio::sync::Mutex<Option<(crate::keys::Recipient, crate::keys::WrappedSeeds)>>,
     rng: Mutex<Box<dyn Rng + Send>>,
 }
 
@@ -220,6 +223,7 @@ impl Custodian {
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });
                 tracing::info!("custodian created");
@@ -272,6 +276,7 @@ impl Custodian {
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            next_recipient: Default::default(),
             rng: Mutex::new(rng),
         });
         let custodian = Self { inner };
@@ -294,11 +299,12 @@ impl Custodian {
             // detected again. An ordinary restart changes none of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
-            let me = custodian.inner.keys.custodian_id();
+            let keys = custodian.inner.keys.clone();
             custodian
                 .transact(|txn, durable| {
                     for id in txn.handle_ids() {
                         if let Some(record) = txn.handle_mut(&id) {
+                            let me = keys.named_in(&record.bundle.policy);
                             record.state.discard_restored_slices(me);
                         }
                     }
@@ -425,6 +431,7 @@ impl Custodian {
         CustodianIdentity {
             custodian_key: self.inner.keys.custodian_key(),
             statement_key: self.inner.keys.statement_key(),
+            earlier: self.inner.keys.earlier_keys(),
         }
     }
 
@@ -602,6 +609,10 @@ impl Custodian {
         self.inner.clock.now()
     }
 
+    pub(crate) fn key_store(&self) -> &dyn KeyStore {
+        self.inner.key_store.as_ref()
+    }
+
     pub(crate) fn rng(&self) -> MutexGuard<'_, Box<dyn Rng + Send>> {
         self.inner
             .rng
@@ -623,10 +634,21 @@ impl Custodian {
         durable: &mut Durable,
         changes: Changes,
     ) -> Result<()> {
+        self.commit_with(durable, changes, None).await
+    }
+
+    /// [`Self::commit_changes`], replacing the wrapped key seeds in the same store transaction
+    /// when `seeds` holds new ones.
+    pub(crate) async fn commit_with(
+        &self,
+        durable: &mut Durable,
+        changes: Changes,
+        seeds: Option<Vec<u8>>,
+    ) -> Result<()> {
         let counter = self.next_counter(durable);
         let prepared = {
             let mut rng = self.rng();
-            durable.prepare_commit(&self.inner.keys, changes, counter, rng.as_mut())?
+            durable.prepare_commit(&self.inner.keys, changes, seeds, counter, rng.as_mut())?
         };
         let Some(prepared) = prepared else {
             return Ok(());

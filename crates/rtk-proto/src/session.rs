@@ -150,6 +150,10 @@ pub struct SessionProve {
     pub certificate: Signed<DeviceCertificate>,
     /// The principal credential.
     pub credential: Signed<PrincipalCredential>,
+    /// The identity-authority certificate the credential was signed under, in its canonical
+    /// encoding: the org root renews it (§4.1) after the broker pinned an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub authority: Option<Vec<u8>>,
 }
 
 /// Step 4: the session is established.

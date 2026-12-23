@@ -25,6 +25,8 @@
 //!   register-name, or secret field) and [`SignedHeader`]; [`SealedBody`] (the ten sealed fields,
 //!   encoded only as zeroizing padded plaintext) with [`Payload`] and the sealed reference types;
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
+//! - **Transparent spaces (§6.2):** [`ClearMessage`] and [`ClearFrame`], the clear counterpart
+//!   of MLS framing; [`travels_clear`].
 //! - **Typestate (§6.4):** [`UnvalidatedMessage`] → ([`Opened`], [`AdmissionChecked`],
 //!   [`HeaderHonest`], [`RequestChecked`], [`ConsentApplied`]) → [`ValidatedMessage`] →
 //!   ([`GatesPassed`], and [`DispatchRecorded`] for a per-principal burn trigger) →
@@ -113,6 +115,7 @@ mod bundle;
 mod burn;
 mod card;
 mod ceremony;
+mod clear;
 mod consent;
 mod custodian;
 mod effect;
@@ -122,6 +125,7 @@ mod header;
 mod identity;
 mod ids;
 mod journal;
+mod json;
 mod message;
 mod negotiation;
 mod receipt;
@@ -159,6 +163,7 @@ pub use ceremony::{
     CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
     RenderedDigest, rendered_digest,
 };
+pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
     AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
     ConsentManifest, ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange,
@@ -182,8 +187,9 @@ pub use frame::{
     SendMessage, TransportError, caps, ops,
 };
 pub use header::{
-    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink, HeaderBurnClass,
-    IdempotencyKey, PublicHeader, SignedHeader, SizeBucket, StateChange,
+    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,
+    DEFAULT_SIZE_BUCKETS, HeaderBurnClass, IdempotencyKey, PublicHeader, SignedHeader, SizeBucket,
+    StateChange,
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
@@ -191,6 +197,7 @@ pub use identity::{
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
     GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,

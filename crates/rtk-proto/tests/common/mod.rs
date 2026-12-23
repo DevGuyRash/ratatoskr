@@ -908,6 +908,19 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
                 filter: vec![46],
             },
         ),
+        (
+            "quiet-hours-change",
+            AuthorityEvent::QuietHoursChange {
+                principal: principal(),
+                at: T0,
+                hours: Some(rtk_types::QuietHours {
+                    from_minute: 22 * 60,
+                    until_minute: 7 * 60,
+                    utc_offset_minutes: -420,
+                    ceiling: rtk_types::WakeLevel::Urgent,
+                }),
+            },
+        ),
     ]
 }
 
@@ -961,6 +974,7 @@ pub fn join_consent() -> JoinConsent {
         key_package_ref: KeyPackageRef([48; 32]),
         inviter_principal: other_principal(),
         expiry: at(600_000),
+        redemption: None,
     }
 }
 
@@ -1017,6 +1031,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
         )
         .unwrap(),
         credential: Signed::sign(principal_credential(keys), &keys.authority).unwrap(),
+        authority: None,
     };
     Handshake {
         hello,

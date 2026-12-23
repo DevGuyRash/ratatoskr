@@ -47,6 +47,8 @@ pub struct Bridge<T> {
     /// Where a fresh key-transparency lookup of an attacher is read when the one held cannot
     /// decide its relay-sealed key (§4.11, §17.6).
     pub(crate) kt: Option<rtk_sdk::KtSource>,
+    /// Where a provider that takes no files fetches them from this bridge.
+    pub(crate) media: Option<String>,
 }
 
 /// What serving one space's admission handoffs did.
@@ -92,6 +94,7 @@ impl<T> Bridge<T> {
             signer,
             milestones,
             kt: None,
+            media: None,
         }
     }
     /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
@@ -117,6 +120,24 @@ impl<T> Bridge<T> {
     pub async fn registration(&self, id: RegistrationId) -> Result<Registration> {
         Registration::open(self.store.clone(), id).await
     }
+    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
+        Ok(self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal)
+    }
+    /// Whether the principal an account is linked to has a device of their own to decide on.
+    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> Result<bool> {
+        self.endpoint
+            .has_confirming_device(link.principal)
+            .await
+            .map_err(mapped)
+    }
+
     /// Attachments this bridge holds, adopted and not yet detached.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         Ok(self
@@ -547,6 +568,10 @@ impl<T> Bridge<T> {
         }
     }
     pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
+        self.endpoint
+            .meet_members(&welcome, &*self.client)
+            .await
+            .map_err(mapped)?;
         self.endpoint.accept_welcome(welcome).await.map_err(mapped)
     }
 }
@@ -582,9 +607,9 @@ pub(crate) fn transient(outcome: &Outcome) -> bool {
     )
 }
 
-/// A persistence boundary of adoption. A configured failpoint stands for the process stopping
-/// here; the adoption is finished by a later pass either way.
-fn boundary(name: &'static str) -> Result<()> {
+/// A persistence boundary. A configured failpoint stands for the process stopping
+/// here; the step is finished by a later pass either way.
+pub(crate) fn boundary(name: &'static str) -> Result<()> {
     rtk_env::failpoint!(name).map_err(|_| Error(Outcome::Failed))
 }
 

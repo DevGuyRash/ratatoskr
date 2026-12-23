@@ -447,6 +447,28 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     assert!(trace.uses.is_empty());
     assert!(explanation.detail.as_ref().unwrap()["observed"]["policy"].is_object());
     assert!(explanation.mermaid.is_some());
+    // PRD §20: the same handle, as the answer to "Can my agent read this secret?".
+    let answer = daemon
+        .client
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle }, DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result: answer } = answer.reply else {
+        panic!("the handle panel: {answer:?}")
+    };
+    assert!(
+        answer
+            .text()
+            .contains("never given to your agent, but not secret from it if it tries"),
+        "{answer:?}"
+    );
+    let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
+        panic!("UX-8")
+    };
+    assert_eq!(panel.handle, handle);
+    assert_eq!(panel.uses.len(), 1);
+    assert_eq!(panel.uses[0].class, UseClass::Mediated(MraClass::Mra4));
+    assert!(panel.use_ledger.is_empty() && !panel.revoked);
     let up = daemon
         .client
         .call::<ops::Up>(

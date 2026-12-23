@@ -7,8 +7,13 @@ pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
+    /// What each local agent's adapter is doing.
+    pub(crate) adapters: Arc<crate::agent::Adapters>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
+    /// The execution cell of `secret.use`, kept between its calls.
+    #[cfg(feature = "notify")]
+    pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -16,7 +21,10 @@ impl Default for Lifecycle {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
             reminders: Default::default(),
+            adapters: Default::default(),
             introductions: Default::default(),
+            #[cfg(feature = "notify")]
+            bound_uses: Default::default(),
         }
     }
 }
@@ -113,6 +121,19 @@ pub(super) async fn dispatch(
                 });
             }
             let executable = std::env::current_exe()?;
+            // The installed daemon is running: its bytes were verified when they were put there, by
+            // the distribution or, since then, by the release channel (§7.8), and are in place.
+            let installed = context
+                .state_dir
+                .join("bin")
+                .join(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
+            if !input.system
+                && let (Ok(running), Ok(installed)) =
+                    (executable.canonicalize(), installed.canonicalize())
+                && running == installed
+            {
+                return crate::api::completed(operation, rtk_api::dto::Empty {});
+            }
             let signers = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?
                 .release_signers()
                 .to_vec();
@@ -201,12 +222,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
     }
     let mut held = None;
+    let mut rejoining = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
         {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
+        rejoining = endpoint
+            .endpoint()
+            .awaited_readmissions()
+            .await
+            .map_err(domain)?;
         // A broker client that stopped at something it could not handle, a delivery it could not
         // apply, a queued message it could not prepare or a step of its session it could not take,
         // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
@@ -240,8 +267,31 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                     outcome,
                 })
             }
-            _ => None,
+            // Or a position the broker says burned without proving it.
+            _ => endpoint
+                .endpoint()
+                .unproven_burn()
+                .await
+                .map_err(domain)?
+                .map(|(space, seq, outcome)| rtk_api::dto::Held::Delivery {
+                    space,
+                    seq,
+                    outcome,
+                }),
         };
+    }
+    let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
+    for agent in context
+        .endpoint
+        .iter()
+        .cloned()
+        .chain(context.agents.endpoints().await)
+    {
+        for overdue in crate::renewal::overdue(&agent).await {
+            if !expiring.contains(&overdue) {
+                expiring.push(overdue);
+            }
+        }
     }
     crate::api::completed(
         operation,
@@ -254,6 +304,8 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running,
             classes: context.current_classes().await,
             held,
+            expiring,
+            rejoining,
         },
     )
 }

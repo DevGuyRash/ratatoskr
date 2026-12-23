@@ -434,6 +434,11 @@ fn signed(id: &str, protocol: &str, headers: &str, entity: &str, signature: &str
 }
 
 #[cfg(all(feature = "openpgp", feature = "smime"))]
+fn seconds() -> i64 {
+    i64::try_from(rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 1000).unwrap()
+}
+
+#[cfg(all(feature = "openpgp", feature = "smime"))]
 async fn signed_mail() {
     use pgp::{
         composed::{ArmorOptions, DetachedSignature},
@@ -540,7 +545,10 @@ async fn signed_mail() {
     const PKCS7: &str = "application/pkcs7-signature";
     let first = entity("written with OpenPGP", "hello");
     // The certificate is known by now, so the second mail need not carry it.
-    let second = entity("OpenPGP again", "rtk archive the-thread");
+    let second = format!(
+        "To: bridge@example.test\r\n{}",
+        entity("OpenPGP again", "rtk archive the-thread")
+    );
     let third = entity("written with S/MIME", "hello");
     let forged = entity("words Bob never signed", "hello");
     let stranger = MailKey::new("bob@example.test");
@@ -551,6 +559,65 @@ async fn signed_mail() {
         signed("four", PGP, "", &forged, &pgp_part(&first)),
         signed("five", PKCS7, "", &third, &smime_part(&stranger, &third)),
     ];
+    // A signature proves who wrote a mail, and whoever ever received one can send it on: what Bob
+    // signed long ago, at no stated time or for somebody else is not something he says here now.
+    let old = entity("signed last month", "rtk archive everything");
+    // A command nobody is named for is nobody's: the mail says who wrote it, and not for whom.
+    let recent = entity("signed last week", "rtk archive for-whom");
+    let undated = entity("signed at no time", "hello");
+    let ago = |days: i64| Some(seconds() - days * 86_400);
+    let dated = |text: &str, at: Option<i64>| {
+        format!(
+            "Content-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            data_encoding::BASE64.encode(&smime.sign_streaming_at(text.as_bytes(), at))
+        )
+    };
+    let old_pgp = entity("signed last month with OpenPGP", "rtk archive everything");
+    let old_pgp_part = {
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        let mut config = SignatureConfig::from_key(
+            SeededRng::from_u64(37),
+            &openpgp.primary_key,
+            SignatureType::Binary,
+        )
+        .unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(
+                pgp::types::Timestamp::from_secs(u32::try_from(ago(30).unwrap()).unwrap()),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                openpgp.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let signature = config
+            .sign(&openpgp.primary_key, &Password::empty(), old_pgp.as_bytes())
+            .unwrap();
+        format!(
+            "Content-Type: application/pgp-signature\r\n\r\n{}",
+            DetachedSignature::new(signature)
+                .to_armored_string(ArmorOptions::default())
+                .unwrap()
+        )
+    };
+    let to = |recipients: &str, text: &str| {
+        format!("To: {recipients}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}")
+    };
+    let for_carol = to("Carol <carol@example.test>", "for Carol alone");
+    let for_both = to(
+        "carol@example.test, The Bridge <Bridge@example.test>",
+        "for Carol and the space",
+    );
+    mails.extend([
+        signed("old", PKCS7, "", &old, &dated(&old, ago(8))),
+        signed("recent", PKCS7, "", &recent, &dated(&recent, ago(6))),
+        signed("undated", PKCS7, "", &undated, &dated(&undated, None)),
+        signed("old-pgp", PGP, "", &old_pgp, &old_pgp_part),
+        signed("carol", PGP, "", &for_carol, &pgp_part(&for_carol)),
+        signed("both", PKCS7, "", &for_both, &smime_part(&smime, &for_both)),
+    ]);
+    let count = mails.len();
     let mailbox = Arc::new(Mailbox {
         mails: Mutex::new((1..).zip(mails.drain(..)).collect()),
         reads: Mutex::default(),
@@ -575,7 +642,7 @@ async fn signed_mail() {
         clock: Arc::new(rtk_env::SystemClock),
     };
     let mut accepted = 0;
-    while accepted < 5 {
+    while accepted < count {
         let report = s
             .bridge
             .inbound_pass(&registration, &source, &NoFiles, &*s.m)
@@ -587,7 +654,7 @@ async fn signed_mail() {
         accepted += report.accepted;
     }
     let bob = serde_json::json!({"MemberVerified": {"principal": s.bob.principal}});
-    let messages = s.bridged_messages_count(5).await;
+    let messages = s.bridged_messages_count(count).await;
     let trust = |text: &str| -> Vec<serde_json::Value> {
         messages
             .iter()
@@ -602,6 +669,65 @@ async fn signed_mail() {
         [bob.clone(), "BridgeAsserted".into()]
     );
     assert_eq!(trust("words Bob never signed"), ["BridgeAsserted"]);
+    let refused = |text: &str| {
+        let message = messages
+            .iter()
+            .find(|message| message["text"].as_str().unwrap().trim_end() == text)
+            .unwrap();
+        assert_eq!(message["trust"], "BridgeAsserted", "{text}");
+        message["refused_signature"].clone()
+    };
+    assert_eq!(refused("signed last month"), "outside-window");
+    assert_eq!(refused("signed last month with OpenPGP"), "outside-window");
+    assert_eq!(refused("signed at no time"), "undated");
+    assert_eq!(refused("for Carol alone"), "other-recipients");
+    for text in ["signed last week", "for Carol and the space"] {
+        assert_eq!(trust(text), std::slice::from_ref(&bob), "{text}");
+    }
+    // A reader is told so, by an endpoint that knows the bridge.
+    let told = |text: &'static str| {
+        let s = &s;
+        async move {
+            for row in s.alice.endpoint.history(s.space).await.unwrap() {
+                if row.kind != rtk_types::Kind::External {
+                    continue;
+                }
+                let view = s.alice.endpoint.bridge_message(row.message).await.unwrap();
+                let rtk_proto::Payload::External(payload) = view.payload else {
+                    continue;
+                };
+                let read = s
+                    .alice
+                    .endpoint
+                    .external(s.space, view.facts.author, view.facts.at, payload)
+                    .await
+                    .unwrap();
+                if String::from_utf8(read.body.clone()).unwrap().trim_end() == text {
+                    return read.statement();
+                }
+            }
+            panic!("{text} is not in the space")
+        }
+    };
+    assert!(
+        told("OpenPGP again")
+            .await
+            .starts_with(&format!("member-verified: signed by {}", s.bob.principal))
+    );
+    assert!(!told("OpenPGP again").await.contains("for whom"));
+    let unaddressed = told("signed last week").await;
+    assert!(
+        unaddressed.starts_with(&format!("member-verified: signed by {}", s.bob.principal))
+            && unaddressed.ends_with(
+                "the signature does not say for whom, so anyone who received this mail could have sent it here"
+            ),
+        "{unaddressed}"
+    );
+    assert!(
+        told("signed at no time")
+            .await
+            .ends_with("was not accepted, because it does not say when it was made")
+    );
     // Bob's signed Subject is his command; the one outside his signature, which anyone could have
     // written on the same mail, is never read as his.
     let operations: Vec<_> = messages
@@ -609,7 +735,7 @@ async fn signed_mail() {
         .filter(|message| message["trust"] == bob)
         .filter_map(|message| message["operation"]["name"].as_str())
         .collect();
-    assert_eq!(operations, ["archive"]);
+    assert_eq!(operations, ["archive", "archive"]);
     // It becomes a proposal the bridge asks Bob to confirm, never an executed operation.
     let asked = world::until(&s.bob.endpoint, || async {
         let requests = rtk_bridges::principal::operation_proposals(
@@ -620,10 +746,27 @@ async fn signed_mail() {
         )
         .await
         .unwrap();
-        (!requests.is_empty()).then_some(requests)
+        (requests.len() >= 4).then_some(requests)
     })
     .await;
-    assert_eq!(asked.len(), 1);
+    let shown: Vec<_> = asked
+        .iter()
+        .map(|(proposal, _)| rtk_bridges::identity::render(proposal).unwrap())
+        .collect();
+    let own = shown.iter().filter(|text| text.contains("your signature"));
+    assert_eq!(own.count(), 1, "{shown:#?}");
+    // A command nobody signed is asked of him too, as an approver, and is told apart: anybody can
+    // write that address. No more than three of it wait at once.
+    let claimed: Vec<_> = shown
+        .iter()
+        .filter(|text| text.contains("claims to be from \"anyone@example.test\""))
+        .collect();
+    assert_eq!(claimed.len(), 3, "{shown:#?}");
+    assert!(
+        claimed
+            .iter()
+            .all(|text| text.contains("Nothing proves who sent it"))
+    );
 
     // Bob revokes the bindings: the next mail under the same key is a stranger's.
     let next = facts.kt.last().unwrap().lookup.head.size + 1;
@@ -634,7 +777,7 @@ async fn signed_mail() {
     s.member.endpoint.record_principal(facts).await.unwrap();
     let last = entity("after the revocation", "hello");
     mailbox.mails.lock().unwrap().push((
-        6,
+        u32::try_from(count).unwrap() + 1,
         signed("six", PKCS7, "", &last, &smime_part(&smime, &last)),
     ));
     let report = s
@@ -643,10 +786,10 @@ async fn signed_mail() {
         .await
         .unwrap();
     assert_eq!(report.accepted, 1, "{report:?}");
-    let messages = s.bridged_messages_count(6).await;
+    let messages = s.bridged_messages_count(count + 1).await;
     assert_eq!(
-        messages[5]["text"].as_str().unwrap(),
+        messages[count]["text"].as_str().unwrap(),
         "after the revocation"
     );
-    assert_eq!(messages[5]["trust"], "BridgeAsserted");
+    assert_eq!(messages[count]["trust"], "BridgeAsserted");
 }

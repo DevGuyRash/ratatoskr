@@ -13,11 +13,13 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
+use rtkd_core::delegates::{DelegateCredential, DelegateRoute, DelegateSigner};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::{
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -79,7 +81,10 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+mod adapter;
 pub mod command;
+mod connect;
+mod delegate;
 mod link;
 pub mod session;
 mod ticket;
@@ -108,25 +113,49 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error("the daemon ended while it started")]
+    DaemonEnded,
+    #[error("the configured credential already names the agent this command acts as")]
+    TwoAgents,
     #[error(
         "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
     )]
     NoDaemon,
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
+    #[error(
+        "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
+    )]
+    Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable
+            | Self::Startup
+            | Self::DaemonEnded
+            | Self::Unanswered
+            | Self::AgentsOff(_) => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -137,10 +166,20 @@ impl HasOutcome for SurfaceError {
 /// process boundary. The token remains zeroizing and is never formatted in diagnostics.
 #[derive(Clone)]
 pub struct SurfaceClient {
-    socket: PathBuf,
-    expected_uid: u32,
+    route: Route,
     authorization: Zeroizing<String>,
     mcp_expiry: Option<rtk_types::Timestamp>,
+    /// A delegate signs every request with its own key (PRD §12.5).
+    signer: Option<Arc<DelegateSigner>>,
+}
+
+/// How a client reaches the daemon.
+#[derive(Clone)]
+enum Route {
+    /// Its socket or pipe, served by this user.
+    Socket { path: PathBuf, uid: u32 },
+    /// A loopback listener, for a confined program that cannot open a socket.
+    Loopback(std::net::SocketAddr),
 }
 
 impl SurfaceClient {
@@ -150,17 +189,75 @@ impl SurfaceClient {
         expected_uid: u32,
         authorization: impl Into<String>,
     ) -> Self {
+        Self::at(
+            Route::Socket {
+                path: socket.as_ref().to_owned(),
+                uid: expected_uid,
+            },
+            authorization,
+        )
+    }
+
+    fn at(route: Route, authorization: impl Into<String>) -> Self {
         Self {
-            socket: socket.as_ref().to_owned(),
-            expected_uid,
+            route,
             authorization: Zeroizing::new(authorization.into()),
             mcp_expiry: None,
+            signer: None,
         }
     }
 
-    /// The configured socket path, used only for trusted local setup and never diagnostics.
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    /// The daemon's socket and the user that serves it, for what only its own clients may ask.
+    pub(crate) fn socket(&self) -> Result<(&Path, u32), SurfaceError> {
+        match &self.route {
+            Route::Socket { path, uid } => Ok((path, *uid)),
+            Route::Loopback(_) => Err(SurfaceError::Authentication),
+        }
+    }
+
+    /// The client of the delegate whose credential is in the private file at `path`.
+    pub fn for_delegate(path: &Path) -> Result<Self, SurfaceError> {
+        let credential =
+            DelegateCredential::read(path).map_err(|_| SurfaceError::Authentication)?;
+        let signer = credential
+            .signer()
+            .map_err(|_| SurfaceError::Authentication)?;
+        let route = match &credential.route {
+            DelegateRoute::Socket(path) => Route::Socket {
+                path: path.clone(),
+                uid: rtk_ipc::current_user_id(),
+            },
+            DelegateRoute::Loopback(address) => Route::Loopback(*address),
+        };
+        let mut client = Self::at(route, credential.authorization());
+        client.signer = Some(Arc::new(signer));
+        Ok(client)
+    }
+
+    /// The client the environment describes, if it does: a delegate's credential file, or an API
+    /// token for the daemon at `socket` or at the loopback address `RTK_API_LOOPBACK` names. A
+    /// delegate never falls back to a token it may have inherited from its parent.
+    pub fn from_environment(socket: &Path) -> Result<Option<Self>, SurfaceError> {
+        if let Some(path) = std::env::var_os(rtkd_core::delegates::CREDENTIAL_ENV) {
+            return Self::for_delegate(Path::new(&path)).map(Some);
+        }
+        let Some(authorization) = authorization_from_environment() else {
+            return Ok(None);
+        };
+        let route = match std::env::var_os("RTK_API_LOOPBACK") {
+            Some(address) => Route::Loopback(
+                address
+                    .to_str()
+                    .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+                    .filter(|address| address.ip().is_loopback())
+                    .ok_or(SurfaceError::Malformed)?,
+            ),
+            None => Route::Socket {
+                path: socket.to_owned(),
+                uid: expected_uid_from_environment(),
+            },
+        };
+        Ok(Some(Self::at(route, authorization.as_str())))
     }
 
     /// Network MCP may exchange this client's identity for one scoped call.
@@ -169,6 +266,12 @@ impl SurfaceClient {
         let mut scoped = self.clone();
         scoped.mcp_expiry = Some(expires);
         scoped
+    }
+
+    /// This client under the same call scope as `other`.
+    pub fn scoped_like(mut self, other: &Self) -> Self {
+        self.mcp_expiry = other.mcp_expiry;
+        self
     }
 
     async fn exchange(
@@ -227,19 +330,29 @@ impl SurfaceClient {
         ),
         SurfaceError,
     > {
-        let socket = rtk_ipc::connect_stream(&self.socket)
-            .await
-            .map_err(|_| SurfaceError::TargetUnavailable)?;
-        let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
-        if peer.uid != self.expected_uid {
-            return Err(SurfaceError::Authentication);
-        }
-        let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| SurfaceError::OutcomeUnknown)?;
-        let driver_task = DriverTask(Some(tokio::spawn(async move {
-            let _ = driver.await;
-        })));
+        let (mut sender, driver_task, host) = match &self.route {
+            Route::Socket { path, uid } => {
+                let socket = rtk_ipc::connect_stream(path)
+                    .await
+                    .map_err(|_| SurfaceError::TargetUnavailable)?;
+                let peer =
+                    rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+                if peer.uid != *uid {
+                    return Err(SurfaceError::Authentication);
+                }
+                let (sender, driver) = handshake(socket).await?;
+                (sender, driver, HeaderValue::from_static("localhost"))
+            }
+            Route::Loopback(address) => {
+                let socket = tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(|_| SurfaceError::TargetUnavailable)?;
+                let (sender, driver) = handshake(socket).await?;
+                let host = HeaderValue::from_str(&address.to_string())
+                    .map_err(|_| SurfaceError::Malformed)?;
+                (sender, driver, host)
+            }
+        };
         let mut authorization =
             HeaderValue::from_str(&self.authorization).map_err(|_| SurfaceError::Authentication)?;
         authorization.set_sensitive(true);
@@ -251,15 +364,20 @@ impl SurfaceClient {
                 .await
                 .map_err(|_| SurfaceError::TargetUnavailable)?;
         }
-        let request = HttpRequest::builder()
+        let mut request = HttpRequest::builder()
             .method("POST")
             .uri(spec.path())
-            .header(header::HOST, "localhost")
+            .header(header::HOST, host)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, accept)
             .header(header::AUTHORIZATION, authorization)
             .body(Full::new(Bytes::copy_from_slice(arguments)))
             .map_err(|_| SurfaceError::Malformed)?;
+        if let Some(signer) = &self.signer {
+            signer
+                .sign(&spec.path(), request.headers_mut(), arguments)
+                .map_err(|_| SurfaceError::Authentication)?;
+        }
         Ok((sender, driver_task, request))
     }
 
@@ -416,6 +534,21 @@ impl SurfaceClient {
             done: false,
         })
     }
+}
+
+async fn handshake<S>(
+    socket: S,
+) -> Result<(http1::SendRequest<Full<Bytes>>, DriverTask), SurfaceError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, driver) = http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+    let driver = tokio::spawn(async move {
+        let _ = driver.await;
+    });
+    Ok((sender, DriverTask(Some(driver))))
 }
 
 /// Owns the private connection until its end event or cancellation by the caller.
@@ -648,7 +781,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::Startup);
+                    return Err(SurfaceError::DaemonEnded);
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);
@@ -752,6 +885,8 @@ pub struct Invocation {
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     pub(crate) bundle_output: Option<PathBuf>,
+    /// The program of a delegate this command stays with until it has ended.
+    pub(crate) delegate_program: Option<Vec<String>>,
 }
 
 impl Invocation {
@@ -770,6 +905,7 @@ impl Invocation {
             uploads: Vec::new(),
             passphrase: None,
             bundle_output: None,
+            delegate_program: None,
         }
     }
 }
@@ -1123,7 +1259,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -1181,7 +1319,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();

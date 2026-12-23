@@ -261,7 +261,21 @@ impl<T: PlatformTransport> Sender<T> {
                 high = high.max(message.seq);
                 continue;
             }
-            if row.author != me {
+            if row.author != me && row.kind == Kind::Control {
+                if self.asks_for_decision(space, message, me).await? {
+                    observed += self
+                        .absorb(
+                            registration,
+                            message,
+                            Event::DecisionPending,
+                            Some(row.author),
+                            false,
+                            opt_ins,
+                            now,
+                        )
+                        .await?;
+                }
+            } else if row.author != me {
                 let (mentioned, replied) = match self.endpoint.inbox_entry(message).await {
                     Ok(Some(entry)) => (entry.mentioned, entry.replied_to),
                     _ => (false, false),
@@ -298,6 +312,33 @@ impl<T: PlatformTransport> Sender<T> {
             registration.set_cursor(high).await?;
         }
         Ok(observed)
+    }
+
+    /// Whether in this control a bridge attached to the space proposes a typed operation for this
+    /// principal to confirm (PRD §17.6): a decision that waits, like an approval someone asked for.
+    async fn asks_for_decision(
+        &self,
+        space: SpaceId,
+        message: MessageRef,
+        me: PrincipalId,
+    ) -> Result<bool> {
+        let before = rtk_types::Seq(message.seq.0.saturating_sub(1));
+        let said = crate::dialogue::read(&self.endpoint, space, before, 1).await?;
+        let Some((record, Some(dialogue))) = said.into_iter().next() else {
+            return Ok(false);
+        };
+        if record.message != message || dialogue.operation_for(me).is_none() {
+            return Ok(false);
+        }
+        Ok(
+            crate::principal::attachments(&self.endpoint, &self.client, space)
+                .await?
+                .into_iter()
+                .any(|(attachment, live)| {
+                    live && attachment.bridge == record.sender
+                        && attachment.declaration.registration == dialogue.registration()
+                }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

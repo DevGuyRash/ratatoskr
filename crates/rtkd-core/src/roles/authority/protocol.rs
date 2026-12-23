@@ -69,6 +69,8 @@ pub enum AuthorityRequest {
         certificate: Option<Signed<DeviceCertificate>>,
     },
     PollDeviceCode(Signed<DeviceCodePoll>),
+    /// A principal's first device names the recovery signer it made (§4.6).
+    BindRecoverySigner(Signed<rtk_identity::RecoveryBinding>),
     Revoke(Signed<OperatorCommand<Revoke>>),
     /// A configured broker reads authority events and public notifications from a cursor.
     Feed(Signed<AuthorityFeedRequest>),
@@ -130,6 +132,15 @@ pub enum AuthorityRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum AuthorityResponse {
+    /// The identity a recovered device takes on (§4.6), and for the broker what KT says of its
+    /// principal now. Wherever a KT entry leaves this authority, `recoveries` announces every
+    /// recovery that admitted one of its devices: the broker lists none of those without it.
+    Recovered {
+        approval: Box<rtk_identity::LinkApproval>,
+        authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
+        entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
+    },
     Status {
         configuration: Box<Signed<OrgConfiguration>>,
         head: rtk_store::JournalHead,
@@ -152,11 +163,27 @@ pub enum AuthorityResponse {
         result: Box<EnrollmentResult>,
         authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
         proof: Box<rtk_sdk::KtProof>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
+    },
+    /// For the broker: an enrolled device's principal as KT names it, certified by `authority`.
+    Listing {
+        authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
+        entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
     },
     /// The org's declaration of an enrolled device, and its principal's KT entry.
     MemberDeclared {
         posture: Box<Signed<rtk_sdk::MemberPosture>>,
         entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
+    },
+    /// A principal's credential as it stands, renewed if that was due, one of its devices and its
+    /// KT entry (§4.1).
+    Certified {
+        renewal: Box<rtk_identity::CredentialRenewal>,
+        device: rtk_types::DeviceId,
+        entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
     },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),

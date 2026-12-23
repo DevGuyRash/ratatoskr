@@ -93,6 +93,9 @@ pub struct RestoredMessage {
     pub kind: Kind,
     pub at: Timestamp,
     pub expires: Timestamp,
+    /// Whether the host could read it where it was sent (§6.2); unknown for a space this endpoint
+    /// has not joined again.
+    pub host_readable: Option<bool>,
     pub body: crate::SealedBodyView,
 }
 impl RestoredBackup {
@@ -310,16 +313,13 @@ impl Endpoint {
             crate::identity_bindings::import(ctx, metadata.bindings)?;
             for artifacts in metadata.verification {
                 // A comparison counts only for a peer of a space this device is in again; the
-                // others are made again when it rejoins. When it was made only
-                // the backup says, which proves nothing (§7.9), so it never passes for a recent one
-                // where the space asks for that (`verified-within`).
+                // others are made again when it rejoins. When it was made only the
+                // backup says, which proves nothing (§7.9): it can contradict, never verify.
                 if crate::space::find(ctx.tx, artifacts.checkpoint.statement.space)?
                     .is_some_and(|record| record.is_operational())
                 {
                     let observed = crate::receive::verdict(crate::verification::observe(
-                        ctx,
-                        artifacts,
-                        Timestamp::from_millis(0),
+                        ctx, artifacts, None,
                     ))?;
                     if let Err(outcome) = observed {
                         tracing::debug!(%outcome, "backed-up comparison not restored");
@@ -367,6 +367,9 @@ impl Endpoint {
                     kind: statement.kind.clone(),
                     at: annotation.statement.delivered_at,
                     expires,
+                    host_readable: crate::space::find(ctx.tx, statement.space)?
+                        .map(|space| crate::transparent::travels(&space, &statement.kind))
+                        .transpose()?,
                     body: crate::SealedBodyView::of(
                         &crate::store::stored_body(&bytes)?,
                         None,
@@ -479,10 +482,12 @@ fn restore_consent(
         return Ok(false);
     }
     let (held, _) = crate::ops::consent_config(ctx.tx)?;
-    let seen = crate::consent::highest_published(ctx, manifest.principal)?;
-    let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, seen, ctx.now)?;
+    let seen = crate::governance::highest_narrowing(ctx, manifest.principal)?;
+    let kind = ctx.identity()?.credential.statement.kind;
+    let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = restored {
         crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
         ctx.tx.put(
             crate::store::kind::SINGLETON,
             b"consent-manifest",

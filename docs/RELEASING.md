@@ -1,0 +1,122 @@
+# Make a release
+
+A release is a set of packages that a threshold of signers signed and a witnessed log recorded (PRD §7.8). No workflow, server or single person can make one alone. [What the owner has to supply](#what-the-owner-has-to-supply) lists what is still missing before the first.
+
+## Who does what
+
+| Party | Holds | Runs |
+|---|---|---|
+| Release workflow | No key | [`release.yml`](../.github/workflows/release.yml), on request, for a tag |
+| Each release signer | One signing key, on a machine of their own | `rtkd release signer-key`, `sign`, `sign-conformance`, `sign-rotation` |
+| Log operator | The log key, and no signing key | `rtkd release log-key`, `channel`, `publish` |
+| Each witness | One witness key | `rtkd witness-configure`, `rtkd witness` |
+
+No signer may also operate a broker for others or a witness. No witness may share its owner, administrators, hosting account, state storage or infrastructure with another witness or with the log operator. What passes between the parties is public: keys, records and signatures, as the JSON that the commands print.
+
+Each `--state-dir` is private to its party. The keys in it are encrypted for that machine and cannot be moved. A signer who loses theirs is replaced by a [rotation](#replace-a-signer).
+
+## Packages and their channels
+
+`cargo xtask package` makes one package per component and platform: a `.deb` on Linux and a `.tar.gz` on macOS and Windows. It also puts `rtkd` and `rtk-gateway` beside them as single programs, because `rtk install --system`, `rtkd release-update` for a user install and `rtk gateway install` each take one program.
+
+| Component | Programs |
+|---|---|
+| `ratatoskr` | `rtk`, `rtkd`, `rtk-mcp`, and on Linux `rtk-cell-init` |
+| `ratatoskr-broker` | `rtk-broker` |
+| `ratatoskr-gateway` | `rtk-gateway` |
+| `ratatoskr-calls` | `rtk-calls-media`, `rtk-forwarder` |
+
+Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library and the file of the channel it is updated from. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
+
+**Every file in `packages.json` is a line of its own, with its own log.** A release signature covers a version and a digest, not a name. The log's origin tells the lines apart, because an installation pins it. Two lines that shared an origin would let the download server offer the gateway as an update of the daemon. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with `rtkd` and `rtk-gateway` for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
+
+Build the Linux packages on the oldest distribution they should run on. A package requires the C library version its programs were linked with, and refuses to install on an older one.
+
+## Set up the channel once
+
+1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
+2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN` for each line, with a state directory per line.
+3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
+
+   ```json
+   {
+     "name": "witness.example.net",
+     "operator": "Example Networks",
+     "infrastructure": "one server in Oslo",
+     "endpoint": "https://witness.example.net:8443/witness",
+     "independence": {
+       "controlling_entity": "Example Networks AS",
+       "administrators": ["ops@example.net"],
+       "hosting_account": "example-net at Host A",
+       "state_backend": "local disk of that server",
+       "infrastructure": ["witness.example.net"]
+     }
+   }
+   ```
+
+4. The log operator writes their own `independence` object to `operator.json`, and joins the signers' keys: `rtkd release signers --threshold 2 --signer S1 --signer S2 --signer S3 > signers.json`.
+
+## Release a version
+
+1. Set the version in the root `Cargo.toml`, commit and tag it.
+2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`, before the tag. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. `ratatoskr` needs `ratatoskr.rce` and `rtk-gateway.rce`; every other component needs its own.
+
+   A channel that updates a program in place, as for the `rtkd` of a user install, must also name the program that is there: add `--installed-program FILE`. It cannot be part of the package, and is published beside it. `--trust-output` writes the trust that `rtk install --system` pins.
+3. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days.
+4. **Each signer builds the packages themselves**, at the tag, on their own machine, with the toolchain the repository pins:
+
+   ```sh
+   cargo xtask auditable
+   cargo xtask package target/xtask-auditable/release packages release/channels/PLATFORM
+   ```
+
+   They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, they sign their own copy, with the version that file lists: `rtkd release sign --state-dir DIR --artifact FILE --version N > NAME.sig`.
+5. For SC-2 on Linux, one signer runs the `system_install` proof on the exact `rtkd` ([how](../crates/rtk-e2e/tests/system_install.rs)) and shares its result. Each signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF`, the later ones with the first one's `--issued-at`. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
+6. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
+7. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust.
+
+**Run `rtkd release publish` again without a package at least every twelve hours for each line.** Installations refuse a witnessed head older than the channel allows, at most 24 hours. The same command also finishes a release that was interrupted or found too few witnesses.
+
+## Install and update
+
+A first installation has nothing to check a package with, so it depends on where the package came from. This is why §20.1 also asks for a signature the platform checks. After that, the installed daemon verifies every update before the platform installs it:
+
+```sh
+rtkd release-update --state-dir ~/.local/state/ratatoskr-updates \
+  --channel /usr/share/ratatoskr/channels/ratatoskr.rce --install ./ratatoskr.deb
+sudo apt install ./ratatoskr.deb
+```
+
+Keep that state directory. It remembers the newest version seen, and refuses to go back.
+
+## Go back to an older version
+
+Each signer adds `--downgrade-from NEWER` when they sign the older package again. Installations of `NEWER` and of versions before it then accept the older one.
+
+## Replace a signer
+
+The remaining signers must still reach the threshold.
+
+1. Join the next set: `rtkd release signers --threshold 2 --signer ... --replaces signers.json > next.json`.
+2. Each signer who stays runs `rtkd release sign-rotation --state-dir DIR --current signers.json --next next.json`.
+3. The next set signs a release. The log operator publishes it with `--rotation` for each statement from step 2. Installations take on the change with that release.
+
+Keep the first `signers.json` in the channel files. Every published package carries all changes since then, and an installation refuses a channel file whose signers, log or witnesses differ from the one it pinned. Replacing a witness therefore needs a newly pinned installation: the logged change of witnesses that §25 A2 describes is in `rtk-kt`, but the update command does not follow it yet.
+
+## Reproducibility
+
+`cargo xtask reproduce DIR` rebuilds `HEAD` from a fresh copy in `TMPDIR` and compares every program with the one in `DIR`. The build maps every local path away, so the checkout, target directory and Cargo home do not matter. The pinned compiler, the C compiler, the linker and the C library do. Signers therefore use the same distribution release as the workflow's runner.
+
+## What the owner has to supply
+
+Each of these blocks the first public release, and needs a person or an account that this repository cannot supply.
+
+1. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#integration-and-evidence).
+2. **Release signers.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
+3. **A log operator**, a server for the packages, a domain for the origins, and the CA certificate of that server.
+4. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release, so this has the longest lead time. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
+5. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions-runner) describes. No reproducible build or real-runtime run exists yet for macOS, AArch64 or, beyond single checks, Windows.
+6. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates.
+7. **Independent reviews** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
+8. **Repository settings.** Turn on private vulnerability reporting and Dependabot alerts, which [SECURITY.md](../SECURITY.md) relies on, and confirm its patch window.
+9. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.

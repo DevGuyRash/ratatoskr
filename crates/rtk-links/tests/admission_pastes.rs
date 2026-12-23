@@ -2,13 +2,13 @@ mod common;
 use common::*;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey, X25519Secret};
 use rtk_identity::*;
-use rtk_links::{admission::*, discovery::*, dropbox::*, machine::*, ticket, *};
+use rtk_links::{admission::*, discovery::*, dropbox::*, machine::*, ticket, tickets, *};
 use rtk_proto::{
     Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, JoinConsent,
     KeyPackageRef, Proposal, Signed, rendered_digest,
 };
 use rtk_types::*;
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 use zeroize::Zeroizing;
 
 fn rates() -> RateDecision {
@@ -50,6 +50,7 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
             key_package_ref: kp,
             inviter_principal: creator(),
             expiry: NOW.saturating_add(DurationMs::from_hours(1)),
+            redemption: None,
         },
         &fresh,
     )
@@ -97,6 +98,30 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
         sequenced_at: NOW,
     };
     (request, fresh, inviter)
+}
+/// `request` with the join-consent of a device that answers with `redemption`.
+fn answering(
+    request: &AdmissionRequest,
+    declaration: &machine::Declaration,
+    redemption: &ticket::Redemption,
+    key: &SigningKey,
+) -> AdmissionRequest {
+    let mut consent = request.join_consent.as_ref().unwrap().consent().clone();
+    consent.redemption = Some(ticket::consent_digest(declaration, redemption).unwrap());
+    let signed = sign_join_consent(consent, key).unwrap();
+    let mut request = request.clone();
+    request.join_consent = Some(
+        VerifiedJoinConsent::verify(
+            &signed,
+            &request.certificate.statement,
+            request.space,
+            request.key_package_ref,
+            creator(),
+            NOW,
+        )
+        .unwrap(),
+    );
+    request
 }
 fn admission_policy(target: SpaceId) -> EndpointAdmissionPolicy {
     EndpointAdmissionPolicy {
@@ -477,10 +502,12 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
         )
         .unwrap();
         ticket::Redemption::verify(&redemption).unwrap();
+        let ordinary = request.clone();
+        let request = answering(&request, d, &redemption.statement, &fresh);
         assert!(
             ticket::approve_join(
                 d,
-                &redemption.statement,
+                &redemption,
                 &request,
                 &admission_policy(target),
                 None,
@@ -497,7 +524,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
         );
         let grant = ticket::approve_join(
             d,
-            &redemption.statement,
+            &redemption,
             &request,
             &admission_policy(target),
             Some(&ceremony),
@@ -505,6 +532,21 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             NOW,
         )
         .unwrap();
+        // A consent to an ordinary invitation, or to another redemption, is none to this one.
+        let mut elsewhere = redemption.statement.clone();
+        elsewhere.link = id(99);
+        for other in [ordinary, answering(&request, d, &elsewhere, &fresh)] {
+            let refused = ticket::approve_join(
+                d,
+                &redemption,
+                &other,
+                &admission_policy(target),
+                Some(&ceremony),
+                projection.then_some([7; 32]),
+                NOW,
+            );
+            assert_eq!(refused.err().unwrap().outcome(), Outcome::NotAdmitted);
+        }
         assert_eq!(grant.space, target);
         assert!(!grant.host_satisfiable_admission);
         assert_eq!(grant.guest_rights(), rtk_policy::guest_rights());
@@ -514,7 +556,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
         assert_eq!(
             ticket::approve_join(
                 d,
-                &redemption.statement,
+                &redemption,
                 &request,
                 &revoked_policy,
                 Some(&ceremony),
@@ -542,7 +584,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             assert!(
                 ticket::approve_join(
                     d,
-                    &redemption.statement,
+                    &redemption,
                     &bad,
                     &admission_policy(target),
                     Some(&ceremony),
@@ -556,7 +598,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             assert!(
                 ticket::approve_join(
                     d,
-                    &redemption.statement,
+                    &redemption,
                     &request,
                     &admission_policy(target),
                     Some(&ceremony),
@@ -637,98 +679,30 @@ fn exact_handles_display_org_rate_limit_and_hide_reserved() {
 }
 
 #[test]
-fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
+fn a_secret_deposit_names_a_depositor_that_signed_it_and_only_its_custodian_opens_it() {
     for secret in [false, true] {
         let mut s = spec(19, LinkLevel::L1, LinkVerb::Post);
         s.receiver.as_mut().unwrap().secret = secret;
         let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
         let d = plan.declaration();
-        let ciphertext =
-            age::encrypt(&drop_identity().to_public(), b"{\"operation\":\"act\"}").unwrap();
+        let ciphertext = age::encrypt(&drop_identity().to_public(), b"content").unwrap();
         assert!(Deposit::from_age(d, (!secret).then_some(creator()), ciphertext.clone()).is_err());
         let deposit = Deposit::from_age(d, secret.then_some(creator()), ciphertext).unwrap();
-        let (screened, receiver) = screened_deposit(d, &deposit);
-        screened.verify(d, &deposit, &receiver).unwrap();
-        assert_eq!(screened.header.statement.wake_requested, WakeLevel::None);
-        assert_eq!(screened.header.statement.op_class, OpClass::Inform);
-        assert_eq!(screened.receipt.statement.trust_floor, "external");
+        let accepted = acceptance(&deposit).statement;
+        assert_eq!(accepted.trust_floor, "external");
+        assert!(accepted.poster.starts_with("link:"));
+        assert_eq!(accepted.importer, secret.then_some(creator()));
         assert_eq!(
-            screened.header.statement.kind,
-            if secret { Kind::Secret } else { Kind::External }
+            accepted.origin,
+            secret.then_some(rtk_proto::IngestOrigin::Import)
         );
-        assert!(screened.receipt.statement.poster.starts_with("link:"));
-        let mut substituted = screened.clone();
-        substituted.ciphertext.push(1);
-        assert!(substituted.verify(d, &deposit, &receiver).is_err());
-        // A receiver-signed screen still cannot introduce wake authority. Re-sign both
-        // layers so the independent wake guard is the only reason for refusal.
-        let world = mls::World::new();
-        let device = world.device_for(201, receiver.principal, KeyCustody::PrincipalHeld);
-        let mut wake = screened.clone();
-        wake.header.statement.wake_requested = WakeLevel::Normal;
-        wake.header = device.signer.sign_statement(wake.header.statement).unwrap();
-        wake.receipt.statement.message_digest = rtk_proto::tagged_digest(
-            "ratatoskr.dropbox.message/1",
-            &(&wake.header, &wake.ciphertext),
-        )
-        .unwrap();
-        wake.receipt = device
-            .signer
-            .sign_statement(wake.receipt.statement)
-            .unwrap();
-        assert!(wake.verify(d, &deposit, &receiver).is_err());
-        if secret {
-            assert_eq!(
-                screened.receipt.statement.origin,
-                Some(rtk_proto::IngestOrigin::Import)
-            );
-            assert_eq!(screened.receipt.statement.importer, Some(creator()));
-            assert!(deposit.open_external(d, &drop_identity()).is_err());
-            let mut wrong_digest = deposit
-                .authorize(&certificate(), &signer())
-                .unwrap()
-                .statement;
-            wrong_digest.digest[0] ^= 1;
-            let wrong_digest = Signed::sign(wrong_digest, &signer()).unwrap();
-            assert!(
-                PreparedDeposit::secret(
-                    d,
-                    &deposit,
-                    &wrong_digest,
-                    &certificate(),
-                    imported_payload(d.expiry),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    |_| Ok(())
-                )
-                .is_err()
-            );
-            let mut auth = deposit.authorize(&certificate(), &signer()).unwrap();
-            auth.statement.depositor = PrincipalId::from_bytes([99; 16]);
-            assert!(
-                rtk_links::dropbox::PreparedDeposit::secret(
-                    d,
-                    &deposit,
-                    &auth,
-                    &certificate(),
-                    imported_payload(d.expiry),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    |_| Ok(())
-                )
-                .is_err()
-            );
-        } else {
-            assert!(
-                rtk_links::dropbox::PreparedDeposit::external(
-                    d,
-                    &deposit,
-                    &drop_identity(),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    NOW,
-                    |_| Err(Error::new(Outcome::PolicyDenied, "screen rejected"))
-                )
-                .is_err()
-            );
-        }
+        assert_eq!(deposit.open_external(d, &drop_identity()).is_err(), secret);
+        let someone_else = rtk_proto::DeviceCertificate {
+            principal: PrincipalId::from_bytes([99; 16]),
+            ..certificate()
+        };
+        assert!(deposit.authorize(&someone_else, &signer()).is_err());
+        assert!(DepositAcceptance::of(&deposit, &someone_else).is_err());
     }
 }
 
@@ -857,7 +831,6 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         .await
         .unwrap();
     let store = LinkStore {
-        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),
@@ -874,6 +847,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         compute: pool(),
     };
     let (request, key, _) = candidate(space());
+    let compute = &pool();
     let mut rng = SeededRng::from_u64(5);
     for (n, verb) in [(60, LinkVerb::JoinGuest), (61, LinkVerb::Enroll)] {
         let s = spec(n, LinkLevel::L2, verb);
@@ -954,52 +928,104 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             id(n),
             request.certificate.statement.principal,
             request.certificate.statement.device,
-            Some(request.key_package_ref),
+            (verb == LinkVerb::JoinGuest).then_some(request.key_package_ref),
             &key,
         )
         .unwrap();
+        let claim = b"presentation".to_vec();
+        let reserve = |credential: &ticket::TicketCredential,
+                       redemption: &Signed<ticket::Redemption>,
+                       claim: &Vec<u8>| {
+            store.reserve_ticket(
+                tickets::TicketSubmission::new(credential, redemption.clone(), claim.clone()),
+                IpClass::Public,
+                ready_facts(&facts()),
+                compute,
+            )
+        };
         let wrong = ticket::TicketCredential::generate(&mut rng);
+        assert!(reserve(&wrong, &proof, &claim).await.is_err());
+        // A join names the KeyPackage it joins with, and an enrollment presents its ticket.
+        let mut incomplete = proof.statement.clone();
+        incomplete.key_package = match verb {
+            LinkVerb::JoinGuest => None,
+            _ => Some(request.key_package_ref),
+        };
+        let incomplete = Signed::sign(incomplete, &key).unwrap();
+        assert!(reserve(&credential, &incomplete, &claim).await.is_err());
+        // Two people redeem one ticket: the first holds it, the second is told nothing.
+        let other_key = SigningKey::generate(&mut rng, KeyClass::Device);
+        let other = ticket::Redemption::sign(
+            id(n),
+            PrincipalId::from_bytes([50; 16]),
+            DeviceId::from_bytes([51; 16]),
+            proof.statement.key_package.map(|_| KeyPackageRef([52; 32])),
+            &other_key,
+        )
+        .unwrap();
+        assert_eq!(
+            reserve(&credential, &other, &claim).await.unwrap(),
+            tickets::TicketAnswer::Reserved
+        );
+        assert_eq!(
+            reserve(&credential, &proof, &claim)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        // The creator refuses the first one: the ticket is free, but not for that device.
+        assert_eq!(
+            store.waiting_tickets(device(), None).await.unwrap()[0].redemption,
+            other
+        );
+        // One nobody decided about is let go: the use is free, and the device may come again.
+        let mut refuse = tickets::TicketRefuse {
+            bar: false,
+            space: space(),
+            redemption: other.statement.clone(),
+        };
         assert!(
             store
-                .begin_ticket(&proof, &wrong, ready_facts(&facts()), &pool())
+                .refuse_ticket(&refuse, DeviceId::from_bytes([99; 16]))
                 .await
                 .is_err()
         );
-        if verb == LinkVerb::JoinGuest {
-            let no_package = ticket::Redemption::sign(
-                proof.statement.link,
-                proof.statement.principal,
-                proof.statement.device,
-                None,
-                &key,
-            )
-            .unwrap();
-            assert!(
-                store
-                    .begin_ticket(&no_package, &credential, ready_facts(&facts()), &pool())
-                    .await
-                    .is_err()
+        store.refuse_ticket(&refuse, device()).await.unwrap();
+        assert_eq!(
+            reserve(&credential, &other, &claim).await.unwrap(),
+            tickets::TicketAnswer::Reserved
+        );
+        refuse.bar = true;
+        store.refuse_ticket(&refuse, device()).await.unwrap();
+        store.refuse_ticket(&refuse, device()).await.unwrap();
+        assert!(reserve(&credential, &other, &claim).await.is_err());
+        // A lost answer is fetched again with the same bytes.
+        for _ in 0..2 {
+            assert_eq!(
+                reserve(&credential, &proof, &claim).await.unwrap(),
+                tickets::TicketAnswer::Reserved
             );
         }
-        let pending = store
-            .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
-            .await
-            .unwrap();
-        assert!(pending.ciphertext.starts_with(b"age-encryption.org"));
+        let waiting = store.waiting_tickets(device(), None).await.unwrap();
+        assert_eq!(waiting.len(), 1);
         assert_eq!(
+            (&waiting[0].redemption, &waiting[0].claim),
+            (&proof, &claim)
+        );
+        assert!(
             store
-                .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
+                .waiting_tickets(DeviceId::from_bytes([99; 16]), None)
                 .await
                 .unwrap()
-                .redemption,
-            pending.redemption
+                .is_empty()
         );
         let grant = if verb == LinkVerb::JoinGuest {
-            let mut request = request.clone();
+            let mut request = answering(&request, &declaration, &proof.statement, &key);
             request.label = ConfidentialityLabel::Sealed;
             let grant = ticket::approve_join(
                 &declaration,
-                &pending.redemption,
+                &proof,
                 &request,
                 &admission_policy(space()),
                 None,
@@ -1037,7 +1063,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             let mut decision = ticket::EnrollmentAuthorization {
                 link: declaration.link,
                 org,
-                principal: pending.redemption.principal,
+                principal: proof.statement.principal,
                 device: claim.device,
                 device_key: claim.device_key,
                 mode: claim.mode,
@@ -1071,7 +1097,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 assert_eq!(
                     ticket::approve_enrollment(
                         &declaration,
-                        &pending.redemption,
+                        &proof.statement,
                         &verified,
                         None,
                         NOW
@@ -1091,7 +1117,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 assert!(
                     ticket::approve_enrollment(
                         &declaration,
-                        &pending.redemption,
+                        &proof.statement,
                         &verified,
                         None,
                         remote.expiry
@@ -1130,83 +1156,182 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             let decision =
                 ticket::EnrollmentApproval::verify(&signed, &authority_cert, &root, NOW).unwrap();
             let grant =
-                ticket::approve_enrollment(&declaration, &pending.redemption, &decision, None, NOW)
+                ticket::approve_enrollment(&declaration, &proof.statement, &decision, None, NOW)
                     .unwrap();
             assert!(grant.probationary);
             grant
         };
         let consume = grant.consumption_request(device(), &signer()).unwrap();
+        let reply = (verb == LinkVerb::Enroll).then(|| b"approval".to_vec());
+        let finish = |consume: Signed<wire::ConsumeTicket>, reply: Option<Vec<u8>>| {
+            store.consume_ticket(
+                tickets::TicketConsume { consume, reply },
+                certificate(),
+                ready_facts(&facts()),
+                &broker,
+            )
+        };
         let mut foreign = consume.statement.clone();
         foreign.device = request.certificate.statement.device;
         assert!(
-            store
-                .finish_ticket(
-                    Signed::sign(foreign, &key).unwrap(),
-                    request.certificate.statement.clone(),
-                    IpClass::Public,
-                    ready_facts(&facts()),
-                    &broker
-                )
+            finish(Signed::sign(foreign, &key).unwrap(), reply.clone())
                 .await
                 .is_err()
         );
         let mut not_pending = consume.statement.clone();
-        not_pending.redemption.device = DeviceId::from_bytes([99; 16]);
+        not_pending.redemption = other.statement.clone();
         assert!(
-            store
-                .finish_ticket(
-                    Signed::sign(not_pending, &signer()).unwrap(),
-                    certificate(),
-                    IpClass::Public,
-                    ready_facts(&facts()),
-                    &broker
-                )
+            finish(Signed::sign(not_pending, &signer()).unwrap(), reply.clone())
                 .await
                 .is_err()
         );
         let mut wrong_scope = consume.statement.clone();
         wrong_scope.declaration_digest = [99; 32];
         assert!(
-            store
-                .finish_ticket(
-                    Signed::sign(wrong_scope, &signer()).unwrap(),
-                    certificate(),
-                    IpClass::Public,
-                    ready_facts(&facts()),
-                    &broker
-                )
+            finish(Signed::sign(wrong_scope, &signer()).unwrap(), reply.clone())
                 .await
                 .is_err()
         );
-        let wire = rtk_codec::to_vec(&consume).unwrap();
-        let decoded = rtk_codec::from_slice(&wire).unwrap();
-        store
-            .finish_ticket(
-                decoded,
-                rtk_proto::DeviceCertificate {
-                    principal: creator(),
-                    device: device(),
-                    device_key: signer().verifying_key(),
-                    client_class: ClientClass::Native,
-                    key_custody: KeyCustody::PrincipalHeld,
-                    admitted_by: rtk_proto::Admitter::Device(device()),
-                    issued_at: NOW,
-                },
-                IpClass::Public,
-                ready_facts(&facts()),
-                &broker,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            store.inspect(id(n)).await.unwrap().state(NOW),
-            State::Consumed
+        // What the space reads at an Add of the KeyPackage that redeemed the ticket.
+        let admitted = |device: DeviceId| {
+            let (primary, principal) = (&primary, proof.statement.principal);
+            let package = tickets::package_key(request.key_package_ref);
+            async move {
+                let held = primary.read_register(space(), package).await.unwrap();
+                let held: tickets::PackageUse = rtk_codec::from_slice(&held.unwrap()).unwrap();
+                let row = primary.read_register(space(), held.link_row());
+                let link: LinkRecord = rtk_codec::from_slice(&row.await.unwrap().unwrap()).unwrap();
+                // The same Add after the link expired is one the members void.
+                assert!(
+                    held.admits(principal, device, &link, link.declaration().expiry)
+                        .map_or(true, |guest| guest.is_none())
+                );
+                held.admits(principal, device, &link, NOW)
+                    .map(Option::<&_>::cloned)
+            }
+        };
+        if verb == LinkVerb::JoinGuest {
+            assert_eq!(
+                admitted(proof.statement.device)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::NotAdmitted
+            );
+        }
+        // The creator's retry of a lost answer is no second redemption.
+        for _ in 0..2 {
+            finish(consume.clone(), None).await.unwrap();
+        }
+        let row = store.inspect(id(n)).await.unwrap();
+        assert_eq!((row.state(NOW), row.redemptions()), (State::Consumed, 1));
+        // What was enrolled follows the consumption, once, and from the creator's device alone.
+        let answer = |reply: &[u8], from| {
+            let answer = tickets::TicketReply {
+                space: space(),
+                redemption: proof.statement.clone(),
+                reply: reply.to_vec(),
+            };
+            store.answer_ticket(answer, from)
+        };
+        assert!(
+            answer(b"other", DeviceId::from_bytes([99; 16]))
+                .await
+                .is_err()
         );
+        let first = answer(b"approval", device()).await;
+        assert_eq!(first.is_ok(), verb == LinkVerb::Enroll);
+        assert_eq!(answer(b"late", device()).await.is_ok(), first.is_ok());
         assert!(
             store
-                .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
+                .waiting_tickets(device(), None)
                 .await
-                .is_err()
+                .unwrap()
+                .is_empty()
+        );
+        if verb == LinkVerb::JoinGuest {
+            let guest = admitted(proof.statement.device).await.unwrap().unwrap();
+            assert_eq!((guest.link, guest.creator), (id(n), creator()));
+            assert_eq!(guest.threads, declaration.guest_threads);
+            // The same KeyPackage named by somebody else's redemption says nothing.
+            assert_eq!(admitted(device()).await.unwrap(), None);
+        }
+        // Only the redeemer's own bytes are answered now, and with what the creator left for it.
+        assert_eq!(
+            reserve(&credential, &proof, &claim).await.unwrap(),
+            tickets::TicketAnswer::Consumed { reply }
+        );
+        assert!(reserve(&credential, &other, &claim).await.is_err());
+        let replayed = Signed {
+            statement: proof.statement.clone(),
+            signature: other.signature,
+        };
+        assert!(reserve(&credential, &replayed, &claim).await.is_err());
+    }
+
+    // A link for many: every redeemer reaches the creator, though its human answered none of the
+    // earlier ones, and the link holds exactly as many as it says.
+    let mut many = spec(62, LinkLevel::L1, LinkVerb::JoinGuest);
+    (many.mode, many.uses) = (Some(RetrievalMode::Repeatable), Some(20));
+    let (link, _) = activate(many);
+    let sealed = ticket::seal_box(
+        &urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
+        None,
+        linkbox::Provenance {
+            link: id(62),
+            creator: creator(),
+            device: device(),
+            created_at: NOW,
+            source_label: ConfidentialityLabel::Sealed,
+            level: LinkLevel::L1,
+            content_digest: [0; 32],
+        },
+        b"",
+        &signer(),
+        &mut SeededRng::from_u64(MANY),
+    )
+    .unwrap();
+    store
+        .create(NewLink::ticket(link, sealed).unwrap(), vec![1])
+        .await
+        .unwrap();
+    // The box holds the first bytes of that stream, so the test holds the credential too.
+    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(MANY));
+    let mut redeemed = BTreeSet::new();
+    for n in 100..121u8 {
+        let key = SigningKey::generate(&mut rng, KeyClass::Device);
+        let redemption = ticket::Redemption::sign(
+            id(62),
+            PrincipalId::from_bytes([n; 16]),
+            DeviceId::from_bytes([n; 16]),
+            Some(KeyPackageRef([n; 32])),
+            &key,
+        )
+        .unwrap();
+        let answer = store
+            .reserve_ticket(
+                tickets::TicketSubmission::new(&credential, redemption.clone(), Vec::new()),
+                IpClass::Public,
+                ready_facts(&facts()),
+                compute,
+            )
+            .await;
+        assert_eq!(answer.is_ok(), n < 120, "redeemer {n}");
+        if answer.is_ok() {
+            redeemed.insert(redemption.statement.exchange().unwrap());
+        }
+    }
+    let (mut seen, mut after) = (BTreeSet::new(), None);
+    loop {
+        let page = store.waiting_tickets(device(), after).await.unwrap();
+        let Some(last) = page.last() else { break };
+        after = Some(last.redemption.statement.exchange().unwrap());
+        seen.extend(
+            page.iter()
+                .map(|task| task.redemption.statement.exchange().unwrap()),
         );
     }
+    assert_eq!(seen, redeemed);
 }
+/// The seed of the box a link for many redeemers is sealed with.
+const MANY: u64 = 62;

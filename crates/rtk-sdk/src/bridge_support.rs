@@ -286,11 +286,12 @@ pub struct BridgeCandidate {
 }
 
 impl Endpoint {
-    /// The verifying key of an active device of `principal` and how long the principal's
-    /// credential holds, from the authenticated device-set chain this endpoint already has
-    /// (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
-    /// devices, never against a key the confirming party supplies).
-    pub async fn principal_device(
+    /// The verifying key of the device `principal` confirmed a decision on and how long the
+    /// principal's credential holds, from the authenticated device-set chain this endpoint already
+    /// has (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
+    /// devices, never against a key the confirming party supplies). A device within reach of the
+    /// principal's agents is `separation-required`.
+    pub async fn confirming_device(
         &self,
         principal: PrincipalId,
         device: rtk_types::DeviceId,
@@ -298,12 +299,33 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let held = devices
                 .device(device)
                 .filter(|held| held.is_active())
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            crate::ceremony::separated_device(ctx, principal, device)?;
             Ok((held.current_key(), facts.credential.statement.expiry))
+        })
+        .await
+    }
+
+    /// Whether `principal` has an active device that [`Self::confirming_device`] accepts.
+    pub async fn has_confirming_device(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            for device in facts
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
+                .active_devices()
+            {
+                let separated = crate::ceremony::separated_device(ctx, principal, device);
+                if crate::receive::verdict(separated)?.is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .await
     }
@@ -381,6 +403,41 @@ impl Endpoint {
         .await
     }
 
+    /// Where `space` holds a control message this endpoint can no longer read, or never could: one
+    /// that burned, that was refused, or whose content did not come. What it said is unknown, and may have mattered.
+    pub async fn unreadable_controls(&self, space: SpaceId) -> Result<Vec<rtk_types::Seq>> {
+        self.run(move |ctx| {
+            let mut out = Vec::new();
+            let mut cursor = crate::store::seq_key(space, rtk_types::Seq(0));
+            loop {
+                let page = ctx.tx.scan_after::<crate::receive::MessageRecord>(
+                    crate::store::kind::MESSAGE,
+                    space.as_bytes(),
+                    Some(&cursor),
+                    CONTROL_PAGE,
+                )?;
+                let Some((last, _)) = page.last() else {
+                    return Ok(out);
+                };
+                cursor = last.clone();
+                out.extend(
+                    page.iter()
+                        .filter(|(_, held)| {
+                            held.header.statement.kind == Kind::Control
+                                && matches!(
+                                    held.status,
+                                    crate::receive::MessageStatus::Burned
+                                        | crate::receive::MessageStatus::Denied(_)
+                                        | crate::receive::MessageStatus::Withheld
+                                )
+                        })
+                        .map(|(_, held)| held.annotation.statement.seq),
+                );
+            }
+        })
+        .await
+    }
+
     /// Bind a bridge's own ingest signer to one attachment, so the data-only handoff of
     /// verified platform events can be sealed into the space (PRD §17.6 I1–I3). A bridge is a
     /// plain member with `send`; it holds no administrative right here, and a route cannot be
@@ -419,6 +476,48 @@ impl Endpoint {
                     .tx
                     .put("ingest-route", route.registration.as_bytes(), &route),
             }
+        })
+        .await
+    }
+
+    /// The devices in `space` now. One that joined after something was said there cannot read it.
+    pub async fn member_devices(&self, space: SpaceId) -> Result<BTreeSet<rtk_types::DeviceId>> {
+        self.run(move |ctx| {
+            Ok(crate::space::roster(ctx, space)?
+                .into_iter()
+                .map(|certificate| certificate.device)
+                .collect())
+        })
+        .await
+    }
+
+    /// Whether the space's policy allows webhooks (PRD §17.3 "Who can register").
+    pub async fn webhooks_allowed(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .webhooks_allowed)
+        })
+        .await
+    }
+
+    /// Whether a service placed at `placement` is the host's as far as `space` knows (PRD §3.4). A
+    /// host-run service is refused where the space lets its host read nothing, and to a member the
+    /// space does not let disclose to it (§3.5).
+    pub async fn host_disclosure(
+        &self,
+        space: SpaceId,
+        placement: rtk_labels::inventory::Placement,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+            let hosted = placement.host_operated(&host);
+            if hosted {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
+            Ok(hosted)
         })
         .await
     }

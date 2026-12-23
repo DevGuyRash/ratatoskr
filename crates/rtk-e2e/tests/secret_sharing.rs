@@ -110,6 +110,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         .certify_custodian(
             rtk_crypto::X25519Secret::generate(&mut OsRng).public_key(),
             shared.endpoint().device_key(),
+            Vec::new(),
             CustodianClass::Sc3,
             [3; 32],
         )

@@ -21,7 +21,7 @@ pub(super) async fn custodians(
     if principals.is_empty() {
         return Ok(Vec::new());
     }
-    let source = endpoint.kt_lookups().await;
+    let source = endpoint.kt_reader().await.ok();
     let mut found = Vec::with_capacity(principals.len());
     for principal in principals {
         let recipient = endpoint

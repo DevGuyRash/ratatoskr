@@ -198,7 +198,8 @@ impl DeviceStanding {
         } == *other
     }
 
-    fn holds(&self, key: &KeyMaterial) -> bool {
+    /// Whether it lists `key` among the controller keys it holds.
+    pub fn holds(&self, key: &KeyMaterial) -> bool {
         matches!(key, KeyMaterial::Ed25519(key)
             if self.controllers.iter().any(|holding| holding.statement.key == *key))
     }
@@ -317,6 +318,9 @@ impl CustodyRecords {
     }
 }
 
+/// What limits a class that rests on a device of the principal: who linked it.
+const LINKED_BY: &str = "This is that installation's own word: a daemon that runs under the account of its agents cannot tell a device they linked from the person's";
+
 /// On what the class of one controller key rests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -364,10 +368,10 @@ impl CustodyBasis {
     pub fn label(&self) -> String {
         match self {
             Self::OtherMachine { device } => format!(
-                "on another machine: held by device {device}, which states that it serves no agent"
+                "on another machine: held by device {device}, which states that it serves no agent. {LINKED_BY}"
             ),
             Self::StatedByDevice { device } => format!(
-                "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it"
+                "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it. {LINKED_BY}"
             ),
             Self::Authenticator => {
                 "a hardware authenticator, by the kind of the key: each signature needs a person at it"
@@ -384,7 +388,7 @@ impl CustodyBasis {
                 "stated by the organization's identity authority: its offline recovery controller"
                     .into()
             }
-            Self::OwnDevice => "on this device, which serves no agent".into(),
+            Self::OwnDevice => format!("on this device, which serves no agent. {LINKED_BY}"),
             Self::AgentMachine { device } => {
                 format!("reachable: device {device}, which serves agents, holds or once held it")
             }

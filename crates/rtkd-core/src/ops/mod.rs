@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+pub mod adapter;
 mod airlock;
 mod archive;
 mod backup;
@@ -18,6 +19,7 @@ pub(crate) mod bridge;
 mod call;
 pub mod config;
 pub mod daemon;
+pub mod delegate;
 pub mod device;
 pub mod diagnostics;
 mod directory;
@@ -34,9 +36,14 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+mod custodian;
+mod org_root;
+mod recovery;
 mod reminder;
+mod reports;
 pub mod request;
 pub mod secret;
+mod security;
 pub mod space;
 pub mod thread;
 pub mod transfer;
@@ -62,6 +69,8 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
+    /// The local delegates of every endpoint this daemon serves (§12.5).
+    pub delegates: crate::delegates::Delegates,
     pub join_driver:
         Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, Drivers>>>,
     pub changes: watch::Sender<u64>,
@@ -119,9 +128,12 @@ impl DispatchContext {
         }
     }
     pub async fn resume_joins(&self) {
-        let Ok(endpoint) = self.endpoint() else {
-            return;
-        };
+        if let Ok(endpoint) = self.endpoint() {
+            self.resume_joins_of(endpoint).await;
+        }
+    }
+    /// Keep the join exchanges of `endpoint` moving while this daemon runs.
+    pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
         if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
@@ -129,7 +141,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_reader().await.ok()))
+            }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),
@@ -167,6 +182,32 @@ pub fn domain(error: impl HasOutcome) -> Error {
     }
 }
 
+/// What a person is told who has no device to decide on.
+pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and you have none. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
+
+/// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
+/// need, where a proposal's ID would be one they can do nothing with.
+pub(crate) async fn needs_device(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+) -> Result<Option<Value>> {
+    if runtime
+        .endpoint()
+        .has_confirming_device(runtime.principal())
+        .await
+        .map_err(domain)?
+    {
+        return Ok(None);
+    }
+    crate::api::reported(
+        operation,
+        Outcome::SeparationRequired,
+        None,
+        Some(NEEDS_DEVICE),
+    )
+    .map(Some)
+}
+
 /// Route an exhaustive typed request to exactly one family module.
 pub async fn dispatch(
     operation: OperationId,
@@ -196,10 +237,19 @@ pub async fn dispatch_with_caller(
             "local API token revoked",
         ));
     }
+    let mut activated = None;
     let context = if let Some(caller) = caller {
         let mut scoped = (*context).clone();
         scoped.caller = Some(caller);
-        if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+        if let Some(run) = context.agents.run(caller.token).await {
+            // An activated agent acts for the principal that was woken, at the class its run
+            // really has (PRD §12.6).
+            activated = Some(run.endpoint.principal());
+            scoped.endpoint = Some(run.endpoint);
+            scoped.state_dir = run.state_dir;
+            scoped.custodian = None;
+            scoped.classes.enforcement = run.class.enforcement;
+        } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
             scoped.custodian = None;
@@ -210,7 +260,7 @@ pub async fn dispatch_with_caller(
                 "local API token has no agent binding",
             ));
         }
-        if matches!(
+        if (matches!(
             operation,
             OperationId::RequestForceClose
                 | OperationId::BudgetApply
@@ -218,16 +268,18 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
-                | OperationId::DelegateCreate
-                | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::CustodianRotate
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
                 | OperationId::SecretRestore
-        ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
+        ) || delegate::for_gateway(&request))
+            && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
         {
@@ -262,8 +314,7 @@ pub async fn dispatch_with_caller(
                         .proposal(proposal)
                         .await
                         .map_err(domain)?;
-                    let decision: rtk_sdk::TypedDecision =
-                        rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                    let decision = rtk_sdk::proposal_decision(&pending.proposal).map_err(domain)?;
                     referenced_spaces(
                         &serde_json::to_value(decision)
                             .map_err(|_| Error::malformed("proposal decision"))?,
@@ -278,15 +329,21 @@ pub async fn dispatch_with_caller(
                     | OperationId::MessageSearch
                     | OperationId::Inbox
                     | OperationId::InboxWatch
+                    | OperationId::InboxHook
                     | OperationId::RoleList
                     | OperationId::GrantList
                     | OperationId::LinkList
                     | OperationId::SecretList
                     | OperationId::WebhookList
                     | OperationId::BridgeList
+                    | OperationId::BridgeProposals
+                    | OperationId::ApprovalList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::SubscriptionList
+                    | OperationId::QuorumList
                     | OperationId::CallList
+                    | OperationId::ReportList
             ) && spaces.is_empty()
             {
                 spaces.extend(
@@ -329,10 +386,9 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        let decision: rtk_sdk::TypedDecision =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        let decision = rtk_sdk::proposal_decision(&proposal.proposal).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
             return call::dispatch(operation, request, context).await;
         }
@@ -387,12 +443,15 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
-        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap => {
+        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap | ExtRemove => {
             extension::dispatch(operation, request, context).await
         }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
             labels::dispatch(operation, request, context).await
+        }
+        AdapterStatus | AdapterHooks | InboxHook | InboxPresented => {
+            adapter::dispatch(operation, request, context).await
         }
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {
@@ -402,9 +461,15 @@ pub async fn dispatch_with_caller(
         DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
             directory::dispatch(operation, request, context).await
         }
-        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+        AvailabilityDeclare | AvailabilityList => {
+            directory::availability(operation, request, context).await
+        }
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
+        | DeviceAcceptAlerts | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
+        CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
+        OrgRootGet | OrgRootApply => org_root::dispatch(operation, request, context).await,
         KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
         HandleIssue | HandleRename | HandleResolve => {
             handle::dispatch(operation, request, context).await
@@ -413,11 +478,16 @@ pub async fn dispatch_with_caller(
         | SpaceList
         | SpaceGet
         | SpaceUpdate
+        | SpaceAutoAdmit
         | SpaceLeave
+        | SpaceClose
         | SpaceInvite
+        | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
         | TemplateList
@@ -426,9 +496,10 @@ pub async fn dispatch_with_caller(
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
             thread::dispatch(operation, request, context).await
         }
-        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
+        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
+        | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
+        | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
+        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
@@ -437,7 +508,14 @@ pub async fn dispatch_with_caller(
             Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
-        NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+        Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
+        | ReportRead => Box::pin(reports::dispatch(operation, request, context)).await,
+        SpaceRecovery | SpaceRecover => {
+            Box::pin(recovery::dispatch(operation, request, context)).await
+        }
+        NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
+        | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
+        | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
         }
         BudgetApply
@@ -454,6 +532,7 @@ pub async fn dispatch_with_caller(
         | MessageDerived
         | Summarize
         | DerivativeConsentPublish
+        | ConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet
@@ -480,6 +559,7 @@ pub async fn dispatch_with_caller(
         RoleList
         | RoleGet
         | AuthorityGet
+        | AuthoritySet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority
@@ -504,20 +584,29 @@ pub async fn dispatch_with_caller(
         | ProposalGet
         | Join
         | JoinApprove
+        | JoinList
+        | JoinGet
         | Andon
+        | AndonList
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
-        | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        | Locate | LocatorResolve | LocatorRotate => {
+            link::dispatch(operation, request, context).await
+        }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop => {
             gateway::dispatch(request, context).await
+        }
+        DelegateCreate | DelegateList | DelegateRevoke => {
+            Box::pin(delegate::dispatch(request, context)).await
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeConfirm | DirectorySearch => {
+        | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
             integration::dispatch(operation, request, context).await
         }
+        ContactSet | ContactList => notify::contacts(operation, request, context).await,
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
@@ -528,10 +617,22 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
-        StateRead | StateWrite | StateHistory | StateWatch | Evidence | Explain | Preflight
-        | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
+        SecurityAnswer => security::dispatch(operation, request, context).await,
+        StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
+        | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };
     joins.resume_joins().await;
+    // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
+    if let Some(principal) = activated
+        && operation == OperationId::MessageSend
+        && let Ok(answer) = &result
+        && answer["reply"]["reason"] == message::REPLIES_STOPPED
+    {
+        joins
+            .lifecycle
+            .adapters
+            .needs_controller(principal, message::REPLIES_STOPPED);
+    }
     result
 }
 
@@ -565,6 +666,13 @@ fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerificati
         VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
         VerificationState::Contradicted { .. } => (View::Contradicted, None),
     };
+    // Every kind of conflicting evidence stops a space, not a comparison's alone, and none of it
+    // may look like an offline or stale state (§7.7).
+    let (state, verified_at) = if info.state == rtk_sdk::SpaceState::Contradicted {
+        (View::Contradicted, None)
+    } else {
+        (state, verified_at)
+    };
     rtk_api::dto::SpaceVerification {
         state,
         verified_at,
@@ -590,5 +698,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         verification: verification_view(info),
+        size_buckets: info.size_buckets.clone(),
+        closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
+            by: closed.closer,
+            at: closed.at,
+        }),
     }
 }

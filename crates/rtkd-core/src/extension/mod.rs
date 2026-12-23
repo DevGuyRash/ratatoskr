@@ -8,12 +8,16 @@
 mod broker;
 mod catalog;
 mod child;
+mod defects;
 mod effect;
 mod service;
-pub use broker::{BrokerProvision, load_broker_policy};
+pub(crate) use broker::FILE as METADATA_FILE;
+pub use broker::{BrokerProvision, load_broker_policy, provision_broker_policy};
 pub(crate) use catalog::{Catalog, grant_name};
-pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage};
+pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage, provision};
+pub(crate) use catalog::{FILE, check};
 pub use child::ext_host;
+pub use defects::{ERROR_WATCHER, ERROR_WATCHER_MODULE, error_watcher};
 pub use service::{Extensions, Installation, Invocation, SwapPlan, Swapped};
 
 use crate::{Error, Result};

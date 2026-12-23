@@ -53,6 +53,11 @@ pub struct JoinRequestData {
     pub client_class: rtk_types::ClientClass,
     pub note: String,
     pub expires: Timestamp,
+    /// Where the requester's device would send what it reads there, as it declares (§7.5): its
+    /// approver sees a gateway or another plaintext service before letting it in.
+    pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+    /// Who the requester is, for an approver that never met it.
+    pub card: Option<crate::IdentityCard>,
 }
 impl Statement for JoinRequestData {
     fn statement_class(&self) -> StatementClass {
@@ -108,8 +113,7 @@ pub(crate) fn apply(
         if r.space != space || r.principal != sender {
             return Err(Outcome::PolicyDenied.into());
         }
-        let signer = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, r.device)?;
-        receiver.verify(&signer)?;
+        crate::facts::sent(ctx, sender, r.device, &receiver)?;
         // A receiver key is stable for the device's membership. A replacement must use a
         // new device identity; no stale control can change where a future secret is sealed.
         let key = receiver_key(space, r.device);
@@ -128,13 +132,7 @@ pub(crate) fn apply(
     }
     let distribution: Signed<Distribution> = rtk_codec::from_slice(bytes)?;
     let d = &distribution.statement;
-    distribution.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        d.issuer,
-    )?)?;
+    crate::facts::sent(ctx, sender, d.issuer, &distribution)?;
     if d.public.space != space
         || d.holders != holder_digest(ctx, space)?
         || d.shares.len() > 64
@@ -395,10 +393,10 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     if let Some(key) = current_key(ctx, space)? {
         if publisher
             && (broker.visibility != visibility
-                || !broker
-                    .card
-                    .as_ref()
-                    .is_some_and(|card| crate::join::card_current(card, &record, &key)))
+                || match &broker.card {
+                    Some(card) => !crate::join::card_current(ctx, card, &record, &key)?,
+                    None => true,
+                })
         {
             return Ok(Step::Card);
         }
@@ -527,7 +525,8 @@ pub(crate) fn open_join_request_ctx(
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::NotAdmitted.into());
     }
-    if current(ctx, request.key.space)? != request.key {
+    // A requester names the key by the card it read it from; the key itself decides.
+    if current(ctx, request.key.space)?.public != request.key.public {
         return Err(Outcome::NotAdmitted.into());
     }
     let seed = ctx
@@ -543,6 +542,17 @@ pub(crate) fn open_join_request_ctx(
         &request.envelope,
     )?;
     let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
+    if let Some(card) = value.statement.card.clone()
+        && card.principal() == request.requester
+    {
+        card.take(ctx)?;
+    }
+    // Neither the request nor anything before it introduced this device: it may be known later.
+    if crate::facts::load(ctx.tx, request.requester)?
+        .is_none_or(|facts| facts.entry(request.device).is_none())
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -551,6 +561,21 @@ pub(crate) fn open_join_request_ctx(
         request.device,
     )?)?;
     let data = value.statement;
+    if let Some(declared) = &data.egress {
+        let named = &declared.statement;
+        if (named.member, named.device, named.space) != (data.requester, data.device, data.space)
+            || named.destinations.len() > 256
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        declared.verify(&crate::facts::device_key(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            data.requester,
+            data.device,
+        )?)?;
+    }
     if data.space != request.key.space
         || data.requester != request.requester
         || data.device != request.device
@@ -581,6 +606,8 @@ pub(crate) fn seal_join_request_ctx(
             client_class: identity.certificate.statement.client_class,
             note,
             expires: ctx.now.saturating_add(DurationMs::from_days(14)),
+            egress: ctx.tx.get("prepared-join-egress", key.space.as_bytes())?,
+            card: crate::IdentityCard::of(ctx, requester)?,
         },
         ctx.inner.keys().signing(),
     )?;

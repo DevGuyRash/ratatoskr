@@ -84,6 +84,7 @@ async fn state_custodian(endpoint: &EndpointRuntime, custodian: &CustodianPeer) 
             .certify_custodian(
                 info.identity.custodian_key,
                 info.identity.statement_key,
+                info.identity.earlier.clone(),
                 class,
                 statement.digest().map_err(domain)?,
             )
@@ -194,15 +195,23 @@ async fn accept(
         .refresh_authority()
         .await
         .map_err(domain)?;
-    let key = custodian.describe().await?.identity.custodian_key;
-    let payload = sdk
-        .secret_for_custodian(message, key)
-        .await
-        .map_err(|error| refused(error, "received secret"))?
+    // One sealed before this custodian rotated its key is still its own (§4.5).
+    let identity = custodian.describe().await?.identity;
+    let mut own = vec![identity.custodian_key];
+    own.extend(identity.earlier);
+    let mut found = Err(Outcome::NotVisible.into());
+    for key in &own {
+        found = sdk.secret_for_custodian(message, *key).await;
+        if !matches!(&found, Err(error) if error.outcome() == Outcome::NotVisible) {
+            break;
+        }
+    }
+    let payload = found
+        .map_err(|error: rtk_sdk::SdkError| refused(error, "received secret"))?
         .into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
     let policy = bundle.policy.clone();
-    let source = endpoint.kt_lookups().await;
+    let source = endpoint.kt_reader().await.ok();
     let source = source.as_ref();
     let authority = payload
         .authority
@@ -256,7 +265,7 @@ async fn accept(
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
-            if named_key == key {
+            if own.contains(&named_key) {
                 continue;
             }
             let signer = sdk

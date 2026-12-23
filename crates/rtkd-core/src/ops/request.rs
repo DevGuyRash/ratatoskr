@@ -18,13 +18,15 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
+            // One JSON value is one intent, whatever its key order or number spelling.
+            let args = rtk_sdk::canonical_json(&input.args).map_err(domain)?;
             // The preferred request ID is selected on the first submission; it is not a
             // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
             let fields = (
                 input.space,
                 input.thread,
                 &input.operation,
-                &input.args,
+                &args,
                 &input.capability_ref,
                 input.parent_request,
                 input.deadline,
@@ -81,8 +83,10 @@ pub(super) async fn dispatch(
                             .map_err(domain)?
                     }
                 };
-                let args = rtk_codec::to_vec(&input.args)
-                    .map_err(|_| Error::malformed("request arguments"))?;
+                let args = endpoint
+                    .endpoint()
+                    .encode_arguments(&input.operation, &input.args)
+                    .map_err(domain)?;
                 let audience = if input.targets.is_empty() {
                     Audience::ThreadSubscribers
                 } else {
@@ -142,7 +146,19 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            crate::api::completed(operation, view(snapshot))
+            let request = Some(readable(&endpoint, snapshot.message).await?);
+            let result = match &snapshot.result {
+                Some((_, message)) => Some(readable(&endpoint, *message).await?),
+                None => None,
+            };
+            crate::api::completed(
+                operation,
+                rtk_api::dto::RequestDetail {
+                    status: view(snapshot),
+                    request,
+                    result,
+                },
+            )
         }
         (OperationId::Accept, Request::Accept(input)) => {
             let mut evidence = Vec::new();
@@ -286,8 +302,7 @@ pub(super) async fn dispatch(
             {
                 return Err(Error::refused(Outcome::Fenced, "result claim generation"));
             }
-            let output = rtk_codec::to_vec(&input.result.output)
-                .map_err(|_| Error::malformed("request result"))?;
+            let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let outbox = endpoint
                 .endpoint()
                 .send_result(
@@ -600,6 +615,26 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::ConsentPublish, Request::ConsentPublish(input)) => {
+            let id = endpoint
+                .endpoint()
+                .publish_contact_consent(input.space)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
         (OperationId::Floor, Request::Floor(input)) => {
             let action = input
                 .action
@@ -804,8 +839,12 @@ pub(super) async fn dispatch(
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
             let client = endpoint.sequencer().await?;
-            client.synchronize_evidence(space).await.map_err(domain)?;
             let runner = EffectRunner::new(endpoint.endpoint().clone());
+            if input.attempt.is_some() {
+                // The attempt named may be known from the journal alone. One that cannot be read
+                // now is no dead end: `reconcile` then asks a person.
+                let _ = client.synchronize_evidence(space).await;
+            }
             if let Some(attempt) = input.attempt
                 && runner
                     .attempt_records(space, input.request)
@@ -820,13 +859,45 @@ pub(super) async fn dispatch(
                     "attempt does not belong to request",
                 ));
             }
-            runner
-                .reconcile(&client, space, input.request, input.resolution)
+            match runner
+                .reconcile(&client, space, input.request, input.resolution, input.note)
                 .await
-                .map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            {
+                Ok(()) => crate::api::reported(operation, Outcome::DurablyQueued, None, None),
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(GAP_DECISION),
+                ),
+                Err(error) => Err(domain(error)),
+            }
         }
         _ => unavailable(operation, "request operation is not assembled"),
+    }
+}
+
+/// How a person settles what the evidence does not (§20.1). With one machine there is no way: the
+/// gap stays open and in the inbox.
+pub(super) const GAP_DECISION: &str = "PRD §20.1: a person decides this on a device of theirs that no agent can drive. Without one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours. Then show the proposal with `rtk proposal get` and confirm it there with `rtkd device confirm`.";
+
+/// A message the request's record names. Its record stays when its content burns, so that is an
+/// answer here, not a refusal (§8.7).
+async fn readable(
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<rtk_api::dto::ReadableMessage> {
+    match super::message::read(endpoint, message).await {
+        Ok(view) => Ok(rtk_api::dto::ReadableMessage::Readable {
+            message: Box::new(view),
+        }),
+        Err(error) if super::message::hidden(&error.outcome()) => {
+            Ok(rtk_api::dto::ReadableMessage::Unavailable {
+                message,
+                outcome: error.outcome(),
+            })
+        }
+        Err(error) => Err(error),
     }
 }
 

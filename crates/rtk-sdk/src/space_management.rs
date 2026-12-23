@@ -80,6 +80,18 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Size-padding buckets (§5); an empty list takes the default ones.
+    pub size_buckets: Option<Vec<u32>>,
+    /// Who may write which register (§6.13): the complete table.
+    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
+    /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
+    /// the join mode with it; any other join mode ends the rule.
+    pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
+    /// Directory card fields to change (§13.1).
+    pub card: Option<crate::CardEdit>,
+    /// Whoever makes a transparent space Listed was told that what is said in it from then on is
+    /// public. Without it the change is refused.
+    pub goes_public: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -89,21 +101,24 @@ pub(crate) struct Change {
     statement: Signed<space::PolicyStatement>,
 }
 
-fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+/// The most registers one space restricts.
+const MAX_RESTRICTED_REGISTERS: usize = 256;
+
+/// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
+/// join it.
+pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy
         .labels
         .validate()
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
-    // F1's product floor cannot be weakened by editing a built-in template.
-    let mut document = TemplateDocument::builtin(policy.template);
-    document.signature = vec![0; 64];
-    document.policy = policy.policy.clone();
-    document.validate()?;
-    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        return Err(Outcome::CapabilityAbsent.into());
-    }
-    if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
-        return Err(Outcome::UnsupportedRequirementUnqualified.into());
+    policy.policy.floor.check()?;
+    crate::auto_admit::check_shape(policy)?;
+    crate::transparent::check_agreement(policy, group)?;
+    // The policy says what newcomers and later members see, and the group does it (§7.3).
+    if policy.kind == SpaceKind::Group
+        && policy.policy.history_none != matches!(group.history, rtk_mls::HistoryPolicy::None)
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     if policy.name.trim().is_empty()
         || policy.name.len() > 256
@@ -121,8 +136,21 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
+    if !rtk_proto::SizeBucket::valid(policy.padding()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    policy.card.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
+    if policy.register_writers.len() > MAX_RESTRICTED_REGISTERS
+        || policy.register_writers.iter().any(|(register, writers)| {
+            !crate::ops::is_register_name(register)
+                || writers.roles.len() > crate::governance::MAX_ROLES
+                || writers.principals.len() > crate::governance::MAX_HOLDERS
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let envelope = policy.envelope()?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
@@ -143,16 +171,63 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     }
     Ok(())
 }
+/// A space asks its members for controller separation as it did when they joined, or for more: who
+/// joined under a floor is not told of a lower one yet (docs/FOLLOWUPS.md).
+fn keeps_floor(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if !next.policy.floor.is_at_least(&now.policy.floor) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+fn administers(policy: &SpacePolicy, principal: PrincipalId, at: rtk_types::Timestamp) -> bool {
+    policy.holds_at(principal, "space:admin", at)
+        || (policy.kind == SpaceKind::Solo && policy.creator == principal)
+}
 fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     space::require_sendable(record)?;
-    if !record
-        .policy
-        .holds_at(ctx.principal()?, "space:admin", ctx.now)
-        && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == ctx.principal()?)
-    {
+    if !administers(&record.policy, ctx.principal()?, ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)
+}
+/// The join mode of a space being listed without one being chosen: request-to-join (§13.2),
+/// where the space so far only took invitations.
+fn listed_join_mode(current: rtk_proto::JoinMode) -> rtk_proto::JoinMode {
+    match current {
+        rtk_proto::JoinMode::InviteOnly => rtk_policy::listed_space_join_mode(),
+        chosen => chosen,
+    }
+}
+
+/// Whether `author` may change the space from `record` to `next`. Every step into or out of
+/// Listed, and every edit of a listed card, takes `list` (§13.9). A change of that and nothing
+/// else takes no more; any other takes administration of the space.
+fn require_author(
+    record: &SpaceRecord,
+    next: &SpacePolicy,
+    group: &GroupPolicy,
+    author: PrincipalId,
+    at: rtk_types::Timestamp,
+) -> Result<()> {
+    use rtk_types::Discoverability::{Listed, Unlisted};
+    let current = &record.policy;
+    let (from, to) = (current.policy.discoverability, next.policy.discoverability);
+    let listing = (to == Listed) != (from == Listed) || (to == Listed && next.card != current.card);
+    if listing && !current.holds_at(author, "list", at) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if administers(current, author, at) {
+        return Ok(());
+    }
+    let mut expected = current.clone();
+    expected.generation = next.generation;
+    expected.policy.discoverability = to;
+    expected.card = next.card.clone();
+    let step = to == Listed || (from, to) == (Listed, Unlisted);
+    if listing && step && *group == record.group && *next == expected {
+        return Ok(());
+    }
+    Err(Outcome::PolicyDenied.into())
 }
 fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
@@ -171,11 +246,18 @@ fn plan_named(
         .transpose()?;
     let mut planned = space::plan_space(ctx, template, kind, auditor)?;
     planned.policy.name = options.name;
+    let explicit = options.policy.is_some();
     if let Some(policy) = options.policy {
         planned.policy.policy = policy;
     }
-    planned.policy.policy.confidentiality = options.confidentiality;
-    planned.policy.policy.discoverability = options.discoverability;
+    planned
+        .policy
+        .policy
+        .set_axes(options.confidentiality, options.discoverability);
+    crate::transparent::require(&planned.policy, &mut planned.group)?;
+    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
+        planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
+    }
     planned.policy.label = match options.confidentiality {
         rtk_types::Confidentiality::Transparent => rtk_types::ConfidentialityLabel::Transparent,
         rtk_types::Confidentiality::Sealed
@@ -208,6 +290,7 @@ fn plan_named(
         planned.policy.verified_within = within;
     }
     policy_shape(&planned.policy, &planned.group)?;
+    space::require_creator_floor(ctx, &planned.policy)?;
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -396,6 +479,21 @@ impl Endpoint {
             .await
     }
 
+    /// Whether `change` would make public what is said in `space` from then on.
+    pub async fn goes_public(&self, space: SpaceId, change: &PolicyChange) -> Result<bool> {
+        let listed = change
+            .discoverability
+            .or(change.policy.as_ref().map(|policy| policy.discoverability))
+            == Some(rtk_types::Discoverability::Listed);
+        self.run(move |ctx| {
+            let policy = space::load(ctx.tx, space)?.policy;
+            Ok(listed
+                && policy.policy.confidentiality == rtk_types::Confidentiality::Transparent
+                && !crate::transparent::is_public(&policy))
+        })
+        .await
+    }
+
     /// Queue a complete signed policy revision. CAS and administration are checked at both
     /// queue and sequence time. A changed GroupContext is applied only with its MLS commit.
     pub async fn change_space_policy(
@@ -406,28 +504,45 @@ impl Endpoint {
     ) -> Result<(OutboxId, Generation)> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
-            require_admin(ctx, &record)?;
+            space::require_sendable(&record)?;
+            crate::recovery_evidence::require_ready(ctx)?;
+            let me = ctx.principal()?;
             if record.policy.generation != base {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            if record.pending_commit.is_some() {
+            // A change of this device's own that is on its way moves the generation this one is made on.
+            if record.pending_commit.is_some()
+                || crate::outbox::generation_in_flight(ctx.tx, space)?
+            {
                 return Err(Outcome::CasConflict.into());
             }
             let mut next = record.policy.clone();
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(buckets) = options.size_buckets {
+                next.buckets = buckets;
+            }
+            let explicit = options.policy.is_some();
             if let Some(labels) = options.labels {
                 next.labels = labels;
             }
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }
-            if let Some(value) = options.confidentiality {
-                next.policy.confidentiality = value;
-            }
-            if let Some(value) = options.discoverability {
-                next.policy.discoverability = value;
+            next.policy.set_axes(
+                options
+                    .confidentiality
+                    .unwrap_or(next.policy.confidentiality),
+                options
+                    .discoverability
+                    .unwrap_or(next.policy.discoverability),
+            );
+            if crate::transparent::is_public(&next)
+                && !crate::transparent::is_public(&record.policy)
+                && !options.goes_public
+            {
+                return Err(Outcome::PolicyDenied.into());
             }
             if let Some(value) = options.retention {
                 next.retention_floor = value.floor();
@@ -457,6 +572,38 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 next.approval_threshold = value;
+            }
+            if let Some(value) = options.register_writers {
+                // Judged here alone: members apply the table as it was sequenced.
+                if value
+                    .values()
+                    .flat_map(|writers| &writers.roles)
+                    .any(|role| !next.roles.contains_key(role))
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                next.register_writers = value;
+            }
+            let lists = |policy: &TemplatePolicy| {
+                policy.discoverability == rtk_types::Discoverability::Listed
+            };
+            // How people join is the administrators' to decide, not that of `list` alone.
+            if !explicit
+                && lists(&next.policy)
+                && !lists(&record.policy.policy)
+                && administers(&record.policy, me, ctx.now)
+            {
+                next.policy.join_mode = listed_join_mode(next.policy.join_mode);
+            }
+            if let Some(edit) = options.card {
+                next.card.edit(edit)?;
+            }
+            let stated = options.auto_admit.as_ref().map(|(_, label)| *label);
+            if let Some((rule, _)) = options.auto_admit {
+                next.policy.join_mode = rtk_proto::JoinMode::AutoAdmit;
+                next.auto_admit = Some(rule);
+            } else if next.policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
+                next.auto_admit = None;
             }
             let group = options.group.unwrap_or_else(|| record.group.clone());
             let mut before_hold = record.policy.clone();
@@ -488,6 +635,8 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(&next, &group)?;
+            keeps_floor(&record.policy, &next)?;
+            crate::auto_admit::choose(ctx, &record, &next, stated)?;
             if next.retention_ceiling.is_none()
                 && next
                     .retention_options
@@ -529,6 +678,7 @@ impl Endpoint {
                     .map(|c| c.principal)
                     .collect(),
             )?;
+            require_author(&record, &next, &group, me, ctx.now)?;
             // Members keep their own record of who may do what (`keep_governance`).
             next.clear_governance();
             let statement = Signed::sign(
@@ -557,7 +707,9 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
+                crate::outbox::require_lasting(ctx, &record, "space:admin")?;
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
@@ -573,6 +725,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"), None)?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,
@@ -696,6 +849,7 @@ impl Endpoint {
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
+                policy.webhooks = record.policy.policy.webhooks_allowed;
                 let departures = crate::local_broker::departures(ctx, &record)?;
                 let mut policy = policy.with_departures(&departures);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
@@ -854,19 +1008,17 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
     let sender = author.principal;
-    if !record.policy.holds_at(sender, "space:admin", ctx.now)
-        && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == sender)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
     if change.base != record.policy.generation {
         return Err(Outcome::PolicyInputStale.into());
     }
     let device = change.statement.statement.creator_device;
     author.made(&change.statement, sender, device)?;
     check_change(ctx, space, &change)?;
+    let next = keep_governance(&record.policy, change.policy.clone());
+    require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
-        record.policy = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.policy_statement = change.statement;
         space::store(ctx.tx, &record)
     } else {
@@ -891,6 +1043,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
+        || change.group.is_transparent() != record.group.is_transparent()
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -900,6 +1053,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     policy_shape(&change.policy, &change.group)?;
+    keeps_floor(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }
 
@@ -963,7 +1117,7 @@ pub(crate) fn replace_pending(
 
 /// A policy change replaces the policy bundle, never what changes only by its own sequenced,
 /// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
-/// revocations, replacement authority and issuer keys. Its author's copy of those says nothing.
+/// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
@@ -981,6 +1135,7 @@ fn keep_governance(
     next.unsequenced = current.unsequenced.clone();
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
+    next.reporting = current.reporting.clone();
     next
 }
 pub(crate) fn check_commit(
@@ -1003,9 +1158,11 @@ pub(crate) fn check_commit(
                 PENDING,
                 &pending_key(record.space, summary.committer.device),
             )?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        // Whatever makes the change count was sequenced before its commit, so nothing is worth
+        // waiting for. The sequencer refuses a commit that another change overtook.
         if change.base != record.policy.generation || change.group != summary.policy {
-            return Err(Outcome::PolicyInputStale.into());
+            return Err(Outcome::PolicyDenied.into());
         }
     }
     Ok(())
@@ -1023,7 +1180,9 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        record.policy = keep_governance(&record.policy, change.policy);
+        let next = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;
@@ -1144,6 +1303,7 @@ impl Endpoint {
                     rotation,
                     consents,
                     permissions,
+                    rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
                 }))
             })
             .await?;
@@ -1302,6 +1462,11 @@ fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), principal.as_bytes()].concat()
 }
 
+/// Whether a member of `space` asked to leave it and is not removed yet.
+pub(crate) fn anyone_leaving(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.any_with_prefix(LEAVING, space.as_bytes())
+}
+
 /// The requests to leave `space` that a commit has yet to carry out, by principal.
 pub(crate) fn leaving(
     tx: &crate::store::Tx<'_>,
@@ -1373,7 +1538,11 @@ impl Endpoint {
             let mut record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
             let key = rtk_codec::to_vec(&(space, principal))?;
-            if let Some(id) = ctx.tx.get("outgoing-space-leave", &key)? {
+            // Asked again before a peer committed it, this is the same leave. One from an earlier
+            // stay is over: this device was removed then and has joined again.
+            if record.state == crate::SpaceState::Leaving
+                && let Some(id) = ctx.tx.get("outgoing-space-leave", &key)?
+            {
                 return Ok(id);
             }
             space::require_sendable(&record)?;
@@ -1460,8 +1629,13 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
+    // The roster loads the space's MLS group, so read it only where somebody is leaving.
+    let leaving = leaving(ctx.tx, space)?;
+    if leaving.is_empty() {
+        return Ok(());
+    }
     let members = space::roster(ctx, space)?;
-    for request in leaving(ctx.tx, space)?.into_values() {
+    for request in leaving.into_values() {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
@@ -1498,6 +1672,7 @@ pub(crate) async fn self_remove_frame(
                     rotation: None,
                     consents: vec![],
                     permissions: vec![],
+                    rests_on: None,
                 },
             )
             .map_err(SdkError::from)

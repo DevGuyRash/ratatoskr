@@ -258,7 +258,9 @@ where
                     position: entry.position(),
                     hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                    continue;
+                };
                 match event {
                     AuthorityEvent::Revocation { target, .. } => {
                         let (space, handle, through) = match target {
@@ -300,7 +302,11 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared.kt.head();
+        let kt = shared
+            .kt
+            .require_complete()
+            .is_ok()
+            .then(|| shared.kt.head());
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),
@@ -308,11 +314,11 @@ where
                 // Every burn journaled through this head is in `burns`, so the head is complete.
                 burn_head: Some((head, at)),
                 tombstones: Vec::new(),
-                kt_head: Some(KtTreeHead {
+                kt_at: kt.as_ref().map(|_| at),
+                kt_head: kt.map(|kt| KtTreeHead {
                     tree_size: kt.size,
                     root_hash: kt.root,
                 }),
-                kt_at: Some(at),
             },
             shared.keys.signing(),
         )?)

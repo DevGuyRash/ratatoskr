@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 mod shards;
-pub use shards::SqliteShardRouter;
+pub use shards::{SpacePlacement, SqliteShardRouter};
 use std::sync::{Arc, Mutex};
 
 /// One shard. Clone shares its bounded writer and WAL reader pool.
@@ -55,6 +55,22 @@ impl SqlitePrimaryStore {
         Ok(())
     }
 }
+fn cursor(
+    db: &rusqlite::Connection,
+    space: SpaceId,
+    recipient: DeviceId,
+) -> StoreResult<Option<Seq>> {
+    let v: Option<i64> = db
+        .query_row(
+            "SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2",
+            params![space.as_bytes(), recipient.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    v.map(|v| i64_u64(v, "cursor").map(Seq)).transpose()
+}
+
 impl PrimaryStore for SqlitePrimaryStore {
     type Txn = SqliteSequencedTxn;
     async fn claims_since(
@@ -148,13 +164,6 @@ impl PrimaryStore for SqlitePrimaryStore {
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         self.database
             .read(move |db| {
-                // Keep cutover and the register in one snapshot. In-memory reads
-                // already run inside the shard writer's transaction.
-                let _snapshot = db
-                    .is_autocommit()
-                    .then(|| db.unchecked_transaction())
-                    .transpose()
-                    .map_err(sqlite_error)?;
                 check_active_space(db, space)?;
                 db.query_row(
                     "SELECT value FROM registers WHERE space_id=?1 AND key=?2",
@@ -163,6 +172,14 @@ impl PrimaryStore for SqlitePrimaryStore {
                 )
                 .optional()
                 .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                cursor(db, space, recipient)
             })
             .await
     }
@@ -303,19 +320,7 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
     async fn get_cursor(&mut self, recipient: DeviceId) -> StoreResult<Option<Seq>> {
         let s = self.space;
-        self.session
-            .call(move |db| {
-                let v: Option<i64> = db
-                    .query_row(
-                        "SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2",
-                        params![s.as_bytes(), recipient.as_bytes()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sqlite_error)?;
-                v.map(|v| i64_u64(v, "cursor").map(Seq)).transpose()
-            })
-            .await
+        self.session.call(move |db| cursor(db, s, recipient)).await
     }
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
         let s = self.space;

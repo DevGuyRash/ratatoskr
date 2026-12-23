@@ -172,7 +172,9 @@ async fn lifecycle_acceptance_and_dispute_are_durable_and_guarded() {
             .await,
     );
     assert_eq!(
-        completed(daemon.call::<ops::RequestGet>(&reference).await).state,
+        completed(daemon.call::<ops::RequestGet>(&reference).await)
+            .status
+            .state,
         RequestStateView::Accepted
     );
     let dispute = DisputeRequest {
@@ -508,7 +510,9 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
         report
     );
     assert_eq!(
-        completed(daemon.call::<ops::RequestGet>(&reference).await).state,
+        completed(daemon.call::<ops::RequestGet>(&reference).await)
+            .status
+            .state,
         RequestStateView::OperationallyClosed
     );
 }
@@ -616,8 +620,10 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
                 text: "squirrelrawsource".into(),
                 idempotency_key: RequestId::from_bytes([241; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: WakeLevel::None,
@@ -740,7 +746,10 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
     );
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: source })
+            .call::<ops::Burn>(&BurnRequest {
+                message: source,
+                preserve_for_report: None,
+            })
             .await,
     );
     tokio::time::timeout(support::WAIT, async {
@@ -957,12 +966,12 @@ async fn workflow_execution_preserves_the_daemons_default_consent_after_restart(
     };
     outcome(
         daemon.call::<ops::CoordinationApply>(&begin(second)).await,
-        Outcome::DeclinedByRecipientPolicy,
+        Outcome::DeclinedByExecutor,
     );
     // A default daemon is an agent without an affirmative dispatch manifest (§12.9).
     outcome(
         daemon.call::<ops::CoordinationApply>(&begin(first)).await,
-        Outcome::DeclinedByRecipientPolicy,
+        Outcome::DeclinedByExecutor,
     );
     daemon.restart().await;
     let state: CoordinationView = completed(

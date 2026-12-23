@@ -208,7 +208,11 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
 }
 
 /// The journal notices this endpoint holds for `principal`, in position order.
-fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+pub(crate) fn entries_of(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<IdentityNotice>> {
     let store = if own {
         kind::IDENTITY_JOURNAL
     } else {
@@ -234,7 +238,7 @@ pub(crate) fn recovery_state(
     let Some(facts) = crate::facts::load(tx, principal)? else {
         return Ok(None);
     };
-    let device_set = facts.device_set_with_trust(now, trust)?;
+    let device_set = facts.device_set_with_trust(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -343,7 +347,7 @@ pub(crate) fn withheld_from(
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
 /// endpoint's own journal for its own principal, the entries read or received for any other),
 /// with where each stands at `now`, for every principal, whether or not it has a controller set.
-fn held_recoveries(
+pub(crate) fn held_recoveries(
     tx: &Tx<'_>,
     trust: &crate::endpoint::TrustAnchors,
     now: Timestamp,
@@ -359,7 +363,7 @@ fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set_with_trust(now, trust)?;
+    let device_set = facts.clone().device_set_at(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -592,7 +596,7 @@ pub(crate) fn custody(
     let own = principal == ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
     let records = rtk_identity::replay_custody(
@@ -737,12 +741,15 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 
 /// Learn what a newly recorded journal entry says about its principal's device set: the
 /// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
         IdentityEvent::from_authority(event)
     {
         apply_device_set(ctx, &change)?;
+    }
+    if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        crate::credential_renewal::settle_due(ctx, *principal)?;
     }
     Ok(())
 }
@@ -921,6 +928,7 @@ fn record_read(
     keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    crate::credential_renewal::settle_due(ctx, principal)?;
     Ok(through)
 }
 
@@ -948,7 +956,7 @@ fn replay(
 ) -> Result<IdentityState> {
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
     let mut entries = entries(ctx.tx, principal, own)?;
@@ -1158,12 +1166,24 @@ impl Endpoint {
                 if check.principal() != ctx.principal()? {
                     return Err(SdkError::Outcome(Outcome::NotAdmitted));
                 }
+                let known = match submission {
+                    Submission::Statement(digest) => state_of(ctx, ctx.principal()?)?
+                        .statements
+                        .iter()
+                        .any(|record| record.digest == digest),
+                    _ => false,
+                };
                 let state = dry_run(ctx, &check)?;
                 match submission {
                     Submission::Statement(digest) => {
                         write_of(&state, digest)?;
                         if let IdentityEvent::Statement(statement) = &check {
                             crate::governance::check_effect(ctx, statement)?;
+                            // One that another device journaled was made from that device's
+                            // version, whoever submits it here again.
+                            if !known {
+                                crate::consent_review::submitted_here(ctx, digest)?;
+                            }
                         }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
@@ -1234,7 +1254,15 @@ impl Endpoint {
             {
                 self.apply_controller_statement(statement).await
             }
-            _ => {
+            body => {
+                if matches!(
+                    body,
+                    ControllerStatementBody::ConsentLoosen(_)
+                        | ControllerStatementBody::ConsentReplace(_)
+                ) {
+                    // Whether another device made it first is known only from the journal.
+                    self.sync_identity(client).await?;
+                }
                 let state = self
                     .submit_identity(
                         client,
@@ -1457,6 +1485,7 @@ impl Endpoint {
             }
         }
         self.run_changed(move |ctx| {
+            crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;

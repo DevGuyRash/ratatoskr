@@ -162,9 +162,10 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
-        /// Always encoded: the sealed plan is positional (RCE), so a skipped field cannot be
-        /// decoded back when a delivery is restored.
-        mail_fallback: Option<String>,
+        /// What the text says when a file had to be left out after all. Always encoded: the sealed
+        /// plan is positional (RCE), so a skipped field cannot be decoded back when a delivery is
+        /// restored.
+        file_fallback: Option<String>,
     },
     Delete {
         post: String,
@@ -182,6 +183,42 @@ enum Body {
         text: String,
     },
 }
+/// What became of a bridge's copy of a burned message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyState {
+    /// The platform took the request for every part of the post.
+    Requested,
+    /// A part may still be there. The bridge asks again.
+    Trying,
+    /// The platform refused for good.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
+}
+/// What became of the files of such a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyFiles {
+    /// It had none.
+    None,
+    /// They go with the message.
+    Included,
+    /// They outlive the request, wholly or in the platform's history.
+    Stay,
+    /// Nobody can say: the post is older than the bridge's record of its files.
+    Unnamed,
+}
+impl CopyFiles {
+    /// The files of a post on `platform` that was made with `files` of them, where that is known.
+    pub fn of(platform: Platform, files: Option<u64>) -> Self {
+        match files {
+            Some(0) => Self::None,
+            // A Discord message holds its own files, whenever it was posted.
+            None if platform != Platform::Discord => Self::Unnamed,
+            _ if rtk_policy::files_after_burn(platform.name()).is_some() => Self::Stay,
+            _ => Self::Included,
+        }
+    }
+}
 #[derive(Clone, Serialize)]
 pub struct Delivery {
     registration: rtk_types::RegistrationId,
@@ -196,13 +233,20 @@ pub struct Delivery {
     carrier: Option<SpaceId>,
 }
 impl Delivery {
-    /// Supply the URL results of separately journaled uploads to an operator-declared
-    /// media host for a URL-only MMS provider (Twilio). The files were already filtered
-    /// by `mirror`; withheld/secret/decision deliveries cannot acquire attachments here.
+    /// The files this delivery carries, already filtered by [`Self::mirror`].
+    pub fn files(&self) -> &[File] {
+        match &self.body {
+            Body::Post { files, .. } => files,
+            _ => &[],
+        }
+    }
+    /// Name an address for each file instead of carrying it, for a provider that fetches files
+    /// (Twilio). A file with no address is left out, and the text says so. Withheld, secret and
+    /// decision deliveries cannot acquire attachments here.
     pub fn with_mms_media(
         mut self,
         registration: &Registration,
-        urls: Vec<String>,
+        addresses: Vec<Option<String>>,
     ) -> Result<Self> {
         if registration.config.platform != Platform::Sms
             || self.registration != registration.config.id
@@ -210,12 +254,23 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files, .. } = &self.body else {
+        let Body::Post {
+            text,
+            files,
+            file_fallback,
+        } = &self.body
+        else {
             return Err(Outcome::PolicyDenied.into());
         };
-        if files.is_empty() || files.len() != urls.len() {
+        if files.is_empty() || files.len() != addresses.len() {
             return Err(Outcome::Malformed.into());
         }
+        let mut text = text.clone();
+        if addresses.contains(&None) {
+            let marker = file_fallback.as_deref().ok_or(Error(Outcome::Malformed))?;
+            mark_omission(&mut text, marker, Platform::Sms);
+        }
+        let urls: Vec<String> = addresses.into_iter().flatten().collect();
         for url in &urls {
             if url.len() > 4096
                 || rtk_net::Destination::parse(url).map_err(mapped)?.protocol()
@@ -224,9 +279,14 @@ impl Delivery {
                 return Err(Outcome::PolicyDenied.into());
             }
         }
-        self.body = Body::Mms {
-            text: text.clone(),
-            urls,
+        self.body = if urls.is_empty() {
+            Body::Post {
+                text,
+                files: vec![],
+                file_fallback: None,
+            }
+        } else {
+            Body::Mms { text, urls }
         };
         Ok(self)
     }
@@ -420,7 +480,7 @@ impl Delivery {
             Body::Post {
                 text,
                 files,
-                mail_fallback: _fallback,
+                file_fallback: _fallback,
             } => {
                 if matches!(registration.config.mode, Mode::RelaySealed) {
                     return Err(Outcome::CapabilityAbsent.into());
@@ -530,7 +590,7 @@ impl Delivery {
                     input.locator.as_str()
                 ),
                 files: vec![],
-                mail_fallback: None,
+                file_fallback: None,
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
@@ -540,19 +600,21 @@ impl Delivery {
                         files,
                         &input.locator,
                     )?;
-                    let mail_fallback = (registration.config.platform == Platform::Email
-                        && !files.is_empty())
+                    let file_fallback = (matches!(
+                        registration.config.platform,
+                        Platform::Email | Platform::Sms
+                    ) && !files.is_empty())
                     .then(|| locator_placeholder(&input.locator));
                     Body::Post {
                         text,
                         files,
-                        mail_fallback,
+                        file_fallback,
                     }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
                     text: input.locator.as_str().into(),
                     files: vec![],
-                    mail_fallback: None,
+                    file_fallback: None,
                 },
                 Content::Secret => return Err(Outcome::PolicyDenied.into()),
             },
@@ -585,12 +647,12 @@ impl Delivery {
         let Body::Post {
             text,
             files,
-            mail_fallback,
+            file_fallback,
         } = &self.body
         else {
             return Err(Outcome::PolicyDenied.into());
         };
-        let (bytes, thread) = fit_mail(text, files, mail_fallback.as_deref(), |text, files| {
+        let (bytes, thread) = fit_mail(text, files, file_fallback.as_deref(), |text, files| {
             crate::email::protect(
                 from,
                 &registration.config.target,
@@ -681,14 +743,39 @@ impl Delivery {
             .ok_or(Error(Outcome::NotFound))?;
         Ok(Self::new(registration, message, now, Body::Delete { post }))
     }
-    pub fn deletion_notice(platform: Platform, at: Timestamp) -> String {
+    /// What a person who burned a message reads of the copy on `platform`, posted at `at`.
+    pub fn deletion_notice(
+        platform: Platform,
+        at: Timestamp,
+        state: CopyState,
+        files: CopyFiles,
+    ) -> String {
         let minutes = at.as_millis() / 60_000;
-        format!(
-            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed. The request covers the message; attachments may remain.",
+        let state = match state {
+            CopyState::Requested => "deletion requested, not guaranteed.",
+            CopyState::Trying => "not deleted yet; the bridge keeps asking for it.",
+            CopyState::Refused => "the platform refused to delete it, or a file of it.",
+            CopyState::Kept => "it cannot be taken back from there.",
+        };
+        let mut notice = format!(
+            "copied to {} at {:02}:{:02}; {state}",
             platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
-        )
+        );
+        let files = match files {
+            CopyFiles::None => return notice,
+            CopyFiles::Included => "The request covers its files.",
+            CopyFiles::Stay => {
+                rtk_policy::files_after_burn(platform.name()).unwrap_or("Its files stay there.")
+            }
+            CopyFiles::Unnamed => {
+                "It was posted before the bridge kept the names of files: any file it had stays there."
+            }
+        };
+        notice.push(' ');
+        notice.push_str(files);
+        notice
     }
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_sdk::OutboundEvent {
@@ -919,6 +1006,9 @@ const fn platform_text_limit(platform: Platform) -> usize {
     match platform {
         Platform::Discord => 2_000,
         Platform::Telegram => 4_096,
+        // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
+        // refuses a longer one.
+        Platform::Sms => 1_530,
         _ => 32 * 1024,
     }
 }
@@ -1045,6 +1135,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                             self.registration.config.platform,
                             self.registration.config.namespace.clone(),
                             id,
+                            self.delivery.files().len(),
                             self.registration.config.id,
                             self.delivery.message,
                             self.clock.now(),
@@ -1072,6 +1163,14 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     let json: serde_json::Value = serde_json::from_slice(body).map_err(malformed)?;
     if platform == Platform::Slack {
         slack_response_outcome(body).map_err(Error::from)?;
+    }
+    if let Some(parts) = json.get("bridge_parts") {
+        // The text and each of its files are apart there; the custodian names them all, so that a
+        // burn takes back every one.
+        let parts: Vec<String> = serde_json::from_value(parts.clone()).map_err(malformed)?;
+        let id = parts.join(" ");
+        crate::store::check_post(&id)?;
+        return Ok(Some(id));
     }
     let value = match platform {
         Platform::Slack => json.get("ts"),

@@ -16,18 +16,44 @@ use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 use std::sync::Arc;
 
 struct Agent {
+    pki: Pki,
     clock: ManualClock,
     member: Member,
     controller: SigningKey,
 }
 
 impl Agent {
+    /// An agent as its daemon finds it after enrollment, with its operator's lists.
+    async fn undecided() -> Self {
+        let clock = ManualClock::new(Timestamp::from_millis(1_900_000_000_000));
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let held = rtk_types::KeyCustody::PrincipalHeld;
+        let feeds = pki.feeds(1);
+        let member =
+            Member::enroll_undecided(&pki, 7, PrincipalKind::Agent, feeds, held, false).await;
+        let own = |role: &str| (pki.org, role.to_owned());
+        let lists = rtk_policy::AgentConsentPolicy {
+            own_org: Some(pki.org),
+            allowed_org_roles: [own("human"), own("agent")].into(),
+            ..Default::default()
+        };
+        member.endpoint.set_agent_policy(lists).await.unwrap();
+        let controller = common::controller_key(member.principal);
+        Self {
+            pki,
+            clock,
+            member,
+            controller,
+        }
+    }
+
     async fn new() -> Self {
         let clock = ManualClock::new(Timestamp::from_millis(1_900_000_000_000));
         let pki = Pki::new(Arc::new(clock.clone()));
         let member = Member::enroll(&pki, 7, PrincipalKind::Agent).await;
         let controller = common::controller_key(member.principal);
         Self {
+            pki,
             clock,
             member,
             controller,
@@ -198,6 +224,37 @@ async fn only_a_controller_issues_a_version_and_only_the_reviewed_rules() {
         .issue_consent(agent.signed(due, &agent.controller))
         .await
         .unwrap();
+}
+
+/// F3: the reference manifest nobody signed lets no stranger in by itself; what the person who
+/// controls the agent approved does.
+#[tokio::test(flavor = "multi_thread")]
+async fn introductions_wait_until_a_controller_approved_the_reference() {
+    let agent = Agent::undecided().await;
+    let stranger = Member::enroll(&agent.pki, 43, PrincipalKind::Agent).await;
+    common::introduce(&stranger, &agent.member).await;
+    let endpoint = &agent.member.endpoint;
+    endpoint.install_reference_consent().await.unwrap();
+    let introduce = || {
+        let peer = agent.member.principal;
+        let direct = SpaceKind::Direct { peer };
+        decision(
+            &agent.pki,
+            &stranger,
+            &agent.member,
+            SpaceTemplate::Direct,
+            direct,
+        )
+    };
+    let held = introduce().await;
+    assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
+    assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
+
+    // The approval decides what waited, and what comes after it.
+    agent.review().await;
+    assert!(endpoint.airlock().await.unwrap().is_empty());
+    let admitted = introduce().await;
+    assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
 }
 
 /// §12.9: a person is asked about every contact and admission, and a service declines contact and

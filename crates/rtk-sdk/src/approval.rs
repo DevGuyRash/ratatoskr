@@ -52,6 +52,19 @@ impl rtk_proto::Statement for Revocation {
 }
 
 impl crate::Endpoint {
+    /// The members of `space` its policy names as approvers, without `excluded` (§6.9).
+    pub async fn approvers(
+        &self,
+        space: SpaceId,
+        excluded: Vec<PrincipalId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            Ok(named_approvers(&record, &excluded, ctx.now))
+        })
+        .await
+    }
+
     /// Withdraw this principal's approval before its durable consumption. A false result
     /// tells the approver that the observed commit point has already passed (§6.9).
     pub async fn revoke_approval(
@@ -164,13 +177,7 @@ pub(crate) fn record_revocation(
     bytes: &[u8],
 ) -> Result<()> {
     let revocation: Signed<Revocation> = rtk_codec::from_slice(bytes)?;
-    let value = revocation.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    let value = facts::sent(ctx, sender, device, &revocation)?;
     if value.device != device
         || value.approval.statement.approver_principal != sender
         || value.message.space != space
@@ -255,13 +262,7 @@ pub(crate) fn record_ceremony(
     body: &[u8],
 ) -> Result<()> {
     let mut evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
-    evidence.signed_approval.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    facts::sent(ctx, sender, device, &evidence.signed_approval)?;
     if evidence.signed_approval.digest()? != evidence.approval
         || evidence.signed_approval.statement.space_id != space
         || evidence.signed_approval.statement.approver_principal != sender
@@ -280,18 +281,18 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
         || (record.policy.policy.approvals_on_e3 && descriptor.effect_class == EffectClass::E3)
 }
 
-/// The approvers a request's approval is counted against: the space members holding
-/// `approval:sign`, never the requester itself.
-fn named_approvers(
+/// The approvers a space's policy names (§6.9): the members holding `approval:sign`, never one of
+/// `excluded`, such as the requester itself.
+pub(crate) fn named_approvers(
     record: &SpaceRecord,
-    requester: PrincipalId,
+    excluded: &[PrincipalId],
     now: Timestamp,
 ) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
-        .filter(|principal| **principal != requester)
+        .filter(|principal| !excluded.contains(principal))
         .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
@@ -299,6 +300,22 @@ fn named_approvers(
 
 fn consumed(tx: &Tx<'_>, digest: &ApprovalDigest) -> Result<bool> {
     tx.exists(kind::APPROVAL_CONSUMED, &digest.0)
+}
+
+/// Whether `approver` has decided on `request` and the decision still stands.
+pub(crate) fn decided(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    request: RequestId,
+    approver: PrincipalId,
+) -> Result<bool> {
+    let held = held_for(ctx, record.space, request, None, |_| true)?;
+    Ok(held.iter().any(|(held, _)| {
+        let approval = &held.approval.statement;
+        held.principal == approver
+            && approval.policy_generation == record.policy.generation
+            && ctx.now < approval.expiry
+    }))
 }
 
 /// Evaluate the approvals held for `held`'s request and the operation `op` with `args` now,
@@ -369,7 +386,7 @@ fn evaluate(
         schema: &descriptor.args_schema_id,
         scope: ceremony::operation_scope(op, args, held.message())?,
         request,
-        named: named_approvers(record, held.requester, ctx.now),
+        named: named_approvers(record, &[held.requester], ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: descriptor.ceremony_required,
         at: ctx.now,
@@ -468,7 +485,7 @@ pub(crate) fn judge(
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
         };
-        let Ok(devices) = approver.device_set_with_trust(ctx.now, &ctx.inner.trust) else {
+        let Ok(devices) = approver.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust) else {
             continue;
         };
         let Some(device) = devices

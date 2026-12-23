@@ -12,7 +12,8 @@
 //! and probation), §13.4 and §13.9 (link fetches through the link service; non-enumeration and
 //! the uniform not-found), §15.1–§15.2 (one single-writer actor per space, store-once fan-out
 //! with pointer queues, catch-up, bounded channels and worker pools, `overloaded`), §17.3
-//! (socketless members through frame sinks), §17.5 (feeds of Listed transparent spaces),
+//! (socketless members through frame sinks), §6.2, §6.9 and §17.5 (search, reaction ranking and
+//! feeds of transparent spaces),
 //! §18.1–§18.3 and §18.6–§18.7 (federation by peering: forwarding to a space's one sequencer,
 //! handle resolution through the hosting peer's KT, revocations first, route headers and
 //! message-ID deduplication; sequencer leases and generations), §4.6 and §12.9 (each
@@ -48,10 +49,12 @@ pub mod burn_feed;
 pub mod retention_policy;
 pub mod witnessing;
 
+mod acknowledgment;
 mod authority;
 pub mod blob;
 mod broker;
 pub mod budget;
+mod closure;
 pub mod config;
 mod context;
 mod delivery_outcome;
@@ -61,6 +64,7 @@ mod e1;
 pub mod endpoint_evidence;
 pub mod endpoint_feeds;
 pub mod endpoint_state;
+mod enrollment_relay;
 mod error;
 pub mod federation;
 mod feed;
@@ -83,17 +87,22 @@ mod links;
 mod member_hook;
 pub mod metadata;
 pub mod mls;
+mod object_store;
+mod org_root;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
 mod ping_hook;
 pub mod policy;
 mod pool;
+mod posts;
 mod push;
+pub mod quorum;
 #[cfg(feature = "raft")]
 mod raft;
 #[cfg(feature = "raft")]
 mod raft_store;
+pub mod read_claim;
 pub mod registration;
 mod router;
 mod server;
@@ -124,8 +133,8 @@ pub use push::{
 };
 pub use router::{
     AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
-    DeviceCodeService, FrameService, FrameSink, LinkRequest, LinkResponse, LinkService, Pending,
-    Router, SecretRevocations, ServiceRequest,
+    DeviceCodeService, FrameService, FrameSink, LinkAnswer, LinkRequest, LinkResponse, LinkService,
+    Listing, Pending, Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{refusal, refusal_floor};

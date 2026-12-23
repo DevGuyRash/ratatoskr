@@ -23,7 +23,33 @@ pub struct UpResult {
     pub embedded_broker: bool,
     #[schemars(with = "Via<ProposalId>")]
     pub recovery_proposal: ProposalId,
+    pub consent: ConsentStanding,
     pub classes: ClassReport,
+}
+
+/// Who reviewed what this principal accepts from others, and until when that holds (§25 F3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentStanding {
+    pub state: ConsentReviewState,
+    /// The last day on which allowances are issued again without a new review.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub due: Option<Timestamp>,
+    pub explanation: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsentReviewState {
+    /// A person: every introduction and invitation asks.
+    AskedEachTime,
+    /// The reference manifest, which nobody approved.
+    Unreviewed,
+    /// A version signed with a controller key this installation holds.
+    SelfReviewed,
+    /// A version signed with a controller key that is kept elsewhere.
+    Reviewed,
+    /// The review ended, and allowances run out.
+    Lapsed,
 }
 
 /// Earned classes and their basis, computed only by the daemon platform classifier.
@@ -74,6 +100,42 @@ pub struct DaemonStatus {
     /// nothing is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// What certifies an agent of this installation, should have been renewed by now and was not
+    /// (PRD §4.1, §4.7). Absent while every renewal happens when it is due.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expiring: Vec<Expiring>,
+    /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
+    /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
+    /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
+    /// given up with `space.leave`; its members may invite the device again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SpaceId>>")]
+    pub rejoining: Vec<SpaceId>,
+}
+
+/// Something an agent works with that ends soon, or has ended, because its renewal did not happen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Expiring {
+    /// The agent.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub what: ExpiringThing,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+    /// Whether it has ended.
+    pub lapsed: bool,
+    /// Who has to do what, in words for a person.
+    pub remedy: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpiringThing {
+    /// The principal credential, with which the agent opens every broker session.
+    Credential,
+    /// The allowances of the agent's consent manifest, which a person has to review every 90 days
+    /// (PRD §25 F3).
+    ConsentReview,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
@@ -177,17 +239,72 @@ pub struct TemplateApplyRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JoinRequest {
-    #[schemars(with = "Via<SpaceId>")]
-    pub space: SpaceId,
+    /// The Listed or Unlisted space to ask, unless a link says where to join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
+    /// Redeem a join link instead of asking (§13.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<JoinLinkInput>,
+    #[serde(default)]
     pub note: String,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub introduction: Option<MessageRef>,
+}
+
+/// A join or enrollment link to redeem: its public ID, and its URL in the caller's own staging namespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JoinLinkInput {
+    #[schemars(with = "Via<rtk_types::LinkId>")]
+    pub link: rtk_types::LinkId,
+    /// The shared URL with its fragment, which never travels in a request body.
+    pub credential_transfer: crate::dto::TransferId,
+    /// The passphrase of an L2 link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_transfer: Option<crate::dto::TransferId>,
+}
+
+/// Where a request to join or a redeemed join link stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct JoinView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub state: crate::dto::RequestStateView,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+    pub accepted: bool,
+    /// For a redeemed link: what to compare with its creator, over a channel the host does not
+    /// control, before they admit this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// For a redeemed link: where it leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_of: Option<GuestOfView>,
+}
+
+/// The space a join link leads to. Whoever joins by it is a guest there: it reads every thread
+/// from then on, sends text in the ones the link names, and holds no other right (§13.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GuestOfView {
+    /// What the link's creator calls the space.
+    pub space_name: String,
+    /// Who made the link and decides.
+    pub creator: Option<crate::dto::LinkPartyView>,
 }
 
 /// Approve or decline a pending join request with any required ceremony.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JoinDecisionRequest {
+    /// Needed only where the ID names requests into several spaces: whoever asks chooses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub approve: bool,
@@ -203,6 +320,19 @@ pub struct MemberRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+}
+
+/// Invite a principal to a group space (§4.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub target: PrincipalTarget,
+    /// A short note for the invitee, shown to its controller as untrusted text (§12.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 4096))]
+    pub note: Option<String>,
 }
 
 /// Address a device by its existing tier-0 ID.
@@ -270,6 +400,28 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
+    /// At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions
+    /// end, nothing it sends is taken any more, and its credential is not renewed. What it already
+    /// received stays with it.
+    Expel {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+    },
+    /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
+    CancelTicket {
+        #[schemars(description = "Canonical RCE artifact: EnrollmentTicket.")]
+        ticket: Rce<rtk_identity::EnrollmentTicket>,
+    },
+    /// On the enrolling device: send the ticket's claim to the org's identity authority through
+    /// the broker this device is provisioned for, and take on the identity it approves. When the
+    /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
+    /// claim can be carried by hand instead.
+    SubmitClaim {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
+    },
     /// On the new device: take on the identity the approval admits this device to, from a
     /// linking device or from a redeemed enrollment ticket.
     Install {
@@ -323,6 +475,33 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
         )]
         claim: Rce<rtk_identity::TicketClaim>,
+    },
+    /// On the enrolling device: redeem an enrollment link (§13.5, verb `enroll`). The first call
+    /// opens it, and says what to compare with its creator. The same call again asks whether the
+    /// creator decided, and installs the identity once it did. A human's first device confirms
+    /// its keys in a ceremony in between, as with a ticket handed over by hand.
+    RedeemLink {
+        link: JoinLinkInput,
+        /// For a human's first device: as for a ticket.
+        #[serde(default, with = "super::intent::hex32_option")]
+        #[schemars(schema_with = "super::intent::hex32_option::schema")]
+        recipient: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+        )]
+        confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+        )]
+        authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
+    },
+    /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
+    /// person's recovery client (`rtkd recovery use`), which certifies this device.
+    RecoverDevice {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
     },
     /// On a new device, when every device of its principal was lost (§4.6): take part in the
     /// recovery a native client authorized with the principal's recovery signer. Returns the
@@ -398,13 +577,16 @@ pub enum EnrollLink {
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TicketPrincipal {
     /// An agent: its device generates its key and two controller keys.
     Agent,
     /// A human's first device, which also sets up the recovery signer.
     Human,
+    /// A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every
+    /// member of its spaces sees the operator.
+    Service { operator: String },
 }
 
 /// Public reference to a pending headless enrollment. Polling requires the device key.
@@ -499,6 +681,45 @@ pub struct ProposalRequest {
     pub proposal: ProposalId,
 }
 
+/// What this device last saw of its own principal's key-transparency entry (§7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelfMonitorState {
+    /// Never checked: without the operator's `monitoring` file nothing looks.
+    Unchecked,
+    Fresh,
+    Stale,
+    /// The entry lists something this device's principal has not said it added.
+    Alert,
+    Contradicted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityAlert {
+    /// The name `device.accept-alerts` approves it by.
+    pub id: String,
+    /// The device, when the alert is about one.
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub device: Option<DeviceId>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityAlerts {
+    pub state: SelfMonitorState,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub alerts: Vec<IdentityAlert>,
+}
+
+/// Say that the named alerts are about the principal's own additions. A separated confirmation
+/// decides; the others stay raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityAlertsAcceptRequest {
+    pub alerts: Vec<String>,
+}
+
 /// Canonical proposal, rendered by the separated ceremony client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposalView {
@@ -525,6 +746,20 @@ pub struct ConfirmRequest {
     pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
     #[schemars(with = "Via<ProposalId>")]
     pub proposal: ProposalId,
+}
+
+/// A decision another member asked the space's approvers for, that the caller, one of them, has not
+/// made. `approval.propose` on `message` prepares it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAskView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub requester: PrincipalId,
+    pub operation: String,
+    /// What it would do, from its typed arguments: for a bridge, which one, on which platform, who
+    /// operates it and what it keeps.
+    pub rendered: String,
 }
 
 /// Prepare or submit an approval; only canonical signed decisions authorize consumption.
@@ -580,14 +815,47 @@ pub struct ConsentView {
         description = "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
     )]
     pub manifest: Rce<rtk_proto::Signed<rtk_proto::ConsentManifest>>,
+    /// Every unexpired allow in the caller's own standing manifest. `null` when `manifest` is a
+    /// published in-group projection, which is not a standing manifest.
+    pub allowances: Option<Vec<StandingAllowance>>,
+}
+
+/// One standing allowance, with the two flags of `rtk consent ls` (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StandingAllowance {
+    /// The rule's index in the manifest, as `consent.narrow` names it.
+    pub rule: u32,
+    #[schemars(with = "Via<rtk_proto::ConsentSubject>")]
+    pub subject: rtk_proto::ConsentSubject,
+    #[schemars(with = "Via<rtk_proto::ConsentAction>")]
+    pub action: rtk_proto::ConsentAction,
+    #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+    pub scope: rtk_proto::ConsentScope,
+    #[schemars(with = "Option<Via<WakeLevel>>")]
+    pub ceiling: Option<WakeLevel>,
+    #[schemars(with = "Option<Via<rtk_proto::BridgeTarget>>")]
+    pub bridge: Option<rtk_proto::BridgeTarget>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    /// The earliest manifest version held here that carried this rule without a break.
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    /// `null` when the versions held here do not reach back to where the allowance began.
+    pub older_than_30_days: Option<bool>,
+    /// The rule names a role, group, org or everyone, so whom it admits can grow without a
+    /// change to the manifest.
+    pub grows_with_membership: bool,
 }
 
 /// Read the consent projection for a principal and optional space.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentRequest {
-    #[schemars(with = "Via<PrincipalId>")]
-    pub principal: PrincipalId,
+    /// The caller when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    #[serde(default)]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
 }
@@ -710,6 +978,68 @@ pub struct KeyView {
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
+}
+
+/// Read or rotate this endpoint's custodian key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianKeyRequest {
+    /// The key to replace, in hexadecimal: a request repeated after its answer was lost then
+    /// rotates once. The present key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+}
+
+/// This endpoint's custodian, by its public keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CustodianKeyView {
+    /// The key secrets are sealed to, in hexadecimal.
+    pub key: String,
+    /// The key its statements are signed with, in hexadecimal. A rotation keeps it.
+    pub statement_key: String,
+    /// The keys it rotated away from, newest first. Each is destroyed.
+    pub earlier: Vec<String>,
+    /// Whether key transparency carries the key, for an installed custodian. One of a user
+    /// install is not published.
+    pub published: Option<bool>,
+}
+
+/// Name an org whose root this endpoint pins; the caller's own when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgRootRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
+}
+
+/// Follow a rotation or a declared compromise of an org's root.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgRootApplyRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: OrgRootStatement, as `rtkd org-root` printed it. It proves itself against the pinned root and its signers."
+    )]
+    pub statement: Rce<rtk_identity::OrgRootStatement>,
+}
+
+/// An org's root as this endpoint trusts it now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgRootView {
+    #[schemars(with = "Via<OrgId>")]
+    pub org: OrgId,
+    /// The root key in hexadecimal, for a person to compare.
+    pub root: String,
+    /// How often the org has rotated its root.
+    pub generation: u64,
+    /// Set once the root was declared compromised: the org's admissions are stale until another
+    /// root is pinned by hand.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub compromised_since: Option<Timestamp>,
+    /// The signers a rotation needs beside the root, in hexadecimal.
+    pub signers: Vec<String>,
+    /// How many of them. None were pinned when this is 0, and the root changes only by hand.
+    pub signer_threshold: u8,
 }
 
 /// Read one role document.
@@ -859,7 +1189,89 @@ pub struct AuthorityView {
     pub rights: Vec<rtk_policy::Right>,
     pub roles: Vec<HeldRoleView>,
     pub grants: Vec<ScopedGrantView>,
+    /// How the member came by a join link, while it is a guest (§13.5). Its rights are then what
+    /// the link leaves it, whatever a role or a grant says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestView>,
     pub decision: Option<AuthorityDecisionView>,
+    /// What `authority.set` states about the member now.
+    pub stated: MemberAuthority,
+}
+
+/// What the space's policy issuer states about one member (§12.1, §12.2). Each write names all of
+/// it: what is left out is withdrawn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemberAuthority {
+    /// Rights the member does not have here, whatever its roles and grants confer.
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub withheld_rights: Vec<rtk_policy::Right>,
+    /// Operations the member may not carry out, by name.
+    pub withheld_operations: Vec<String>,
+    /// The enforcement class the member needs to use a right (§12.6).
+    pub minimum_enforcement: Vec<RightMinimum>,
+    /// Whether the member may disclose the space's content over paths the host can read (§3.5). A
+    /// host-confidential space refuses it.
+    pub host_exports: bool,
+    /// What the member may take out of the space, and to whom (§7.9).
+    pub exports: Vec<ExportPermission>,
+    /// The contained secret uses the member may be handed, where the space names them (§7.11).
+    pub contained_secret_uses: Vec<String>,
+}
+
+/// The enforcement class one right needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RightMinimum {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+}
+
+/// Leave to take content of one space, or of one thread of it, into another for exactly this
+/// audience: `project` for a selection, `declassify` where the destination protects it less. It
+/// lasts as long as a capability token at most.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPermission {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<SpaceId>")]
+    pub destination: SpaceId,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub audience: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+/// State one member's authority at the policy generation `authority.get` shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoritySetRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    pub authority: MemberAuthority,
+}
+
+/// A guest: it reads every thread since it joined and sends text in the named ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GuestView {
+    #[schemars(with = "Via<rtk_types::LinkId>")]
+    pub link: rtk_types::LinkId,
+    /// Who created the link and admitted the guest, and whether they compared codes with it.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub creator: PrincipalId,
+    pub approved: bool,
+    #[schemars(with = "Vec<Via<ThreadId>>")]
+    pub threads: Vec<ThreadId>,
 }
 
 /// A named role a member holds and the version in force.

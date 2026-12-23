@@ -44,7 +44,7 @@ where
     Ok(lease)
 }
 
-fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
+pub(crate) fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
     match outcome {
         rtk_store::AppendOutcome::Committed(head) => AuthorityAck {
             position: head.position,
@@ -76,15 +76,12 @@ where
     if status.version == 0 || status.issued_at > now {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let anchor = shared
-        .anchor(status.org)
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-    let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-    let authorities = anchor.authorities.clone();
+    let trust = crate::org_root::trust(shared, status.org).await?;
     let checked = submit.status.clone();
     crate::space::run_compute(shared, move || {
+        let (root, authorities) = trust.current()?;
         if authorities.iter().any(|authority| {
-            authority.verify(&root, now).is_ok()
+            authority.verify(root, now).is_ok()
                 && authority.issued_at <= checked.statement.issued_at
                 && checked.verify(&authority.key).is_ok()
         }) {
@@ -159,6 +156,45 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    commit_revocation(shared, sessions, &caller.credential, submit).await
+}
+
+/// Expel a principal on the word of the identity authority that certified it (§4.1, §4.7): its
+/// sessions end, nothing it sends is taken, and it is certified no more.
+pub(crate) async fn revoke_member<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    submit: crate::wire::MemberRevoke,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let RevocationTarget::Principal(principal) = submit.revocation.target else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
+    crate::identity::authority_access(shared, &submit.access, principal).await?;
+    // As of its issuance: one that lapsed since still says whose it is.
+    let credential = &submit.credential;
+    let verified =
+        crate::session::verify_credential(shared, credential, credential.statement.issued_at)
+            .await?;
+    if verified.principal_id != principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    commit_revocation(shared, sessions, credential, submit.revocation).await
+}
+
+async fn commit_revocation<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    submit: RevokeSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let now = shared.now();
     let skew = if submit.requested_at > now {
         submit.requested_at.saturating_since(now)
@@ -186,7 +222,7 @@ where
             &event,
             event.dedup_key()?,
             crate::journal::AuthorityData {
-                credential: Some(caller.credential.clone()),
+                credential: Some(credential.clone()),
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
@@ -196,9 +232,9 @@ where
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
     if let Some(federation) = &shared.federation {
-        federation.broadcast(&caller.credential, &event);
+        federation.broadcast(credential, &event);
     }
-    tracing::info!(%principal, "revocation committed and enforced");
+    tracing::info!(?scope, "revocation committed and enforced");
     Ok(ack(&outcome))
 }
 
@@ -414,11 +450,9 @@ where
                 break;
             };
             for entry in entries {
-                // Certified status records are a different journal payload, not revocations.
-                if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
-                }
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                };
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;
                 };
@@ -498,7 +532,7 @@ where
     let principal = caller.principal;
     let audience = data_encoding::HEXLOWER.encode(shared.broker_id().as_bytes());
     let holder = caller.key.to_bytes();
-    let filter = shared
+    shared
         .journals
         .compute()
         .submit(move || {
@@ -528,22 +562,57 @@ where
         // Each change is a new version; an identical retry is answered by the journal's dedup.
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let committed = shared
+    let outcome = shared
         .journals
         .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
-        .await;
-    let mut consent = shared.consent.lock().unwrap_or_else(|e| e.into_inner());
-    let outcome = match committed {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // The journal decides what is in force; the next read derives it again.
-            consent.remove(&caller.principal);
-            return Err(error);
-        }
-    };
-    consent.insert(caller.principal, Some(Arc::new(filter)));
+        .await?;
     Ok(ack(&outcome))
 }
+
+/// Take the caller's choice of quiet hours: grants of its wakes are computed from it (§11.2).
+pub(crate) async fn quiet_hours<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    submit: crate::wire::QuietHoursSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // The latest choice stands, so one dated ahead would shut out every later one.
+    if submit.hours.is_some_and(|hours| !hours.is_valid())
+        || submit.at > shared.now().saturating_add(CLOCK_SKEW)
+    {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    let event = AuthorityEvent::QuietHoursChange {
+        principal: caller.principal,
+        at: submit.at,
+        hours: submit.hours,
+    };
+    let scope = event.scope();
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let current = shared.journals.quiet_hours(caller.principal).await?;
+    if current
+        .is_some_and(|(at, hours)| submit.at < at || (submit.at == at && submit.hours != hours))
+    {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    let held = current.and_then(|(_, hours)| hours);
+    if submit.tighten && !rtk_wake::quiet_hours_tighten(held.as_ref(), submit.hours.as_ref()) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let outcome = shared
+        .journals
+        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+        .await?;
+    Ok(ack(&outcome))
+}
+
+/// How far ahead of the broker a device's clock may run.
+const CLOCK_SKEW: DurationMs = DurationMs::from_mins(5);
 
 /// How often a principal's declared availability may change (§13.1).
 const AVAILABILITY_CHANGE: DurationMs = DurationMs::from_millis(3_600_000);

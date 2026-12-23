@@ -106,8 +106,7 @@ impl SealedBody {
     }
 
     /// The padded plaintext MLS encrypts and its bucket: the body's length-prefixed encoding,
-    /// zero-filled up to the smallest configured bucket (§5 size-padding buckets). With no
-    /// buckets the bucket is the exact length. Refused when the body exceeds every bucket.
+    /// zero-filled up to its bucket ([`SizeBucket::choose`], §5 size-padding buckets).
     pub fn to_plaintext(
         &self,
         buckets: &[u32],
@@ -115,9 +114,8 @@ impl SealedBody {
         let encoded = self.encode()?;
         let mut framed = Zeroizing::new(Vec::with_capacity(encoded.len() + 10));
         rtk_codec::write_bytes(&mut framed, &encoded);
-        let bucket = SizeBucket::choose(framed.len(), buckets).ok_or(ProtoError::Invalid(
-            "sealed body: larger than every size bucket",
-        ))?;
+        let bucket = SizeBucket::choose(framed.len(), buckets)
+            .ok_or(ProtoError::Invalid("sealed body: too large"))?;
         let padded_len =
             usize::try_from(bucket.0).map_err(|_| ProtoError::Invalid("sealed body: bucket"))?;
         framed.resize(padded_len, 0);

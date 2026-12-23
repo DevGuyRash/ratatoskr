@@ -53,6 +53,7 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    last_at: rtk_types::Timestamp,
 }
 
 struct SessionHandle {
@@ -100,12 +101,19 @@ struct Inner<P, J> {
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
+    /// Whether endpoints may replay the journal in their session, and the requests a restore
+    /// marked `evidence-gap`.
+    serve_evidence: AtomicBool,
+    gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
     after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
     receipts: AtomicU64,
     overload_sends: AtomicU64,
+    /// What the next questions about a quorum wake are answered; met, once this is used up.
+    quorum_answers:
+        StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
@@ -119,6 +127,8 @@ struct Inner<P, J> {
     journal_pages: StdMutex<JournalPage>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
+    /// What every search of a transparent space finds.
+    found: StdMutex<Vec<rtk_broker::wire::FoundPost>>,
 }
 
 /// The identity-journal pages the in-test broker answers with: each read gets one genuine entry
@@ -180,11 +190,14 @@ where
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
+                serve_evidence: AtomicBool::new(false),
+                gaps: StdMutex::new(BTreeSet::new()),
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 overload_sends: AtomicU64::new(0),
+                quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
@@ -193,7 +206,44 @@ where
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 peers: StdMutex::new(Vec::new()),
+                found: StdMutex::new(Vec::new()),
             }),
+        }
+    }
+
+    /// Let endpoints replay the evidence journal in their own session, as the shipped broker does.
+    pub fn serve_evidence(&self) {
+        self.inner.serve_evidence.store(true, Ordering::SeqCst);
+    }
+
+    /// Mark a request as a restore without a complete evidence journal does (§19 step 4).
+    pub fn mark_evidence_gap(&self, request: rtk_types::RequestId) {
+        self.inner.gaps.lock().unwrap().insert(request);
+    }
+
+    async fn evidence_page(
+        &self,
+        query: &rtk_broker::endpoint_evidence::SyncRequest,
+    ) -> rtk_broker::endpoint_evidence::EvidencePage {
+        let scope = Scope::Space(query.space);
+        let journal = &self.inner.journal;
+        let head = journal.head(scope).await.unwrap();
+        rtk_broker::endpoint_evidence::EvidencePage {
+            entries: journal
+                .read_from(scope, query.after + 1, 128)
+                .await
+                .unwrap(),
+            head: Signed::sign(
+                rtk_broker::endpoint_evidence::EvidenceHead {
+                    space: query.space,
+                    nonce: query.nonce,
+                    head,
+                    at: self.inner.clock.now(),
+                    claims: BTreeMap::new(),
+                },
+                &self.inner.key,
+            )
+            .unwrap(),
         }
     }
 
@@ -214,38 +264,6 @@ where
             .as_ref()
             .ok()
             .map(|page| page.query.clone())
-    }
-
-    /// Dedicated audit-store fixture; tests use a separate broker instance so this is never
-    /// mixed into the execution-evidence journal.
-    pub async fn audit_record(
-        &self,
-        space: SpaceId,
-        event: rtk_retention::audit::AuditEvent,
-    ) -> Signed<rtk_retention::audit::AuditRecord> {
-        let scope = Scope::Space(space);
-        self.inner
-            .journal
-            .advance_generation(scope, Generation(1), self.inner.id)
-            .await
-            .unwrap();
-        let head = self.inner.journal.head(scope).await.unwrap();
-        let log = rtk_retention::audit::AuditLog::from_head(head);
-        let signed = log.prepare(event, Generation(1), &self.inner.key).unwrap();
-        let entry = &signed.statement.entry;
-        self.inner
-            .journal
-            .append_cas(
-                scope,
-                entry.position(),
-                self.lease(),
-                entry.prev_hash(),
-                entry.dedup_key(),
-                entry.body().to_vec(),
-            )
-            .await
-            .unwrap();
-        signed
     }
 
     pub fn key(&self) -> VerifyingKey {
@@ -269,6 +287,11 @@ where
     /// would.
     pub fn sign_identity_logs_with(&self, key: SigningKey) {
         *self.inner.identity_signer.lock().unwrap() = Some(key);
+    }
+
+    /// What every search of a transparent space finds from now on, genuine or not.
+    pub fn set_found(&self, posts: Vec<rtk_broker::wire::FoundPost>) {
+        *self.inner.found.lock().unwrap() = posts;
     }
 
     /// The peers named in the directory this broker signs.
@@ -318,6 +341,13 @@ where
     /// lease does.
     pub fn fence_next(&self, count: u64) {
         self.inner.fence_next.store(count, Ordering::SeqCst);
+    }
+
+    pub fn answer_quorums(
+        &self,
+        answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
+    ) {
+        *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
@@ -552,6 +582,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
         Ok(())
@@ -711,6 +742,62 @@ where
                 }
             }]);
         }
+        if frame.is::<rtk_broker::wire::SpaceSearch>() {
+            let results = rtk_broker::wire::SpaceSearchResults {
+                posts: self.inner.found.lock().unwrap().clone(),
+                continue_before: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &results).ok()?]);
+        }
+        if frame.op == "endpoint.evidence"
+            || frame.op == rtk_broker::endpoint_evidence::EVIDENCE_GAP
+        {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            if !self.inner.serve_evidence.load(Ordering::SeqCst) {
+                let refused = Refused {
+                    outcome: Outcome::JournalUnavailable,
+                };
+                return Some(vec![Frame::wrap(frame.corr, &refused).ok()?]);
+            }
+            let body = if frame.op == "endpoint.evidence" {
+                let query: Signed<rtk_broker::endpoint_evidence::SyncRequest> =
+                    rtk_codec::from_slice(&frame.body).ok()?;
+                rtk_codec::to_vec(&self.evidence_page(query.verify(&key).ok()?).await)
+            } else {
+                let query: Signed<rtk_broker::endpoint_evidence::GapRequest> =
+                    rtk_codec::from_slice(&frame.body).ok()?;
+                let request = query.verify(&key).ok()?.request;
+                rtk_codec::to_vec(&self.inner.gaps.lock().unwrap().contains(&request))
+            };
+            return Some(vec![Frame {
+                body: body.ok()?,
+                ..frame
+            }]);
+        }
+        if frame.is::<rtk_proto::CursorRead>() {
+            let read: rtk_proto::CursorRead = frame.open().ok()?;
+            let principal = {
+                let state = self.inner.state.lock().await;
+                state.sessions.get(&session).map(|handle| handle.principal)
+            }?;
+            let after = Seq(read.after.0 + 1);
+            let max = usize::try_from(read.max).ok()?;
+            let primary = &self.inner.primary;
+            let items = primary.read_space_from(read.space, after, max).await.ok()?;
+            let mut through = read.after;
+            let mut out = Vec::new();
+            for item in items {
+                let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
+                through = item.seq;
+                out.push(Frame::wrap(0, &routed(&deliver, principal)).ok()?);
+            }
+            let end = CursorEnd {
+                space: read.space,
+                through,
+            };
+            out.push(Frame::wrap(frame.corr, &end).ok()?);
+            return Some(out);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
             let mut out = Vec::new();
@@ -731,10 +818,8 @@ where
                     let state = self.inner.state.lock().await;
                     state.sessions.get(&session).map(|handle| handle.principal)
                 };
-                let mut through = cursor.after;
                 for item in items {
                     let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
-                    through = item.seq;
                     let deliver = match principal {
                         Some(principal) => routed(&deliver, principal),
                         None => deliver,
@@ -754,7 +839,8 @@ where
                         0,
                         &CursorEnd {
                             space: cursor.space,
-                            through: head.max(through.min(head)),
+                            // As the product's broker: where the space stands.
+                            through: head,
                         },
                     )
                     .ok()?,
@@ -1095,6 +1181,23 @@ where
                 .ok()?,
             ]);
         }
+        if frame.is::<rtk_broker::quorum::QuorumWatch>() {
+            let watch: rtk_broker::quorum::QuorumWatch = frame.open().ok()?;
+            let answer = self.inner.quorum_answers.lock().unwrap().pop_front();
+            let answer = match answer.unwrap_or(Ok(rtk_broker::quorum::QuorumDecision::Fired)) {
+                Ok(decision) => Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::quorum::QuorumState {
+                        space: watch.space,
+                        id: watch.id,
+                        decision,
+                        arrived: Default::default(),
+                    },
+                ),
+                Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }),
+            };
+            return Some(vec![answer.ok()?]);
+        }
         if frame.is::<rtk_broker::wire::AuthorityHeadsRead>() {
             return Some(vec![
                 Frame::wrap(
@@ -1239,12 +1342,19 @@ where
         if header.sender_device != device {
             return refuse(Outcome::PolicyDenied);
         }
-        let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
-            return refuse(Outcome::Malformed);
+        // A clear message is taken as it comes: what a member makes of it is the members' to
+        // decide, and the real broker's checks have their own tests.
+        let epoch = if let Ok(clear) = rtk_proto::ClearMessage::decode(&send.mls) {
+            clear.epoch()
+        } else {
+            let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
+                return refuse(Outcome::Malformed);
+            };
+            if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
+                return refuse(Outcome::HeaderMismatch);
+            }
+            envelope.epoch
         };
-        if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
-            return refuse(Outcome::HeaderMismatch);
-        }
         let Ok(digest) = send.header.digest() else {
             return refuse(Outcome::Malformed);
         };
@@ -1294,7 +1404,7 @@ where
             }
             SequencerDecision::Accepted(acceptance) => acceptance,
         };
-        if envelope.epoch != log.epoch {
+        if epoch != log.epoch {
             return refuse(Outcome::EpochStale);
         }
         // A claim is fenced by its generation (§14.2).
@@ -1348,6 +1458,9 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        // As the broker does: no item is dated before the one it follows.
+        let now = now.max(log.last_at);
+        log.last_at = now;
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 space: header.space,
@@ -1356,14 +1469,14 @@ where
                 delivered_at: now,
                 wake_granted: header.wake_requested.min(WakeLevel::Urgent),
                 header_digest: digest,
-                epoch: envelope.epoch,
+                epoch,
                 franking_tag: rtk_crypto::broker_tag(
                     &self.inner.franking,
                     &header.content_commitment,
                     &FrankingContext {
                         sender: header.sender_device,
                         space: header.space,
-                        epoch: envelope.epoch,
+                        epoch,
                         seq: acceptance.seq,
                     },
                 ),

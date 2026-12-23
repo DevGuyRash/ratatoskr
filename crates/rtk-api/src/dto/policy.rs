@@ -72,6 +72,19 @@ pub struct EnvelopeRequest {
     pub auditor: Option<PrincipalId>,
 }
 
+/// Choose what everything sealed for a space is padded to (PRD §5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaddingRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    /// Ascending powers of two from 256 to 65536 bytes. A larger message or attachment is padded
+    /// to a multiple of the last one. Null takes the default buckets.
+    pub size_buckets: Option<Vec<u32>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LegalHoldRequest {
@@ -112,14 +125,35 @@ pub struct SubscriptionRequest {
     pub principal: PrincipalId,
 }
 
+/// One local signal about a principal, with what it rests on (§13.3). It grants and removes no
+/// right, and no score is made of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReputationInput {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub subject: PrincipalId,
+    /// The device whose endpoint observed it.
+    #[schemars(with = "Via<DeviceId>")]
+    pub observer: DeviceId,
     #[schemars(with = "Via<MessageRef>")]
     pub evidence: MessageRef,
-    pub observation: String,
+    pub observation: ReputationObservation,
+    #[schemars(with = "Via<Timestamp>")]
+    pub observed_at: Timestamp,
+    /// The weight left after decay, in thousandths: it halves every thirty days.
+    pub weight_permille: u16,
+    /// Without its evidence a signal counts only as its observer's word.
     pub evidence_available: bool,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub response: Option<MessageRef>,
+}
+/// The event a signal was derived from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReputationObservation {
+    Bounce,
+    DefectReport,
+    Quarantine,
+    VerifiedReport,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

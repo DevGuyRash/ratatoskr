@@ -721,4 +721,8 @@ pub struct CustodianIdentity {
     pub custodian_key: X25519Public,
     /// The key that signs the custodian's statements.
     pub statement_key: VerifyingKey,
+    /// The keys it rotated away from, newest first (§4.5): policies may still name one, and
+    /// nothing is sealed to it.
+    #[serde(default)]
+    pub earlier: Vec<X25519Public>,
 }

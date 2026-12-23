@@ -100,13 +100,15 @@ pub(crate) fn publish(entry: &mut KtEntry, device: DeviceId, own: Option<&OwnCus
 
 impl Endpoint {
     /// Certify `custodian_key` as this device's custodian at `class`, with the key it signs its
-    /// statements with and the digest of the conformance statement it earns the class with. The
+    /// statements with, the keys it rotated away from, which policies still name (§4.5), and the
+    /// digest of the conformance statement it earns the class with. The
     /// next publication of the principal's KT entry carries it. Certifying what is already
     /// certified changes nothing.
     pub async fn certify_custodian(
         &self,
         custodian_key: X25519Public,
         statement_key: VerifyingKey,
+        earlier: Vec<X25519Public>,
         class: CustodianClass,
         conformance: [u8; 32],
     ) -> Result<()> {
@@ -114,8 +116,14 @@ impl Endpoint {
             if own(ctx)?.is_some_and(|held| {
                 held.conformance == conformance
                     && held.statement_key == statement_key
+                    && held.earlier == earlier
                     && held.certificate.statement.custodian_key == custodian_key
                     && held.certificate.statement.custodian_class == class
+                    // A certificate of a device key that was rotated since proves nothing now.
+                    && held
+                        .certificate
+                        .verify(&ctx.inner.keys().signing().verifying_key())
+                        .is_ok()
             }) {
                 return Ok(());
             }
@@ -134,10 +142,35 @@ impl Endpoint {
                 &OwnCustodian {
                     certificate,
                     statement_key,
-                    earlier: Vec::new(),
+                    earlier,
                     conformance,
                 },
             )
+        })
+        .await
+    }
+
+    /// This device's certificates of its custodian's present key and of the `next` one: what a
+    /// custodian needs before it rotates to that key (§4.5). They publish nothing.
+    pub async fn certify_rotation(
+        &self,
+        present: X25519Public,
+        next: X25519Public,
+        class: CustodianClass,
+    ) -> Result<[Signed<CustodianKeyCertificate>; 2]> {
+        self.run(move |ctx| {
+            let certify = |custodian_key| {
+                Signed::sign(
+                    CustodianKeyCertificate {
+                        device: ctx.inner.device,
+                        custodian_key,
+                        custodian_class: class,
+                        issued_at: ctx.now,
+                    },
+                    ctx.inner.keys().signing(),
+                )
+            };
+            Ok([certify(present)?, certify(next)?])
         })
         .await
     }

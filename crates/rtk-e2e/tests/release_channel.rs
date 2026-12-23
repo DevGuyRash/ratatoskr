@@ -1,91 +1,87 @@
 //! Install from an independent HTTPS channel through the shipped binary (PRD §7.8).
 #![cfg(unix)]
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
-use rtk_env::Clock;
+#[path = "support/release.rs"]
+mod support;
+use rtk_crypto::KeyClass;
 use rtk_kt::*;
-use rtk_types::DurationMs;
 use rtkd_core::release::{ReleaseConfiguration, ReleasePackage};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-fn key(seed: u8, class: KeyClass) -> SigningKey {
-    SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
+use support::{key, package, trust};
+#[cfg(target_os = "linux")]
+#[path = "support/user_service.rs"]
+mod user_service;
+
+/// An HTTPS channel of its own that serves whatever package it holds.
+struct Channel {
+    served: Arc<Mutex<Vec<u8>>>,
+    configuration: ReleaseConfiguration,
+    cancel: tokio_util::sync::CancellationToken,
+    server: tokio::task::JoinHandle<()>,
 }
-fn witness(seed: u8) -> WitnessRecord {
-    let name = format!("release-w{seed}");
-    let declaration = key(seed, KeyClass::Witness);
-    WitnessRecord {
-        name: name.clone(),
-        public_key: TransparencySigningKey::from_seed(name, NoteRole::Witness, &[seed; 32])
-            .unwrap()
-            .public_key(),
-        declared_operator: format!("operator-{seed}"),
-        declared_infrastructure: format!("infra-{seed}"),
-        cosigning_endpoint: format!("https://w{seed}.example"),
-        independence: IndependenceStatement {
-            controlling_entity: format!("operator-{seed}"),
-            administrators: vec![format!("admin-{seed}")],
-            hosting_account: format!("account-{seed}"),
-            state_backend: format!("state-{seed}"),
-            infrastructure: vec![format!("infra-{seed}")],
-        },
-        declaration_key: declaration.verifying_key(),
-        declaration_signature: None,
-    }
-    .sign_declaration(&declaration)
-    .unwrap()
-}
-fn package(
-    log: &mut RecordLog<MemoryStore>,
-    version: u64,
-    bytes: &[u8],
-    previous: Option<&LogHead>,
-) -> ReleasePackage {
-    let now = rtk_env::SystemClock.now();
-    let artifact = ReleaseArtifact {
-        version,
-        digest: rtk_crypto::sha256(bytes),
-    };
-    let leaf = ReleaseLogLeaf {
-        artifact: artifact.clone(),
-        logged_at: now,
-    }
-    .encode()
-    .unwrap();
-    let index = log.append(leaf.clone()).unwrap();
-    let log_key =
-        TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[9; 32]).unwrap();
-    let mut checkpoint = log.checkpoint(&log_key).unwrap();
-    for seed in [1, 2] {
-        let key = TransparencySigningKey::from_seed(
-            format!("release-w{seed}"),
-            NoteRole::Witness,
-            &[seed; 32],
+impl Channel {
+    async fn start(first: &ReleasePackage) -> Self {
+        let served = Arc::new(Mutex::new(rtk_codec::to_vec(first).unwrap()));
+        let ca = rtk_testkit::TestCa::new();
+        let certificate = ca.issue_localhost();
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+            certificate.chain(),
+            zeroize::Zeroizing::new(certificate.key_der().secret_der().to_vec()),
         )
         .unwrap();
-        let sig = Cosignature::sign(&key, &checkpoint, now)
-            .unwrap()
-            .to_note_signature(&key.public_key());
-        checkpoint = checkpoint.with_signature(sig).unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(
+            rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = served.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutdown = cancel.clone();
+        let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let server = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! { _=shutdown.cancelled()=>break, accepted=listener.accept()=>{
+                    let (stream,_)=accepted.unwrap();let tls=tls.clone();let state=state.clone();let first_download=first_download.clone();
+                    tasks.spawn(async move {
+                        let stream=tokio::time::timeout(Duration::from_secs(5),tls.accept(stream)).await.unwrap().unwrap();
+                        let service=hyper::service::service_fn(move |_:hyper::Request<hyper::body::Incoming>| {
+                            let bytes=state.lock().unwrap().clone();
+                            let slow=first_download.swap(false,std::sync::atomic::Ordering::SeqCst);
+                            async move {
+                                // A valid package may take longer than the ordinary 10-second HTTP budget.
+                                if slow { tokio::time::sleep(Duration::from_secs(11)).await; }
+                                Ok::<_,std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(bytes))))
+                            }
+                        });
+                        let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
+                    });
+                }, Some(_)=tasks.join_next(),if !tasks.is_empty()=>{} }
+            }
+            tasks.shutdown().await;
+        });
+        let configuration = ReleaseConfiguration {
+            trust: trust(),
+            installer_artifact: None,
+            endpoint: format!("https://{address}/channel"),
+            ca: vec![ca.cert_der().as_ref().to_vec()],
+            addresses: vec![address.ip()],
+        };
+        Self {
+            served,
+            configuration,
+            cancel,
+            server,
+        }
     }
-    ReleasePackage {
-        update: ReleaseUpdate {
-            signatures: vec![
-                sign_release(&key(7, KeyClass::ReleaseSigner), &artifact).unwrap(),
-                sign_release(&key(8, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            ],
-            artifact,
-            log_leaf: leaf,
-            log_index: index,
-            inclusion_proof: log.inclusion(index).unwrap(),
-            checkpoint,
-            consistency_proof: previous
-                .map_or_else(Vec::new, |head| log.consistency(head).unwrap()),
-            downgrade: None,
-        },
-        rotations: vec![],
-        artifact: bytes.to_vec(),
+    fn serve(&self, package: &ReleasePackage) {
+        *self.served.lock().unwrap() = rtk_codec::to_vec(package).unwrap();
+    }
+    async fn stop(self) {
+        self.cancel.cancel();
+        self.server.await.unwrap();
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -94,74 +90,16 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let ca = rtk_testkit::TestCa::new();
-    let certificate = ca.issue_localhost();
-    let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
-        certificate.chain(),
-        zeroize::Zeroizing::new(certificate.key_der().secret_der().to_vec()),
-    )
-    .unwrap();
-    let tls = tokio_rustls::TlsAcceptor::from(
-        rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap(),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let mut log = RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
     let first = package(&mut log, 2, b"signed native release two", None);
-    let served = Arc::new(Mutex::new(rtk_codec::to_vec(&first).unwrap()));
-    let state = served.clone();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let shutdown = cancel.clone();
-    let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let server = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! { _=shutdown.cancelled()=>break, accepted=listener.accept()=>{
-                let (stream,_)=accepted.unwrap();let tls=tls.clone();let state=state.clone();let first_download=first_download.clone();
-                tasks.spawn(async move {
-                    let stream=tokio::time::timeout(Duration::from_secs(5),tls.accept(stream)).await.unwrap().unwrap();
-                    let service=hyper::service::service_fn(move |_:hyper::Request<hyper::body::Incoming>| {
-                        let bytes=state.lock().unwrap().clone();
-                        let slow=first_download.swap(false,std::sync::atomic::Ordering::SeqCst);
-                        async move {
-                            // A valid package may take longer than the ordinary 10-second HTTP budget.
-                            if slow { tokio::time::sleep(Duration::from_secs(11)).await; }
-                            Ok::<_,std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(bytes))))
-                        }
-                    });
-                    let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
-                });
-            }, Some(_)=tasks.join_next(),if !tasks.is_empty()=>{} }
-        }
-        tasks.shutdown().await;
-    });
     let configuration = directory.path().join("channel.rce");
     let installed = directory.path().join("installed");
-    let trust = ReleaseTrust {
-        signers: ReleaseSignerSet::new(
-            vec![
-                key(7, KeyClass::ReleaseSigner).verifying_key(),
-                key(8, KeyClass::ReleaseSigner).verifying_key(),
-            ],
-            2,
-        )
-        .unwrap(),
-        witnesses: WitnessPolicy::new(2, vec![witness(1), witness(2)], witness(3).independence)
-            .unwrap(),
-        origin: "release.example/log".into(),
-        log_key: TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[9; 32])
-            .unwrap()
-            .public_key(),
-        max_staleness: DurationMs::from_hours(1),
-    };
-    let mut channel_config = ReleaseConfiguration {
-        trust,
-        installer_artifact: None,
-        endpoint: format!("https://{address}/channel"),
-        ca: vec![ca.cert_der().as_ref().to_vec()],
-        addresses: vec![address.ip()],
-    };
-    std::fs::write(&configuration, rtk_codec::to_vec(&channel_config).unwrap()).unwrap();
+    let mut channel = Channel::start(&first).await;
+    std::fs::write(
+        &configuration,
+        rtk_codec::to_vec(&channel.configuration).unwrap(),
+    )
+    .unwrap();
     let run = || {
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.arg("release-update")
@@ -186,7 +124,7 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         b"signed native release one",
         Some(first.update.checkpoint.head()),
     );
-    *served.lock().unwrap() = rtk_codec::to_vec(&offered).unwrap();
+    channel.serve(&offered);
     assert!(!run().output().await.unwrap().status.success());
     assert_eq!(
         std::fs::read(&installed).unwrap(),
@@ -214,10 +152,10 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
     });
     let mut substituted = offered.clone();
     substituted.artifact = b"different delivered bytes".to_vec();
-    *served.lock().unwrap() = rtk_codec::to_vec(&substituted).unwrap();
+    channel.serve(&substituted);
     assert!(!run().output().await.unwrap().status.success());
     assert_eq!(std::fs::read(&installed).unwrap(), first.artifact);
-    *served.lock().unwrap() = rtk_codec::to_vec(&offered).unwrap();
+    channel.serve(&offered);
     let accepted = run().output().await.unwrap();
     assert!(
         accepted.status.success(),
@@ -241,21 +179,25 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
             .arg(&existing);
         cmd
     };
-    *served.lock().unwrap() = rtk_codec::to_vec(&first).unwrap();
+    channel.serve(&first);
     assert!(
         !first_update().output().await.unwrap().status.success(),
         "unknown installed versions must fail closed"
     );
     assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
-    channel_config.installer_artifact = Some(installer.update.artifact);
-    std::fs::write(&configuration, rtk_codec::to_vec(&channel_config).unwrap()).unwrap();
+    channel.configuration.installer_artifact = Some(installer.update.artifact);
+    std::fs::write(
+        &configuration,
+        rtk_codec::to_vec(&channel.configuration).unwrap(),
+    )
+    .unwrap();
     assert!(
         !first_update().output().await.unwrap().status.success(),
         "a fresh updater cannot roll installer version three back to two"
     );
     assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
     let newest = package(&mut log, 4, b"release four", None);
-    *served.lock().unwrap() = rtk_codec::to_vec(&newest).unwrap();
+    channel.serve(&newest);
     let accepted = first_update().output().await.unwrap();
     assert!(
         accepted.status.success(),
@@ -263,6 +205,501 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         String::from_utf8_lossy(&accepted.stderr)
     );
     assert_eq!(std::fs::read(existing).unwrap(), newest.artifact);
-    cancel.cancel();
-    server.await.unwrap();
+    channel.stop().await;
+}
+
+/// Run `rtkd` and return what it printed, or the refusal.
+fn rtkd(binary: &std::path::Path, arguments: &[&str]) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new(binary)
+        .args(arguments)
+        .output()
+        .unwrap();
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+/// §7.8 and §25 A2 as separate parties run them: each signer, the log's operator and each witness
+/// has a state directory of its own, and only what the commands print passes between them.
+#[test]
+fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_accepts() {
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let room = tempfile::tempdir().unwrap();
+    let path = |name: &str| room.path().join(name).to_str().unwrap().to_owned();
+    let run = |arguments: &[&str]| rtkd(&binary, arguments);
+    let save = |name: &str, arguments: &[&str]| {
+        std::fs::write(path(name), run(arguments).unwrap()).unwrap();
+        path(name)
+    };
+    let origin = "release.example/ratatoskr/test";
+
+    for party in ["s1", "s2", "s3", "s4"] {
+        save(
+            &format!("{party}.key"),
+            &["release", "signer-key", "--state-dir", &path(party)],
+        );
+    }
+    let log_key = save(
+        "log.key",
+        &[
+            "release",
+            "log-key",
+            "--state-dir",
+            &path("log"),
+            "--origin",
+            origin,
+        ],
+    );
+    let ca = rtk_testkit::TestCa::new();
+    let certificate = ca.issue_localhost();
+    std::fs::write(path("ca.der"), ca.cert_der().as_ref()).unwrap();
+    let mut chain = Vec::new();
+    for (index, link) in certificate.chain().iter().enumerate() {
+        chain.push(path(&format!("chain{index}.der")));
+        std::fs::write(&chain[index], link.as_ref()).unwrap();
+    }
+    let facts = |name: &str| {
+        serde_json::json!({
+            "controlling_entity": name, "administrators": [format!("{name} admin")],
+            "hosting_account": format!("{name} account"), "state_backend": format!("{name} state"),
+            "infrastructure": [format!("{name} site")]
+        })
+    };
+    std::fs::write(path("operator.json"), facts("log operator").to_string()).unwrap();
+
+    let mut witnesses = Vec::new();
+    let mut addresses = Vec::new();
+    for name in ["w1", "w2"] {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        drop(socket);
+        std::fs::write(
+            path(&format!("{name}.declaration")),
+            serde_json::json!({
+                "name": name, "operator": name, "infrastructure": name,
+                "endpoint": format!("https://{address}/witness"), "independence": facts(name)
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = path(name);
+        let declaration = path(&format!("{name}.declaration"));
+        let mut arguments = vec![
+            "witness-configure",
+            "--state-dir",
+            &state,
+            "--declaration",
+            &declaration,
+            "--log-origin",
+            origin,
+            "--log-key",
+            &log_key,
+            "--listen",
+            &address,
+        ];
+        for link in &chain {
+            arguments.extend(["--certificate", link]);
+        }
+        save(&format!("{name}.record"), &arguments);
+        let key = std::path::Path::new(&state).join("witness/tls-key.der");
+        std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        witnesses.push(Witness::start(&binary, &state, &address));
+        addresses.push(format!("https://{address}=127.0.0.1"));
+    }
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("https://{}/package.rce", server.local_addr().unwrap());
+    let signers = save(
+        "signers.json",
+        &[
+            "release",
+            "signers",
+            "--threshold",
+            "2",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s2.key"),
+            "--signer",
+            &path("s3.key"),
+        ],
+    );
+    let channel = |package: &str, output: &str| {
+        run(&[
+            "release",
+            "channel",
+            "--signers",
+            &signers,
+            "--origin",
+            origin,
+            "--log-key",
+            &log_key,
+            "--witness",
+            &path("w1.record"),
+            "--witness",
+            &path("w2.record"),
+            "--operator",
+            &path("operator.json"),
+            "--endpoint",
+            &endpoint,
+            "--ca",
+            &path("ca.der"),
+            "--address",
+            "127.0.0.1",
+            "--package-version",
+            package,
+            "--output",
+            output,
+        ])
+        .unwrap();
+    };
+    channel("1", &path("channel.rce"));
+    channel("3", &path("later.rce"));
+
+    let sign = |party: &str, version: &str| {
+        let artifact = path(&format!("package{version}"));
+        std::fs::write(&artifact, format!("package bytes {version}")).unwrap();
+        save(
+            &format!("{party}.sig{version}"),
+            &[
+                "release",
+                "sign",
+                "--state-dir",
+                &path(party),
+                "--artifact",
+                &artifact,
+                "--version",
+                version,
+            ],
+        )
+    };
+    let publish = |extra: &[&str]| {
+        let mut arguments = vec!["release", "publish"];
+        let owned = [
+            path("log"),
+            path("channel.rce"),
+            path("ca.der"),
+            path("out"),
+            addresses[0].clone(),
+            addresses[1].clone(),
+        ];
+        for (flag, value) in [
+            "--state-dir",
+            "--channel",
+            "--witness-ca",
+            "--output",
+            "--witness-address",
+            "--witness-address",
+        ]
+        .into_iter()
+        .zip(&owned)
+        {
+            arguments.extend([flag, value.as_str()]);
+        }
+        arguments.extend(extra);
+        run(&arguments)
+    };
+    let release = |version: &str, parties: &[&str]| {
+        let artifact = path(&format!("package{version}"));
+        let signatures: Vec<String> = parties.iter().map(|party| sign(party, version)).collect();
+        let mut extra = vec!["--artifact", artifact.as_str()];
+        for signature in &signatures {
+            extra.extend(["--signature", signature]);
+        }
+        publish(&extra)
+    };
+
+    assert!(publish(&[]).unwrap_err().contains("not-found"));
+    for parties in [&["s1"][..], &["s1", "s1"], &["s1", "s4"]] {
+        assert!(
+            release("1", parties).is_err(),
+            "{parties:?} are not two of the three signers"
+        );
+    }
+    assert!(!std::path::Path::new(&path("out/package.rce")).exists());
+
+    let log_size = |printed: Vec<u8>| {
+        serde_json::from_slice::<serde_json::Value>(&printed).unwrap()["log_size"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(
+        log_size(release("1", &["s1", "s2"]).unwrap()),
+        1,
+        "refusals are not logged"
+    );
+
+    // An installation that fetches what is served, over HTTPS.
+    let served = path("out/package.rce");
+    let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+        certificate.chain(),
+        zeroize::Zeroizing::new(certificate.key_der().secret_der().to_vec()),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.spawn(serve(server, identity, served));
+    let update = |channel: &str, state: &str| {
+        run(&[
+            "release-update",
+            "--state-dir",
+            &path(state),
+            "--channel",
+            &path(channel),
+            "--install",
+            &path(&format!("{state}.package")),
+        ])
+        .map(|_| std::fs::read_to_string(path(&format!("{state}.package"))).unwrap())
+    };
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 1");
+    assert!(
+        update("later.rce", "newer").is_err(),
+        "a package of version 3 accepts nothing older"
+    );
+
+    // A program that is already installed is updated only if it is the one the channel names.
+    let existing = |program: &str| {
+        std::fs::write(path("existing.package"), "package bytes 1").unwrap();
+        run(&[
+            "release",
+            "channel",
+            "--signers",
+            &signers,
+            "--origin",
+            origin,
+            "--log-key",
+            &log_key,
+            "--witness",
+            &path("w1.record"),
+            "--witness",
+            &path("w2.record"),
+            "--operator",
+            &path("operator.json"),
+            "--endpoint",
+            &endpoint,
+            "--ca",
+            &path("ca.der"),
+            "--address",
+            "127.0.0.1",
+            "--package-version",
+            "1",
+            "--installed-program",
+            &path(program),
+            "--output",
+            &path("existing.rce"),
+            "--trust-output",
+            &path("trust.rce"),
+        ])
+        .unwrap();
+    };
+
+    // Two releases later, the installation that skipped one still has its proof.
+    release("2", &["s2", "s3"]).unwrap();
+    assert!(
+        release("1", &["s1", "s2"]).is_err(),
+        "an older release needs its downgrade"
+    );
+    assert_eq!(log_size(release("3", &["s1", "s3"]).unwrap()), 3);
+    assert_eq!(
+        log_size(publish(&[]).unwrap()),
+        3,
+        "witnessing again logs nothing"
+    );
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
+    assert_eq!(update("later.rce", "newer").unwrap(), "package bytes 3");
+    existing("package2");
+    assert!(update("existing.rce", "existing").is_err());
+    existing("package1");
+    assert_eq!(
+        update("existing.rce", "existing").unwrap(),
+        "package bytes 3"
+    );
+    let trust: rtk_kt::ReleaseTrust =
+        rtk_codec::from_slice(&std::fs::read(path("trust.rce")).unwrap()).unwrap();
+    assert_eq!(trust.origin, origin);
+
+    // Two signers say that a proof of exactly this program lets it earn SC-2.
+    let program = path("package3");
+    let digest = |bytes: &[u8]| data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes));
+    let prove = |build: String| {
+        let proof = serde_json::json!({"passed": true, "construction": "fixture", "build": build});
+        std::fs::write(path("proof.json"), proof.to_string()).unwrap();
+    };
+    let conform = |party: &str, issued_at: Option<&str>| {
+        let (state, proof) = (path(party), path("proof.json"));
+        let mut arguments = vec![
+            "release",
+            "sign-conformance",
+            "--state-dir",
+            &state,
+            "--program",
+            &program,
+            "--proof",
+            &proof,
+        ];
+        arguments.extend(issued_at.into_iter().flat_map(|time| ["--issued-at", time]));
+        run(&arguments).map(|printed| {
+            std::fs::write(path(&format!("{party}.conformance")), &printed).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&printed).unwrap()
+        })
+    };
+    prove(digest(b"another build"));
+    assert!(conform("s1", None).is_err());
+    prove(digest(b"package bytes 3"));
+    let issued = conform("s1", None).unwrap()["conformance"]["issued_at"].to_string();
+    let join = || {
+        run(&[
+            "release",
+            "conformance",
+            "--signature",
+            &path("s1.conformance"),
+            "--signature",
+            &path("s2.conformance"),
+            "--output",
+            &path("conformance.rce"),
+        ])
+    };
+    conform("s2", Some("1")).unwrap();
+    assert!(join().is_err(), "the two statements differ");
+    conform("s2", Some(&issued)).unwrap();
+    join().unwrap();
+    let record: rtk_sdk::installation::ConformanceRecord =
+        rtk_codec::from_slice(&std::fs::read(path("conformance.rce")).unwrap()).unwrap();
+    record
+        .check(
+            "fixture",
+            rtk_crypto::sha256(b"package bytes 3"),
+            &trust.signers,
+        )
+        .unwrap();
+
+    // One signer is compromised: the two that stay replace it.
+    let next = save(
+        "next.json",
+        &[
+            "release",
+            "signers",
+            "--threshold",
+            "2",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s2.key"),
+            "--signer",
+            &path("s4.key"),
+            "--replaces",
+            &signers,
+        ],
+    );
+    let rotations: Vec<String> = ["s1", "s2"]
+        .iter()
+        .map(|party| {
+            save(
+                &format!("{party}.rotation"),
+                &[
+                    "release",
+                    "sign-rotation",
+                    "--state-dir",
+                    &path(party),
+                    "--current",
+                    &signers,
+                    "--next",
+                    &next,
+                ],
+            )
+        })
+        .collect();
+    let (package, first, second) = (path("package4"), sign("s2", "4"), sign("s4", "4"));
+    let rotated = [
+        "--artifact",
+        &package,
+        "--signature",
+        &first,
+        "--signature",
+        &second,
+        "--rotation",
+        &rotations[0],
+        "--rotation",
+        &rotations[1],
+    ];
+    // Without a second witness nothing new is served, and the next run completes the release.
+    witnesses.pop();
+    assert!(publish(&rotated).is_err());
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
+    let address = addresses[1]
+        .trim_start_matches("https://")
+        .trim_end_matches("=127.0.0.1");
+    witnesses.push(Witness::start(&binary, &path("w2"), address));
+    assert_eq!(log_size(publish(&[]).unwrap()), 4);
+    assert_eq!(
+        log_size(publish(&rotated).unwrap()),
+        4,
+        "repeating the interrupted command adds nothing"
+    );
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
+    assert!(
+        release("5", &["s2", "s3"]).is_err(),
+        "a removed signer no longer counts"
+    );
+}
+
+/// A running `rtkd witness`, stopped when dropped.
+struct Witness(std::process::Child);
+impl Witness {
+    fn start(binary: &std::path::Path, state: &str, address: &str) -> Self {
+        let child = std::process::Command::new(binary)
+            .args(["witness", "--state-dir", state])
+            .spawn()
+            .unwrap();
+        let witness = Self(child);
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(address).is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "witness did not start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        witness
+    }
+}
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(self.0.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+        let _ = self.0.wait();
+    }
+}
+
+/// Serve one file, as it is at each request.
+async fn serve(listener: std::net::TcpListener, identity: rtk_net::tls::TlsIdentity, file: String) {
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(
+        rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap(),
+    );
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let Ok(stream) = tls.accept(stream).await else {
+            continue;
+        };
+        let file = file.clone();
+        let service =
+            hyper::service::service_fn(move |_: hyper::Request<hyper::body::Incoming>| {
+                let bytes = std::fs::read(&file).unwrap();
+                async move {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from(bytes)),
+                    ))
+                }
+            });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await;
+    }
 }

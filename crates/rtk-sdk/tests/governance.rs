@@ -9,6 +9,13 @@ use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_can_be_approved_with_admit_without_invite() {
+    exercise_request(SpaceTemplate::Announce).await;
+}
+
+/// The approver has to compare a short code with the requester first (§13.9), which this build
+/// cannot do for a join request: no approval, and so no Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comparison() {
     exercise_request(SpaceTemplate::Team).await;
 }
 
@@ -38,6 +45,24 @@ async fn exercise_request(template: SpaceTemplate) {
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    // These templates take invitations only; this space takes requests as well.
+    let mut policy = alice.endpoint.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    let base = alice.endpoint.space_info(space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        policy: Some(policy),
+        ..Default::default()
+    };
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
     let mut rights = alice
         .endpoint
         .authority_view(space, alice.principal)
@@ -110,6 +135,24 @@ async fn exercise_request(template: SpaceTemplate) {
         .await
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
+    if template == SpaceTemplate::Team {
+        publish(owner_rights).await;
+        for refused in [
+            alice
+                .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .err(),
+            alice.endpoint.approve_join_request(request).await.err(),
+        ] {
+            assert_eq!(
+                refused.unwrap().outcome(),
+                rtk_types::Outcome::CapabilityAbsent
+            );
+        }
+        assert_eq!(alice.endpoint.join_progress(request).await.unwrap(), None);
+        return;
+    }
     if template == SpaceTemplate::Community {
         assert_eq!(
             alice
@@ -132,7 +175,7 @@ async fn exercise_request(template: SpaceTemplate) {
         );
         publish(owner_rights).await;
     }
-    let rtk_sdk::JoinHandoff::Invitation(invitation) =
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
         panic!("approved invitation")
@@ -173,6 +216,95 @@ async fn exercise_request(template: SpaceTemplate) {
     a.close().await;
     b.close().await;
     c.close().await;
+}
+
+/// §12.9: a consent rule may name a role in a space. Whoever holds it there is refused by it, and
+/// whoever does not hold it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_for_a_role_refuses_whoever_holds_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9111, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9112, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let held = bob.endpoint.consent_manifest(bob.principal).await;
+    let mut narrowed = held.unwrap().unwrap().statement;
+    narrowed.base_version = Some(narrowed.version);
+    narrowed.version += 1;
+    narrowed.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Role {
+                space,
+                role: "worker".into(),
+            },
+            rtk_proto::ConsentAction::Admission,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    bob.endpoint.narrow_consent(narrowed).await.unwrap();
+
+    // Alice invites bob into another space, before and after she holds the role.
+    let invite = async || {
+        let other = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        let invitation = alice.endpoint.invite(other, bob.principal).await.unwrap();
+        bob.endpoint.consider_invitation(invitation).await.unwrap()
+    };
+    let before = invite().await;
+    assert!(
+        matches!(before, rtk_sdk::JoinDecision::Offer(_)),
+        "{before:?}"
+    );
+    let queued = alice
+        .endpoint
+        .write_role(
+            space,
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("send").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::from([alice.principal]),
+                parents: Vec::new(),
+                expires: None,
+                reason: "alice works here".into(),
+                stop: BTreeSet::new(),
+            },
+            RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_record(space, "worker".into())
+            .await
+            .is_ok_and(|role| role.holders.contains(&alice.principal))
+    })
+    .await;
+    assert_eq!(invite().await, rtk_sdk::JoinDecision::Declined);
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

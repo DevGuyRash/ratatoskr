@@ -263,7 +263,7 @@ impl Custodian {
                 &HandleEvidence {
                     adapters: Some(&adapters),
                     recovery: Some(&recovery),
-                    custodian: Some(self.inner.keys.custodian_id()),
+                    custodian: Some(self.inner.keys.named_in(&record.bundle.policy)),
                     version: state.registry.version(record.version),
                     // An open issuance closure, AF5's detections included (§7.11 closure
                     // semantics 4, AF5).

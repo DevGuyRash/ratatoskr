@@ -67,6 +67,7 @@ pub(super) async fn dispatch(
             return crate::api::reported(operation, error.outcome(), None, error.context());
         }
     };
+    crate::identity::register_recovery(&endpoint).await;
     crate::api::completed(
         operation,
         rtk_api::dto::UpResult {
@@ -75,6 +76,7 @@ pub(super) async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
+            consent: crate::consent::standing(&endpoint).await?,
             classes: context.current_classes().await,
         },
     )

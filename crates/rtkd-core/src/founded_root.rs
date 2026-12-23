@@ -1,0 +1,283 @@
+//! The root of an org a daemon founded (PRD §18.6, §4.1, §4.6), for when its keys were stolen.
+//!
+//! Such an org keeps its root and its identity-authority key in one key store, on the operator's
+//! machine: whoever copied one has the other. So [`replace`] makes both anew, signs again the
+//! credentials this daemon itself issued, and writes them as one text that every member pins by
+//! hand ([`crate::org_root::repin`]). The old authority key is certified by nobody afterwards: what
+//! the thief signed with it, or signs with it later, admits nobody.
+//!
+//! One file is the commit point. The next keys enter the key store under names of their own, the
+//! file that names them replaces the one before, and the daemon's next start moves the keys to
+//! their places ([`FoundedRoot::settle`]). A step that stops before the file changes nothing; one
+//! that stops after it is finished by the next start.
+
+use crate::{
+    Error, Result,
+    endpoint::{AUTHORITY_KEY, EndpointRuntime, ROOT_KEY},
+    ops::domain,
+    org_root::{self, Reissue},
+    secret_confirmation::DeviceInput,
+};
+use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey};
+use rtk_identity::{IdentityAuthorityKeyCertificate, RootCompromiseStatement};
+use rtk_proto::{PrincipalKind, Signed};
+use rtk_sdk::local_broker::TrustAnchor;
+use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
+use std::path::Path;
+
+const FILE: &str = "org-root.rce";
+const NEXT_ROOT: &str = "daemon-org-root.next";
+const NEXT_AUTHORITY: &str = "daemon-identity-authority.next";
+/// How long the new authority certificate lasts, and a credential that had lapsed.
+const LIFETIME: DurationMs = DurationMs::from_days(30);
+
+/// What a member does with what [`replace`] prints, in order.
+pub const MEMBER_STEPS: &str = "Stop your daemon. Ask the operator for the fingerprint in person or by phone, never by the channel this text came through. Run `rtkd org-root repin --state-dir <your state> --fingerprint <fingerprint>` with this text on its input. Start your daemon.";
+
+/// The org's trust after a replacement, on the founder's machine.
+pub(crate) struct FoundedRoot(pub(crate) Reissue);
+
+impl FoundedRoot {
+    /// The replacement in force in `state`, its keys in their places; `None` for an org that still
+    /// has the root it was founded with.
+    pub(crate) fn settle(keys: &FileKeyStore, state: &Path) -> Result<Option<Self>> {
+        let Some(held) = replacement(state)? else {
+            return Ok(None);
+        };
+        let authority = held.authority()?.key;
+        for (name, next, wanted) in [
+            (ROOT_KEY, NEXT_ROOT, held.anchor.root),
+            (AUTHORITY_KEY, NEXT_AUTHORITY, authority),
+        ] {
+            let present = keys.signing_key(name).map_err(domain)?;
+            if present.is_none_or(|key| key.verifying_key() != wanted) {
+                let made = keys
+                    .signing_key(next)
+                    .map_err(domain)?
+                    .filter(|key| key.verifying_key() == wanted)
+                    .ok_or_else(|| Error::denied("the replaced org root's keys are missing"))?;
+                keys.put_signing_key(name, &made).map_err(domain)?;
+            }
+            keys.remove(next).map_err(domain)?;
+        }
+        // A founder attached to a broker of its own elsewhere pins the org there too.
+        org_root::pin_remote(state, &held.anchor)?;
+        Ok(Some(Self(held)))
+    }
+}
+
+fn replacement(state: &Path) -> Result<Option<Reissue>> {
+    let bytes = match std::fs::read(state.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    rtk_codec::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| Error::malformed("replaced org root"))
+}
+
+/// The org's anchor after a replacement, also before the daemon in `state` took it on.
+pub(crate) fn replaced_anchor(state: &Path) -> Result<Option<TrustAnchor>> {
+    Ok(replacement(state)?.map(|held| held.anchor))
+}
+
+/// This daemon's root and its anchor. Only the daemon that founded the org holds them.
+async fn founder(state: &Path) -> Result<(EndpointRuntime, SigningKey, TrustAnchor)> {
+    if !state.join("endpoint-bootstrap.rce").try_exists()? {
+        return Err(Error::refused(Outcome::NotFound, "a daemon's state here"));
+    }
+    // The key store admits one process: a daemon still running here keeps this from opening it.
+    let runtime = EndpointRuntime::open(state).await?;
+    let anchor = runtime.broker_anchor().await?;
+    let root = runtime
+        .identity_keys()?
+        .signing_key(ROOT_KEY)
+        .map_err(domain)?
+        .filter(|root| root.verifying_key() == anchor.root)
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::PolicyDenied,
+                "this daemon did not found its org: its operator holds the root",
+            )
+        })?;
+    Ok((runtime, root, anchor))
+}
+
+/// Declare the root of the org this stopped daemon founded compromised since `since`.
+pub async fn compromise(state: &Path, since: Timestamp) -> Result<()> {
+    let (_runtime, root, anchor) = founder(state).await?;
+    let mut input = DeviceInput::stdin();
+    org_root::print(&serde_json::json!({
+        "steps": "1. This declares the root stolen. 2. Start the daemon and run `rtk org-root apply --args <statement>`: members who are connected learn of it within a minute, and nobody new is admitted in the org's name from then on. 3. Stop the daemon again and run `rtkd org-root replace --state-dir <state>`.",
+    }))?;
+    org_root::declare(
+        &mut input,
+        RootCompromiseStatement {
+            org: anchor.org,
+            root: root.verifying_key(),
+            compromised_since: since,
+        },
+        &root,
+    )
+    .await
+}
+
+fn kind(kind: PrincipalKind) -> &'static str {
+    match kind {
+        PrincipalKind::Human => "person",
+        PrincipalKind::Agent => "agent",
+        PrincipalKind::Service => "service",
+        PrincipalKind::ExtensionHost => "extension host",
+    }
+}
+
+/// Give the org this stopped daemon founded a new root and a new authority key, and sign again the
+/// credentials the daemon issued, except those of `without`. A person reads the list first: a
+/// thief who reached the daemon may have had it issue one.
+pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
+    let (runtime, _root, present) = founder(state).await?;
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
+    let own = identity.credential.statement.principal_id;
+    if without.contains(&own) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the org's founder cannot be left out",
+        ));
+    }
+    let records = endpoint
+        .issued_credentials(identity.authority.key)
+        .await
+        .map_err(domain)?;
+    if without.iter().any(|principal| {
+        records
+            .issued
+            .iter()
+            .all(|held| held.credential.principal_id != *principal)
+    }) {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "a principal to leave out is not one this daemon issued",
+        ));
+    }
+    let now = endpoint.now();
+    let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    let authority = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+    let certificate = IdentityAuthorityKeyCertificate::sign(
+        present.org,
+        authority.verifying_key(),
+        // What is signed again keeps the time it was first issued at.
+        identity.authority.issued_at,
+        now.saturating_add(LIFETIME),
+        &root,
+    )
+    .map_err(domain)?;
+    let (kept, left_out): (Vec<_>, Vec<_>) = records
+        .issued
+        .into_iter()
+        .partition(|held| !without.contains(&held.credential.principal_id));
+    let names = crate::api::agent_names(state);
+    let line = |held: &rtk_sdk::IssuedCredential| {
+        let principal = held.credential.principal_id;
+        serde_json::json!({
+            "principal": principal,
+            // An agent of this machine by its local name, anybody else by their handle.
+            "name": names.get(&principal).or(held.credential.handle.as_ref()),
+            "kind": kind(held.credential.kind),
+            "enrolled": held.enrolled_at.rfc3339(),
+            "first_device": held.device,
+        })
+    };
+    let listed = |held: &[rtk_sdk::IssuedCredential]| -> Vec<serde_json::Value> {
+        held.iter()
+            .map(|held| {
+                let mut line = line(held);
+                if held.altered {
+                    line["warning"] =
+                        "somebody else changed this credential; it is put back as issued".into();
+                }
+                line
+            })
+            .collect()
+    };
+    let members = listed(&kept);
+    let outside: Vec<_> = listed(&left_out)
+        .into_iter()
+        .chain(records.strangers.iter().map(|held| {
+            let mut line = line(held);
+            line["warning"] = "signed with the org's key, but not by this daemon".into();
+            line
+        }))
+        .collect();
+    let credentials = kept
+        .into_iter()
+        .map(|held| {
+            let mut credential = held.credential;
+            if credential.expiry <= now {
+                credential.expiry = now.saturating_add(LIFETIME);
+            }
+            Signed::sign(credential, &authority).map_err(domain)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let reissue = Reissue {
+        anchor: TrustAnchor {
+            org: present.org,
+            root: root.verifying_key(),
+            authorities: vec![certificate],
+            namespace: None,
+            probationary: present.probationary,
+            generation: present
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("root generation"))?,
+            signers: None,
+        },
+        credentials,
+    };
+    org_root::print(&serde_json::json!({
+        "members": members,
+        "left_out": outside,
+        "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names.",
+    }))?;
+    let mut input = DeviceInput::stdin();
+    org_root::confirmed(
+        &mut input,
+        format!(
+            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out.\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
+            present.org,
+            org_root::fingerprint(&present.root),
+            org_root::fingerprint(&reissue.anchor.root),
+            reissue.credentials.len(),
+            outside.len(),
+        ),
+    )
+    .await?;
+    let keys = runtime.identity_keys()?;
+    for (name, key) in [(NEXT_ROOT, &root), (NEXT_AUTHORITY, &authority)] {
+        keys.put_signing_key(name, key).map_err(domain)?;
+    }
+    rtk_env::failpoint!("org-root.replace.before_commit")
+        .map_err(|_| Error::refused(Outcome::Failed, "stopped before the new root was named"))?;
+    org_root::write(
+        &state.join(FILE),
+        &rtk_codec::to_vec(&reissue).map_err(domain)?,
+    )?;
+    org_root::print(&serde_json::json!({
+        "pin": org_root::text(&reissue)?,
+        "fingerprint": reissue.fingerprint()?,
+        "member_steps": MEMBER_STEPS,
+        "steps": "1. Start this daemon: it takes the new keys into use. 2. Give every member the `pin` text by any channel, and the fingerprint in person or by phone. 3. If your broker is not this daemon's own, its operator runs `rtkd org-root install --anchor <file>` with this text and restarts it. 4. The thief also has this device's own keys: run `rtk device rotate` and `rtk custodian rotate` here, and replace every credential for another service that this machine held.",
+    }))
+}
+
+/// Take `reissue` on at `endpoint`: its own credential and those it knows of others.
+pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> Result<()> {
+    if reissue.credentials.is_empty() {
+        return Ok(());
+    }
+    endpoint
+        .take_on_reissued(reissue.authority()?.clone(), reissue.credentials.clone())
+        .await
+        .map_err(domain)
+}

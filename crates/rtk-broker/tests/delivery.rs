@@ -12,7 +12,7 @@ use rtk_broker::config::Limits;
 use rtk_broker::wire::{Accepted, AuthorityAck, BurnSubmit};
 use rtk_env::Clock;
 use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed};
-use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
+use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
@@ -27,14 +27,114 @@ on_both! {
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     a_batch_of_reads_cannot_amplify_its_response => response_budget;
     nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
+    authors_burn_their_own_and_only_moderators_burn_a_report => who_burns;
     an_explicit_burn_cannot_bypass_the_signed_retention_floor => burn_retention_floor;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
     concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
+    a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
+}
+
+/// Bob is removed while he is away, and added again before he is back. He reads what was said up to
+/// his removal and learns of it, and nothing from between his stays; then the same session reads
+/// his new one. The other spaces he names beside it are not refused for it.
+async fn removed_while_away(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (other, joined) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let last = position(send_text(&mut alice, space, 1, b"for bob").await);
+    let removal = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removal = position(open_or_refusal(&alice.call(&removal).await).unwrap());
+    let between = position(send_text(&mut alice, space, 2, b"not for bob").await);
+    let elsewhere = position(send_text(&mut alice, other, 1, b"elsewhere").await);
+
+    let cursors = |after: u64| SessionResume {
+        cursors: vec![
+            Cursor {
+                space,
+                after: Seq(after),
+            },
+            Cursor {
+                space: other,
+                after: Seq(joined),
+            },
+        ],
+    };
+    let of = |items: &[Item], space| -> Vec<u64> {
+        let of = items.iter().filter(|item| item.space() == space);
+        of.map(Item::seq).collect()
+    };
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    open_or_refusal::<Accepted>(&bob.call(&cursors(added)).await).unwrap();
+    let mut read = Vec::new();
+    while of(&read, space).last() < Some(&removal) || of(&read, other).is_empty() {
+        let frame = bob.next(WAIT).await.expect("bob reads to his removal");
+        read.extend(Item::from_frame(&frame));
+    }
+    assert_eq!(of(&read, space), [last, removal]);
+    assert_eq!(of(&read, other), [elsewhere]);
+    // Past it the space is none of his: he may not write there, and has nothing left to read.
+    let late = message(&bob.id, space, 2, &Spec::text(), b"still here");
+    assert_eq!(refused(&bob.call(&late).await), Outcome::NotFound);
+    let past = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(removal),
+        }],
+    };
+    assert_eq!(refused(&bob.call(&past).await), Outcome::NotFound);
+    bob.close().await;
+
+    let again = add_members(&mut alice, space, 2, &[&bob_id]).await;
+    let welcome = position(send_text(&mut alice, space, 3, b"welcome back").await);
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, added).await;
+    let read = items_through(&mut bob, removal, WAIT).await;
+    assert_seqs(&read, &broker.key, &[last, removal]);
+    resume(&mut bob, space, removal).await;
+    let read = items_through(&mut bob, welcome, WAIT).await;
+    assert_seqs(&read, &broker.key, &[again, welcome]);
+    assert!(matches!(read[0], Item::Welcome(_)));
+    assert!(between < again);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// The broker's clock is set back by an hour. What it sequences then is dated no earlier than what
+/// came before it, because members judge an item by its time (§6.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let mut last = rtk_types::Timestamp::from_millis(0);
+    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2)] {
+        clock.set(now().saturating_add(DurationMs::from_hours(hours)));
+        let sent = send_text(&mut alice, space, 0, body).await;
+        let at = sent.annotation.statement.delivered_at;
+        assert!(at >= last);
+        last = at;
+    }
+    assert!(last >= clock.now());
+    alice.close().await;
+    broker.stop().await;
 }
 
 /// Two authenticated clients interleave sends; both see one order, the broker's, with every
@@ -224,7 +324,8 @@ async fn cursor_domain(env: Env) {
     );
     fresh.close().await;
 
-    for after in [last - 1, sent.annotation.statement.seq.0 + 1_000] {
+    let mut last_sent = sent.annotation.statement.seq.0;
+    for after in [last - 1, last_sent + 1_000] {
         let mut ahead = Client::connect(broker.addr, &env.ca, &bob_id).await;
         resume(&mut ahead, space, after).await;
         let read = ahead
@@ -235,8 +336,13 @@ async fn cursor_domain(env: Env) {
             })
             .await;
         let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
-        assert_eq!(end.through, Seq(after), "nothing is past the cursor yet");
-        send_text(&mut alice, space, 1, b"behind the cursor").await;
+        assert_eq!(
+            end.through,
+            Seq(last_sent),
+            "the end names where the space stands, not where the reader does"
+        );
+        let behind = send_text(&mut alice, space, 1, b"behind the cursor").await;
+        last_sent = behind.annotation.statement.seq.0;
         assert!(
             items(&mut ahead, 1, QUIET).await.is_empty(),
             "a cursor at {after} is past everything sequenced"
@@ -352,6 +458,51 @@ fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) ->
         )
         .unwrap(),
     }
+}
+
+/// PRD §8.4, §9.4: an ordinary member burns what it wrote, and nothing else. A report is burned by
+/// its reporter or its moderator, not by whoever else holds `burn`.
+async fn who_burns(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let (bob_id, carol_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob, &mut carol]).await;
+
+    // Alice owns the space and holds `burn`; Bob and Carol are ordinary members.
+    let bobs = send_text(&mut bob, space, 1, b"mine").await;
+    assert_eq!(
+        refused(&carol.call(&burn_of(&carol_id, space, &bobs)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&bob.call(&burn_of(&bob_id, space, &bobs)).await).unwrap();
+    let another = send_text(&mut bob, space, 1, b"mine as well").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &another)).await)
+        .unwrap();
+
+    for by_reporter in [true, false] {
+        let header = altered_header(&bob_id, space, &Spec::text(), b"a report", |h| {
+            h.kind = rtk_types::Kind::Report;
+            h.audience = rtk_proto::Audience::Principals([carol_id.principal].into());
+        });
+        let report: SendAccepted =
+            open_or_refusal(&bob.call(&message_with(header, space, 1, b"a report")).await).unwrap();
+        assert_eq!(
+            refused(&alice.call(&burn_of(&alice_id, space, &report)).await),
+            Outcome::PolicyDenied
+        );
+        let (client, id) = match by_reporter {
+            true => (&mut bob, &bob_id),
+            false => (&mut carol, &carol_id),
+        };
+        open_or_refusal::<AuthorityAck>(&client.call(&burn_of(id, space, &report)).await).unwrap();
+    }
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
 }
 
 /// A modified client cannot turn an early explicit burn into authenticated suppression

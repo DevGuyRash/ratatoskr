@@ -53,7 +53,9 @@ pub(crate) fn gate_state(
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
-    let authority_allowed = record.policy.holds_at(principal, right, ctx.now);
+    // A closed space starts nothing, a use of its secrets included (§8.4).
+    let authority_allowed = record.state != crate::SpaceState::Closed
+        && record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
@@ -103,7 +105,7 @@ impl Endpoint {
             crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let device = devices
                 .device(device)
                 .filter(|device| device.is_active())
@@ -337,11 +339,15 @@ fn queried(cursor: &FeedCursor, spaces: &[SpaceId]) -> bool {
     }
 }
 
+/// Apply the broker's current authority heads. `burns_replayed` says whether the caller replayed
+/// the burn feed just before, which a resynchronization needs. Returns whether a burn the heads
+/// named still waits for that replay.
 pub(crate) async fn refresh_authority(
     endpoint: &Endpoint,
     client: &crate::BrokerClient,
-) -> Result<()> {
-    let mut complete = false;
+    burns_replayed: bool,
+) -> Result<bool> {
+    let mut complete = None;
     for _ in 0..FEED_ROUNDS {
         let query = endpoint
             .run(|ctx| {
@@ -378,29 +384,42 @@ pub(crate) async fn refresh_authority(
         let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
             rtk_codec::from_slice(&frame.body)?;
         let round = endpoint
-            .run(move |ctx| apply_feed_snapshot(ctx, &query, &snapshot))
+            .run(move |ctx| {
+                let round = apply_feed_snapshot(ctx, &query, &snapshot)?;
+                let mut waiting = false;
+                for space in &query.spaces {
+                    waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
+                        || ctx
+                            .tx
+                            .any_with_prefix("native-burn-pending", space.as_bytes())?;
+                }
+                Ok((round, waiting))
+            })
             .await?;
         match round {
-            FeedRound::Complete => {
-                complete = true;
+            (FeedRound::Complete, waiting) => {
+                complete = Some(waiting);
                 break;
             }
-            FeedRound::Partial | FeedRound::Raced => {}
+            (FeedRound::Partial | FeedRound::Raced, _) => {}
         }
     }
-    if !complete {
+    let Some(waiting) = complete else {
         return Err(Outcome::PolicyInputStale.into());
-    }
+    };
     // The query above leaves out a space still waiting for its readmission: it has had none of
     // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
     // its fresh leaf (§4.6 step 5).
     if endpoint.run(|ctx| crate::rejoin::resync_due(ctx)).await? {
+        if !burns_replayed {
+            client.synchronize_burns().await?;
+        }
         for space in endpoint.run(|ctx| crate::rejoin::resynced(ctx.tx)).await? {
             client.synchronize_evidence(space).await?;
         }
         endpoint.complete_resync().await?;
     }
-    Ok(())
+    Ok(waiting)
 }
 
 /// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.

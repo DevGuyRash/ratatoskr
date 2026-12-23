@@ -25,6 +25,24 @@ const ALLOWANCE: DurationMs = DurationMs::from_days(30);
 /// How long before an allowance lapses it is issued again.
 const RENEW_AHEAD: DurationMs = DurationMs::from_days(10);
 
+/// How long before a review is needed a person is told.
+const REVIEW_NOTICE: DurationMs = DurationMs::from_days(14);
+
+/// Which decision the manifest in force still says, however often its allowances were issued
+/// again since: a replacement a controller signed against that decision applies to it.
+const DECISION: &[u8] = b"consent-decision";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Decision {
+    /// The version in force when this was written. Any other change raises the version, and then
+    /// this says nothing any more.
+    version: u64,
+    /// The first version that differs from it by nothing but the ends of its allowances.
+    since: u64,
+    /// Whether that one is the release's reference manifest, which nobody decided here.
+    reference: bool,
+}
+
 /// The controller-signed version whose allowances this endpoint may have issued again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentReview {
@@ -92,6 +110,32 @@ fn signed_version<'a>(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     crate::governance::require_use_threshold(ctx, statement)?;
+    bounded(ctx, next)?;
+    Ok(next)
+}
+
+fn is_agent(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent)
+}
+
+/// Refuse an agent's bridge opt-in that F3 does not allow.
+pub(crate) fn bounded_opt_in(
+    ctx: &Ctx<'_>,
+    target: &rtk_proto::BridgeTarget,
+    expiry: Timestamp,
+) -> Result<()> {
+    if is_agent(ctx)? && !rtk_policy::agent_opt_in_bounded(target, expiry, ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Refuse an agent's version with an allowance that lasts longer than one may (F3). A person sets
+/// their own ends.
+fn bounded(ctx: &Ctx<'_>, next: &ConsentManifest) -> Result<()> {
+    if !is_agent(ctx)? {
+        return Ok(());
+    }
     let bound = ctx.now.saturating_add(ALLOWANCE);
     if next.rules.iter().any(|rule| {
         rule.decision() == ConsentDecision::Allow
@@ -99,7 +143,7 @@ fn signed_version<'a>(
     }) {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(next)
+    Ok(())
 }
 
 /// Refuse a version that was not made from `held`.
@@ -108,6 +152,144 @@ fn follows(held: &ConsentManifest, next: &ConsentManifest) -> Result<()> {
         return Err(Outcome::CasConflict.into());
     }
     Ok(())
+}
+
+/// Whether `new` says what `old` says, with other ends of its allowances.
+fn restates(old: &ConsentManifest, new: &ConsentManifest) -> bool {
+    old.rules.len() == new.rules.len()
+        && old.rules.iter().zip(&new.rules).all(|(old, new)| {
+            old == new || renewable(old) && at(old, new.expiry()).as_ref() == Some(new)
+        })
+}
+
+/// Put `next` in force, which says what `held` said with other ends, or is the first version.
+fn issue(ctx: &Ctx<'_>, held: Option<&ConsentManifest>, next: &ConsentManifest) -> Result<()> {
+    let decision = match held {
+        Some(held) => Decision {
+            version: next.version,
+            ..decision(ctx, held)?
+        },
+        None => Decision {
+            version: next.version,
+            since: next.version,
+            reference: reference(ctx)?.is_some_and(|reference| restates(&reference, next)),
+        },
+    };
+    ctx.tx.put(kind::SINGLETON, DECISION, &decision)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
+}
+
+fn decision(ctx: &Ctx<'_>, held: &ConsentManifest) -> Result<Decision> {
+    let recorded: Option<Decision> = ctx.tx.get(kind::SINGLETON, DECISION)?;
+    Ok(recorded
+        .filter(|decision| decision.version == held.version)
+        .unwrap_or(Decision {
+            version: held.version,
+            since: held.version,
+            reference: false,
+        }))
+}
+
+/// The version a loosening or replacement a controller signed becomes here. It names the version
+/// it was made from, which has to be the one in force, or one that says the same with other ends:
+/// renewing an allowance must not void what a controller decided meanwhile. Where nobody decided
+/// anything yet, which is so on a device linked later, it applies whatever it was made from.
+pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<ConsentManifest> {
+    if signed.principal != ctx.principal()? {
+        return Err(Outcome::CasConflict.into());
+    }
+    bounded(ctx, signed)?;
+    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(signed.clone());
+    };
+    let decision = decision(ctx, &held)?;
+    let applies = decision.reference
+        || signed
+            .base_version
+            .is_some_and(|base| (decision.since..=held.version).contains(&base));
+    if !applies {
+        return Err(Outcome::CasConflict.into());
+    }
+    let mut next = signed.clone();
+    if next.base_version != Some(held.version) || next.version <= held.version {
+        next.base_version = Some(held.version);
+        next.version = next.version.max(held.version.saturating_add(1));
+    }
+    Ok(next)
+}
+
+/// The denials this device added on its own authority, and that no controller has seen since.
+const DENIED_HERE: &[u8] = b"consent-denied-here";
+/// Marks a statement that was first submitted here, and so was made from the version in force here.
+const SUBMITTED_HERE: &str = "consent-submitted-here";
+
+/// Remember the denials that a narrowing or a restored backup adds here to `old`.
+pub(crate) fn denied_here(
+    ctx: &Ctx<'_>,
+    old: Option<&ConsentManifest>,
+    new: &ConsentManifest,
+) -> Result<()> {
+    let mut denials: Vec<ConsentRule> = ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default();
+    for rule in &new.rules {
+        if rule.decision() == ConsentDecision::Deny
+            && !old.is_some_and(|old| old.rules.contains(rule))
+            && !denials.contains(rule)
+        {
+            denials.push(rule.clone());
+        }
+    }
+    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)
+}
+
+pub(crate) fn submitted_here(ctx: &Ctx<'_>, digest: [u8; 32]) -> Result<()> {
+    ctx.tx.put(SUBMITTED_HERE, &digest, &())
+}
+
+/// `next`, which `statement` puts in force, with the denials this device added that its controller
+/// cannot have seen. Devices count their versions on their own, so a replacement made from another
+/// device's version 2 names a version 2 here that may be this device's block, and only a controller
+/// that saw a denial removes it (§12.9).
+pub(crate) fn keep_denials(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    mut next: ConsentManifest,
+) -> Result<ConsentManifest> {
+    let mut denials: Vec<ConsentRule> = ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default();
+    if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
+        denials.retain(|rule| next.rules.contains(rule));
+        ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+    }
+    for rule in denials {
+        if !next.rules.contains(&rule) {
+            next.rules.push(rule);
+        }
+    }
+    Ok(next)
+}
+
+/// Whether a loosening or replacement waits out its objection window.
+fn awaited(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(crate::identity_journal::settle(ctx)?
+        .pending()
+        .any(|record| {
+            matches!(
+                record.statement.statement.body,
+                ControllerStatementBody::ConsentLoosen(_)
+                    | ControllerStatementBody::ConsentReplace(_)
+            )
+        }))
+}
+
+/// Forget the review of a version that is no longer in force because the key that signed it was
+/// compromised: nothing it allowed is issued again until a controller reviews anew.
+pub(crate) fn forget(ctx: &Ctx<'_>) -> Result<()> {
+    ctx.tx.delete(kind::SINGLETON, REVIEW)
 }
 
 /// Record that a controller signed `manifest` at `at`.
@@ -194,6 +376,39 @@ fn reissues(review: &ConsentReview, old: &ConsentManifest, new: &ConsentManifest
 }
 
 impl Endpoint {
+    /// The denials of this device that `statement` lifts, when it was first submitted here.
+    pub async fn denials_lifted(
+        &self,
+        statement: &SignedControllerStatement,
+    ) -> Result<Vec<ConsentRule>> {
+        let (ControllerStatementBody::ConsentLoosen(next)
+        | ControllerStatementBody::ConsentReplace(next)) = statement.statement.body.clone()
+        else {
+            return Ok(Vec::new());
+        };
+        self.run(move |ctx| {
+            let denials: Vec<ConsentRule> = ctx
+                .tx
+                .get(kind::SINGLETON, DENIED_HERE)?
+                .unwrap_or_default();
+            Ok(denials
+                .into_iter()
+                .filter(|rule| !next.rules.contains(rule))
+                .collect())
+        })
+        .await
+    }
+
+    /// Whether `statement` was first submitted at this endpoint.
+    pub async fn first_submitted_here(
+        &self,
+        statement: &SignedControllerStatement,
+    ) -> Result<bool> {
+        let digest = statement.digest()?;
+        self.run(move |ctx| ctx.tx.exists(SUBMITTED_HERE, &digest))
+            .await
+    }
+
     /// Set the lists F3 leaves to the agent's operator, replacing the ones in force. They come
     /// from the operator's configuration, never from a request an agent can make.
     pub async fn set_agent_policy(&self, policy: AgentConsentPolicy) -> Result<()> {
@@ -215,6 +430,37 @@ impl Endpoint {
         self.run(|ctx| review(ctx)).await
     }
 
+    /// When the allowances of the manifest in force end for want of a person's review, once that
+    /// is near: from [`REVIEW_NOTICE`] before the review stops being current, or before the
+    /// allowances end that no controller signed.
+    pub async fn consent_review_needed(&self) -> Result<Option<Timestamp>> {
+        self.run(|ctx| {
+            let (Some(manifest), _) = crate::ops::consent_config(ctx.tx)? else {
+                return Ok(None);
+            };
+            let first = |rules: &[ConsentRule]| {
+                rules
+                    .iter()
+                    .filter(|rule| rule.decision() == ConsentDecision::Allow)
+                    .filter_map(ConsentRule::expiry)
+                    .min()
+            };
+            let (ends, notice) = match review(ctx)? {
+                Some(review) => {
+                    let due = review.due();
+                    (first(&review.issued).map(|ends| ends.max(due)), Some(due))
+                }
+                None => {
+                    let ends = first(&manifest.rules);
+                    (ends, ends)
+                }
+            };
+            Ok(ends
+                .filter(|_| notice.is_some_and(|at| at <= ctx.now.saturating_add(REVIEW_NOTICE))))
+        })
+        .await
+    }
+
     /// Start from the reference manifest this release ships for the principal's own org (F3),
     /// when no manifest is in force. Nobody but the release wrote it, so it needs no signature,
     /// and for the same reason it accepts no introduction by itself.
@@ -224,7 +470,7 @@ impl Endpoint {
                 return Ok(());
             }
             match reference(ctx)? {
-                Some(manifest) => ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest),
+                Some(manifest) => issue(ctx, None, &manifest),
                 None => Ok(()),
             }
         })
@@ -239,10 +485,22 @@ impl Endpoint {
             let Some(reference) = reference(ctx)? else {
                 return Ok(None);
             };
-            match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
-                (None, _) => Ok(Some(reference)),
+            let due = || match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
+                (None, _) => Ok(Some(reference.clone())),
                 (Some(held), Some(review)) => renewal(&held, &review, ctx.now),
                 (Some(_), None) => Ok(None),
+            };
+            // A renewal waits for what a controller already signed. Looking whether that is
+            // pending also applies what has matured, so the renewal is worked out again.
+            match due()? {
+                Some(next) if next.base_version.is_some() => {
+                    if awaited(ctx)? {
+                        Ok(None)
+                    } else {
+                        due()
+                    }
+                }
+                due => Ok(due),
             }
         })
         .await
@@ -310,19 +568,18 @@ impl Endpoint {
     pub async fn approve_consent_again(&self, statement: SignedControllerStatement) -> Result<()> {
         self.run_changed(move |ctx| {
             let next = signed_version(ctx, &statement)?;
-            if let Some(held) = crate::ops::consent_config(ctx.tx)?.0 {
-                follows(&held, next)?;
-                let unchanged = held.rules.len() == next.rules.len()
-                    && held.rules.iter().zip(&next.rules).all(|(old, new)| {
-                        old == new || renewable(old) && at(old, new.expiry()).as_ref() == Some(new)
-                    });
-                if !unchanged {
+            let held = crate::ops::consent_config(ctx.tx)?.0;
+            if let Some(held) = &held {
+                follows(held, next)?;
+                if !restates(held, next) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                crate::identity_bindings::retain_manifest(ctx, &held)?;
+                crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
+            issue(ctx, held.as_ref(), next)?;
+            // What waited for this decision is decided by it.
+            crate::space::reconsider_airlock(ctx)
         })
         .await
     }
@@ -333,7 +590,8 @@ impl Endpoint {
     pub async fn issue_consent(&self, statement: SignedControllerStatement) -> Result<()> {
         self.run_changed(move |ctx| {
             let next = signed_version(ctx, &statement)?;
-            match crate::ops::consent_config(ctx.tx)?.0 {
+            let held = crate::ops::consent_config(ctx.tx)?.0;
+            match &held {
                 None => {
                     if next.version != 1 || next.base_version.is_some() {
                         return Err(Outcome::CasConflict.into());
@@ -341,12 +599,12 @@ impl Endpoint {
                     reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
                 }
                 Some(held) => {
-                    follows(&held, next)?;
+                    follows(held, next)?;
                     let version = review(ctx)?.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                    if ctx.now > version.due() || !reissues(&version, &held, next) {
+                    if ctx.now > version.due() || !reissues(&version, held, next) {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    crate::identity_bindings::retain_manifest(ctx, &held)?;
+                    crate::identity_bindings::retain_manifest(ctx, held)?;
                     // A rule narrowed since the review stays out of what is issued again.
                     let issued = held
                         .rules
@@ -359,23 +617,23 @@ impl Endpoint {
                     ctx.tx.put(kind::SINGLETON, REVIEW, &version)?;
                 }
             }
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
+            issue(ctx, held.as_ref(), next)
         })
         .await
     }
 }
 
-/// The reference manifest of this principal (F3), as it would be issued now.
+/// The release's reference manifest for this principal (F3), if it has one.
 ///
 /// Only an agent has one, because an operator's lists stand behind it. A person is asked about
 /// each contact and admission, and a service declines contact and asks about admission (§12.9),
 /// so nothing here issues, renews or approves a version for them.
 fn reference(ctx: &Ctx<'_>) -> Result<Option<ConsentManifest>> {
-    let identity = ctx.identity()?;
-    let credential = &identity.credential.statement;
-    if credential.kind != rtk_proto::PrincipalKind::Agent {
+    if !is_agent(ctx)? {
         return Ok(None);
     }
+    let identity = ctx.identity()?;
+    let credential = &identity.credential.statement;
     Ok(Some(rtk_policy::reference_agent_manifest(
         ctx.now,
         ctx.principal()?,

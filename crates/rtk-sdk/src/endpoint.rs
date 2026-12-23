@@ -58,15 +58,6 @@ pub struct TrustAnchors {
     pub release_signers: Vec<VerifyingKey>,
 }
 
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
-}
-
 /// This device's installed identity: its certificate, who signed it, and its principal's
 /// credential with the identity-authority key that issued it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +118,8 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// When the pending quorum wakes are read next (§6.6).
+    pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
     /// Timers due before this instant were missed during downtime (§6.10).
@@ -176,6 +169,10 @@ pub(crate) struct Ctx<'a> {
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
     pub delegate: Option<Arc<crate::DelegateContext>>,
+    /// Set where this endpoint passes over what may be a control of a space's state for a reason of
+    /// its own: it could not read it, or does not know the key it was signed with. Other members may
+    /// have applied it.
+    pub unjudged: std::cell::Cell<bool>,
 }
 
 impl Ctx<'_> {
@@ -278,6 +275,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .collect();
     for extra in [
         "space.direct",
+        rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
         "link.l0",
@@ -292,7 +290,8 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
-    #[cfg(feature = "calls")]
+    // The media processes a call needs exist only on Unix.
+    #[cfg(all(unix, feature = "calls"))]
     if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }
@@ -310,7 +309,16 @@ impl Endpoint {
     /// Open a committed device or finish an interrupted first creation. A missing database
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
-        Self::initialize(store, config, true).await
+        let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.recover().await?;
+        Ok(endpoint)
+    }
+
+    /// What a stopped process left unfinished: reserved budgets, and handling attempts whose
+    /// handler died with it (§10.1).
+    async fn recover(&self) -> Result<()> {
+        self.recover_monetary_budgets().await?;
+        self.run_changed(crate::handling::recover).await
     }
 
     async fn initialize(
@@ -483,8 +491,11 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
-        endpoint.recover_monetary_budgets().await?;
-        endpoint.run_changed(crate::handling::recover).await?;
+        let regressed = endpoint
+            .run(|ctx| crate::contradiction::held(ctx.tx))
+            .await?;
+        endpoint.set_regressed(regressed);
+        endpoint.recover().await?;
         Ok(endpoint)
     }
 
@@ -521,6 +532,7 @@ impl Endpoint {
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,
             }),
@@ -687,7 +699,8 @@ impl Endpoint {
         self.install_enrollment(identity, None).await
     }
 
-    /// Install a device-code or parent-ticket certificate (§4.2). The authority
+    /// Install a device-code or parent-ticket certificate, or one the org's enrollment service
+    /// admitted for an agent the org manages (§4.2). The authority
     /// confirmation travels with the exact principal lookup and pinned log checkpoint.
     pub async fn install_sponsored_identity(
         &self,
@@ -697,16 +710,17 @@ impl Endpoint {
         proof: facts::KtProof,
     ) -> Result<()> {
         let entry = &proof.lookup.entry;
-        if !matches!(certificate.statement.admitted_by, Admitter::Device(id) if id != certificate.statement.device)
-            || !entry.credentials.contains(&credential.statement)
-        {
+        if !entry.credentials.contains(&credential.statement) {
             return Err(Outcome::NotAdmitted.into());
         }
-        let signer = entry
-            .sponsored_admission()
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-            .statement
-            .signer;
+        let signer = match certificate.statement.admitted_by {
+            Admitter::Device(id) if id != certificate.statement.device => entry
+                .sponsored_admission()
+                .map(|admission| admission.statement.signer),
+            Admitter::OrgEnrollment(org) if org == credential.statement.org => Some(authority.key),
+            _ => None,
+        }
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         self.install_enrollment(
             Identity {
                 certificate,
@@ -917,7 +931,7 @@ impl Endpoint {
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            facts::record_committer_admission(ctx, admission)?;
+            facts::record_committer_admission(ctx, ctx.now, admission)?;
             crate::receive::retry_waiting(ctx)
         })
         .await
@@ -987,6 +1001,7 @@ impl Inner {
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
+                unjudged: std::cell::Cell::new(false),
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
@@ -1050,7 +1065,6 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
-    #[cfg(feature = "gateway")]
     registry.register(rtk_policy::OperationDescriptor::new(
         crate::GATEWAY_READ,
         "rtk-sdk.gateway-read/1",
