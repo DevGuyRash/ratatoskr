@@ -3,6 +3,10 @@
 //! confirmations, `enroll` steps and the outcomes they report.
 #[path = "passkey.rs"]
 mod passkey;
+#[allow(
+    unused_imports,
+    reason = "not every test that shares these steps uses a passkey"
+)]
 pub use passkey::*;
 
 use crate::api;

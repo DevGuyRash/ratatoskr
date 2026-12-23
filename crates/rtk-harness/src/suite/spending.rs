@@ -97,6 +97,7 @@ pub(super) fn run(
                     handle: handle.clone(),
                     envelopes: vec![envelope.clone()],
                     policy: credential.token().to_bytes(),
+                    authority: None,
                 }),
                 FrankingKey::generate(rng),
             );

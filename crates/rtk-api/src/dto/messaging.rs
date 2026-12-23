@@ -695,7 +695,8 @@ pub struct RequestView {
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     pub accepted: bool,
-    /// For a request to join: what its next step waits for.
+    /// For a request to join: what its next step waits for. Once it ended: what asking again has to
+    /// wait for, if that helps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
 }

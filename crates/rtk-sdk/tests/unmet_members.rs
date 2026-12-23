@@ -531,16 +531,181 @@ async fn a_lookup_witnessed_again_replaces_the_older_one_of_a_quiet_log() {
     alice.endpoint.admit(offer).await.unwrap();
 }
 
+/// Cards may hold an old word of the log's on the members, so whoever joins asks the log itself. While
+/// it does not answer the join waits, and a device it no longer lists ends the join before anything of
+/// the space is taken on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_asks_the_log_itself_about_members_shown_by_an_old_lookup() {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis();
+    let start = rtk_types::Timestamp::from_millis(now - 2 * 3_600_000);
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(start));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9811, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9812, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let bobs = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    bobs.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &client, &bob, space).await;
+    bobs.stop().await.unwrap();
+    client.stop().await.unwrap();
+
+    clock.advance(rtk_types::DurationMs::from_hours(2));
+    let carol = Member::enroll_with_feeds(&pki, 9813, PrincipalKind::Human, pki.feeds(2)).await;
+    alice.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    introduce(&alice, &carol).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&carol, space).await,
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+
+    let silent = rtk_sdk::KtSource {
+        network: common::loopback_network(&rtk_testkit::TestCa::new(), pki.clock.clone(), &[1]),
+        broker: "https://127.0.0.1:1".into(),
+    };
+    let meet = async || {
+        let met = carol
+            .endpoint
+            .meet_members(&welcome, &client, Some(&silent))
+            .await;
+        met.map_err(|error| rtk_types::HasOutcome::outcome(&error))
+    };
+    // Trying again too soon to ask again is no answer either.
+    for _ in 0..2 {
+        assert_eq!(meet().await, Err(rtk_types::Outcome::PolicyInputStale));
+    }
+    assert!(carol.endpoint.space_info(space).await.is_err());
+
+    let answered = async |principal, proof| {
+        let mut facts = carol.endpoint.identity_facts(principal).await.unwrap();
+        facts.kt.push(proof);
+        carol.endpoint.record_principal(facts).await.unwrap();
+    };
+    answered(alice.principal, pki.kt_current(alice.principal)).await;
+    answered(bob.principal, pki.kt_current(bob.principal)).await;
+    assert_eq!(meet().await, Ok(()));
+
+    // A Welcome that says nothing of a member, whom this device may know by old facts, is refused.
+    let mut silent_on_bob = welcome.clone();
+    silent_on_bob.introductions.clear();
+    let refused = carol
+        .endpoint
+        .accept_welcome(silent_on_bob)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        rtk_types::Outcome::NotAdmitted
+    );
+    assert!(carol.endpoint.space_info(space).await.is_err());
+
+    // Since then Bob's device changed its key. Then it was taken out of the log.
+    let listed = |devices| rtk_kt::KtEntry {
+        principal: bob.principal,
+        devices,
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: Vec::new(),
+    };
+    let rotated = rtk_proto::DeviceCertificate {
+        device_key: carol.endpoint.device_key(),
+        ..bob.facts.chain[0].certificate.statement.clone()
+    };
+    answered(bob.principal, pki.kt_entry(listed(vec![rotated]))).await;
+    assert_eq!(meet().await, Ok(()));
+    answered(bob.principal, pki.kt_entry(listed(Vec::new()))).await;
+    assert_eq!(meet().await, Err(rtk_types::Outcome::NotAdmitted));
+    client.stop().await.unwrap();
+}
+
 /// Whoever invites shows an old word of the log's on its own device, which may have been removed
 /// since. While the log does not answer, an invitation from it is not considered, however often
 /// that is tried, and the requester reads what it waits for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invitation_waits_until_the_log_vouches_for_who_sent_it() {
+    // This broker keeps another log than the one everybody here pins, so it proves nothing.
+    invited_without_the_logs_word(|world, _| rtk_sdk::KtSource {
+        network: world.holder(),
+        broker: world.origin(),
+    })
+    .await;
+}
+
+/// The host answers for the log. One that repeats what the log said earlier says nothing about now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_answer_of_the_log_vouches_for_nobody() {
+    invited_without_the_logs_word(|world, old| {
+        let ca = rtk_testkit::TestCa::new();
+        let port = replay(&ca, old);
+        rtk_sdk::KtSource {
+            network: common::loopback_network(&ca, world.pki.clock.clone(), &[port]),
+            broker: format!("https://127.0.0.1:{port}"),
+        }
+    })
+    .await;
+}
+
+/// Answer every question to the log with `proof`.
+fn replay(ca: &rtk_testkit::TestCa, proof: rtk_sdk::KtProof) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = std::sync::Arc::new(ca.issue_localhost().server_config());
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let lookup = rtk_codec::to_vec(&proof.lookup).unwrap();
+    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                continue;
+            };
+            let mut request = vec![0; 8 * 1024];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let body = if request[..read].starts_with(b"POST") {
+                lookup.as_slice()
+            } else {
+                proof.checkpoint.as_bytes()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let answer = [head.as_bytes(), body].concat();
+            stream.write_all(&answer).await.ok();
+            stream.shutdown().await.ok();
+        }
+    });
+    port
+}
+
+async fn invited_without_the_logs_word(
+    log: impl FnOnce(&World, rtk_sdk::KtProof) -> rtk_sdk::KtSource,
+) {
     let world = world().await;
     let space = bare_space_of(&world, SpaceTemplate::Community).await;
     let alice = &world.alice;
     let certificate = alice.endpoint.identity().await.unwrap().certificate;
-    let earlier = rtk_types::Timestamp::from_millis(world.pki.now().as_millis() - 50 * 60_000);
+    let earlier = rtk_types::Timestamp::from_millis(world.pki.now().as_millis() - 90 * 60_000);
     let mut facts = alice
         .endpoint
         .identity_facts(alice.principal)
@@ -557,6 +722,7 @@ async fn an_invitation_waits_until_the_log_vouches_for_who_sent_it() {
         },
         earlier,
     )];
+    let old = facts.kt[0].clone();
     alice.endpoint.record_principal(facts).await.unwrap();
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
@@ -598,11 +764,7 @@ async fn an_invitation_waits_until_the_log_vouches_for_who_sent_it() {
         .await
         .unwrap();
 
-    // This broker keeps another log than the one everybody here pins, so it proves nothing.
-    let log = rtk_sdk::KtSource {
-        network: world.holder(),
-        broker: world.origin(),
-    };
+    let log = log(&world, old);
     for attempt in 0..4 {
         carol
             .endpoint

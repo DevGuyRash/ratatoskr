@@ -104,6 +104,10 @@ impl BridgeStore {
         .await
     }
     /// All attachments sharing a platform workspace use the same origin namespace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one column of the one record kept"
+    )]
     pub async fn remember_post(
         &self,
         platform: Platform,

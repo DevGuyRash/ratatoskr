@@ -270,10 +270,17 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            remove(operation, input.space, input.principal, &endpoint).await
+            remove(operation, input.space, input.principal, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
-            remove(operation, input.space, endpoint.principal(), &endpoint).await
+            remove(
+                operation,
+                input.space,
+                endpoint.principal(),
+                &context,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::SpaceClose, Request::SpaceClose(input)) => {
             close(operation, input.space, &endpoint).await
@@ -858,12 +865,18 @@ async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
     principal: rtk_types::PrincipalId,
+    context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
-    // Counted before anything is taken away here.
+    // Counted before anything is taken away here, with what an earlier try could not publish.
+    let ending = if principal == endpoint.principal() {
+        crate::secret_ends::ending_in(context, space)?
+    } else {
+        Default::default()
+    };
     let ended_secrets = endpoint
         .endpoint()
-        .shared_secrets(space, principal)
+        .shared_secrets(space, principal, ending)
         .await
         .map_err(domain)?;
     if principal == endpoint.principal() {
@@ -883,22 +896,43 @@ async fn remove(
             );
         }
         if info.state == rtk_sdk::SpaceState::Rejoining {
-            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
-            endpoint
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
+            // this device knows it gave are written now, and the daemon goes on publishing them.
+            let published = crate::secret_ends::end_all_in(context, endpoint, space)
+                .await
+                .is_ok();
+            let alone = endpoint
                 .endpoint()
                 .abandon_rejoin(space)
                 .await
                 .map_err(domain)?;
+            if !alone {
+                let known = if published {
+                    "have ended for everybody"
+                } else {
+                    "are stopped here, and the daemon goes on publishing that"
+                };
+                return crate::api::reported(
+                    operation,
+                    Outcome::LeavePending,
+                    None,
+                    Some(&format!(
+                        "This device gave the space up. It was restored from a backup, so its old place there stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                    )),
+                );
+            }
             return crate::api::completed(
                 operation,
                 rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                    // Its old leaf stays in the group, so to everybody else it is still there.
+                    // Nobody else was there.
                     ended_secrets: 0,
                 },
             );
         }
+        // While this principal is still in the space, its journal takes the ends of what it gave.
+        crate::secret_ends::end_all_in(context, endpoint, space).await?;
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()
@@ -922,7 +956,7 @@ async fn remove(
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them"
+                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them"
             )),
         );
     }

@@ -455,6 +455,7 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
             handle,
             envelopes: vec![envelope],
             policy: b"signed use policy".to_vec(),
+            authority: None,
         }),
         FrankingKey::generate(&mut rng),
     );

@@ -430,10 +430,7 @@ async fn listing(env: Env) {
     let private = post(&mut alice, place, text("said among ourselves")).await;
     open_or_refusal::<AuthorityAck>(&alice.call(&set(2, Discoverability::Listed)).await).unwrap();
     add_members(&mut alice, place, 1, &[&carol_id]).await;
-    let say = |text: &str| {
-        let message = clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
-        message
-    };
+    let say = |text: &str| clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
     open_or_refusal::<SendAccepted>(&alice.call(&say("said to everyone")).await).unwrap();
     let all = query(place, "");
     let now_public = ["said to everyone"];

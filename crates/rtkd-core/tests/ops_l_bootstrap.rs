@@ -16,14 +16,15 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let proposal: rtk_proto::Proposal = completed(
         daemon
             .call::<ops::ProposalGet>(&ProposalRequest {
-                proposal: up.recovery_proposal,
+                proposal: up.recovery_proposal.unwrap(),
             })
             .await,
     )
     .proposal
     .decode()
     .unwrap();
-    assert_eq!(proposal.id, up.recovery_proposal);
+    assert_eq!(Some(proposal.id), up.recovery_proposal);
+    assert_eq!(up.recovery_note, None);
     assert_eq!(proposal.principal, up.principal);
     assert_eq!(
         proposal.class,
@@ -235,7 +236,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let persisted = completed(
         daemon
             .call::<ops::ProposalGet>(&ProposalRequest {
-                proposal: up.recovery_proposal,
+                proposal: up.recovery_proposal.unwrap(),
             })
             .await,
     )

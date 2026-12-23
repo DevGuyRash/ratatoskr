@@ -77,6 +77,10 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a process parses one command from its command line"
+)]
 pub enum Command {
     Up(UpArgs),
     /// Join this machine to somebody else's server with the connection file its operator gave
@@ -223,7 +227,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ArchiveCommand,
     },
-    /// The user's endpoint backup, sealed to a recovery key.
+    /// The user's endpoint backup, sealed to a passphrase.
     Backup {
         #[command(subcommand)]
         command: BackupCommand,
@@ -1355,16 +1359,17 @@ simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => Blob
 pub enum BackupCommand {
     /// Back up contacts, consent and verification state, and history when asked to.
     Create {
-        /// The X25519 public recovery key it is sealed to, in hexadecimal.
+        /// An X25519 public recovery key to seal it to, in hexadecimal. No command makes one
+        /// yet: use --passphrase-file.
         #[arg(long)]
-        recovery_key: String,
-        /// The space whose ledger records the backup; the solo space by default.
+        recovery_key: Option<String>,
+        /// Take history from this space only; its ledger records the backup.
         #[arg(long)]
         space: Option<rtk_types::SpaceId>,
-        /// Opt in to the space's plaintext history: its newest 1024 messages.
+        /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding a passphrase that also opens the backup.
+        /// A file holding the passphrase that opens the backup.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.
@@ -1378,9 +1383,10 @@ pub enum BackupCommand {
     Restore {
         #[arg(long)]
         backup: PathBuf,
-        /// A file holding the 32-byte recovery key seed.
-        #[arg(long, required_unless_present = "passphrase_file")]
+        /// A file holding the 32-byte recovery key seed. No command makes one yet.
+        #[arg(long)]
         recovery_key_file: Option<PathBuf>,
+        /// A file holding the passphrase the backup was made with.
         #[arg(long, conflicts_with = "recovery_key_file")]
         passphrase_file: Option<PathBuf>,
     },
@@ -1418,6 +1424,9 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         } => {
             let lifetime = crate::link::parse_expiry(&expire).ok_or(SurfaceError::Malformed)?;
             let passphrase = passphrase_file.as_deref().map(private).transpose()?;
+            if recovery_key.is_none() && passphrase.is_none() {
+                return Err(SurfaceError::NoRecoveryKey);
+            }
             let request = BackupCreateRequest {
                 space,
                 history: if with_history {
@@ -1441,6 +1450,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             recovery_key_file,
             passphrase_file,
         } => {
+            // `create` writes into a new directory, so that directory names its file too.
+            let backup = if backup.is_dir() {
+                backup.join("000001.rtk")
+            } else {
+                backup
+            };
             let backup = stage(crate::transfer::Source::File(backup));
             let (key, upload) = match (recovery_key_file, passphrase_file) {
                 (Some(path), None) => {
@@ -1451,6 +1466,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
+                (None, None) => return Err(SurfaceError::NoRecoveryKey),
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
@@ -4399,7 +4415,11 @@ where
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
         Err((operation, error)) => {
-            let value = reported(operation, error.outcome(), Some("command arguments"));
+            let why = match error {
+                SurfaceError::NoRecoveryKey => error.to_string(),
+                _ => "command arguments".into(),
+            };
+            let value = reported(operation, error.outcome(), Some(&why));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -4867,6 +4887,10 @@ where
             && value["reply"]["status"] == "completed"
             && let Err(outcome) = {
                 let result = &value["reply"]["result"];
+                // What the backup holds and what it does not is read before the file is there.
+                if let Some(contents) = crate::backup_contents(result) {
+                    eprintln!("{contents}");
+                }
                 let transfers = if operation == OperationId::BackupCreate {
                     serde_json::json!([result["backup"]])
                 } else {
@@ -5121,6 +5145,7 @@ mod tests {
                     handle,
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 },
                 exposure: vec!["the rtk process".to_owned()],
                 public: None,

@@ -143,7 +143,9 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, endpoint.kt_reader().await.ok()))
+                // Without the log an exchange waits: nothing else says who the others are.
+                let kt = endpoint.kt_reader().await.ok()?;
+                Some((client, Some(kt)))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -176,9 +178,13 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    match error.proposal() {
-        Some(proposal) => Error::Ceremony(proposal),
-        None => Error::refused(error.outcome(), "daemon operation"),
+    match (error.proposal(), error.explanation()) {
+        (Some(proposal), _) => Error::Ceremony(proposal),
+        (None, Some(reason)) => Error::Explained {
+            outcome: error.outcome(),
+            reason,
+        },
+        (None, None) => Error::refused(error.outcome(), "daemon operation"),
     }
 }
 

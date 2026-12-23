@@ -90,6 +90,7 @@ where
             ),
             envelopes: Vec::new(),
             policy: Vec::new(),
+            authority: None,
         })
     };
     let id = alice

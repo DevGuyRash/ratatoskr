@@ -1550,6 +1550,10 @@ impl rtkd_core::api::ApiExecutor for Control {
     }
 }
 #[cfg(any(unix, windows))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one independent fact about this launch, passed on once"
+)]
 async fn run(
     state_dir: PathBuf,
     config: rtkd_core::config::DaemonConfig,

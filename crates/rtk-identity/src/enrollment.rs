@@ -429,7 +429,7 @@ pub struct LinkApproval {
 /// It carries the announcement that opens the objection window, signed by the new device. The
 /// authority journals it before anyone can meet the device, so a thief who typed a stolen code
 /// cannot leave it out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecoveryAdmission {
     /// The new device's certificate, admitted by the recovery signer.
     pub certificate: Signed<DeviceCertificate>,
@@ -441,8 +441,32 @@ pub struct RecoveryAdmission {
     pub announcement: Signed<crate::journal::RecoveryAnnouncement>,
     /// The controllers it brings, where the device is the person's own and serves no agent
     /// (§12.9). The announcement names them, so they cannot be left out on the way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub controllers: Option<crate::controller_recovery::RecoveredControllers>,
+}
+
+impl<'de> Deserialize<'de> for RecoveryAdmission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            certificate: Signed<DeviceCertificate>,
+            rotation: Signed<crate::core::RecoveryKeyRotation>,
+            device_signature: Signature,
+            announcement: Signed<crate::journal::RecoveryAnnouncement>,
+            #[serde(default)]
+            controllers:
+                rtk_proto::compat::Newer<Option<crate::controller_recovery::RecoveredControllers>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            certificate: fields.certificate,
+            rotation: fields.rotation,
+            device_signature: fields.device_signature,
+            announcement: fields.announcement,
+            controllers: fields.controllers.0,
+        })
+    }
 }
 
 impl RecoveryAdmission {

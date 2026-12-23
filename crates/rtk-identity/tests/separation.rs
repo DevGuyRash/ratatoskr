@@ -38,7 +38,7 @@ fn standing(
                         device,
                         key: key.verifying_key(),
                     },
-                    *key,
+                    key,
                 )
                 .unwrap()
             })

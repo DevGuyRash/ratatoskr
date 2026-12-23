@@ -315,6 +315,21 @@ impl Custodian {
                 )
             });
         let fingerprint = keys.fingerprint(value.expose());
+        // A rotation to a value its creator's custodian generated, or an issuer minted, starts a
+        // lineage of its own here as it did there (R-IND′).
+        let minted = matches!(
+            facts.origin,
+            IngestOrigin::Generate | IngestOrigin::Exchange
+        );
+        let independent = minted
+            && self
+                .read(|state, _| {
+                    Ok(state.handles.get(&policy.handle).is_some_and(|held| {
+                        policy.generation > held.bundle.policy.generation
+                            && policy.lineage != held.lineage
+                    }))
+                })
+                .await?;
         let registration = Registration {
             version: version_id(policy.handle, policy.generation),
             slot: policy.handle,
@@ -323,7 +338,7 @@ impl Custodian {
             origin: facts.origin,
             declared_entropy: value.entropy(),
             estimated_entropy: Some(entropy),
-            independent: false,
+            independent,
             replaces: None,
             issuer_expires: None,
             creator_authenticated: true,
@@ -522,6 +537,7 @@ impl Custodian {
                             }
                             old.state = state;
                             old.bundle = bundle.clone();
+                            old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
                             old.version = version;
                             old.lineage = policy.lineage;
@@ -564,6 +580,7 @@ impl Custodian {
                             creator_root: facts.creator_root,
                             recipient_root: facts.recipient_root,
                             bundle: bundle.clone(),
+                            authority: payload.authority.clone(),
                             envelope: Some(envelope.clone()),
                             version,
                             lineage: policy.lineage,

@@ -30,7 +30,7 @@ pub struct JoinProgress {
     pub request: RequestId,
     pub expires: Timestamp,
     pub status: JoinStatus,
-    /// What the next step waits for, in words for the person who waits.
+    /// What the next step waits for, or a new request would have to, in words for the person.
     pub waiting: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,7 +47,7 @@ enum Phase {
     Redeem,
     /// The creator of a join link: free its ticket, then tell the redeemer.
     Refuse {
-        redemption: rtk_links::ticket::Redemption,
+        redemption: Box<rtk_links::ticket::Redemption>,
         next: AfterSend,
     },
     /// The creator of a join link: use its ticket up, then commit the Add this offer allows.
@@ -312,6 +312,7 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         space::burn_invitation(ctx, space, &space::invitation_digest(invitation)?)?;
     }
     flow.progress.status = status;
+    flow.progress.waiting.take_if(|what| what != DEVICE_GONE);
     flow.phase = Phase::Done;
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
@@ -381,7 +382,7 @@ fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
     let given = permission::Which::Exchange(flow.progress.request);
     permission::end(ctx, flow.progress.space, given)?;
     flow.phase = Phase::Refuse {
-        redemption: crate::link_join::waiting(ctx, link, flow.progress.request)?.0,
+        redemption: Box::new(crate::link_join::waiting(ctx, link, flow.progress.request)?.0),
         next: AfterSend::Declined,
     };
     store(ctx, flow)
@@ -444,6 +445,7 @@ pub(crate) fn refuse(
 ) -> Result<JoinProgress> {
     let (link, redeemer) = (redemption.link, redemption.principal);
     let next = AfterSend::Declined;
+    let redemption = Box::new(redemption);
     let phase = Phase::Refuse { redemption, next };
     let exchange = (link, space, request, expires);
     start(ctx, exchange, redeemer, phase)
@@ -779,7 +781,9 @@ impl Endpoint {
             };
             if waiting != waited {
                 self.run(move |ctx| {
-                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
+                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
+                        && flow.progress.waiting.as_deref() != Some(DEVICE_GONE)
+                    {
                         flow.progress.waiting = waiting;
                         store(ctx, &flow)?;
                     }
@@ -815,10 +819,9 @@ impl Endpoint {
                                 flow.phase = match (flow.link, &flow.phase) {
                                     (Some(link), Phase::Offer { .. } | Phase::Consume { .. }) => {
                                         Phase::Refuse {
-                                            redemption: crate::link_join::waiting(
-                                                ctx, link, request,
-                                            )?
-                                            .0,
+                                            redemption: Box::new(
+                                                crate::link_join::waiting(ctx, link, request)?.0,
+                                            ),
                                             next,
                                         }
                                     }
@@ -902,7 +905,7 @@ impl Endpoint {
                     .run(move |ctx| crate::link_join::waiting(ctx, link, request))
                     .await?;
                 match client
-                    .refuse_ticket(source, level, redemption.clone(), !lapsed)
+                    .refuse_ticket(source, level, (*redemption).clone(), !lapsed)
                     .await
                 {
                     // The link ended, or its ticket was used up: there is nothing to free.
@@ -1017,7 +1020,15 @@ impl Endpoint {
                     (Phase::Welcome, JoinHandoff::Welcome(welcome))
                         if welcome.invitation.statement.space == space =>
                     {
-                        self.meet_members(welcome, client, kt).await?;
+                        if let Err(error) = self.meet_members(welcome, client, kt).await {
+                            if error.outcome() == Outcome::NotAdmitted {
+                                flow.progress.waiting = Some(DEVICE_GONE.into());
+                                self.run(move |ctx| store(ctx, &flow)).await?;
+                                // The Add stands, so the exchange stays open until it lapses.
+                                return Err(Outcome::PolicyInputStale.into());
+                            }
+                            return Err(error);
+                        }
                     }
                     _ => {}
                 }
@@ -1169,6 +1180,9 @@ impl Endpoint {
         .await
     }
 }
+
+/// What somebody reads whose join waits because the space holds a device the log no longer lists.
+const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
 
 /// What a step of a join exchange lacks when an input of it is out of date.
 fn waits_for(phase: &Phase) -> &'static str {

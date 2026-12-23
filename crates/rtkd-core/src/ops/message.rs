@@ -425,11 +425,13 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
+            // Refused here where the message may not be burned, before anything ends.
             let signed = endpoint
                 .endpoint()
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
+            crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(

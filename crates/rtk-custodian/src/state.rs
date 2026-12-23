@@ -48,6 +48,10 @@ pub(crate) struct HandleRecord {
     pub recipient_root: Option<CapabilityRoot>,
     /// The policy in force and its token.
     pub bundle: PolicyBundle,
+    /// The creator's statement it came with: the device it names stops it when that device is
+    /// revoked (§4.7).
+    #[serde(default)]
+    pub authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
     /// The envelope sealed to this custodian; `None` once burned.
     pub envelope: Option<SecretEnvelope>,
     pub version: VersionId,

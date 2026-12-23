@@ -852,6 +852,23 @@ impl PrincipalFacts {
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
+    /// Every key this principal's authenticated history gives `device`.
+    pub(crate) fn keys_of(&self, device: DeviceId) -> impl Iterator<Item = &VerifyingKey> {
+        let admitted = self
+            .chain
+            .iter()
+            .map(|entry| &entry.certificate.statement)
+            .filter(move |certificate| certificate.device == device)
+            .map(|certificate| &certificate.device_key);
+        let rotated = self
+            .rotations
+            .iter()
+            .map(|entry| &entry.rotation)
+            .filter(move |rotation| rotation.device == device)
+            .map(|rotation| &rotation.new_key);
+        admitted.chain(rotated)
+    }
+
     /// The handles the newest KT entry held here gives this principal (§13.9).
     pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
         self.kt
@@ -859,6 +876,20 @@ impl PrincipalFacts {
             .max_by_key(|proof| proof.lookup.head.size)
             .into_iter()
             .flat_map(|proof| handles_of(&proof.lookup.entry))
+    }
+
+    /// The handle the newest lookup gives this principal, and when witnesses signed that, unless it
+    /// is too long ago for an admission to rest on.
+    pub(crate) fn logged_handle(
+        &self,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Option<(&str, Option<Timestamp>)> {
+        let newest = self.kt.iter().max_by_key(|proof| proof.lookup.head.size)?;
+        let at = newest
+            .witnessed_at(&trust.kt, now)
+            .filter(|at| now.saturating_since(*at) <= rtk_types::defaults::KT_MAX_STALENESS);
+        Some((handles_of(&newest.lookup.entry).next()?, at))
     }
 
     /// The chain entry that certifies `device`.
