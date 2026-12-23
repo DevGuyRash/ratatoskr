@@ -282,6 +282,23 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         (view["state"] == "operationally-closed").then_some(view)
     });
     assert!(closed["result"].is_object(), "{closed}");
+
+    // What the operator types into the file while the daemon runs is never written over, also by
+    // a document that leaves [consent] as this daemon knows it.
+    let tightened = "[consent]\noperations = []\n";
+    operator_edits(machine.state.path(), tightened);
+    let known = machine.done(None, &["config", "get"])["toml"].clone();
+    let rewritten = json!({ "toml": known }).to_string();
+    for agent in [None, Some("bob")] {
+        assert_eq!(
+            machine.refused(agent, &["config", "set", "--args", &rewritten]),
+            "cas-conflict"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(machine.state.path().join("daemon.toml")).unwrap(),
+        tightened
+    );
     machine.stop_daemon();
 }
 
