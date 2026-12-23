@@ -203,14 +203,18 @@
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
-            "path": "target/ci",
+            "path": "ci-setup",
             "sparse-checkout": ".github",
             "persist-credentials": false
           }
         },
         {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
-          "run": "target/ci/.github/linux/setup.sh"
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
           "name": "Fetch the toolchain and locked dependencies",
@@ -229,7 +233,7 @@
           "env": {
             "TESTS": "${{ matrix.tests }}"
           },
-          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee target/output.log || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' target/output.log)\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
         },
         {
           "name": "Keep the output",
@@ -237,7 +241,7 @@
           "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
           "with": {
             "name": "output-${{ strategy.job-index }}",
-            "path": "target/output.log",
+            "path": "${{ runner.temp }}/output.log",
             "if-no-files-found": "warn",
             "retention-days": 7
           }
@@ -275,15 +279,19 @@
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
-            "path": "target/ci",
+            "path": "ci-setup",
             "sparse-checkout": ".github",
             "persist-credentials": false
           }
         },
         {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
           "name": "Prepare the machine",
           "shell": "pwsh",
-          "run": "./target/ci/.github/windows/setup.ps1"
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
         },
         {
           "name": "Build as the README says",
@@ -292,7 +300,7 @@
         {
           "name": "Walk through the first use",
           "shell": "pwsh",
-          "run": "./target/ci/.github/windows/walk.ps1 -Programs target/${{ matrix.profile }}"
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/walk.ps1\" -Programs target/${{ matrix.profile }}"
         }
       ]
     }
