@@ -462,27 +462,29 @@ impl Endpoint {
     /// lookup is fresh (§4.3).
     pub async fn refresh_own_lookup(&self, source: &KtSource) -> Result<()> {
         let principal = self.run(|ctx| ctx.principal()).await?;
-        self.refresh_aged_lookup(source, principal).await
+        self.refresh_aged_lookup(source, principal).await.map(|_| ())
     }
 
-    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of.
+    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of. `false`
+    /// when that is so and the log was asked too short a time ago to be asked again: what is held is
+    /// then no word of the log's.
     pub(crate) async fn refresh_aged_lookup(
         &self,
         source: &KtSource,
         principal: rtk_types::PrincipalId,
-    ) -> Result<()> {
-        let due = self
+    ) -> Result<bool> {
+        let (current, due) = self
             .run(move |ctx| {
                 let current = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?
                     .log_current(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                Ok(!current && ask_again(ctx, principal)?)
+                Ok((current, !current && ask_again(ctx, principal)?))
             })
             .await?;
-        if !due {
-            return Ok(());
+        if due {
+            self.refresh_principal_kt(source, principal).await?;
         }
-        self.refresh_principal_kt(source, principal).await
+        Ok(current || due)
     }
 
     /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh

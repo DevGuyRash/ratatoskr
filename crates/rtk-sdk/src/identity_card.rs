@@ -394,7 +394,9 @@ impl Endpoint {
             return Ok(());
         };
         let (inviter, device) = (invitation.inviter, invitation.inviter_device);
-        self.refresh_aged_lookup(kt, inviter).await?;
+        if !self.refresh_aged_lookup(kt, inviter).await? {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         self.run(move |ctx| {
             let listed = facts::load(ctx.tx, inviter)?
                 .ok_or(Outcome::NotAdmitted)?
