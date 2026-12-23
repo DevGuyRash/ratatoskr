@@ -715,7 +715,7 @@ fn queue_authority(
         },
         ctx.inner.keys().signing(),
     )?;
-    crate::outbox::queue(
+    let id = crate::outbox::queue(
         ctx,
         crate::Compose::new(
             space,
@@ -728,7 +728,9 @@ fn queue_authority(
                 })?,
             }),
         ),
-    )
+    )?;
+    crate::outbox::note_change(ctx, space, id)?;
+    Ok(id)
 }
 
 impl Endpoint {

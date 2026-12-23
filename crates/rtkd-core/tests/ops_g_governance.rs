@@ -926,6 +926,47 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     f.close().await;
 }
 
+/// An approval shows in `join.list` until somebody came in by it, and a decline takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_is_taken_back_through_the_local_api() {
+    let f = Fixture::community().await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let join = JoinRequest {
+        space: f.space,
+        note: "let me in".into(),
+        introduction: None,
+    };
+    let request = api::completed(c.call::<ops::Join>(&join).await).request;
+    let page = PageRequest {
+        space: Some(f.space),
+        cursor: None,
+        limit: 10,
+    };
+    let approved = async || {
+        let page = api::completed(a.call::<ops::JoinList>(&page).await);
+        page.items.first().map(|item| item.approved)
+    };
+    until(async || approved().await == Some(false)).await;
+    // The requester goes away and does not answer.
+    c.close().await;
+    for (approve, listed) in [(true, Some(true)), (false, None)] {
+        reported(
+            a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                request,
+                approve,
+                proposal: None,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+        assert_eq!(approved().await, listed);
+    }
+    a.close().await;
+    f.close().await;
+}
+
 /// The approver first has to compare a short code with the requester (§13.9, §21.2), which this
 /// build cannot do for a join request. Declining needs no comparison.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2030,7 +2071,7 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
 /// a member. Whom it removed may ask again, with the device it had, and is a member again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administers() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
