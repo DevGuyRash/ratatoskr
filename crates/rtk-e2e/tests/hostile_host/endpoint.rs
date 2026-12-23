@@ -10,8 +10,6 @@
 //! This test binary is also the child: `Extensions` starts `current_exe() ext-host`, and the
 //! embedded broker is started as `current_exe() broker`, so `main` answers both before it
 //! starts any thread.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![forbid(unsafe_code)]
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_proto::Audience;
 use rtk_sdk::RequestSpec;
@@ -39,7 +37,7 @@ use std::{
 const NAMESPACE: &str = "test.hostile";
 const OPERATION: &str = "test.hostile.run";
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("ext-host") => return forged_process(),

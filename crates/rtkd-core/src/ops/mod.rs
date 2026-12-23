@@ -41,7 +41,7 @@ mod webhook;
 /// The background owners of one endpoint: its join exchanges and its link duties.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
-    _links: Option<tokio_util::task::AbortOnDropHandle<()>>,
+    _links: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Shared state made available to every family module.
@@ -90,12 +90,9 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move { endpoint.sequencer().await.ok() }
         });
-        #[cfg(unix)]
-        let links = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(self.clone()),
-        )));
-        #[cfg(not(unix))]
-        let links = None;
+        ));
         drivers.insert(
             device,
             Drivers {
