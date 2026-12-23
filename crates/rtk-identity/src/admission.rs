@@ -201,12 +201,14 @@ pub struct KtAdmissionEvidence {
 }
 
 impl KtAdmissionEvidence {
+    /// Whether the head is recent enough, whoever observed it.
+    fn current(&self, now: Timestamp, max_staleness: DurationMs) -> bool {
+        self.head_at <= now && now.saturating_since(self.head_at) <= max_staleness
+    }
+
     /// Checks freshness and independent-witness requirements.
     pub fn fresh(&self, now: Timestamp, max_staleness: DurationMs, required_k: usize) -> bool {
-        if self.head_at > now
-            || required_k < 2
-            || now.saturating_since(self.head_at) > max_staleness
-        {
+        if required_k < 2 || !self.current(now, max_staleness) {
             return false;
         }
         let mut unique = BTreeSet::new();
@@ -301,7 +303,8 @@ pub struct AdmissionRequest {
     pub kt: KtAdmissionEvidence,
     /// Maximum allowed KT age for the space.
     pub kt_max_staleness: DurationMs,
-    /// Required number of independent witnesses.
+    /// Required number of independent witnesses. 0 states that the log is operated by its own
+    /// members and has none (§5.1, §7.6), which no host-confidential space accepts.
     pub witness_k: usize,
     /// Device-signed claim, checked against the separately supplied endpoint policy.
     pub committer: Signed<CommitterAdmission>,
@@ -365,13 +368,17 @@ pub fn validate_add_commit(
             request.kt_max_staleness,
         ))
         .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-    rtk_types::defaults::Param::KtWitnessK
-        .check(rtk_types::defaults::Value::Count(request.witness_k as u64))
-        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtWitnessK))?;
-    if !request
-        .kt
-        .fresh(now, request.kt_max_staleness, request.witness_k)
-    {
+    let fresh = if request.witness_k == 0 && request.label != SpaceLabel::HostConfidential {
+        request.kt.current(now, request.kt_max_staleness)
+    } else {
+        rtk_types::defaults::Param::KtWitnessK
+            .check(rtk_types::defaults::Value::Count(request.witness_k as u64))
+            .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtWitnessK))?;
+        request
+            .kt
+            .fresh(now, request.kt_max_staleness, request.witness_k)
+    };
+    if !fresh {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency,
         });

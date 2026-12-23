@@ -120,7 +120,7 @@ pub fn evaluate_observed_freshness(
     origin: &str,
     log_key: &TransparencyPublicKey,
 ) -> Result<KtFreshness, KtError> {
-    policy.validate()?;
+    policy.validate_log()?;
     validate_staleness_bound(max_staleness)?;
     if note.head().origin != origin {
         return Err(KtError::SignatureInvalid);
@@ -173,7 +173,7 @@ pub fn evaluate_observed_freshness(
         }
     }
     let counted = policy.count_observations(&observations, now, max_staleness);
-    if counted < usize::from(policy.k) {
+    if !policy.satisfied(&observations, now, max_staleness) {
         return Ok(KtFreshness::Stale {
             reason: if counted == 0 {
                 StaleReason::WitnessesTimely
@@ -199,9 +199,7 @@ pub fn evaluate_observed_freshness(
     let expires_at = expiries
         .into_iter()
         .rev()
-        .find(|at| {
-            policy.count_observations(&observations, *at, max_staleness) >= usize::from(policy.k)
-        })
+        .find(|at| policy.satisfied(&observations, *at, max_staleness))
         .ok_or(KtError::NoQuorum)?;
     // Direct witnesses may return separate signature lines for the same head. Combine
     // only identical checkpoint texts, then use the owning independence verifier (§7.6).
@@ -230,9 +228,10 @@ pub fn evaluate_observed_freshness(
             *combined = merged;
         }
     }
-    let cosigned = prefixes.into_values().rev().find(|candidate| {
-        policy.count_independent(candidate, now, max_staleness) >= usize::from(policy.k)
-    });
+    let cosigned = prefixes
+        .into_values()
+        .rev()
+        .find(|candidate| policy.satisfied(&[(candidate, None)], now, max_staleness));
     Ok(KtFreshness::Fresh(FreshHead {
         note: note.clone(),
         cosigned,

@@ -156,7 +156,12 @@ impl Endpoint {
             let lookup = fetch_lookup(network, broker, expected.principal).await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
-            let direct = stream::iter(trust.witnesses.witnesses.iter().cloned())
+            // A member-operated log has no witness to reach: its broker dated the checkpoint.
+            let witnesses = match trust.witnesses.is_member_operated() {
+                true => &[],
+                false => trust.witnesses.witnesses.as_slice(),
+            };
+            let mut direct: Vec<_> = stream::iter(witnesses.iter().cloned())
                 .map(|witness| {
                     let network = network.clone();
                     let hash = hash.clone();
@@ -195,6 +200,15 @@ impl Endpoint {
                 .filter_map(std::future::ready)
                 .collect()
                 .await;
+            if trust.witnesses.is_member_operated() {
+                direct.extend(
+                    trust
+                        .witnesses
+                        .witnesses
+                        .iter()
+                        .map(|host| (host.name.clone(), checkpoint.clone(), Vec::new())),
+                );
+            }
             let status = self
                 .monitor_transparency_with_prefixes(checkpoint, consistency, lookup, direct)
                 .await?;
@@ -520,6 +534,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let trust = &observation.trust;
+            trust.witnesses.validate()?;
             let freshness = rtk_kt::evaluate_freshness(
                 &observation.inclusion.checkpoint,
                 old.as_ref().map(|o| &o.inclusion.checkpoint),

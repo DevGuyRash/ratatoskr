@@ -1139,6 +1139,10 @@ pub(crate) fn admission_trust(
     record: &SpaceRecord,
 ) -> Result<crate::KtTrust> {
     let mut selected = trust.clone();
+    // A log without independent witnesses has no quorum for the space to choose (§7.6).
+    if selected.witnesses.is_member_operated() {
+        return Ok(selected);
+    }
     selected.witnesses.k = u8::try_from(record.policy.witness_k)
         .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
     if !record.group.witness_keys.is_empty() {
