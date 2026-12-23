@@ -19,6 +19,9 @@ const ATTRIBUTION: &str = "delegate-attribution";
 const RETRY: &str = "delegate-idempotency";
 const REVOKED: &str = "delegate-revoked";
 const CLAIMANT: &str = "delegate-claim";
+/// The operation a delegate reads a space's messages by, at a gateway and on its parent's own
+/// machine. Every build registers it.
+pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
 
 /// The gateway authenticates possession (or the holder's HTTP signature) before constructing
 /// this context. The SDK independently verifies the capability against current space policy.
