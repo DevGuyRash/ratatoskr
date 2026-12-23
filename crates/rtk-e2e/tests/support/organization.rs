@@ -160,7 +160,7 @@ impl Organization {
             "space": space,
             "if_generation": self.operation("space.get", &json!({"space": space}))["policy_generation"],
             "rule": {
-                "agent": self.rtk(&["up"])["principal"],
+                "agent": self.principal(),
                 "agent_operator": foundation,
                 "orgs": [{
                     "org": connection["organization"]["id"].as_str().unwrap(),
@@ -216,7 +216,7 @@ impl Organization {
         }
     }
 
-    fn messages(&self, space: SpaceId) -> Vec<Value> {
+    pub fn messages(&self, space: SpaceId) -> Vec<Value> {
         let page = self.operation(
             "message.search",
             &json!({"space": space, "query": "",
@@ -231,6 +231,23 @@ impl Organization {
             .filter(|message| message["thread"] == json!(thread))
             .filter_map(|message| message["text"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    /// Who receives plaintext in `space`, as each of its members declares it.
+    pub fn declared(&self, space: SpaceId) -> String {
+        self.operation("space.inventory", &json!({"space": space}))["declared_destinations"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The operator's own principal.
+    pub fn principal(&self) -> rtk_types::PrincipalId {
+        self.rtk(&["up"])["principal"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
     pub fn label_text(&self, space: SpaceId) -> String {

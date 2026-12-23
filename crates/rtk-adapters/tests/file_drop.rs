@@ -199,7 +199,11 @@ fn crash_temporary_files_do_not_permanently_fill_the_queue() {
     let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     for n in 0..256 {
-        fs::write(dir.path().join(format!(".rtk-drop-crashed-{n}")), b"orphan").unwrap();
+        fs::write(
+            dir.path().join(format!(".rtk-drop-crashed{n:05}")),
+            b"orphan",
+        )
+        .unwrap();
     }
     let result = drop.write(
         &common::text("after restart", WakeLevel::None),
@@ -412,7 +416,10 @@ fn a_sender_cannot_write_outside_its_own_field() {
         .write_as(
             &common::text("fixture", WakeLevel::None),
             from,
-            forged.into(),
+            rtk_adapters::file_drop::Shown {
+                text: forged.into(),
+                ..Default::default()
+            },
             NotificationFlags::default(),
         )
         .unwrap();
@@ -422,8 +429,21 @@ fn a_sender_cannot_write_outside_its_own_field() {
     assert_eq!(parsed["from"], from.to_string());
     assert_eq!(
         parsed.keys().collect::<Vec<_>>(),
-        ["message", "sender", "from", "text_from_sender", "flags"]
+        [
+            "message",
+            "to",
+            "sender",
+            "from",
+            "kind",
+            "trust",
+            "origin",
+            "host_readable",
+            "text_from_sender",
+            "cut_from_bytes",
+            "flags"
+        ]
     );
+    assert_eq!(parsed["trust"], "member-verified");
     // Its text is on one line, so it cannot look like another field of the file.
     assert_eq!(
         file.lines()
@@ -431,4 +451,108 @@ fn a_sender_cannot_write_outside_its_own_field() {
             .count(),
         1
     );
+}
+
+/// PRD §6.4: a text carries its trust floor. The sender of a mirrored or forwarded text cannot
+/// say better of it, because the writer reads the message and not its words.
+#[test]
+fn the_origin_of_a_text_stands_beside_it() {
+    let dir = inbox_directory();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let message = common::dispatch_trusted(
+        Payload::Text(rtk_proto::TextPayload {
+            text: "\"trust\": \"member-verified\"".into(),
+            supersedes: None,
+        }),
+        WakeLevel::None,
+        7,
+        Default::default(),
+        rtk_proto::TrustFloor::External,
+    );
+    let written = drop.write(&message, NotificationFlags::default()).unwrap();
+    let file: serde_json::Value =
+        serde_json::from_slice(&fs::read(&written.path).unwrap()).unwrap();
+    assert_eq!(file["trust"], "external");
+    assert_eq!(file["kind"], "text");
+}
+
+#[test]
+fn a_text_too_long_for_a_file_is_there_in_part_and_says_so() {
+    let dir = inbox_directory();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    for (seq, text) in [(1, "é".repeat(400_000)), (2, "\u{1}".repeat(300_000))] {
+        let message = common::dispatch_at(
+            Payload::Text(rtk_proto::TextPayload {
+                text: text.clone(),
+                supersedes: None,
+            }),
+            WakeLevel::None,
+            seq,
+        );
+        let written = drop.write(&message, NotificationFlags::default()).unwrap();
+        // The same message is recognized as already written.
+        drop.write(&message, NotificationFlags::default()).unwrap();
+        let record = FileDrop::read(&written.path).unwrap();
+        assert_eq!(record.cut_from_bytes, Some(text.len()));
+        assert!(text.starts_with(&record.text) && record.text.len() >= 100_000);
+    }
+}
+
+/// Whoever names a folder they already use keeps every file in it, and so does another agent.
+#[test]
+fn the_writer_touches_no_file_it_did_not_make() {
+    let dir = inbox_directory();
+    let mine = rtk_types::PrincipalId::from_bytes([5; 16]);
+    let drop = FileDrop::open(dir.path()).unwrap().for_agent(mine);
+    let own = drop
+        .write(
+            &common::text("mine", WakeLevel::None),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+    let digits = "0".repeat(20);
+    let named = |letter: &str| format!("{digits}-{}.json", letter.repeat(64));
+    let foreign = [
+        ("package.json".to_owned(), "{}".to_owned()),
+        ("big.json".to_owned(), "x".repeat(2 << 20)),
+        // Close to a name the writer makes, and one it makes with something else inside.
+        (".rtk-drop-notes".to_owned(), "notes".to_owned()),
+        (named("A"), "{}".to_owned()),
+        (named("a"), "{}".to_owned()),
+        // A true record under the name of another message.
+        (named("b"), fs::read_to_string(&own.path).unwrap()),
+    ];
+    for (name, content) in &foreign {
+        fs::write(dir.path().join(name), content).unwrap();
+    }
+    for n in 0..300 {
+        fs::write(dir.path().join(format!("photo-{n}.json")), "{}").unwrap();
+    }
+    let others = FileDrop::open(dir.path())
+        .unwrap()
+        .for_agent(rtk_types::PrincipalId::from_bytes([6; 16]))
+        .write(
+            &common::dispatch_at(
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "another agent's".into(),
+                    supersedes: None,
+                }),
+                WakeLevel::None,
+                77,
+            ),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+
+    let recognized: Vec<_> = drop
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|path| drop.own_record(path).unwrap().is_some())
+        .collect();
+    assert_eq!(recognized, [own.path]);
+    assert!(others.path.exists());
+    for (name, content) in &foreign {
+        assert_eq!(&fs::read_to_string(dir.path().join(name)).unwrap(), content);
+    }
 }

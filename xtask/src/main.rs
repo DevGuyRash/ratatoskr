@@ -7,24 +7,31 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::{
-    deps, evidence, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io,
-    secrets, supply, tiers, workspace,
+    claims, deps, evidence, forbid_unsafe, inventory, license, minimal, notices, package,
+    provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
   vet        frozen cargo-vet using only the committed xtask/supply-chain store
+  package <programs-dir> <output-dir> [<channels-dir>]
+           the platform packages of every component, with the complete notice set
+  reproduce <programs-dir>
+           rebuild HEAD elsewhere and compare every shipped program with <programs-dir>
+  notices <output-dir>
+           the license and notice set of the locked dependency tree
   release-archive <staging-dir> <output.tar>
-           package artifacts with verified first-party texts and checked dependency notices
+           the source archive: vendored dependency sources and the complete notice set
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
-  auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
+  auditable  build and audit every shipped program, offline (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 dependencies/source and service machines have no ambient effects
-  license  exact Apache-2.0 OR MIT license and both release license files
+  license  exact Apache-2.0 OR MIT license, both license files, and a license text for
+           every locked dependency
   dco <baseline>  check author Signed-off-by trailers after an explicit baseline
   ci       workspace gates, DCO, fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
@@ -74,6 +81,19 @@ fn main() -> ExitCode {
         (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
         (Some("src"), None) => check_src(),
+        (Some("notices"), Some(output)) if args.next().is_none() => {
+            let root = workspace::root();
+            inventory::metadata(&root)
+                .and_then(|metadata| notices::write(&root, &metadata, output.as_ref()))
+        }
+        (Some("reproduce"), Some(programs)) if args.next().is_none() => {
+            reproduce::check(&workspace::root(), programs.as_ref())
+                .and_then(|differences| report("reproduce", differences))
+        }
+        (Some("package"), Some(programs)) => match (args.next(), args.next(), args.next()) {
+            (Some(output), channels, None) => release_packages(&programs, &output, channels),
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("release-archive"), Some(staging)) => match (args.next(), args.next()) {
             (Some(output), None) => release_archive(&staging, &output),
             _ => Err(USAGE.to_owned()),
@@ -177,7 +197,7 @@ fn ci() -> Step {
     }
     let results = fresh_results_dir()?;
     let configuration = format!(
-        "release;all-features;{}-{}",
+        "release;{}-{}",
         std::env::consts::ARCH,
         std::env::consts::OS
     );
@@ -203,6 +223,10 @@ fn ci() -> Step {
         Err(tests) => format!("{reason}\n{tests}"),
     })?;
     evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
+    report(
+        "claims",
+        claims::check_published(&workspace::root(), &results, &binaries)?,
+    )?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
@@ -236,18 +260,42 @@ fn check_license() -> Step {
     report(
         "license",
         license::check(&workspace::root(), &workspace::packages()?)?,
+    )?;
+    notices::render(
+        &inventory::metadata(&workspace::root())?,
+        &workspace::root().join("xtask/notices"),
     )
+    .map(|_| ())
+}
+
+fn release_packages(programs: &str, output: &str, channels: Option<String>) -> Step {
+    let root = workspace::root();
+    if channels.is_none() {
+        println!("xtask package: no channels given, so these packages pin no release channel");
+    }
+    let made = package::all(
+        &root,
+        &inventory::metadata(&root)?,
+        programs.as_ref(),
+        channels.as_deref().map(std::path::Path::new),
+        output.as_ref(),
+    )?;
+    println!("commit {}", made.provenance.commit);
+    for package in made.packages {
+        println!("{}  {}  {}", package.sha256, package.version, package.file);
+    }
+    Ok(())
 }
 
 fn release_archive(staging: &str, output: &str) -> Step {
-    supply::vendor_into(
-        &workspace::root(),
-        &std::path::Path::new(staging).join("vendor"),
-    )?;
+    let root = workspace::root();
+    let staging = std::path::Path::new(staging);
+    supply::vendor_into(&root, &staging.join("vendor"))?;
+    notices::write(&root, &inventory::metadata(&root)?, staging)?;
     license::archive(
-        &workspace::root(),
+        &root,
         &workspace::packages()?,
-        std::path::Path::new(staging),
+        staging,
         std::path::Path::new(output),
     )
 }
@@ -279,6 +327,7 @@ fn check_auditable() -> Result<Vec<PathBuf>, String> {
         &supply::cargo_path(),
         &workspace::root(),
         &workspace::target_dir(&workspace::root()).join("xtask-auditable"),
+        &package::programs(),
     )?;
     println!("xtask auditable: audited {} binaries", binaries.len());
     Ok(binaries)

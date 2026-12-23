@@ -951,6 +951,8 @@ pub async fn run_child() {
     let mut config = child_config(&dir, clock.clone());
     config.network = Some(network_with_root(root, &[origin.as_str()], clock));
     let custodian = Custodian::open(config).await.unwrap();
+    #[cfg(feature = "test-support")]
+    custodian.vouch_for_recipients();
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {

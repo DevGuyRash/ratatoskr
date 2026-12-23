@@ -80,7 +80,14 @@ impl BrokerConfig {
             ));
         }
         match self.journal.targets()? {
-            JournalTargets::ObjectStore(_) => {}
+            JournalTargets::ObjectStore(store) => {
+                if store.key.is_none() && self.lease != LeaseConfig::Single {
+                    return Err(BrokerError::Config(format!(
+                        "the brokers of a cluster share their object-store journals, so \
+                         journal.object_store.key must name the same key on every node. {MAKE_KEY}"
+                    )));
+                }
+            }
             JournalTargets::Separate {
                 authority,
                 evidence,
@@ -195,16 +202,14 @@ pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
+    /// It is the operator's own word: a device in it that came with a recovery code is listed although
+    /// this broker announced that recovery to nobody (§4.6).
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
     /// The members of its spaces operate this broker, and its KT log has no independent
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
-    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
-    /// without independent journals still accepts, so a server for others leaves it out.
-    #[serde(default)]
-    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -312,6 +317,11 @@ pub struct ObjectStoreConfig {
     /// The owner-only file holding the access-key ID, the secret access key and an optional
     /// session token, one per line. It is read for each request, so it can be rotated in place.
     pub credentials: PathBuf,
+    /// The owner-only file with the key the journals' objects are authenticated with, as 64 hex
+    /// digits. The brokers of a cluster share their journals and so this key; a single broker
+    /// needs none, because it derives one from its seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
     /// The CA (PEM) the store's certificate chains to; the public roots when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<PathBuf>,
@@ -346,6 +356,10 @@ pub enum JournalTarget {
         ca: PathBuf,
     },
 }
+
+/// How to make the key file of a cluster's object-store journals.
+pub(crate) const MAKE_KEY: &str = "Make it once with `(umask 077; openssl rand -hex 32 > \
+     journal.key)` and copy the file to each node, but never into the bucket";
 
 /// The sequencer lease coordinator (§18.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -558,6 +572,8 @@ pub struct RateLimits {
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
     /// they do not count as a stranger's join requests.
     pub readmissions: Rate,
+    /// Revocations of secrets a member asks for in its spaces (§7.11), per identity.
+    pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
@@ -592,6 +608,7 @@ impl Default for RateLimits {
             introductions: Rate::new(20, 3_600_000),
             introductions_in_org: Rate::new(600, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
+            secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),

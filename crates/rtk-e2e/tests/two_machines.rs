@@ -3,6 +3,9 @@
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
 //! state directory and working directory. This test writes no state file itself: everything on a
 //! machine was made there by a command or carried to it as a person would carry it.
+#[path = "support/second_device.rs"]
+mod second_device;
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -226,6 +229,12 @@ impl Server {
     }
     /// A joined machine with an enrolled agent and its daemon.
     fn enroll_agent(&self) -> (Machine, Service, String) {
+        let agent = self.enroll_undecided_agent();
+        agent.0.review_consent(&[]);
+        agent
+    }
+    /// The same before anybody decided whom the agent hears.
+    fn enroll_undecided_agent(&self) -> (Machine, Service, String) {
         let machine = self.join();
         let enrolled = machine.done(&[
             "--start-daemon",
@@ -235,7 +244,6 @@ impl Server {
         ]);
         assert!(enrolled["credential"].is_string(), "{enrolled}");
         let (service, principal) = machine.up();
-        machine.review_consent(&[]);
         (machine, service, principal)
     }
     /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
@@ -426,7 +434,9 @@ fn open_direct(from: &Machine, to: &str) -> String {
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
         from.wait_for(&["airlock", "list"], |airlock| {
             airlock["sent"].as_array()?.iter().find_map(|sent| {
-                (sent["recipient"] == to && sent["accepted"] == true).then_some(())
+                // By a name there is only one introduction to wait for.
+                let theirs = sent["recipient"] == to || to.contains('@');
+                (theirs && sent["accepted"] == true).then_some(())
             })
         });
     }
@@ -469,11 +479,57 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let with = format!("@{}", invitation.display());
     let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
     let carol = carol["principal"].as_str().unwrap();
+    // The operator gives names in the organization's domain (§13.9). Bob starts a conversation with
+    // one, and nobody finds a name that was never given or was given up.
+    let name = |principal: &str, handle: &str| {
+        json!({ "principal": principal, "handle": handle }).to_string()
+    };
+    let give = name(carol, "Carol@example.org");
+    let given = server.machine.done(&["handle", "issue", "--args", &give]);
+    assert_eq!(given["canonical_handle"], "carol@example.org");
+    let resolve = |machine: &Machine, handle: &str| {
+        let asked = json!({ "handle": handle }).to_string();
+        machine.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
+    };
+    let found = resolve(&bob, "carol@example.org");
+    assert_eq!(found["result"]["principal"], carol, "{found}");
+    assert_eq!(resolve(&bob, "nobody@example.org")["status"], "reported");
+    // A name that looks like one that is taken is refused, and so is anybody but the operator.
+    let taken = server.machine.rtk(&[
+        "handle",
+        "issue",
+        "--args",
+        &name(&bob_id, "caro1@example.org"),
+    ]);
+    assert_eq!(taken["reply"]["outcome"], "handle-unavailable", "{taken}");
+    let own = bob.rtk(&[
+        "handle",
+        "issue",
+        "--args",
+        &name(&bob_id, "boss@example.org"),
+    ]);
+    assert_eq!(own["reply"]["outcome"], "not-admitted", "{own}");
+    let rename = json!({
+        "principal": carol, "from": "carol@example.org", "to": "carolyn@example.org",
+        "forward_until": null,
+    });
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &rename.to_string()]);
+    assert_eq!(
+        resolve(&bob, "carolyn@example.org")["result"]["principal"],
+        carol
+    );
+    // Asked by somebody who did not look it up before: a lookup stays good for a while.
+    assert_eq!(
+        resolve(&ada, "carol@example.org")["outcome"],
+        "handle-retired"
+    );
     // It works once.
     let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
     assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");
     ada.review_consent(&["--agent", "carol"]);
-    let space = open_direct(&bob, carol);
+    let space = open_direct(&bob, "carolyn@example.org");
     say(&bob, &space, "welcome to the first machine");
     let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
     let args = ["--agent", "carol", "message", "search", "--args", &query];
@@ -489,8 +545,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     running.stop();
     // Each of them watched the log for entries about itself (§7.6), the further agent too.
     let agents = ada.state.join("agents");
-    let further = std::fs::read_dir(agents).unwrap().next().unwrap().unwrap();
-    for state in [ada.state.clone(), bob.state.clone(), further.path()] {
+    let further = std::fs::read_dir(agents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
+        .unwrap();
+    for state in [ada.state.clone(), bob.state.clone(), further] {
         let output = ada
             .command(rtkd())
             .args(["transparency-status", "--state-dir"])
@@ -505,6 +565,37 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
 }
 
 /// An operator's view of what the server is, and a second start that keeps everything.
+/// §12.9: what waited for the person who controls an agent is decided by their approval. Nobody has
+/// to write again, and the conversation opens on both machines.
+#[test]
+fn an_introduction_that_waited_opens_once_its_controller_approved() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_undecided_agent();
+
+    let asked = ada.rtk(&["dm", &bob_id]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    bob.wait_for(&["airlock", "list"], |airlock| {
+        let waits = airlock.to_string().contains(&ada_id);
+        waits.then_some(())
+    });
+    bob.review_consent(&[]);
+    ada.wait_for(&["airlock", "list"], |airlock| {
+        let sent = airlock["sent"].as_array()?;
+        let accepted = |sent: &Value| sent["recipient"] == *bob_id && sent["accepted"] == true;
+        sent.iter().any(accepted).then_some(())
+    });
+    // Whoever asks now is given the one conversation there is.
+    let space = open_direct(&ada, &bob_id);
+    assert_eq!(open_direct(&bob, &ada_id), space);
+    say(&ada, &space, "you kept me waiting");
+    hears(&bob, "you kept me waiting");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
 #[test]
 fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     let server = Server::set_up(rtk_testkit::free_port());
@@ -623,14 +714,16 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
             said.contains("lets members read and accepts nothing else"),
             "{said}"
         );
-        let (_, answering) = keep(&["check", "--dir", &path(stale)]);
-        assert!(answering.contains("The broker answers at"), "{answering}");
         ada.rtk(&["send", "--space", &space, "--text", text]);
         // Both daemons attach again within seconds, as they did after the restart.
         std::thread::sleep(Duration::from_secs(30));
         let query = json!({"query": text, "page": {"limit": 10}}).to_string();
         let found = bob.done(&["message", "search", "--args", &query]);
         assert_eq!(found["items"], json!([]), "{found}");
+        assert!(
+            broker.try_wait().unwrap().is_none(),
+            "it still serves reads"
+        );
         broker.kill().unwrap();
         broker.wait().unwrap();
     }
@@ -677,7 +770,201 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let stranger = server.join();
     let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+
+    // The operator expels Petra: whatever they send after that reaches nobody.
+    let petra_id = petra.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expelled = server.machine.done(&["enroll", "--expel", &petra_id]);
+    assert!(expelled["note"].as_str().unwrap().contains(&petra_id));
+    petra.rtk(&["send", "--space", &space, "--text", "still here"]);
+    std::thread::sleep(Duration::from_secs(20));
+    let query = json!({"query": "still here", "page": {"limit": 10}}).to_string();
+    let found = ada.done(&["message", "search", "--args", &query]);
+    assert_eq!(found["items"], json!([]), "{found}");
+    let myself = server.machine.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = server.machine.rtk(&["enroll", "--expel", &myself]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     petra_daemon.stop();
     ada_daemon.stop();
+    running.stop();
+}
+
+/// The operator gives a stolen root up (§18.6). Whoever joins afterwards trusts the new one, with a
+/// file whose fingerprint is another.
+#[test]
+fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let mut replace = server
+        .machine
+        .command(rtkd())
+        .args(["org-root", "replace", "--state-dir"])
+        .arg(&server.machine.state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = replace.stdin.take().unwrap();
+    for line in BufReader::new(replace.stdout.take().unwrap()).lines() {
+        let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(code) = line["code"].as_str() {
+            writeln!(typed, "CONFIRM {code}").unwrap();
+        }
+    }
+    assert!(replace.wait().unwrap().success());
+
+    let running = server.run();
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "under the new root");
+    hears(&bob, "under the new root");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
+/// §4.6: a person loses their computer and comes back on another one, with what they wrote down.
+#[test]
+fn a_person_who_lost_their_computer_comes_back_with_their_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let space = open_direct(&petra, &ada_id);
+    say(&petra, &space, "before the loss");
+    hears(&ada, "before the loss");
+    let lost = petra.done(&["up"])["device"].clone();
+    petra_daemon.stop();
+    drop(petra);
+
+    let new = server.join();
+    let asked = new.done(&["--start-daemon", "enroll", "--recover", &petra_id]);
+    let mut client = new
+        .command(rtkd())
+        .args(["recovery", "use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = client.stdin.take().unwrap();
+    let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&said.next().unwrap().unwrap()).unwrap() };
+    writeln!(typed, "{}", asked["handover"].as_str().unwrap()).unwrap();
+    let rendered = next();
+    assert!(rendered["rendered"].as_str().unwrap().contains(&petra_id));
+    writeln!(typed, "{written}").unwrap();
+    let sheet = next();
+    assert_eq!(sheet["principal"], petra_id.as_str());
+    assert_ne!(sheet["code"], written.as_str(), "a code works once");
+    let confirm = next();
+    writeln!(typed, "CONFIRM {}", confirm["code"].as_str().unwrap()).unwrap();
+    let proof = next();
+    assert!(client.wait().unwrap().success());
+    // The organization's server admits the new device by itself.
+    let admitted = new.done(&[
+        "--start-daemon",
+        "enroll",
+        "--recovery-proof",
+        proof["handover"].as_str().unwrap(),
+    ]);
+    assert!(admitted["credential"].is_string(), "{admitted}");
+    let (new_daemon, principal) = new.up();
+    assert_eq!(principal, petra_id);
+    let space = open_direct(&new, &ada_id);
+    say(&new, &space, "I am back");
+    hears(&ada, "I am back");
+    say(&ada, &space, "welcome back");
+    hears(&new, "welcome back");
+    // Whoever has the lost computer gets nothing with it any more.
+    let list = json!({ "principal": petra_id }).to_string();
+    let devices = || {
+        let listed = new.done(&["device", "list", "--args", &list]);
+        listed["items"].as_array().unwrap().len()
+    };
+    let before = devices();
+    let revoke = json!({ "device": lost }).to_string();
+    new.done(&["device", "revoke", "--args", &revoke]);
+    assert_eq!(devices(), before - 1);
+    new_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// One machine is off for a night, and in the meantime somebody new joins and writes.
+#[test]
+fn a_machine_that_was_off_for_a_night_reads_and_writes_in_the_morning() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let ours = open_direct(&ada, &bob_id);
+    say(&ada, &ours, "good night");
+    hears(&bob, "good night");
+    bob_daemon.stop();
+
+    let (cleo, cleo_daemon, cleo_id) = server.enroll_agent();
+    let theirs = open_direct(&cleo, &ada_id);
+    say(&cleo, &theirs, "while bob slept");
+    hears(&ada, "while bob slept");
+    say(&ada, &ours, "for bob in the morning");
+
+    let (bob_daemon, _) = bob.up();
+    hears(&bob, "for bob in the morning");
+    say(&bob, &ours, "good morning");
+    hears(&ada, "good morning");
+    let new = open_direct(&bob, &cleo_id);
+    say(&bob, &new, "nice to meet you");
+    hears(&cleo, "nice to meet you");
+    say(&cleo, &new, "and you");
+    hears(&bob, "and you");
+    for daemon in [ada_daemon, bob_daemon, cleo_daemon] {
+        daemon.stop();
+    }
+    running.stop();
+}
+
+/// Two machines share a team space (§6.15). Whoever creates it keeps their controller keys on a
+/// device of their own (§25 F1), and the organization's authority, on the server, says so.
+#[test]
+fn a_team_space_spans_two_machines() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let create = ["space", "create", "--name", "Team"];
+    let refused = ada.rtk(&create);
+    assert_eq!(
+        refused["reply"]["outcome"], "separation-required",
+        "{refused}"
+    );
+
+    let phone = second_device::SecondDevice::new(&ada.disk.path().join("phone"), None);
+    let invitation = ada.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = ada.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    // The authority reads of the device and declares its class in its own time.
+    let team = ada.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+    ada.done(&["invite", &team, &bob_id]);
+    let ask = json!({ "space": team }).to_string();
+    bob.wait_for(&["space", "get", "--args", &ask], |space| {
+        space["space"].is_string().then_some(())
+    });
+    say(&ada, &team, "hello team");
+    hears(&bob, "hello team");
+    say(&bob, &team, "hello from the second machine");
+    hears(&ada, "hello from the second machine");
+    ada_daemon.stop();
+    bob_daemon.stop();
     running.stop();
 }

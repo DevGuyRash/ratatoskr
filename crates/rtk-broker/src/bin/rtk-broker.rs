@@ -20,6 +20,10 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    rtk_env::on_main_stack(serve)
+}
+
+fn serve() -> ExitCode {
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
     {
@@ -79,6 +84,18 @@ fn main() -> ExitCode {
                 "evidence-gap space={space} request={} outcome={}",
                 gap.request_id, gap.outcome
             );
+        }
+        for (kind, scope, failure) in &broker.report.failures {
+            println!(
+                "journal-failure {} scope={scope:?} {failure:?}",
+                kind.name()
+            );
+        }
+        for (kind, scope) in &broker.report.unwitnessed {
+            println!("unwitnessed {} scope={scope:?}", kind.name());
+        }
+        if !broker.report.kt_complete {
+            println!("key-transparency incomplete: not served");
         }
         let stopped = tokio::select! {
             result = tokio::signal::ctrl_c() => result,

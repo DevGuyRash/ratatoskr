@@ -5,6 +5,7 @@
 #[path = "support/ops_l_api.rs"]
 mod api;
 #[path = "support/identity.rs"]
+#[allow(unused_imports)]
 mod identity;
 #[path = "support/governance.rs"]
 mod support;
@@ -513,9 +514,13 @@ async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
     let client = away.f.members[0].sequencer().await.unwrap();
     let request = away.endpoint(0).request_burn(gone).await.unwrap();
     client.burn(request).await.unwrap();
-    // Signed before the rotation, and refused or taken by the broker as it knows the device now.
-    let _ = client.burn(old_request).await;
+    // Signed before the rotation. When the broker still takes it, the member judges it by the key
+    // of then.
+    let taken = client.burn(old_request).await.is_ok();
     away.returns_past(gone).await;
+    if taken {
+        until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
+    }
     owner.close().await;
     away.f.close().await;
 }
@@ -561,6 +566,8 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
     let held = away.send(away.compose("everybody read this").await).await;
     away.reads(1, held).await;
     away.reads(2, held).await;
+    let own = away.send(away.compose("and this").await).await;
+    away.reads(1, own).await;
     away.leave().await;
     moderate(
         &owner,
@@ -573,6 +580,10 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
     let request = away.endpoint(2).request_burn(held).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
     client.burn(request).await.unwrap();
+    // Its author burned the other one, which nothing has to wait for.
+    let request = away.endpoint(0).request_burn(own).await.unwrap();
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
     let after = away.send(away.compose("after").await).await;
 
     // As the daemon does: the feed first, then the cursors.
@@ -582,8 +593,14 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
         away.endpoint(1).space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
+    // Hidden at once and deleted when the log gets there, whoever burned it.
+    for message in [own, held] {
+        assert!(away.endpoint(1).body(message).await.is_err());
+        assert_ne!(away.status(1, message).await, Some(HistoryStatus::Burned));
+    }
     client.flush();
     away.reads(1, after).await;
+    until(async || away.status(1, own).await == Some(HistoryStatus::Burned)).await;
     until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
     client.refresh_authority().await.unwrap();
     assert_eq!(

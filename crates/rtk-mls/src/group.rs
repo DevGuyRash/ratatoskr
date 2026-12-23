@@ -205,9 +205,6 @@ impl Group {
         let cs = v.profiles.require(policy.profile)?;
         policy.check(v.supported)?;
         policy.membership.check(cert)?;
-        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
-            return Err(Error::Credential);
-        }
         (v.verify_certificate)(cert)?;
         let handle = Self { space };
         if MlsGroup::load(p.storage(), &handle.id())?.is_some()
@@ -302,9 +299,13 @@ impl Group {
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
             .use_ratchet_tree_extension(true)
             .build();
-        let staged = ProcessedWelcome::new_from_welcome(p, &config, welcome)
+        // A member that has not committed since it joined still has the leaf of its KeyPackage,
+        // whose lifetime bounds when it could be added, not how long it stays (RFC 9420 §7.3
+        // leaves this check to the application). Each member's certificate is checked below.
+        let staged = StagedWelcome::build_from_welcome(p, &config, welcome)
             .map_err(Error::from)?
-            .into_staged_welcome(p, None)
+            .skip_lifetime_validation()
+            .build()
             .map_err(Error::from)?;
         if staged.group_context().group_id() != &handle.id() {
             return Err(Error::JoinConsent);

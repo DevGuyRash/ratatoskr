@@ -217,6 +217,18 @@ pub async fn dispatch(
     dispatch_with_caller(None, operation, request, context).await
 }
 
+type Dispatched = std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send>>;
+/// The work of one operation, built off the stack of whoever dispatches it. Held in place, the
+/// futures of all operations together take half of a worker thread's stack in a debug build, and
+/// starting an installation needs the rest.
+#[inline(never)]
+fn apart<F>(work: impl FnOnce() -> F) -> Dispatched
+where
+    F: Future<Output = Result<Value>> + Send + 'static,
+{
+    Box::pin(work())
+}
+
 /// Dispatch an authenticated request while retaining the caller identity at the daemon seam.
 /// The legacy three-argument wrapper above is kept for in-process callers that already perform
 /// their own authentication; the real local API executor uses this function.
@@ -444,35 +456,37 @@ pub async fn dispatch_with_caller(
     let joins = context.clone();
     let result = match operation {
         ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap | ExtRemove => {
-            extension::dispatch(operation, request, context).await
+            apart(move || extension::dispatch(operation, request, context))
         }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
-            labels::dispatch(operation, request, context).await
+            apart(move || labels::dispatch(operation, request, context))
         }
         AdapterStatus | AdapterHooks | InboxHook | InboxPresented => {
-            adapter::dispatch(operation, request, context).await
+            apart(move || adapter::dispatch(operation, request, context))
         }
-        ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
+        ConfigGet | ConfigSet => apart(move || config::dispatch(operation, request, context)),
         DaemonStart | DaemonStop | DaemonStatus | Install => {
-            daemon::dispatch(operation, request, context).await
+            apart(move || daemon::dispatch(operation, request, context))
         }
-        Up => up::dispatch(operation, request, context).await,
+        Up => apart(move || up::dispatch(operation, request, context)),
         DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
-            directory::dispatch(operation, request, context).await
+            apart(move || directory::dispatch(operation, request, context))
         }
         AvailabilityDeclare | AvailabilityList => {
-            directory::availability(operation, request, context).await
+            apart(move || directory::availability(operation, request, context))
         }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
         | DeviceAcceptAlerts | Enroll | Recover => {
-            device::dispatch(operation, request, context).await
+            apart(move || device::dispatch(operation, request, context))
         }
-        CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
-        OrgRootGet | OrgRootApply => org_root::dispatch(operation, request, context).await,
-        KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
+        CustodianGet | CustodianRotate => {
+            apart(move || custodian::dispatch(operation, request, context))
+        }
+        OrgRootGet | OrgRootApply => apart(move || org_root::dispatch(operation, request, context)),
+        KeyList | KeyBind | KeyRevoke => apart(move || key::dispatch(operation, request, context)),
         HandleIssue | HandleRename | HandleResolve => {
-            handle::dispatch(operation, request, context).await
+            apart(move || handle::dispatch(operation, request, context))
         }
         SpaceCreate
         | SpaceList
@@ -480,39 +494,49 @@ pub async fn dispatch_with_caller(
         | SpaceUpdate
         | SpaceAutoAdmit
         | SpaceLeave
+        | SpaceClose
         | SpaceInvite
         | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
         | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
         | TemplateList
         | TemplateGet
-        | TemplateApply => space::dispatch(operation, request, context).await,
+        | TemplateApply => apart(move || space::dispatch(operation, request, context)),
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
-            thread::dispatch(operation, request, context).await
+            apart(move || thread::dispatch(operation, request, context))
         }
-        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
-        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
-        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
-        AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
-        ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
+        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
+        | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
+        | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
+        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
+            apart(move || message::dispatch(operation, request, context))
+        }
+        AirlockList | AirlockDecline => {
+            apart(move || airlock::dispatch(operation, request, context))
+        }
+        ArchiveRead | ArchiveRotate => {
+            apart(move || archive::dispatch(operation, request, context))
+        }
         BackupCreate | BackupRestore | BackupRead => {
-            Box::pin(backup::dispatch(operation, request, context)).await
+            apart(move || backup::dispatch(operation, request, context))
         }
-        ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
+        ReminderSet | ReminderList => {
+            apart(move || reminder::dispatch(operation, request, context))
+        }
         Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
-        | ReportRead => Box::pin(reports::dispatch(operation, request, context)).await,
+        | ReportRead => apart(move || reports::dispatch(operation, request, context)),
         SpaceRecovery | SpaceRecover => {
-            Box::pin(recovery::dispatch(operation, request, context)).await
+            apart(move || recovery::dispatch(operation, request, context))
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
         | QuietHoursGet | ReputationInspect | ReputationRespond => {
-            notification::dispatch(operation, request, context).await
+            apart(move || notification::dispatch(operation, request, context))
         }
         BudgetApply
         | BudgetGet
@@ -548,10 +572,10 @@ pub async fn dispatch_with_caller(
         | ClaimRelease
         | Result
         | Accept
-        | Reconcile => request::dispatch(operation, request, context).await,
+        | Reconcile => apart(move || request::dispatch(operation, request, context)),
         SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
         | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | SecretBackup
-        | SecretRestore | Run => secret::dispatch(operation, request, context).await,
+        | SecretRestore | Run => apart(move || secret::dispatch(operation, request, context)),
         RoleList
         | RoleGet
         | AuthorityGet
@@ -584,39 +608,44 @@ pub async fn dispatch_with_caller(
         | JoinGet
         | Andon
         | AndonList
-        | Interrupt => governance::dispatch(operation, request, context).await,
+        | Interrupt => apart(move || governance::dispatch(operation, request, context)),
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve | LocatorRotate => {
-            link::dispatch(operation, request, context).await
+            apart(move || link::dispatch(operation, request, context))
         }
-        CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
-        ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
+        CapabilityWithdraw => apart(move || withdrawal::dispatch(operation, request, context)),
+        ConsentBrokerFilter => {
+            apart(move || governance::broker_consent(operation, request, context))
+        }
         GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop => {
-            gateway::dispatch(request, context).await
+            apart(move || gateway::dispatch(request, context))
         }
         DelegateCreate | DelegateList | DelegateRevoke => {
-            Box::pin(delegate::dispatch(request, context)).await
+            apart(move || delegate::dispatch(request, context))
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
         | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
-            integration::dispatch(operation, request, context).await
+            apart(move || integration::dispatch(operation, request, context))
         }
-        ContactSet | ContactList => notify::contacts(operation, request, context).await,
+        ContactSet | ContactList => apart(move || notify::contacts(operation, request, context)),
         NotifyAdd | NotifyRemove | NotifyList => {
-            notify::dispatch(operation, request, context).await
+            apart(move || notify::dispatch(operation, request, context))
         }
         CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
         | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
-            call::dispatch(operation, request, context).await
+            apart(move || call::dispatch(operation, request, context))
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
-            transfer::dispatch(operation, request, context).await
+            apart(move || transfer::dispatch(operation, request, context))
         }
-        SecurityAnswer => security::dispatch(operation, request, context).await,
+        SecurityAnswer => apart(move || security::dispatch(operation, request, context)),
         StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
-        | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
+        | Preflight | Rehearse | Pair => {
+            apart(move || diagnostics::dispatch(operation, request, context))
+        }
     };
+    let result = result.await;
     joins.resume_joins().await;
     // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
     if let Some(principal) = activated
@@ -694,5 +723,11 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         verification: verification_view(info),
+        size_buckets: info.size_buckets.clone(),
+        closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
+            by: closed.closer,
+            at: closed.at,
+        }),
+        leaving: Vec::new(),
     }
 }

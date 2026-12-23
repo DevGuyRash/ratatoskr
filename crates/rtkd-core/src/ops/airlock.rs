@@ -61,8 +61,14 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
+        notice: sent.replaces.then(|| REPLACES.to_owned()),
     }
 }
+
+/// What an inviter is told before a member of whom nothing was heard is removed.
+const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
+    something arrives while this device catches up, its device is removed now and invited anew. \
+    Until it answers it misses what is written in the space.";
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
@@ -70,12 +76,14 @@ const IDLE_BEATS: u32 = 10;
 impl DispatchContext {
     /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
     /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
-    /// its controller, or takes longer than a caller should be kept.
+    /// its controller, or takes longer than a caller should be kept. Another machine takes a few
+    /// seconds, and nothing tells its silence from a person who thinks: it is given `elsewhere`.
     pub(super) async fn decided(
         &self,
         endpoint: &EndpointRuntime,
         peer: rtk_types::PrincipalId,
         space: rtk_types::SpaceId,
+        elsewhere: Duration,
     ) -> Result<SentIntroduction> {
         let look = async || {
             let sent = endpoint.endpoint().sent_introductions().await;
@@ -85,26 +93,61 @@ impl DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "invitation"))
         };
         self.lifecycle.introductions.notify_one();
-        let Some(local) = self.agents.local(peer).await else {
-            return look().await;
+        let local = self.agents.local(peer).await;
+        let (pause, limit) = match &local {
+            Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
+            None => (Duration::from_secs(1), elsewhere),
         };
         let decided = async {
             loop {
                 let sent = look().await?;
-                let held = local.endpoint().airlock().await.map_err(domain)?;
-                if sent.status != IntroductionStatus::Pending
+                let held = match &local {
+                    Some(local) => local.endpoint().airlock().await.map_err(domain)?,
+                    None => Vec::new(),
+                };
+                if sent.replaces
+                    || sent.status != IntroductionStatus::Pending
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(pause).await;
                 self.lifecycle.introductions.notify_one();
             }
         };
-        match tokio::time::timeout(Duration::from_secs(20), decided).await {
+        match tokio::time::timeout(limit, decided).await {
             Ok(sent) => sent,
             Err(_) => look().await,
         }
+    }
+
+    /// Wait for the conversation `peer` started and this principal accepted to open here.
+    pub(super) async fn opened(
+        &self,
+        endpoint: &EndpointRuntime,
+        peer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let opened = async {
+            while endpoint
+                .endpoint()
+                .direct_space(peer)
+                .await
+                .map_err(domain)?
+                .is_none()
+            {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), opened)
+            .await
+            .map_err(|_| {
+                Error::refused(
+                    Outcome::TimedOut,
+                    "the conversation they started is still opening: ask again, or start another with --new",
+                )
+            })?
     }
 
     /// Send, receive and answer introductions for the owner and managed agents.
@@ -114,20 +157,20 @@ impl DispatchContext {
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pass = async |runtime: &EndpointRuntime| {
             let Ok(client) = runtime.sequencer().await else {
-                return;
+                return None;
             };
-            let kt = runtime.kt_source().await;
-            if let Err(error) = runtime
-                .endpoint()
-                .drive_introductions(&client, kt.as_ref())
-                .await
-            {
-                tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
-            }
+            let kt = runtime.kt_reader().await.ok();
+            let endpoint = runtime.endpoint();
+            let pass = endpoint.drive_introductions(&client, kt.as_ref()).await;
+            let outcome = pass.err()?.outcome();
+            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            Some(outcome)
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
         let mut asked = std::collections::HashMap::new();
+        // Since when an endpoint's passes fail, until its operator was told once.
+        let mut failing = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -137,8 +180,9 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                let device = runtime.device();
                 let (changes, idle) = asked
-                    .entry(runtime.device())
+                    .entry(device)
                     .or_insert_with(|| (runtime.endpoint().changes(), IDLE_BEATS));
                 *idle += 1;
                 if !changes.has_changed().unwrap_or(true) && *idle < IDLE_BEATS {
@@ -147,9 +191,20 @@ impl DispatchContext {
                 changes.mark_unchanged();
                 *idle = 0;
                 // A stop ends a pass midway: every step it interrupts is committed or not.
-                tokio::select! {
+                let failed = tokio::select! {
                     () = stop.cancelled() => return,
-                    () = pass(runtime) => {}
+                    failed = pass(runtime) => failed,
+                };
+                let Some(outcome) = failed else {
+                    failing.remove(&device);
+                    continue;
+                };
+                let since = failing
+                    .entry(device)
+                    .or_insert_with(|| Some(std::time::Instant::now()));
+                if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
+                    *since = None;
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
                 }
             }
         }

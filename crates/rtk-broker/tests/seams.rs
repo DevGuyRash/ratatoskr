@@ -484,7 +484,7 @@ impl LinkService for Boxes {
                         answer("application/octet-stream", b"age-box:once")
                     }
                 }
-                ("slow", false) => {
+                ("slow", _) => {
                     self.release.acquire().await.unwrap().forget();
                     answer("text/plain", b"late")
                 }
@@ -505,6 +505,13 @@ impl LinkService for Boxes {
                 }
                 _ => LinkAnswer::NotFound,
             }
+        })
+    }
+
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::Served(LinkResponse {
+            content_type: "text/plain".into(),
+            body: Bytes::from_static(b"perhaps"),
         })
     }
 }
@@ -669,13 +676,25 @@ async fn links(env: Env) {
     let https = Https::new(broker.addr, &env.ca);
     let calls = boxes.calls.load(Ordering::SeqCst);
     let left = tokio::spawn(async move { https.request("POST", "/l/deposit", vec![1], &[]).await });
-    while boxes.calls.load(Ordering::SeqCst) == calls {
+    // Nor is one whose post the service was still busy with; a reader only found nothing.
+    let busy = |method: &'static str, body: Vec<u8>| {
+        let https = Https::new(broker.addr, &env.ca);
+        tokio::spawn(async move { https.request(method, "/l/slow", body, &[]).await })
+    };
+    let (posting, reading) = (busy("POST", vec![1]), busy("GET", Vec::new()));
+    while boxes.calls.load(Ordering::SeqCst) < calls + 3 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     broker.stop().await;
     let left = left.await.unwrap();
     assert_eq!((left.status, left.body.as_slice()), (200, &b"waiting"[..]));
+    let posting = posting.await.unwrap();
+    assert_eq!(
+        (posting.status, posting.body.as_slice()),
+        (200, &b"perhaps"[..])
+    );
+    assert_eq!(reading.await.unwrap().status, 404);
 
     let plain = env.start(Start::default()).await;
     let reply = Https::new(plain.addr, &env.ca)

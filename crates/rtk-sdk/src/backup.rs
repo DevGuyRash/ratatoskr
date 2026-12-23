@@ -487,6 +487,7 @@ fn restore_consent(
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = restored {
         crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
         ctx.tx.put(
             crate::store::kind::SINGLETON,
             b"consent-manifest",
@@ -518,7 +519,7 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
-            || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+            || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
         }

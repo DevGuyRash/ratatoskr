@@ -2,8 +2,8 @@
 //! before the controllers sign, or an organization approves, exactly this.
 use crate::PolicyError;
 use rtk_proto::{
-    AskAnswer, BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest,
-    ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
+    BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule,
+    ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
     ControllerStatementBody, DerivativePolicy, KeyMaterial,
 };
 use std::fmt::Write;
@@ -16,7 +16,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A key by its kind and the ID under which every surface lists it.
-fn key(material: &KeyMaterial) -> Result<String, PolicyError> {
+pub fn render_key(material: &KeyMaterial) -> Result<String, PolicyError> {
     let kind = match material {
         KeyMaterial::Ed25519(_) => "Ed25519 key",
         KeyMaterial::ExternalEd25519(_) => "externally held Ed25519 key",
@@ -151,7 +151,8 @@ fn manifest(verb: &str, manifest: &ConsentManifest) -> String {
 }
 
 /// `statement` in fixed words made from its typed fields alone. Free text in it is quoted, so
-/// that no name can pass for a sentence of its own.
+/// that no name can pass for a sentence of its own. A statement whose subject cannot be shown from
+/// it is refused.
 pub fn render_statement(statement: &ControllerStatement) -> Result<String, PolicyError> {
     let body = match &statement.body {
         ControllerStatementBody::ConsentNarrow(next) => manifest("Narrow", next),
@@ -163,14 +164,14 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             proposed_at,
         } => {
             let change = match change {
-                ControllerSetChange::AddKey(new) => format!("add the {}", key(new)?),
+                ControllerSetChange::AddKey(new) => format!("add the {}", render_key(new)?),
                 ControllerSetChange::RemoveKey(old) => {
                     format!("remove the key {}", hex(old.as_bytes()))
                 }
                 ControllerSetChange::ReplaceKey { old, new } => format!(
                     "remove the key {} and add the {}",
                     hex(old.as_bytes()),
-                    key(new)?
+                    render_key(new)?
                 ),
                 ControllerSetChange::SetThresholds {
                     use_threshold,
@@ -184,10 +185,6 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
                 proposed_at.rfc3339()
             )
         }
-        ControllerStatementBody::Veto { change } => format!(
-            "Veto the pending controller change with digest {}.\n",
-            hex(change)
-        ),
         ControllerStatementBody::DerivativeRelax { target, policy } => format!(
             "Relax what others may derive from now on from message {} of space {}, whose header digest is {}: {}.\n",
             target.seq.0,
@@ -206,16 +203,12 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             expiry.rfc3339(),
             files_note(target)
         ),
-        ControllerStatementBody::AskAnswer { proposal, answer } => format!(
-            "{} what proposal {proposal} asks.\n",
-            match answer {
-                AskAnswer::Allow => "Allow once",
-                AskAnswer::Deny => "Deny",
-            }
-        ),
-        ControllerStatementBody::Reveal { secret } => {
-            format!("Reveal the secret {secret} to a controller.\n")
-        }
+        // These name what they are about by an ID alone, and an ID tells a person nothing. Each is
+        // decided where its subject can be shown: an answer on its own proposal, a veto by any
+        // device of the principal, a reveal on the device that generates its key.
+        ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::Veto { .. }
+        | ControllerStatementBody::Reveal { .. } => return Err(PolicyError::PolicyDenied),
         ControllerStatementBody::RoleBinding(binding) => {
             let role = match binding.role {
                 BindingRole::Controller => "decide for this principal as a controller",
@@ -225,7 +218,7 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             };
             format!(
                 "Let the {} {role}, from {} until {}. Its status is read from {:?}.\n",
-                key(&binding.key)?,
+                render_key(&binding.key)?,
                 binding.validity_start.rfc3339(),
                 binding.expiry.rfc3339(),
                 binding.status_sources

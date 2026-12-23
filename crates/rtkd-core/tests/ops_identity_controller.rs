@@ -665,6 +665,221 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     daemon.broker.shutdown().await;
 }
 
+/// What `daemon` accepts now.
+async fn consent_of(daemon: &Clocked) -> rtk_proto::ConsentManifest {
+    let endpoint = daemon.runtime.endpoint();
+    let held = endpoint.consent_manifest(daemon.runtime.principal());
+    held.await.unwrap().unwrap().statement
+}
+
+/// `from` without its contact allowance, as the version after `base`.
+fn without_contact(from: &rtk_proto::ConsentManifest, base: u64) -> rtk_proto::ConsentManifest {
+    let mut next = from.clone();
+    next.rules
+        .retain(|rule| rule.action() != rtk_proto::ConsentAction::Contact);
+    next.base_version = Some(base);
+    next.version = base + 1;
+    next
+}
+
+fn allows_contact(manifest: &rtk_proto::ConsentManifest) -> bool {
+    let mut rules = manifest.rules.iter();
+    rules.any(|rule| rule.action() == rtk_proto::ConsentAction::Contact)
+}
+
+fn replace_consent(
+    daemon: &Clocked,
+    manifest: rtk_proto::ConsentManifest,
+    keys: &[&SigningKey],
+) -> ControllerStatementRequest {
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: daemon.runtime.principal(),
+            signed_at: daemon.runtime.endpoint().now(),
+            body: ControllerStatementBody::ConsentReplace(manifest),
+        },
+        keys,
+    )
+    .unwrap();
+    ControllerStatementRequest {
+        statement: Rce::new(&statement).unwrap(),
+    }
+}
+
+/// §12.9: what one controller key signed waits out its objection window and then applies, however
+/// often the allowances were issued again meanwhile. A lost replacement would go on renewing an
+/// allowance that its controller withdrew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    let round = async || {
+        maintain_clocked(&daemon).await;
+        rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+            .await
+            .unwrap();
+        consent_of(&daemon).await
+    };
+    // The founder signs its own first version, whose allowances are due again after 20 days.
+    let decided = round().await;
+    assert_eq!(decided.version, 1);
+    daemon.clock.advance(DurationMs::from_days(19));
+    assert_eq!(round().await, decided);
+
+    // A day before that renewal, one key of two withdraws the contact allowance.
+    let withdrawn = without_contact(&decided, decided.version);
+    let change = replace_consent(&daemon, withdrawn, &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentReplace>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.clock.advance(DurationMs::from_days(2));
+    assert_eq!(
+        round().await,
+        decided,
+        "nothing is renewed while a controller's statement is pending"
+    );
+    // A version issued all the same says what the controller decided about.
+    let endpoint = daemon.runtime.endpoint();
+    let again = endpoint
+        .consent_approved_again(decided.clone())
+        .await
+        .unwrap();
+    let again = replace_consent(&daemon, again, &[&daemon.working]);
+    endpoint
+        .approve_consent_again(again.statement.decode().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(consent_of(&daemon).await.version, 2);
+
+    daemon.clock.advance(DurationMs::from_days(1));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let settled = round().await;
+    assert!(!allows_contact(&settled), "the replacement was lost");
+    assert_eq!(settled.version, 3);
+    assert_eq!(settled.rules.len(), decided.rules.len() - 1);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: devices count their versions on their own. A replacement made on another device from its
+/// version 2 names a version 2 here that is this device's own block, which its controller never
+/// saw: the replacement applies, and the block stays. One made here has seen it and may lift it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let endpoint = daemon.runtime.endpoint();
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let first = consent_of(&daemon).await;
+    let block = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Principal(rtk_types::PrincipalId::from_bytes([9; 16])),
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut blocked = first.clone();
+    blocked.base_version = Some(first.version);
+    blocked.version += 1;
+    blocked.rules.push(block.clone());
+    endpoint.narrow_consent(blocked).await.unwrap();
+
+    // The other device journals its controller's statement, which waits out its window. The same
+    // statement given to this device too was still made from the other device's version.
+    let elsewhere = replace_consent(&daemon, without_contact(&first, 2), &[&daemon.working]);
+    let statement = elsewhere.statement.decode().unwrap();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: rtk_proto::AuthorityEvent::ControllerSetChange(statement),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    proposed(
+        a.call::<ops::ConsentReplace>(&elsewhere).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    maintain_clocked(&daemon).await;
+    let held = consent_of(&daemon).await;
+    assert!(!allows_contact(&held), "the replacement applied");
+    assert!(held.rules.contains(&block), "and removed a block");
+
+    let both = [&daemon.working, &daemon.recovery];
+    let mut lifted = without_contact(&held, held.version);
+    lifted.rules.retain(|rule| *rule != block);
+    let reply = a
+        .call::<ops::ConsentReplace>(&replace_consent(&daemon, lifted.clone(), &both))
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        reason: Some(reason),
+        ..
+    } = reply.reply
+    else {
+        panic!("the reply names the block it lifts: {reply:?}");
+    };
+    assert!(
+        reason.contains("lifts what was blocked on this device: Secrets"),
+        "{reason}"
+    );
+    assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// A device linked later starts from the unsigned reference, while the statement was made from the
+/// version another device of the principal holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_from_another_devices_version_applies_where_nobody_decided() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let endpoint = daemon.runtime.endpoint();
+    endpoint.install_reference_consent().await.unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let elsewhere = without_contact(&consent_of(&daemon).await, 6);
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, elsewhere.clone(), &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert_eq!(held.version, 7);
+    assert!(!allows_contact(&held));
+
+    // This device now holds a decision: another one made from somewhere else is refused.
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(
+            &daemon,
+            without_contact(&elsewhere, 4),
+            &both,
+        ))
+        .await,
+        Outcome::CasConflict,
+    );
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
 /// Run the out-of-band link between member 0's daemon `a` and the new device's daemon `d`:
 /// invitation, offer, and the device-linking ceremony confirmed on the approving device.
 async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
@@ -5579,7 +5794,10 @@ async fn two_daemons_of_one_principal_share_one_view() {
             wake: rtk_types::WakeLevel::None,
             wake_targets: Vec::new(),
             retention: None,
-            burn: Some(vec![rtk_types::BurnTrigger::ViewOnce]),
+            burn: Some(BurnChoice {
+                triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+                hide_until_floor: false,
+            }),
             derivative_policy: None,
         })
         .await;
@@ -5723,7 +5941,7 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
             request,
             attempt: None,
             resolution: rtk_proto::Resolution::Abandoned,
-            note: String::new(),
+            note: "the agent's words".into(),
         })
         .await
     };
@@ -5736,6 +5954,29 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     let text = endpoint.proposal(proposal).await.unwrap().text;
     assert!(text.contains(&request.to_string()) && text.contains("evidence-gap"));
     assert!(text.contains("Abandon it?"), "{text}");
+    assert!(
+        !text.contains("the agent's words"),
+        "what a person confirms never shows the asker's prose: {text}"
+    );
+    let noted = async || {
+        let mut noted = false;
+        for entry in endpoint.history(f.space).await.unwrap() {
+            if entry.kind == rtk_types::Kind::Control
+                && let Reply::Completed { result } = a
+                    .call::<ops::MessageRead>(&MessageRequest {
+                        message: entry.message,
+                    })
+                    .await
+                    .reply
+            {
+                noted |= result
+                    .text
+                    .is_some_and(|text| text.ends_with("the agent's words"));
+            }
+        }
+        noted
+    };
+    assert!(!noted().await, "nothing is said before the decision");
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -5749,6 +5990,13 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
         endpoint.proposal(proposal).await.is_err(),
         "the decision is spent"
     );
+    tokio::time::timeout(WAIT, async {
+        while !noted().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the reason is in the space once the decision was confirmed");
     a.close().await;
     f.close().await;
 }

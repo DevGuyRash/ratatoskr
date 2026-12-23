@@ -191,6 +191,23 @@ async fn save_redeemed<T: ApplyTxn>(
         .await
 }
 
+/// When the first of the deposits that wait in `space` lapses, if any does. This only reads, so it
+/// needs no lease: a broker asks it of every space before it wakes one.
+pub async fn first_lapse<P: JournalApplier>(
+    primary: &P,
+    space: SpaceId,
+) -> Result<Option<Timestamp>> {
+    let mut tx = primary
+        .begin_apply(
+            rtk_store::JournalKind::Authority,
+            rtk_proto::Scope::Space(space),
+            None,
+        )
+        .await?;
+    let queue = load_queue(&mut tx, space).await?;
+    Ok(queue.values().map(|waiting| waiting.expires).min())
+}
+
 impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// The space's queue without what lapsed, whose ciphertext this deletes.
     async fn queue(&self, tx: &mut P::ApplyTxn) -> Result<(Queue, bool)> {
@@ -203,6 +220,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// Queue a posting for its receiver. A deposit is named by its content (and one through a
     /// gateway by the gateway's request), so posting it again is the same deposit: the one still
     /// waiting, or the redemption it already had, which uses the link no second time.
+    ///
+    /// `outcome-unknown` means that it may be in the queue. Any other error means that this call
+    /// put nothing there.
     pub async fn post_deposit(
         &self,
         posting: Posting,
@@ -345,7 +365,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 .await?;
         }
         save_queue(&mut tx, self.space, &queue).await?;
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(|_| Error::new(Outcome::OutcomeUnknown { reason: None }, "deposit commit"))?;
         Ok((id, Standing::Waiting))
     }
 
@@ -462,16 +484,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .collect())
     }
 
-    /// Delete what lapsed, for a space whose boxes nobody asks about any more. Whether anything
-    /// still waits.
-    pub async fn drop_lapsed(&self) -> Result<bool> {
+    /// Delete what lapsed, for a space whose boxes nobody asks about any more.
+    pub async fn drop_lapsed(&self) -> Result<()> {
         let mut tx = self.current().await?;
         let (queue, lapsed) = self.queue(&mut tx).await?;
         if lapsed {
             save_queue(&mut tx, self.space, &queue).await?;
             tx.commit().await?;
         }
-        Ok(!queue.is_empty())
+        Ok(())
     }
 
     /// The waiting deposit `id` for its receiver.

@@ -105,6 +105,9 @@ pub(crate) fn check(
         return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;
+    // One in the clear names no other space, so it cannot repeat what a source says of one.
+    let clear =
+        crate::transparent::travels(&crate::space::load(ctx.tx, header.space)?, &header.kind)?;
     for reference in &body.lineage.derived_from {
         if reference.space == header.space && reference.seq >= opened.annotation().statement.seq {
             return Err(Outcome::HeaderMismatch.into());
@@ -121,7 +124,9 @@ pub(crate) fn check(
                 || !source
                     .lineage
                     .derived_from
-                    .is_subset(&body.lineage.derived_from)
+                    .iter()
+                    .filter(|named| !clear || named.space == header.space)
+                    .all(|named| body.lineage.derived_from.contains(named))
             {
                 return Err(Outcome::HeaderMismatch.into());
             }
@@ -139,7 +144,10 @@ pub(crate) fn check(
             &rtk_retention::derivatives::SourceClass {
                 source: *reference,
                 sequenced_at: held.annotation.statement.delivered_at,
-                burn: source_header.burn_class.clone(),
+                burn: crate::request_close::applicable(
+                    &header.kind,
+                    source_header.burn_class.clone(),
+                ),
                 retention: source_header.retention_class,
             },
             &envelope,

@@ -131,6 +131,10 @@ impl World {
     }
 
     async fn send(&self, text: &str, wake: WakeLevel) -> MessageRef {
+        self.send_burning(text, wake, false).await
+    }
+
+    async fn send_burning(&self, text: &str, wake: WakeLevel, view_once: bool) -> MessageRef {
         let endpoint = self.sender.endpoint();
         let thread = endpoint.space_info(self.space).await.unwrap().main_thread;
         let mut compose = Compose::new(
@@ -142,6 +146,12 @@ impl World {
             }),
         );
         compose.wake = wake;
+        if view_once {
+            compose.burn = Some(rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
+                hide_until_floor: false,
+            });
+        }
         if wake != WakeLevel::None {
             compose.wake_targets = [self.agent].into();
         }
@@ -527,6 +537,11 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
 async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     let mut w = World::new().await;
     let drop = w.file("inbox");
+    // The folder is one its owner already uses.
+    std::fs::create_dir(&drop).unwrap();
+    std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign = drop.join("package.json");
+    std::fs::write(&foreign, "{\"name\": \"mine\"}").unwrap();
     w.start(
         &format!("[agent]\nwake_tier = \"F\"\nwake = \"none\"\nfile_drop = {drop:?}\n"),
         None,
@@ -538,7 +553,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
             .map(|entries| {
                 entries
                     .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .filter(|path| {
+                        path.extension().is_some_and(|ext| ext == "json")
+                            && !path.ends_with("package.json")
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -596,6 +614,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     assert!(files(&drop).is_empty());
     std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
     until(async || files(&drop).len() == 1).await;
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "{\"name\": \"mine\"}"
+    );
 }
 
 /// A harness as both supported ones behave: it reads its settings and runs each handler of an
@@ -772,6 +794,81 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
     };
     let (status, output) = agent.fire("UserPromptSubmit", json!({}));
     assert_eq!((status, output.as_str()), (Some(1), ""));
+}
+
+/// Many messages no briefing may open neither push a wake out of what the harness takes nor make
+/// every prompt carry a briefing again (PRD §9.2, §11.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
+    let mut w = World::new().await;
+    w.start("[agent]\nwake_tier = \"B\"\nwake = \"normal\"\n", None)
+        .await;
+    let directory = w.file("claude-code");
+    std::fs::create_dir(&directory).unwrap();
+    let installed = w
+        .cli(&[
+            "adapter",
+            "hooks",
+            "install",
+            "claude-code",
+            "--directory",
+            directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    for n in 0..30 {
+        w.send_burning(&format!("for your eyes {n}"), WakeLevel::None, true)
+            .await;
+    }
+    let wake = w.send("your turn", WakeLevel::Normal).await;
+    until(async || !w.not_arrived(wake).await).await;
+    let agent = Harness {
+        world: &w,
+        settings: directory.join("settings.json"),
+    };
+    let context = agent.context("UserPromptSubmit").unwrap();
+    assert!(
+        context.len() <= rtk_adapters::briefing::HOOK_LIMIT,
+        "{}",
+        context.len()
+    );
+    assert!(context.contains("  | your turn\n"));
+    assert!(context.contains("may be read only a limited number of times"));
+    assert!(!context.contains("for your eyes"));
+    until(async || {
+        w.told(wake)
+            .await
+            .contains(&(ReceiptKind::InjectedIntoContext, WakeTier::B))
+    })
+    .await;
+    assert_eq!(agent.context("UserPromptSubmit"), None, "nothing is new");
+    // A session that starts is told that they are there.
+    assert!(
+        agent
+            .context("SessionStart")
+            .unwrap()
+            .contains("may be read only a limited number of times")
+    );
+}
+
+/// A command that never looks at its briefing did not take it: the wake is tried again and its
+/// sender is not told that it reached the agent (PRD §9.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_that_ignores_its_briefing_has_not_taken_the_wake() {
+    for confined in [false, true] {
+        let mut w = World::new().await;
+        let config = w.tier_d("echo ran >> log", &format!("confined = {confined}"));
+        w.start(&config, None).await;
+        let message = w.send("work", WakeLevel::Normal).await;
+        until(async || w.last_run().await.is_some()).await;
+        let run = w.last_run().await.unwrap();
+        assert_eq!(run.outcome, Some(Outcome::Failed), "confined {confined}");
+        assert_eq!(run.detail, "the command did not read the briefing");
+        until(async || w.told(message).await == [(ReceiptKind::DispatchAttempted, WakeTier::D)])
+            .await;
+        until(async || w.read("log").lines().count() >= 2).await;
+    }
 }
 
 async fn completed_or_queued(w: &World, message: MessageRef) {

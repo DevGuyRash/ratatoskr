@@ -3,9 +3,11 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn workflow() -> Value {
-    let text =
-        std::fs::read_to_string(xtask::workspace::root().join(".github/workflows/ci.yml")).unwrap();
+fn workflow(name: &str) -> Value {
+    let path = xtask::workspace::root()
+        .join(".github/workflows")
+        .join(name);
+    let text = std::fs::read_to_string(path).unwrap();
     let json = text
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -23,7 +25,7 @@ fn restricted_events(workflow: &Value) -> bool {
 
 #[test]
 fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
-    let workflow = workflow();
+    let workflow = workflow("ci.yml");
     assert!(restricted_events(&workflow));
     assert_eq!(workflow["permissions"]["contents"], "read");
     let job = &workflow["jobs"]["ci"];
@@ -74,6 +76,18 @@ fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
             .unwrap()
             .contains("pull_request.head.sha")
     );
+    scripts_parse(steps);
+    for event in ["push", "pull_request", "schedule"] {
+        let mut automatic = workflow.clone();
+        automatic["on"][event] = serde_json::json!({});
+        assert!(
+            !restricted_events(&automatic),
+            "an automatic {event} trigger violates the manual-only cost constraint"
+        );
+    }
+}
+
+fn scripts_parse(steps: &[Value]) {
     for script in steps.iter().filter_map(|s| s["run"].as_str()) {
         let mut child = Command::new("bash")
             .arg("-n")
@@ -88,12 +102,39 @@ fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
             .unwrap();
         assert!(child.wait().unwrap().success());
     }
-    for event in ["push", "pull_request", "schedule"] {
-        let mut automatic = workflow.clone();
-        automatic["on"][event] = serde_json::json!({});
-        assert!(
-            !restricted_events(&automatic),
-            "an automatic {event} trigger violates the manual-only cost constraint"
-        );
+}
+
+/// §7.8: the workflow prepares what is signed and can sign or publish nothing itself.
+#[test]
+fn release_packages_are_built_only_when_requested_and_without_any_key() {
+    let workflow = workflow("release.yml");
+    assert!(restricted_events(&workflow));
+    assert_eq!(
+        workflow["permissions"],
+        serde_json::json!({ "contents": "read" })
+    );
+    let text = workflow.to_string();
+    assert!(!text.contains("secrets.") && !text.contains("release sign"));
+    let job = &workflow["jobs"]["packages"];
+    assert_eq!(job["env"]["RTK_ALLOW_SKIP_PG"], "0");
+    let steps = job["steps"].as_array().unwrap();
+    scripts_parse(steps);
+    let position = |command: &str| {
+        steps
+            .iter()
+            .position(|step| {
+                step["run"]
+                    .as_str()
+                    .is_some_and(|run| run.starts_with(command))
+            })
+            .unwrap_or_else(|| panic!("no step runs {command}"))
+    };
+    let gates = position("cargo xtask ci");
+    let compared = position("cargo xtask reproduce target/xtask-auditable/release");
+    let packaged = position("cargo xtask package target/xtask-auditable/release");
+    let kept = steps.last().unwrap()["with"]["path"].as_str().unwrap();
+    for file in ["packages/*", "-evidence.json", "inventory.json"] {
+        assert!(kept.contains(file), "{file}");
     }
+    assert!(gates < compared && compared < packaged && packaged < steps.len() - 1);
 }

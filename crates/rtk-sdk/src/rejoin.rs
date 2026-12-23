@@ -94,13 +94,13 @@ pub(crate) fn rejoining(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
     Ok(!awaited(ctx)?.is_empty())
 }
 
-/// Whether this endpoint reads `record`'s authority feeds: a space it is an active member of, or
+/// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
 /// one it can no longer rejoin but whose burns it still owes its own copies.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.state == SpaceState::Active || stranded(ctx, record)?)
+    Ok(record.is_followed() || stranded(ctx, record)?)
 }
 
 /// The spaces whose execution evidence a resynchronization needs: all this device still belongs
@@ -416,7 +416,7 @@ impl Endpoint {
             let signer = keys.mls();
             let cert = identity.certificate.statement.clone();
             let (key_package, reference) = with_mls(ctx, |p, v| {
-                let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+                let kp = KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?;
                 Ok((kp.encode()?, kp.reference()))
             })?;
             let consent = rtk_identity::sign_join_consent(
@@ -683,6 +683,7 @@ impl Endpoint {
             }
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
+            crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
             ctx.tx.delete(FLOW, space.as_bytes())
         })

@@ -101,6 +101,7 @@ async fn rejected_join_notices_do_not_block_valid_requests_or_later_daemon_deliv
     let controller = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let response = controller
         .call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: valid_id,
             approve: false,
             proposal: None,

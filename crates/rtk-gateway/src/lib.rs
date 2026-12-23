@@ -11,7 +11,9 @@ pub use declaration::Declaration;
 pub use error::{Error, Result};
 
 mod auth;
-pub use auth::{AuthStore, Authenticated, DelegateRegistration, parse_authorization};
+pub use auth::{
+    AuthStore, Authenticated, DelegateRegistration, DelegateService, parse_authorization,
+};
 
 mod server;
 pub use server::{Gateway, parse_rpc};

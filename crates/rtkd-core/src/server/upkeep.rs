@@ -10,9 +10,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Marks a directory that was put back from a copy: the broker has to prove its journals complete
-/// before it serves (§19).
-const RESTORED: &str = "restored";
 /// In a final backup: nobody restored it yet.
 const FINAL: &str = "final";
 /// Marks a server that moved away, whose directory must not run again.
@@ -51,19 +48,6 @@ impl Layout {
             ));
         }
         Ok(())
-    }
-
-    /// Whether the broker state in `directory` was put back from a copy and did not serve since.
-    pub fn restored(directory: &Path) -> Result<bool> {
-        Ok(directory.join(RESTORED).try_exists()?)
-    }
-
-    /// The restored broker proved its journals complete.
-    pub fn accept_restore(directory: &Path) -> Result<()> {
-        match std::fs::remove_file(directory.join(RESTORED)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
     }
 
     pub fn read_connection(&self) -> Result<Connection> {
@@ -243,6 +227,45 @@ pub fn renew_certificate(layout: &Layout) -> Result<()> {
     let destination = rtk_net::Destination::parse(&connection.broker.endpoint).map_err(domain)?;
     issue(&layout.broker(), destination.host())?;
     Ok(())
+}
+
+/// After the operator's daemon took on another root (`rtkd org-root`, PRD §18.6): have the broker
+/// pin it and the connection file name it. The old file would have everyone who joins with it trust
+/// the root that was given up. Returns the new connection when there was anything to change.
+pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
+    let mut connection = layout.read_connection()?;
+    let Some(held) = crate::connection::pinned(&layout.operator())? else {
+        return Ok(None);
+    };
+    // The daemon takes a replacement on when it starts, which is after the broker did.
+    let anchor = crate::founded_root::replaced_anchor(&layout.operator())?
+        .filter(|new| new.generation >= held.broker.anchor.generation)
+        .unwrap_or(held.broker.anchor);
+    let pinned: rtk_broker::TrustAnchor =
+        rtk_codec::from_slice(&std::fs::read(layout.broker().join(super::TRUST))?)
+            .map_err(domain)?;
+    let same = |other: &rtk_broker::TrustAnchor| {
+        other.root == anchor.root && other.generation == anchor.generation
+    };
+    if same(&connection.broker.anchor) && same(&pinned) {
+        return Ok(None);
+    }
+    if anchor.org != connection.broker.anchor.org {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the operator's daemon belongs to another organization than this server",
+        ));
+    }
+    connection.broker.anchor = anchor;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::replace(
+        &layout.broker(),
+        super::TRUST,
+        &rtk_codec::to_vec(&connection.broker.anchor).map_err(domain)?,
+    )?;
+    crate::connection::write(&layout.operator(), &connection)?;
+    crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
+    Ok(Some(connection))
 }
 
 /// An independent party's witness, as its operator describes it.
@@ -516,7 +539,7 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
         std::fs::remove_file(partial.join(FINAL))?;
     }
     // Until the backup is known to be used up, the new directory is a copy like any other.
-    let marker = partial.join("broker").join(RESTORED);
+    let marker = partial.join("broker").join(rtk_broker::RESTORE_MARKER);
     std::fs::write(&marker, b"")?;
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {

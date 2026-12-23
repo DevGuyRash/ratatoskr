@@ -299,6 +299,73 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
     assert_eq!(known.chain, bob.facts.chain);
 }
 
+/// A member who learned who the others are in the space introduces them to somebody it brings in.
+/// One of them announced a device that nobody published, and the credential of another has run out:
+/// neither keeps people who never met them from joining.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_member_closes_a_space_to_people_who_never_met_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9781, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9782, PrincipalKind::Human).await;
+    let mut dave = Member::enroll(&pki, 9783, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9784, PrincipalKind::Human).await;
+    let runs_out = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_secs(20));
+    let mut credential = dave.facts.credential.statement.clone();
+    credential.expiry = runs_out;
+    dave.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
+    introduce(&alice, &bob).await;
+    introduce(&alice, &dave).await;
+    introduce(&bob, &carol).await;
+    let mut clients = Vec::new();
+    for member in [&alice, &bob, &dave, &carol] {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        clients.push(client);
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &bob, space).await;
+    join(&pki, &alice, &clients[0], &dave, space).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().members.len() == 3
+    })
+    .await;
+
+    let unpublished = alice
+        .endpoint
+        .certify_device(rtk_proto::DeviceCertificate {
+            device: rtk_types::DeviceId::from_bytes([98; 16]),
+            admitted_by: rtk_proto::Admitter::Device(alice.device),
+            ..alice.facts.chain[0].certificate.statement.clone()
+        })
+        .await
+        .unwrap();
+    let mut announced = alice.facts.clone();
+    announced.chain.push(rtk_sdk::ChainEntry {
+        certificate: unpublished,
+        signer: alice.endpoint.device_key(),
+    });
+    bob.endpoint.record_principal(announced).await.unwrap();
+    while pki.now() <= runs_out {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    common::confirm_growth(&bob, space).await;
+    join(&pki, &bob, &clients[1], &carol, space).await;
+    for member in [&alice, &dave] {
+        let known = carol.endpoint.identity_facts(member.principal).await;
+        assert_eq!(known.unwrap().chain, member.facts.chain);
+    }
+    says(&carol, &clients[3], space, &alice, "from the newcomer").await;
+    says(&alice, &clients[0], space, &carol, "from a member").await;
+}
+
 /// An agent whose first device was admitted by its human's, and has gone since: its chain replays
 /// only with the older log entry that confirms that admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

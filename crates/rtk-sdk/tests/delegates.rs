@@ -261,7 +261,6 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
             .iter()
             .map(|right| Right::new(*right).unwrap())
             .collect(),
-        secrets: BTreeSet::new(),
         expires: pki.now().saturating_add(DurationMs::from_mins(minutes)),
     };
     let keys = [(); 2].map(|()| {
@@ -399,10 +398,21 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
         .unwrap();
     b.wait_accepted(done, WAIT).await.unwrap();
 
+    // What a revoked delegate had queued is refused as well.
+    b.close().await;
+    let queued = second
+        .send_text(space, shared, "not sent yet".into())
+        .await
+        .unwrap();
     bob.endpoint
         .end_local_delegate(delegates[1].principal, rtk_sdk::DelegateEnd::Revoked)
         .await
         .unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    assert_eq!(
+        b.wait_accepted(queued, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     assert_eq!(
         bob.endpoint
             .as_local_delegate(delegates[1].principal, request(3))

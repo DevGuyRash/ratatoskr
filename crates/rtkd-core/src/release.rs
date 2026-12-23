@@ -21,12 +21,14 @@ pub struct ReleaseConfiguration {
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    /// As in [`ReleaseRecord`]: installations that skipped releases need another proof each.
+    pub consistency: BTreeMap<u64, Vec<u8>>,
     #[serde(with = "serde_bytes")]
     pub artifact: Vec<u8>,
 }
 
 /// The largest package, and so the largest executable, the channel delivers.
-const MAX_PACKAGE: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 /// What the release's signers, log and witnesses say about an artifact delivered beside it, for an
 /// installer that is given both as files.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,23 +40,67 @@ pub struct ReleaseRecord {
     pub consistency: BTreeMap<u64, Vec<u8>>,
 }
 
-/// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
-/// witnessed head of the release log that includes the release, and no version older than the
-/// accepted one without a signed downgrade. Accepting it moves the rollback floor. Exactly the
-/// artifact accepted last needs no new proof, so that an installation can be tried again.
-pub(crate) fn accept(
+/// A release that was installed, and what it was checked against.
+#[derive(Clone, Debug, Serialize)]
+pub struct Verified {
+    #[serde(flatten)]
+    pub artifact: rtk_kt::ReleaseArtifact,
+    pub evidence: rtk_kt::ReleaseEvidence,
+}
+impl Verified {
+    /// The same in words, as of `now`.
+    pub fn describe(&self, now: rtk_types::Timestamp) -> String {
+        let evidence = &self.evidence;
+        let keys: Vec<_> = evidence
+            .signers
+            .iter()
+            .map(|key| data_encoding::HEXLOWER.encode(&key.to_bytes()[..8]))
+            .collect();
+        format!(
+            "Release {}: signed by {} release signers ({}), {} required. Logged as entry {}, \
+             which {} confirmed at most {} minutes ago.",
+            self.artifact.version,
+            keys.len(),
+            keys.join(", "),
+            evidence.threshold,
+            evidence.log_size,
+            evidence.witnesses.join(" and "),
+            now.saturating_since(evidence.witnessed_at)
+                .as_millis()
+                .div_ceil(60_000),
+        )
+    }
+}
+
+/// [`accept`] for a release handed over as files. Exactly the artifact accepted last needs no new
+/// proof there, so that an installation can be tried again. A download gets no such leave: a
+/// server that keeps offering the installed release has to show that it still is the newest.
+#[cfg(target_os = "linux")]
+pub(crate) fn accept_file(
     channel: &mut rtk_kt::ReleaseChannel,
     record: &ReleaseRecord,
     artifact: &[u8],
     now: rtk_types::Timestamp,
 ) -> Result<()> {
-    if record.rotations.len() > 32 {
-        return Err(Error::malformed("release rotations"));
-    }
     if channel.accepted().map_err(domain)?.is_some_and(|accepted| {
         accepted == record.update.artifact && accepted.digest == rtk_crypto::sha256(artifact)
     }) {
         return Ok(());
+    }
+    accept(channel, record, artifact, now).map(|_| ())
+}
+
+/// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
+/// witnessed head of the release log whose last entry is the release, and no version older than
+/// the accepted one without a signed downgrade. Accepting it moves the rollback floor.
+pub(crate) fn accept(
+    channel: &mut rtk_kt::ReleaseChannel,
+    record: &ReleaseRecord,
+    artifact: &[u8],
+    now: rtk_types::Timestamp,
+) -> Result<rtk_kt::ReleaseEvidence> {
+    if record.rotations.len() > 32 {
+        return Err(Error::malformed("release rotations"));
     }
     for (next, signatures) in &record.rotations {
         channel.rotate(next, signatures).map_err(domain)?;
@@ -109,11 +155,7 @@ fn domain(error: impl HasOutcome) -> Error {
 /// The package is fetched directly from the installer-pinned HTTPS channel through rtk-net.
 /// Acceptance commits before installation; a failed install can retry the exact accepted
 /// package without weakening the rollback floor. No code is loaded from the broker.
-pub async fn refresh(
-    state: &Path,
-    configuration: &Path,
-    destination: &Path,
-) -> Result<rtk_kt::ReleaseArtifact> {
+pub async fn refresh(state: &Path, configuration: &Path, destination: &Path) -> Result<Verified> {
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
@@ -230,14 +272,15 @@ pub async fn refresh(
         let ReleasePackage {
             update,
             rotations,
+            consistency,
             artifact,
         } = package;
         let record = ReleaseRecord {
             update,
             rotations,
-            consistency: BTreeMap::new(),
+            consistency,
         };
-        accept(&mut channel, &record, &artifact, now)?;
+        let evidence = accept(&mut channel, &record, &artifact, now)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -254,7 +297,10 @@ pub async fn refresh(
         pending.as_file().sync_all()?;
         pending.persist(&destination).map_err(|e| e.error)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
-        Ok(record.update.artifact)
+        Ok(Verified {
+            artifact: record.update.artifact,
+            evidence,
+        })
     })
     .map_err(domain)?
     .await

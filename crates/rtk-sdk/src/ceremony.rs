@@ -240,6 +240,8 @@ pub struct GrowthDecision {
     pub added: Vec<AddedDevice>,
     /// Devices removed.
     pub removed: Vec<DeviceId>,
+    /// Somebody else made the transparent space public (§6.2).
+    pub public: bool,
 }
 
 /// Joining a space whose invitation waits in the airlock.
@@ -304,6 +306,8 @@ pub struct GapResolution {
     pub space: SpaceId,
     /// The request.
     pub request: RequestId,
+    /// The latest attempt on record, which the decision is about; `None` when there is none.
+    pub attempt: Option<rtk_types::AttemptId>,
     /// What is recorded about it.
     pub resolution: rtk_proto::Resolution,
 }
@@ -455,10 +459,13 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::DestinationGrowth(growth) => {
-            text.push_str(&format!(
-                "The membership of space {} changed since you last sent (membership generation {}).\n",
-                growth.space, growth.membership_generation
-            ));
+            let changed = !growth.added.is_empty() || !growth.removed.is_empty();
+            if changed || !growth.public {
+                text.push_str(&format!(
+                    "The membership of space {} changed since you last sent (membership generation {}).\n",
+                    growth.space, growth.membership_generation
+                ));
+            }
             for added in &growth.added {
                 if added.new_principal {
                     text.push_str(&format!(
@@ -475,7 +482,16 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             for removed in &growth.removed {
                 text.push_str(&format!("- removed device {removed}\n"));
             }
-            text.push_str("Send to this membership?\n");
+            if growth.public {
+                text.push_str(&format!(
+                    "Space {} became public since you last sent. {} {}\nWhat you wrote for it before and has not been sent waits for this decision.\nSend to everyone from now on? To decline withdraws what waits.\n",
+                    growth.space,
+                    rtk_labels::labels::TRANSPARENT_TEXT,
+                    rtk_labels::labels::PUBLIC_TEXT
+                ));
+            } else {
+                text.push_str("Send to this membership?\n");
+            }
         }
         TypedDecision::AirlockAsk(airlock) => {
             if airlock.direct {
@@ -519,13 +535,39 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Reinitialize(recovery) => {
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
-            text.push_str(&format!("Go on from the contradicted space {} in a new space {}, without principal {}, whose own signatures show that it conflicted (evidence {}).\n", plan.source, plan.destination, recovery.excluded, hex(&recovery.evidence)));
+            text.push_str(&format!(
+                "Go on from space {} in a new space {}.\n",
+                plan.source, plan.destination
+            ));
+            text.push_str(&match (&recovery.named, recovery.kind.is_empty()) {
+                (Some(named), _) => format!("This device holds evidence of its own ({}, {}) that principal {named} conflicted.\n", recovery.kind, hex(&recovery.evidence)),
+                (None, false) => format!("The evidence this device holds ({}, {}) does not show who conflicted. Whether to go on with these members is your decision.\n", recovery.kind, hex(&recovery.evidence)),
+                (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
+            });
+            if let Some(named) = recovery
+                .named
+                .filter(|named| plan.survivors.contains(named))
+            {
+                text.push_str(&format!("Principal {named} goes on all the same.\n"));
+            }
+            if let Some(excluded) = plan.excluded {
+                text.push_str(&format!(
+                    "Principal {excluded} stays out and can't be invited to the new space.\n"
+                ));
+                if recovery.named != Some(excluded) {
+                    text.push_str(if recovery.proven {
+                        "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
+                    } else {
+                        "Only the proposer says that they conflicted. This device has no evidence of it.\n"
+                    });
+                }
+            }
             text.push_str(&format!("Principal {} creates the new space and owns it: they alone administer it at first, whoever administered the old one.\nMembers who go on:\n", recovery.owner));
             for member in &plan.survivors {
                 text.push_str(&format!("  {member}\n"));
             }
             if !recovery.left_out.is_empty() {
-                text.push_str("Members who are left out although no evidence names them:\n");
+                text.push_str("Members who are left out, and can be invited later:\n");
                 for member in &recovery.left_out {
                     text.push_str(&format!("  {member}\n"));
                 }
@@ -565,10 +607,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::ReconcileEvidenceGap(gap) => {
             text.push_str(&format!(
                 "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
-                 attempted for it is incomplete, so nobody can tell from it whether its effect \
-                 happened.\n{}\n",
+                 attempted for it is incomplete or was already decided about, so nobody can tell \
+                 from it whether its effect happened.\n{}\n{}\n",
                 gap.request,
                 gap.space,
+                gap.attempt.map_or_else(
+                    || "No attempt is on record here.".to_owned(),
+                    |attempt| format!("The latest attempt on record here is {attempt}."),
+                ),
                 match gap.resolution {
                     rtk_proto::Resolution::ConfirmedDone =>
                         "Record that it happened? It will not be run again.",
@@ -688,8 +734,23 @@ pub(crate) fn require(
     Ok(SdkError::CeremonyRequired(proposal.id))
 }
 
+/// As [`require`], unless this decision waits already: asking again must not void a confirmation
+/// that is under way.
+pub(crate) fn require_once(
+    ctx: &Ctx<'_>,
+    decision: TypedDecision,
+    lifetime: rtk_types::DurationMs,
+) -> Result<SdkError> {
+    let asked = proposal(ctx.principal()?, &decision, ctx.now, ctx.now)?.id;
+    match pending(ctx.tx, asked)? {
+        Some(waiting) if ctx.now < waiting.expiry => Ok(SdkError::CeremonyRequired(asked)),
+        _ => require(ctx, decision, lifetime),
+    }
+}
+
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
-/// device of the proposal's principal.
+/// device of the proposal's principal, another member. It reads the channel as the confirmation
+/// names it. This endpoint's own decisions are judged by [`complete_own`], which does not.
 pub fn complete(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
@@ -843,7 +904,15 @@ impl Endpoint {
 fn transparent_notice(policy: &crate::SpacePolicy) -> String {
     match policy.policy.confidentiality {
         rtk_types::Confidentiality::Transparent => {
-            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+            let public = if policy.policy.discoverability == rtk_types::Discoverability::Listed {
+                format!(" {}", rtk_labels::labels::PUBLIC_TEXT)
+            } else {
+                String::new()
+            };
+            format!(
+                "Transparent. {}{public}\n",
+                rtk_labels::labels::TRANSPARENT_TEXT
+            )
         }
         rtk_types::Confidentiality::Sealed => String::new(),
     }
@@ -961,7 +1030,16 @@ pub(crate) fn compact_approval(proposal: &Proposal) -> Result<Proposal> {
     Ok(result)
 }
 pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Proposal> {
-    let mut typed: TypedDecision = crate::store::stored("ceremony decision", &proposal.decision)?;
+    let typed = crate::store::stored("ceremony decision", &proposal.decision)?;
+    with_args(proposal, typed, args)
+}
+/// [`restore_approval`] of a proposal another member sent, or `None` where it decided something
+/// else. One that does not decode is that member's fault, not a fault of this endpoint's storage.
+pub(crate) fn restore_received(proposal: &Proposal, args: &[u8]) -> Result<Option<Proposal>> {
+    let typed = rtk_codec::from_slice(&proposal.decision)?;
+    Ok(with_args(proposal, typed, args).ok())
+}
+fn with_args(proposal: &Proposal, mut typed: TypedDecision, args: &[u8]) -> Result<Proposal> {
     let TypedDecision::HumanApproval(value) = &mut typed else {
         return Err(Outcome::Malformed.into());
     };
@@ -972,28 +1050,29 @@ pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Propo
     Ok(result)
 }
 
-/// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root
-/// says so of the device itself. What an identity authority declares follows from where the
-/// controllers are, and once they were moved they are elsewhere for the agents' own machine too:
-/// there a device that serves agents, or ever did, may have its key in their hands.
+/// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root says
+/// so of the device itself. What an identity authority declares follows from where the controllers
+/// are, which is elsewhere for every device of the principal once they were moved; there the device
+/// has to hold a controller itself ([`rtk_identity::CustodyRecords::decides`]).
 pub(crate) fn separated_device(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
+    let refused = || SdkError::Outcome(Outcome::SeparationRequired);
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
         .filter(|p| p.principal == principal)
-        .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
-    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
-    let served_agents = posture.issued.is_some()
-        && records
-            .standings
-            .get(&device)
-            .is_some_and(|standings| standings.iter().any(|standing| standing.serves_agents));
-    if served_agents
-        || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
-    {
-        return Err(Outcome::SeparationRequired.into());
+        .ok_or_else(refused)?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(refused());
+    }
+    if posture.issued.is_some() {
+        let facts = crate::facts::load(ctx.tx, principal)?.ok_or_else(refused)?;
+        let set = crate::declaration::set_of(ctx.tx, &facts, &posture)?.ok_or_else(refused)?;
+        let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+        if !records.decides(device, &set, &active) {
+            return Err(refused());
+        }
     }
     Ok(())
 }

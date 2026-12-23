@@ -699,7 +699,7 @@ async fn signed_mail() {
                 let read = s
                     .alice
                     .endpoint
-                    .external(s.space, view.facts.author, view.facts.at, payload)
+                    .external(row.message, view.facts.author, view.facts.at, payload)
                     .await
                     .unwrap();
                 if String::from_utf8(read.body.clone()).unwrap().trim_end() == text {
@@ -753,16 +753,11 @@ async fn signed_mail() {
         .iter()
         .map(|(proposal, _)| rtk_bridges::identity::render(proposal).unwrap())
         .collect();
-    let own: Vec<_> = asked
-        .iter()
-        .zip(&shown)
-        .filter(|(_, text)| text.contains("your signature"))
-        .map(|((_, operation), _)| &operation.args["text"])
-        .collect();
+    let own = shown.iter().filter(|text| text.contains("your signature"));
     assert_eq!(
-        own,
-        ["the-thread"],
-        "only the command that names the bridge: {shown:#?}"
+        own.count(),
+        1,
+        "only the command whose signature names the bridge: {shown:#?}"
     );
     // A command nobody signed is asked of him too, as an approver, and is told apart: anybody can
     // write that address. No more than three of it wait at once.

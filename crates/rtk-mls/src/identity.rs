@@ -119,9 +119,6 @@ impl Validation<'_> {
         key: &[u8],
     ) -> Result<DeviceCertificate, Error> {
         let cert = self.recorded_credential(credential, key)?;
-        if cert.issued_at > self.now.saturating_add(DurationMs::from_secs(60)) {
-            return Err(Error::Credential);
-        }
         (self.verify_certificate)(&cert)?;
         Ok(cert)
     }
@@ -140,6 +137,12 @@ impl Validation<'_> {
         self.credential(leaf.credential(), leaf.signature_key().as_slice())
     }
 }
+
+/// How long a KeyPackage is valid: the most OpenMLS accepts. Its lifetime does not decide whether
+/// its owner may be added, which the join-consent bound to it does for an hour (§4.3). It decides
+/// how late a member can read the commit that added it: OpenMLS checks it by the clock of
+/// whoever processes that commit, and a member that was away meanwhile still has to follow.
+pub const KEY_PACKAGE_LIFETIME: DurationMs = DurationMs::from_days(84);
 
 pub(crate) fn lifetime(now: Timestamp, ttl: DurationMs) -> Result<Lifetime, Error> {
     let end = now.checked_add(ttl).ok_or(Error::Malformed)?.as_millis() / 1000;
@@ -193,6 +196,17 @@ impl KeyPackage {
             .validate(p.crypto(), ProtocolVersion::Mls10)
             .map_err(|_| Error::Authentication)?;
         Self::checked(kp, p, validation)
+    }
+    /// Erase the private half of the KeyPackage `reference` names, once no Welcome sealed to it can
+    /// arrive any more. One that was used to join is gone already, and that is no error.
+    pub fn erase<K: MlsKv>(p: &Provider<'_, K>, reference: KeyPackageRef) -> Result<(), Error> {
+        use openmls::prelude::tls_codec::DeserializeBytes as _;
+        use openmls_traits::storage::StorageProvider as _;
+        let mut named = vec![32];
+        named.extend_from_slice(&reference.0);
+        let named = openmls::prelude::KeyPackageRef::tls_deserialize_exact_bytes(&named)
+            .map_err(|_| Error::Malformed)?;
+        Ok(p.storage().delete_key_package(&named)?)
     }
     fn checked<K: MlsKv>(
         kp: openmls::prelude::KeyPackage,

@@ -719,7 +719,7 @@ impl Running {
             self.alice
                 .call::<ops::Burn>(&rtk_api::dto::BurnRequest {
                     message,
-                    preserve_for_report: Some(false),
+                    preserve_for_report: None,
                 })
                 .await
                 .reply,
@@ -1068,7 +1068,7 @@ async fn said_as(
     })
     .await
 }
-const NOBODY: &str = "asserted by the member that brought it in, not by its author";
+const NOBODY: &str = world::MEMBERS_WORD;
 /// A reader is told how the bridge knows who said something, and only a bridge the space approved
 /// for the platform is believed: the same content from a member is that member's own claim.
 async fn vouched(r: &Running) {
@@ -1289,7 +1289,7 @@ async fn github() {
     r.bob_says("still here").await;
     r.shows("still here").await;
     vouched(&r).await;
-    // Someone who joins now never saw the attachment announced, and is told of it again.
+    // Someone who joins now never saw the attachment announced, and is handed it with the space.
     let (late, _late_client) = r.base.late_member(r.base.space).await;
     let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
     let told = said_as(&r, &r.base.member, &r.base.m, "github", "43", &signed).await;
@@ -1303,6 +1303,151 @@ async fn github() {
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
+    r.close().await;
+}
+
+/// What a member's daemon lists as attached.
+async fn listed(daemon: &Daemon) -> Vec<rtk_types::RegistrationId> {
+    completed(
+        daemon
+            .call::<ops::BridgeList>(&Default::default())
+            .await
+            .reply,
+    )
+    .items
+    .iter()
+    .map(|view| view.registration)
+    .collect()
+}
+
+#[test]
+fn a_later_member_opts_in_through_their_own_daemon() {
+    world::on_large_stack(later_member);
+}
+/// Bob approved the attachment and is gone when Dora joins. Her daemon finds it by itself, publishes
+/// the opt-in of her manifest, and her message is posted.
+async fn later_member() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&GITHUB).await;
+    let (base, space) = (&r.base, r.base.space);
+    let removal = base.alice.endpoint.remove_device(space, base.bob.device);
+    base.a
+        .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    let (dora, client) = base.joins_late(space, 9206, &[]).await;
+    world::acknowledge_pending(&base.alice, space).await;
+    world::acknowledge_growth(&base.carol, space, dora.principal).await;
+    let daemon = Daemon::start_for(base, &dora, client.clone()).await;
+    let worker = BridgeWorker::start(daemon.context.clone());
+    assert_eq!(listed(&daemon).await, [r.view.registration]);
+    awaited("Dora's opt-in at the bridge", || async {
+        base.member
+            .endpoint
+            .consent_projections(space, [dora.principal].into())
+            .await
+            .is_ok_and(|projections| {
+                projections
+                    .fresh(
+                        dora.principal,
+                        space,
+                        base.member.endpoint.now(),
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    )
+                    .is_some_and(|p| p.bridge_attachments.contains(&r.view.registration))
+            })
+    })
+    .await;
+    base.says(&dora, &client, "hello from Dora").await;
+    r.shows("hello from Dora").await;
+    // The threshold rises, too: what was approved once stays approved.
+    base.set_threshold_at(2, &[&base.carol, &dora]).await;
+    assert_eq!(listed(&daemon).await, [r.view.registration]);
+    world::seals_as_bridge(&base.member, &base.m, space, base.platform, "from outside").await;
+    let bridges = world::bridges_word(base.platform);
+    for reader in [&dora, &base.carol] {
+        world::vouched_as(reader, space, "from outside", &bridges).await;
+    }
+    worker.shutdown().await;
+    daemon.close().await;
+    r.close().await;
+}
+
+/// How the one who attached the bridge loses their standing.
+#[derive(Clone, Copy, PartialEq)]
+enum Gone {
+    Removed,
+    Revoked,
+    DeviceRevoked,
+}
+#[test]
+fn the_bridge_stops_when_its_attacher_is_removed() {
+    world::on_large_stack(|| attacher_goes(Gone::Removed));
+}
+#[test]
+fn the_bridge_stops_when_its_attacher_is_revoked() {
+    world::on_large_stack(|| attacher_goes(Gone::Revoked));
+}
+#[test]
+fn the_bridge_stops_when_the_attaching_device_is_revoked() {
+    world::on_large_stack(|| attacher_goes(Gone::DeviceRevoked));
+}
+/// Nobody detaches anything: the attachment ends with the standing of whoever made it. A revocation
+/// stops the bridge before any commit has removed Alice from the space.
+async fn attacher_goes(how: Gone) {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&GITHUB).await;
+    let (base, space) = (&r.base, r.base.space);
+    r.bob_says("while it stands").await;
+    r.shows("while it stands").await;
+    let before = r.fake.posts().len();
+    if how == Gone::Removed {
+        base.grant(&base.carol, |rights| {
+            rights.insert(rtk_policy::Right::new("space:admin").unwrap());
+        })
+        .await;
+        let removal = base.carol.endpoint.remove_device(space, base.alice.device);
+        base.c
+            .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+            .await
+            .unwrap();
+        for member in [&base.bob, &base.member] {
+            sdk::eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                !info.members.contains(&base.alice.principal)
+            })
+            .await;
+        }
+    } else {
+        let principal = base.alice.principal;
+        let revoke = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes([77; 16]),
+            target: match how {
+                Gone::DeviceRevoked => rtk_proto::RevocationTarget::Device {
+                    principal,
+                    device: base.alice.device,
+                },
+                _ => rtk_proto::RevocationTarget::Principal(principal),
+            },
+            compromised_since: None,
+            requested_at: base.alice.endpoint.now(),
+        };
+        // The broker ends her session as it takes the revocation, so the answer may not arrive.
+        let _ = base
+            .a
+            .request::<_, rtk_broker::wire::AuthorityAck>(&revoke, Duration::from_secs(5))
+            .await;
+    }
+    r.bob_says("after Alice is gone").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.fake.posts().len(), before, "nothing is posted any more");
+    assert!(listed(&r.bob).await.is_empty());
+    if how == Gone::Removed {
+        world::seals_as_bridge(&base.member, &base.m, space, base.platform, "an echo").await;
+        for reader in [&base.bob, &base.carol] {
+            world::vouched_as(reader, space, "an echo", NOBODY).await;
+        }
+    }
     r.close().await;
 }
 
@@ -2284,7 +2429,7 @@ async fn notices(terms: &'static Terms) {
         let _ = base.bridge.serve_handoffs(base.space).await;
         rtk_bridges::principal::attachments(&base.bob.endpoint, &base.b, base.space)
             .await
-            .is_ok_and(|held| held.iter().any(|(_, live)| *live))
+            .is_ok_and(|held| !held.is_empty())
     };
     awaited("the bridge to be announced", attached).await;
     let now = base.alice.endpoint.now();

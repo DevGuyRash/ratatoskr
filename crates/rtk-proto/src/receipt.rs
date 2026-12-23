@@ -152,13 +152,15 @@ pub enum ReceiptSubject {
 }
 
 /// A receipt. Build it with [`Receipt::new`], which enforces the issuer role.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawReceipt")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Receipt {
     kind: ReceiptKind,
     subject: ReceiptSubject,
     issuer: Issuer,
     observed_at: Timestamp,
+    /// Omitted where no tier is named, which keeps the encoding receipts had before they could
+    /// name one: a signed or sealed receipt of that time is read and verified as it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
 }
 
@@ -246,23 +248,29 @@ impl Statement for Receipt {
     }
 }
 
-#[derive(Deserialize)]
-struct RawReceipt {
-    kind: ReceiptKind,
-    subject: ReceiptSubject,
-    issuer: Issuer,
-    observed_at: Timestamp,
-    tier: Option<WakeTier>,
-}
-
-impl TryFrom<RawReceipt> for Receipt {
-    type Error = ProtoError;
-
-    fn try_from(raw: RawReceipt) -> Result<Self, Self::Error> {
-        let receipt = Receipt::new(raw.kind, raw.subject, raw.issuer, raw.observed_at)?;
-        match raw.tier {
+impl<'de> Deserialize<'de> for Receipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            kind: ReceiptKind,
+            subject: ReceiptSubject,
+            issuer: Issuer,
+            observed_at: Timestamp,
+            #[serde(default)]
+            tier: crate::compat::Newer<Option<WakeTier>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Receipt::new(
+            fields.kind,
+            fields.subject,
+            fields.issuer,
+            fields.observed_at,
+        )
+        .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),
-        }
+        })
+        .map_err(serde::de::Error::custom)
     }
 }

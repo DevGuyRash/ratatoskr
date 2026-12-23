@@ -177,13 +177,7 @@ pub(crate) fn record_revocation(
     bytes: &[u8],
 ) -> Result<()> {
     let revocation: Signed<Revocation> = rtk_codec::from_slice(bytes)?;
-    let value = revocation.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    let value = facts::sent(ctx, sender, device, &revocation)?;
     if value.device != device
         || value.approval.statement.approver_principal != sender
         || value.message.space != space
@@ -268,13 +262,7 @@ pub(crate) fn record_ceremony(
     body: &[u8],
 ) -> Result<()> {
     let mut evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
-    evidence.signed_approval.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    facts::sent(ctx, sender, device, &evidence.signed_approval)?;
     if evidence.signed_approval.digest()? != evidence.approval
         || evidence.signed_approval.statement.space_id != space
         || evidence.signed_approval.statement.approver_principal != sender
@@ -525,14 +513,7 @@ pub(crate) fn judge(
                         decision.at,
                     )? =>
             {
-                (
-                    true,
-                    match evidence.confirmation.statement.channel {
-                        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
-                        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
-                        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
-                    },
-                )
+                (true, separation(&evidence))
             }
             _ => (false, ControllerSeparation::Cc3),
         };
@@ -582,12 +563,7 @@ fn ceremony_matches(
     else {
         return Ok(false);
     };
-    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(&proposal) else {
-        return Ok(false);
-    };
-    Ok(decided.approval == approval.statement
-        && decided.schema == schema
-        && evidence.proposal.principal == approval.statement.approver_principal
+    Ok(decides(&proposal, approval, schema)
         && ceremony::complete(
             &proposal,
             &evidence.confirmation,
@@ -598,6 +574,46 @@ fn ceremony_matches(
             evidence.confirmation.statement.confirmed_at.min(now),
         )
         .is_ok())
+}
+
+/// Whether `proposal` is the human decision to give exactly `approval`.
+fn decides(proposal: &Proposal, approval: &Signed<Approval>, schema: &str) -> bool {
+    matches!(
+        ceremony::decision(proposal),
+        Ok(ceremony::TypedDecision::HumanApproval(decided))
+            if decided.approval == approval.statement
+                && decided.schema == schema
+                && proposal.principal == approval.statement.approver_principal
+    )
+}
+
+fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
+    match evidence.confirmation.statement.channel {
+        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
+        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
+        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
+    }
+}
+
+/// What the evidence another member sent beside `approval` shows by itself: the channel on which
+/// somebody confirmed exactly that decision in time, or `None`. Every member reads it alike,
+/// because whose device signed the confirmation is not asked. Evidence that does not decode is an
+/// error of whoever sent it.
+pub(crate) fn confirmed_in_form(
+    evidence: &CeremonyEvidence,
+    approval: &Signed<Approval>,
+    schema: &str,
+    args: &[u8],
+    now: Timestamp,
+) -> Result<Option<ControllerSeparation>> {
+    let Some(proposal) = ceremony::restore_received(&evidence.proposal, args)? else {
+        return Ok(None);
+    };
+    let confirmed = &evidence.confirmation.statement;
+    let in_time = confirmed.confirmed_at.min(now);
+    Ok((decides(&proposal, approval, schema)
+        && ceremony::decided(&proposal, confirmed, Separation::Required, in_time).is_ok())
+    .then(|| separation(evidence)))
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

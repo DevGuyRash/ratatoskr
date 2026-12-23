@@ -367,6 +367,13 @@ async fn serve(dir: &Path) -> Result<()> {
     let layout = Layout::new(dir)?;
     layout.require_here()?;
     let _lock = layout.lock()?;
+    if let Some(connection) = upkeep::follow_root(&layout)? {
+        eprintln!(
+            "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
+            layout.connection().display(),
+            fingerprint(&connection)?
+        );
+    }
     let executable = std::env::current_exe()?;
     let mut broker = Command::new(&executable);
     broker

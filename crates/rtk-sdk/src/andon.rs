@@ -19,7 +19,7 @@
 //! `stop-execution` no tool call of work already running is authorized.
 
 use rtk_proto::{AndonControl, ControlPayload, Payload};
-use rtk_types::{Outcome, PrincipalId, SpaceId};
+use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -108,13 +108,13 @@ pub(crate) fn replace(
 /// view of it; a legacy control replaces the held record, as it always did.
 pub(crate) fn apply(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    message: MessageRef,
     sender: PrincipalId,
     name: &str,
     body: &[u8],
 ) -> Result<()> {
     let tx = ctx.tx;
-    let record = space::load(tx, space)?;
+    let record = space::load(tx, message.space)?;
     if !record.policy.holds_at(sender, "andon", ctx.now) {
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
@@ -140,6 +140,11 @@ pub(crate) fn apply(
     {
         return tx.delete(kind::ANDON, &key);
     }
+    tx.put(
+        kind::TOOK_EFFECT,
+        &crate::store::seq_key(message.space, message.seq),
+        &(),
+    )?;
     if andon.engaged() {
         tx.put(kind::ANDON, &key, &andon)
     } else {

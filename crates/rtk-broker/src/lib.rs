@@ -49,10 +49,12 @@ pub mod burn_feed;
 pub mod retention_policy;
 pub mod witnessing;
 
+mod acknowledgment;
 mod authority;
 pub mod blob;
 mod broker;
 pub mod budget;
+mod closure;
 pub mod config;
 mod context;
 mod delivery_outcome;
@@ -118,8 +120,8 @@ pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
-    operator_statement,
+    KT_KEY_NAME, KT_ORIGIN, RESTORE_MARKER, is_restored, launch, launch_with_enrollment,
+    launch_with_metadata, operator_statement,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;

@@ -22,7 +22,7 @@ fn program(state: &Path) -> std::path::PathBuf {
 
 #[derive(Default)]
 pub struct Manager {
-    child: tokio::sync::Mutex<Option<Managed>>,
+    child: Arc<tokio::sync::Mutex<Option<Managed>>>,
 }
 
 struct Managed {
@@ -66,7 +66,9 @@ impl Manager {
         let before = crate::release::installed(&directory(state), &program(state))
             .await
             .ok();
-        let release = crate::release::refresh(&directory(state), &channel, &program(state)).await?;
+        let release = crate::release::refresh(&directory(state), &channel, &program(state))
+            .await?
+            .artifact;
         let restart_required = running && before.as_ref() != Some(&release);
         crate::api::completed(
             OperationId::GatewayInstall,
@@ -79,81 +81,92 @@ impl Manager {
     }
 
     async fn call(&self, state: &Path, request: Request) -> Result<Value> {
-        // Do not queue unbounded management work. Taking ownership before I/O also ensures
-        // cancellation closes the pipes and kills the child, never reusing a partial frame.
-        let mut slot = self
+        // Do not queue unbounded management work.
+        let slot = self
             .child
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| Error::refused(Outcome::Overloaded, "gateway management busy"))?;
-        let operation = request.operation();
-        if let Some(process) = slot.as_mut()
-            && process.child.try_wait()?.is_some()
-        {
-            slot.take();
-        }
-        let mut process = match slot.take() {
-            Some(process) => process,
-            _ if operation == OperationId::GatewayStart => {
-                if !state.join("gateway.json").try_exists()? {
-                    return unavailable(operation, "gateway provisioning is missing");
-                }
-                let executable = program(state);
-                crate::release::installed(&directory(state), &executable).await?;
-                let mut child = Command::new(executable)
-                    .arg("managed")
-                    .arg(state.join("gateway.json"))
-                    .env_clear()
-                    .envs(crate::process::child_environment())
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|_| {
-                        Error::refused(Outcome::TargetUnavailable, "gateway executable")
-                    })?;
-                Managed {
-                    input: child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| Error::malformed("gateway input"))?,
-                    output: child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| Error::malformed("gateway output"))?,
-                    child,
-                }
-            }
-            _ => return unavailable(operation, "gateway is not running"),
-        };
-        let bytes =
-            serde_json::to_vec(&request).map_err(|_| Error::malformed("gateway request"))?;
-        let exchange = async {
-            rtk_ipc::write_frame(&mut process.input, &bytes, LIMIT).await?;
-            let response = rtk_ipc::read_frame(&mut process.output, LIMIT).await?;
-            operation
-                .spec()
-                .validate_response(&response)
-                .map_err(domain)?;
-            serde_json::from_slice::<Value>(&response)
-                .map_err(|_| Error::malformed("gateway response"))
-        };
-        let response = tokio::time::timeout(Duration::from_secs(55), exchange)
+        // The exchange goes on when its caller goes away: the gateway serves others, and half a
+        // frame would leave nothing to do but end it.
+        tokio::spawn(exchange(slot, state.to_owned(), request))
             .await
-            .map_err(|_| Error::refused(Outcome::TimedOut, "gateway management deadline"))??;
-        if operation == OperationId::GatewayStop && response["reply"]["status"] == "completed" {
-            drop(process.input);
-            let status = tokio::time::timeout(Duration::from_secs(3), process.child.wait())
-                .await
-                .map_err(|_| Error::refused(Outcome::TimedOut, "gateway shutdown"))??;
-            if !status.success() {
-                return Err(Error::refused(Outcome::Failed, "gateway shutdown"));
-            }
-        } else {
-            *slot = Some(process);
-        }
-        Ok(response)
+            .map_err(|_| Error::refused(Outcome::Failed, "gateway management"))?
     }
+}
+
+/// One request and its answer over the pipes of the gateway in `slot`. One that breaks the
+/// exchange or does not answer in time is ended: its next answer could belong to this request.
+async fn exchange(
+    mut slot: tokio::sync::OwnedMutexGuard<Option<Managed>>,
+    state: std::path::PathBuf,
+    request: Request,
+) -> Result<Value> {
+    let state = state.as_path();
+    let operation = request.operation();
+    if let Some(process) = slot.as_mut()
+        && process.child.try_wait()?.is_some()
+    {
+        slot.take();
+    }
+    let mut process = match slot.take() {
+        Some(process) => process,
+        _ if operation == OperationId::GatewayStart => {
+            if !state.join("gateway.json").try_exists()? {
+                return unavailable(operation, "gateway provisioning is missing");
+            }
+            let executable = program(state);
+            crate::release::installed(&directory(state), &executable).await?;
+            let mut child = Command::new(executable)
+                .arg("managed")
+                .arg(state.join("gateway.json"))
+                .env_clear()
+                .envs(crate::process::child_environment())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?;
+            Managed {
+                input: child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| Error::malformed("gateway input"))?,
+                output: child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| Error::malformed("gateway output"))?,
+                child,
+            }
+        }
+        _ => return unavailable(operation, "gateway is not running"),
+    };
+    let bytes = serde_json::to_vec(&request).map_err(|_| Error::malformed("gateway request"))?;
+    let exchange = async {
+        rtk_ipc::write_frame(&mut process.input, &bytes, LIMIT).await?;
+        let response = rtk_ipc::read_frame(&mut process.output, LIMIT).await?;
+        operation
+            .spec()
+            .validate_response(&response)
+            .map_err(domain)?;
+        serde_json::from_slice::<Value>(&response).map_err(|_| Error::malformed("gateway response"))
+    };
+    let response = tokio::time::timeout(Duration::from_secs(55), exchange)
+        .await
+        .map_err(|_| Error::refused(Outcome::TimedOut, "gateway management deadline"))??;
+    if operation == OperationId::GatewayStop && response["reply"]["status"] == "completed" {
+        drop(process.input);
+        let status = tokio::time::timeout(Duration::from_secs(3), process.child.wait())
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "gateway shutdown"))??;
+        if !status.success() {
+            return Err(Error::refused(Outcome::Failed, "gateway shutdown"));
+        }
+    } else {
+        *slot = Some(process);
+    }
+    Ok(response)
 }
 
 pub(super) async fn dispatch(request: Request, context: Arc<DispatchContext>) -> Result<Value> {

@@ -22,7 +22,7 @@ Startup loads the external retained-head file automatically when witnessing is c
 
 ## Release acceptance
 
-`rtkd release-update --state-dir <installer-state> --channel <configuration.rce> --install <artifact-path>` fetches a `rtkd_core::release::ReleasePackage` from the independently pinned HTTPS channel in `ReleaseConfiguration`. Before replacing the destination, it verifies the exact delivered artifact bytes, release threshold, inclusion, independent witness quorum and consistency with the previously accepted release head. The installer state pins its original trust configuration, records signer rotations and persists acceptance before the atomic file replacement. An installation failure can retry the same accepted artifact; an unsigned downgrade cannot reset the accepted version. Before the first update of an existing installation, the signed installer supplies the public `installer_artifact` descriptor; its digest must match the destination and its version becomes an immutable initial floor. An existing destination without either accepted update state or that installer pin is refused. The broker is not the update channel. Downloads have a five-minute absolute deadline and a 64 MiB response cap, allowing a full package at 256 KiB/s with connection overhead.
+`rtkd release-update --state-dir <installer-state> --channel <configuration.rce> --install <artifact-path>` fetches a `rtkd_core::release::ReleasePackage` from the independently pinned HTTPS channel in `ReleaseConfiguration`. Before replacing the destination, it verifies the exact delivered artifact bytes, release threshold, inclusion, independent witness quorum and consistency with the previously accepted release head. The installer state pins its original trust configuration, records signer rotations and persists acceptance before the atomic file replacement. An installation failure can retry the same accepted artifact while its log is freshly witnessed; an unsigned downgrade cannot reset the accepted version. Before the first update of an existing installation, the signed installer supplies the public `installer_artifact` descriptor; its digest must match the destination and its version becomes an immutable initial floor. An existing destination without either accepted update state or that installer pin is refused. The broker is not the update channel. Downloads have a 35-minute absolute deadline and a 512 MiB response cap, allowing a full package at 256 KiB/s with connection overhead.
 
 The current release and operator-monitor drivers pin their original witness configuration. Following a replacement witness list requires a new signed installer pin; these drivers do not yet assemble the logged old-list quorum rotation supported by `rtk_kt::accept_witness_list_rotation` (spec 05 §25 A2). Do not erase an updater database to change trust: that erases its accepted rollback floor. A re-pinned installer must preserve that state or provision a new installer state whose `installer_artifact` pins the currently installed artifact at a version at least the previous accepted floor. An operator-monitor trust change likewise needs an installer migration of its pinned observation; replacing `monitoring.rce` alone does not authorize it. No broker or channel response can re-pin trust.
 
@@ -42,6 +42,56 @@ Native composed quotes use the same SDK checks as `Endpoint::reply`: the excerpt
 
 `rtkd compact-tombstones --state-dir <endpoint-state> --space <space> --checkpoints <checkpoints.rce>` invokes the existing all-member covering-checkpoint verifier and atomically saves the proof with compact endpoint tombstones. Missing member signatures, a different epoch or mismatching sender chains leave the full tombstones intact. Authority-journal evidence is retained for restoration. The saved covering checkpoint also preserves chain state for still-live messages, so a later range can be compacted without reconstructing removed headers. Historical tombstone verification inputs and acceptance metadata survive the removal of content.
 
+## Burns that wait for an event
+
+The sequencer reads signed headers and receipts, never a body, so each event burn (§8.4) rests on something it can see and every member can check (§8.6). The evidence is in the space's log before the burn.
+
+| Trigger | What fires it | What authorizes the tombstone | How a member checks it |
+|---|---|---|---|
+| `on-space-close` | A control message whose header claims `CloseSpace`, from an administrator, or from a party of a locked space, which has no administrator (§6.11) | The digest of that header | It applied the same statement itself |
+| `after-ack` | A signed acknowledgment from every device that was a member when the message was sequenced, still is one, is in its audience and is not its sender's | The digests of those receipts, which the log publishes first (`Notice::Acknowledged`) | It works out the recipients from its own roster. Evidence that leaves one out contradicts the space |
+| `on-operational-close` | The first `Complete`, `Cancel` or `DeadLetter` that a header claims for the request | The digest of that header | `RequestTimeline`, from its own log |
+| `on-dispute-close` | The end of the dispute window after acceptance or lapse, or the resolution of a dispute | The digests of the statements that lead there, and the end of the window | `RequestTimeline`, from its own log |
+
+A member decides what it still shows by the same events, without waiting for the tombstone. For a request it uses the request's own lifecycle, which knows more than the headers say: a named acceptance authority, or an operator's force-close. Where the sequencer cannot see such a statement, members burn their copies and the broker's ciphertext stays until the ceiling.
+
+With `hide-until-floor`, a trigger that fires inside the floor hides the message everywhere at once, and the broker deletes it when the floor passes (§8.3).
+
+## Closing a space
+
+A closed space takes nothing new. The broker refuses messages, admissions, policy changes, join requests, registrations and new effect attempts. Links to the space stop serving, a call in it ends, its secrets are not used, and bridges, webhooks and agents act only in open spaces. A note-to-self space is not closed. Its members stay on the roster. They can read, search, export, report and burn what they hold, under the retention policy that was in force, and record the outcome of an effect that was under way. The one commit a closed space still takes is one that adds nobody, because it erases the keys of what burned (§8.1). Nothing reopens a closed space.
+
+## Sharing history with a newcomer
+
+A re-shared message (§7.3) carries the author's signed header, the sequencer's annotation and the exact body the header commits to, so the newcomer checks the author's words against the author's own commitment. It is addressed to the newcomers only and burns with the original. When the original burns, every member drops its copy; the broker's ciphertext of the copy stays until the copy's own deadline.
+
+## Who opens, changes and closes a request, and what burns by it
+
+A message belongs to a request when its signed header names it: the request itself, or a message whose header carries the request's ID or names it as its parent. `on-operational-close` and `on-dispute-close` wait for that request. The sequencer and a member that does not hold the request read signed headers and nothing else. A member that holds the request also reads the sealed statements, and its own lifecycle of the request decides what it still shows.
+
+| Change | Who may make it | At the sequencer | At a member, from the header | At a member that holds the request |
+|---|---|---|---|---|
+| Submit | A member that may send requests | Records the requester's device | Records the requester | The request is open |
+| Claim | A member with `claim`, while no other claim runs and the request is open | Fences it by generation | The same rule. A holder that left or was revoked no longer counts | The latest generation holds it |
+| Renew, decline | The holder, at its generation, within its lease | Fenced | The same rule | Lease longer, or claim gone |
+| Complete (a result) | The holder, at its generation, within its lease | Operational close | The same rule | Operational close, if it accepts the result |
+| Cancel | The holder, as above, or the requester's device | Operational close | The same rule | The requester cancels; a claimed request closes once its holder stopped |
+| Dead-letter | The holder, as above | Operational close. The holder may redrive it | The same rule | Operational close until it is redriven |
+| Redrive | The holder | Not stated in the header | Unknown | Open again. What burned stays burned |
+| Accept | The requester, or the acceptance authority the sealed request names | Counts from the requester only | The same rule | Counts from both |
+| Dispute | The requester or that authority | Counts from anybody, because it only keeps evidence longer | The same rule | Counts from both |
+| Resolve a dispute | The requester or that authority | Counts from the requester only | The same rule | Counts from both |
+| Lapse | Time: no acceptance, or the end of the dispute window | Follows from the times above | The same rule | The same |
+| Force-close | A holder of `space:admin` | Not a close for burns | Unknown without the request | Operational close |
+
+The operational close burns `on-operational-close`: the inputs. A result never carries that trigger, because it is what the close brings. The end of the dispute burns `on-dispute-close`: the evidence. `RequestParties` in `rtk-retention` holds the rule for headers, so a member never deletes on a statement of somebody who may not make it, also when the sequencer let it through.
+
+A member deletes when a closure happens, not when somebody reads. For a closure by time alone the daemon looks once a minute.
+
+## Size padding
+
+Every sealed message and attachment is padded to the space's size buckets (§5), or to 256, 1024, 4096, 16384 and 65536 bytes in a space that chose none. Anything larger is padded to a multiple of the largest bucket.
+
 ## Integration boundaries
 
-The broker-equivocation handoff to an actual successor remains the explicitly deferred sequencer-succession lane (§7.7, §18.4). Native acknowledgment/request/dispute/space-close burn producers, broker-side tombstone compaction, per-attachment overrides and complete link/webhook/bridge export assembly still need their remaining production integration; the existing pure verifiers do not establish those paths by themselves. Operator-statement inclusion also remains optional at broker startup, and protected identity lifecycle owners must call `Endpoint::expect_kt_entry` after an authorized self change. Historical envelope provenance is needed to distinguish a message override from the former space default when a later policy extends the ceiling; the native hold regression currently covers a raised floor that crosses the earlier ceiling. The implementation report records these boundaries as partial, rather than as a PRD refusal or as completed behavior.
+The broker-equivocation handoff to an actual successor remains the explicitly deferred sequencer-succession lane (§7.7, §18.4). Broker-side tombstone compaction, per-attachment overrides and complete link/webhook/bridge export assembly still need their remaining production integration; the existing pure verifiers do not establish those paths by themselves. Operator-statement inclusion also remains optional at broker startup, and protected identity lifecycle owners must call `Endpoint::expect_kt_entry` after an authorized self change. Historical envelope provenance is needed to distinguish a message override from the former space default when a later policy extends the ceiling; the native hold regression currently covers a raised floor that crosses the earlier ceiling. The implementation report records these boundaries as partial, rather than as a PRD refusal or as completed behavior.

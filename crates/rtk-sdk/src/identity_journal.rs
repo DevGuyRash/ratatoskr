@@ -208,7 +208,11 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
 }
 
 /// The journal notices this endpoint holds for `principal`, in position order.
-fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+pub(crate) fn entries_of(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<IdentityNotice>> {
     let store = if own {
         kind::IDENTITY_JOURNAL
     } else {
@@ -359,7 +363,7 @@ pub(crate) fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set_with_trust(tx, now, trust)?;
+    let device_set = facts.clone().device_set_at(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -376,7 +380,8 @@ pub(crate) fn held_recoveries(
     )?)
 }
 
-/// Whether `principal`'s identity has ended (§4.6): its identity authority re-issued it (the
+/// Whether `principal`'s identity has ended (§4.6, §4.7): its identity authority expelled it, or
+/// re-issued it (the
 /// re-issuance journaled for the replaced principal names no device; the one that marks the new
 /// principal names its first device) and that re-issuance stood unvetoed through its objection
 /// window, so a new principal took its place without continuity. It is terminal: KT lists no
@@ -387,6 +392,9 @@ pub(crate) fn ended(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
+    if crate::departure::expelled(tx, trust, principal)? {
+        return Ok(true);
+    }
     Ok(held_recoveries(tx, trust, now, principal)?
         .iter()
         .any(|record| {
@@ -737,12 +745,15 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 
 /// Learn what a newly recorded journal entry says about its principal's device set: the
 /// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
         IdentityEvent::from_authority(event)
     {
         apply_device_set(ctx, &change)?;
+    }
+    if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        crate::credential_renewal::settle_due(ctx, *principal)?;
     }
     Ok(())
 }
@@ -921,6 +932,7 @@ fn record_read(
     keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    crate::credential_renewal::settle_due(ctx, principal)?;
     Ok(through)
 }
 
@@ -1158,12 +1170,24 @@ impl Endpoint {
                 if check.principal() != ctx.principal()? {
                     return Err(SdkError::Outcome(Outcome::NotAdmitted));
                 }
+                let known = match submission {
+                    Submission::Statement(digest) => state_of(ctx, ctx.principal()?)?
+                        .statements
+                        .iter()
+                        .any(|record| record.digest == digest),
+                    _ => false,
+                };
                 let state = dry_run(ctx, &check)?;
                 match submission {
                     Submission::Statement(digest) => {
                         write_of(&state, digest)?;
                         if let IdentityEvent::Statement(statement) = &check {
                             crate::governance::check_effect(ctx, statement)?;
+                            // One that another device journaled was made from that device's
+                            // version, whoever submits it here again.
+                            if !known {
+                                crate::consent_review::submitted_here(ctx, digest)?;
+                            }
                         }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
@@ -1234,7 +1258,15 @@ impl Endpoint {
             {
                 self.apply_controller_statement(statement).await
             }
-            _ => {
+            body => {
+                if matches!(
+                    body,
+                    ControllerStatementBody::ConsentLoosen(_)
+                        | ControllerStatementBody::ConsentReplace(_)
+                ) {
+                    // Whether another device made it first is known only from the journal.
+                    self.sync_identity(client).await?;
+                }
                 let state = self
                     .submit_identity(
                         client,
@@ -1457,6 +1489,7 @@ impl Endpoint {
             }
         }
         self.run_changed(move |ctx| {
+            crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
@@ -1791,7 +1824,8 @@ impl Endpoint {
         self.run(move |ctx| state_of(ctx, principal)).await
     }
 
-    /// Whether `principal`'s identity has ended here: a re-issuance of it stood unvetoed through
+    /// Whether `principal`'s identity has ended here: its org expelled it (§4.7), or a re-issuance
+    /// of it stood unvetoed through
     /// its objection window, and a new principal took its place without continuity (§4.6).
     pub async fn identity_ended(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| ended(ctx.tx, &ctx.inner.trust, ctx.now, principal))

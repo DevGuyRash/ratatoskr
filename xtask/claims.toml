@@ -1,0 +1,7 @@
+# The definition of done (PRD §23.5) of every capability a release claims. `cargo xtask ci` checks
+# each shipped program's evidence manifest against this list, and the list against the manifest:
+# a capability that is proven but not listed fails, and so does one that is listed but lacks a
+# part. xtask/src/claims.rs documents the fields.
+#
+# No capability is listed. Every security guarantee needs an independent review (§23.2), and none
+# has been recorded, so a release describes every capability as "unproven in this build".
