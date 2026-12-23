@@ -314,7 +314,7 @@ pub async fn dispatch_with_caller(
         let decision: rtk_sdk::TypedDecision =
             rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
             return call::dispatch(operation, request, context).await;
         }
