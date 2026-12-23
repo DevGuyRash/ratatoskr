@@ -52,6 +52,10 @@ use crate::wire::{
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 /// Entries returned by one journal read.
 const LOG_PAGE: usize = 128;
+/// How far this broker's clock may have been set back for the journal's times to go on from the
+/// last entry. A last entry later than that was dated by a clock that was wrong, and going on from
+/// it would date everything until then in the future.
+const SET_BACK: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(1);
 /// The devices of a principal whose admission evidence one peer journal read carries, and that
 /// the principal's home broker checks.
 const EVIDENCE: usize = 8;
@@ -377,6 +381,52 @@ where
     journal(shared, principal, &submit.event).await
 }
 
+/// The time of the next entry of `scope`'s identity journal: later than the last one, also when
+/// this broker's clock was set back a little in between, because its readers take it in order.
+async fn stamp<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+) -> BrokerResult<rtk_types::Timestamp>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let now = shared.now();
+    shared.journals.settle(scope).await?;
+    let mut through = shared
+        .journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?
+        .position;
+    // Entries of other kinds, which carry no such time, may stand behind the last one.
+    while through > 0 {
+        let from = through.saturating_sub(LOG_PAGE as u64 - 1).max(1);
+        let page = shared
+            .journals
+            .authority
+            .read_from(scope, from, LOG_PAGE)
+            .await?;
+        for entry in page
+            .iter()
+            .rev()
+            .filter(|entry| entry.position() <= through)
+        {
+            if let Some((_, data)) = crate::journal::recorded_event(entry.body())?
+                && let Some(last) = data.sequenced_at
+            {
+                return Ok(if last.saturating_since(now) <= SET_BACK {
+                    now.max(last.saturating_add(rtk_types::DurationMs::from_millis(1)))
+                } else {
+                    now
+                });
+            }
+        }
+        through = from - 1;
+    }
+    Ok(now)
+}
+
 /// Journal `event`, which the caller checked, in `principal`'s scope. The same event again keeps
 /// its first position and time.
 pub(crate) async fn journal<P, J>(
@@ -407,7 +457,7 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let lease = crate::authority::scope_lease(shared, scope).await?;
-    let now = shared.now();
+    let now = stamp(shared, scope).await?;
     let outcome = shared
         .journals
         .commit_authority_data(
