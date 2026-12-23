@@ -159,17 +159,7 @@ fn standing(
     if !crate::rejoin::reads_feeds(ctx, &record)? {
         return Ok(SecretStanding::Unknown);
     }
-    // Nobody outside the space can have a revocation journaled in it: once its creator is gone,
-    // nothing could end the secret any more.
-    let roster = crate::space::roster(ctx, space)?;
-    Ok(if roster.is_empty() {
-        // The group could not be read; that says nothing of the creator.
-        SecretStanding::Unknown
-    } else if roster.iter().any(|member| member.principal == creator) {
-        SecretStanding::Stands
-    } else {
-        SecretStanding::Ended
-    })
+    Ok(SecretStanding::Stands)
 }
 
 /// Refuse unless the secret stands: `secret-use-denied` once it is over, `policy-input-stale`
@@ -386,11 +376,8 @@ impl Endpoint {
                     to_others |= crate::facts::principal_of(ctx.tx, envelope.device)?
                         .is_some_and(|recipient| recipient != creator);
                 }
-                // A share this principal only relayed is its creator's.
                 if to_others
                     && secret.handle.expiry() > ctx.now
-                    && crate::secret_consent::offered_by(ctx, space, handle)?
-                        .is_none_or(|known| known == creator)
                 {
                     handles.insert(handle);
                 }

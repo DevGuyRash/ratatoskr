@@ -74,12 +74,6 @@ pub(crate) struct Record {
     /// The `secret` message it went out in: burning that ends the secret everywhere (§7.11).
     #[serde(default)]
     pub outbox: Option<rtk_sdk::OutboxId>,
-    /// Its creator revoked it. The space's journal may not carry that yet.
-    #[serde(default)]
-    pub revoking: bool,
-    /// It was revoked, or that message burned, and the space's journal carries the end.
-    #[serde(default)]
-    pub ended: bool,
 }
 
 /// A custodian and the key it signs its statements with, from KT.
@@ -92,9 +86,6 @@ pub(crate) struct Received {
     /// its message was posted.
     pub space: rtk_types::SpaceId,
     pub message: rtk_types::MessageRef,
-    /// The message is from the secret's creator, or a relayed share's from its relayer: burning
-    /// it is theirs to do. Anybody else may post a copy.
-    pub original: bool,
     /// The custodian has it. Before that only the issuer is kept, which the custodian may have
     /// pinned already.
     pub accepted: bool,
@@ -109,15 +100,10 @@ pub(crate) struct Received {
     pub device: rtk_types::DeviceId,
     /// The seed of this recipient's own token issuer for it.
     pub issuer: HpkeEnvelope,
-    /// The custodian was told it is over: revoked, or its message burned.
-    #[serde(default)]
-    pub ended: bool,
 }
 
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
-/// The newest generation of each handle that its creator's messages named, by creator.
-const NEWEST: &str = "secret-generations";
 /// Secrets of other principals this version did not take in.
 const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
@@ -151,37 +137,6 @@ pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
         all.extend(load_from(state, RECORDS, handle)?);
     }
     Ok(all)
-}
-/// Note that `creator` sent generation `generation` of `handle`, whoever it was sealed to.
-pub(crate) fn note_generation(
-    state: &Path,
-    handle: SecretHandleId,
-    creator: rtk_types::PrincipalId,
-    generation: rtk_types::Generation,
-) -> Result<()> {
-    let mut newest: std::collections::BTreeMap<_, _> =
-        load_from(state, NEWEST, handle)?.unwrap_or_default();
-    let known = newest.entry(creator).or_insert(generation);
-    if *known > generation {
-        return Ok(());
-    }
-    *known = generation;
-    save_in(state, NEWEST, handle, &newest)
-}
-/// Whether `creator` sent a newer generation of `handle` than `generation`.
-pub(crate) fn is_replaced(
-    state: &Path,
-    handle: SecretHandleId,
-    creator: rtk_types::PrincipalId,
-    generation: rtk_types::Generation,
-) -> Result<bool> {
-    let newest: Option<std::collections::BTreeMap<rtk_types::PrincipalId, rtk_types::Generation>> =
-        load_from(state, NEWEST, handle)?;
-    Ok(newest.is_some_and(|newest| {
-        newest
-            .get(&creator)
-            .is_some_and(|known| *known > generation)
-    }))
 }
 pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
     save_in(state, DECLINED, handle, &true)
@@ -489,7 +444,6 @@ impl Usable {
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
             let payload = received
                 .payload
-                .filter(|_| !received.ended)
                 .ok_or_else(over)?;
             let mut sources = vec![(received.policy.creator, Some(received.device))];
             for relayer in relayers(&payload)? {
@@ -508,9 +462,6 @@ impl Usable {
         }
         require_not_declined(state, handle)?;
         let record = load(state, handle)?;
-        if record.ended || record.revoking {
-            return Err(over());
-        }
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,

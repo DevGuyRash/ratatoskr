@@ -915,8 +915,6 @@ async fn plan_record(
         recipients: custodians,
         authority: Some(authority),
         outbox: None,
-        revoking: false,
-        ended: false,
     };
     Ok((record, request))
 }
@@ -1453,7 +1451,6 @@ async fn explain(
             // One another device of this person's sent here waits for its first use the same way.
             if let Some(received) = crate::secret_state::load_received(&context.state_dir, handle)?
                 && received.accepted
-                && !received.ended
                 && let Some(payload) = &received.payload
             {
                 return crate::api::completed(
@@ -1915,7 +1912,6 @@ async fn install(
 ) -> Result<(crate::secret_state::Record, rtk_types::MessageRef)> {
     // A rotation that waited while its secret was revoked does not bring it back.
     match crate::secret_state::load(&context.state_dir, record.policy.handle) {
-        Ok(held) if held.revoking || held.ended => return Err(crate::secret_state::over()),
         Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
         _ => {}
     }
@@ -2046,17 +2042,13 @@ fn grant_facts(
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let _write = crate::secret_state::lock(handle).await;
-    let mut record = crate::secret_state::load(&context.state_dir, handle)?;
+    let record = crate::secret_state::load(&context.state_dir, handle)?;
     if record.policy.creator != endpoint.principal() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "secret revoke creator",
         ));
     }
-    // From here on it is over on this device, and the daemon goes on asking until the space's
-    // journal says so to everybody else (`crate::secret_reception`).
-    record.revoking = true;
-    crate::secret_state::save(&context.state_dir, &record)?;
     crate::secret_state::remove_rotation(&context.state_dir, handle)?;
     // The custodian may never have held it, where it went to another device alone.
     let stopped = async {
