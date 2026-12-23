@@ -282,7 +282,9 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_path = configuration.retained_heads.with_extension("audit.rce");
     let audit_retained = std::fs::read(&audit_path).unwrap();
-    let audit_db = rusqlite::Connection::open(env.path("state/audit.db")).unwrap();
+    let audit_db =
+        rusqlite::Connection::open(configuration.retained_heads.with_extension("audit.db"))
+            .unwrap();
     let (audit_scope, position, source, record): (Vec<u8>, i64, Vec<u8>, Vec<u8>) = audit_db.query_row(
         "SELECT scope,position,source,record FROM audit_records WHERE scope=?1 ORDER BY position DESC LIMIT 1",
         [rtk_codec::to_vec(&scope).unwrap()],
@@ -525,7 +527,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_anchor =
         std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
-    let audit_path = env.path("state/audit.db");
+    let audit_path = configuration.retained_heads.with_extension("audit.db");
     let db = rusqlite::Connection::open(&audit_path).unwrap();
     type AuditRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
     let audit_records: Vec<AuditRow> = db

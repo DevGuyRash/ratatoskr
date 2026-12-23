@@ -35,9 +35,9 @@ For the embedded broker, put the same `[journal…]` tables in `broker/journal.t
 
 ## Restoring from a backup
 
-The journals prove themselves complete only against heads that independent witnesses co-signed and that are kept apart from the broker. `journal.witnessing` names the witness policy: a `.json` file with the fields of [`JournalWitnessing`](src/witnessing.rs), whose `retained_heads` is an absolute path outside `state.dir` and its backups. The broker publishes heads there once a minute.
+The journals prove themselves complete only against heads that independent witnesses co-signed and that are kept apart from the broker. `journal.witnessing` names the witness policy: a `.json` file with the fields of [`JournalWitnessing`](src/witnessing.rs), whose `retained_heads` is an absolute path outside `state.dir` and its backups. The broker publishes heads there once a minute. The witness log and the audit log are kept beside them, because a restore must not rewind either: keep that directory on another disk than `state.dir`.
 
-To restore, stop the broker, put back `state.dir` and every database, set `journal.witnessed_heads` to the retained heads file, and start once with `--restore`. The start line says `mode Serving` when everything committed since the backup was applied. Without those heads it says `mode FailClosed`, and only cursor reads are served. A scope whose first journal entry is newer than the last published heads also fails closed.
+To restore, stop the broker, put back `state.dir` and every database, set `journal.witnessed_heads` to the retained heads file, and start once with `--restore`. The start line says `mode Serving` when everything committed since the backup was applied. Without those heads it says `mode FailClosed`, and only cursor reads are served. A scope whose first journal entry is newer than the last published heads also fails closed. The audit log does not record messages sent after a restore until their sequence numbers pass those it had recorded before.
 
 ## Hot spaces
 
