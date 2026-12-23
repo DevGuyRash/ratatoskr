@@ -825,18 +825,13 @@ fn recording_destination(recorder: PrincipalId) -> Result<rtk_labels::inventory:
 /// one. It rests on facts members learn at different times (the devices of a principal that are
 /// not in the group, their revocations, their postures), so it decides nothing for the others.
 fn check_consent(ctx: &Ctx<'_>, proof: &CallRecordingProof) -> Result<()> {
-    let principal = proof.proposal.principal;
-    let devices = crate::facts::load(ctx.tx, principal)?
-        .ok_or(Outcome::NotAdmitted)?
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    crate::ceremony::complete(
+    crate::ceremony::complete_own(
+        ctx,
         &proof.proposal,
         &proof.confirmation,
-        &devices,
         crate::ceremony::Separation::Required,
-        ctx.now,
     )?;
-    crate::ceremony::separated_device(ctx, principal, proof.confirmation.statement.device)
+    Ok(())
 }
 
 /// Apply a sequenced recording. That a member records is a fact the others are told: who is shown
@@ -863,7 +858,7 @@ fn record(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::ceremony::decided(
+    crate::ceremony::confirmed_in_form(
         &proof.proposal,
         &proof.confirmation.statement,
         crate::ceremony::Separation::Required,

@@ -526,3 +526,34 @@ fn per_principal_triggers_need_a_durable_dispatch_record_before_the_payload_is_r
     let recorded = DispatchRecorded::attest(&validated);
     assert!(DispatchableMessage::new(validated, gates, None, Some(recorded)).is_ok());
 }
+
+/// Its holder takes the excerpt out of a stored reply when the quoted message burns. That copy
+/// opens the author's commitment no more, and only the holder's own storage may say so.
+#[test]
+fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
+    let keys = keys();
+    let mut sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &full_body(),
+        &[1024],
+    );
+    let open_redacted = |sent: &Sent| {
+        UnvalidatedMessage::from(sent.deliver.clone()).open_redacted(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+    };
+    assert!(open_redacted(&sent).is_err(), "it still quotes");
+    let mut body = full_body();
+    assert!(body.quote.take().is_some());
+    sent.plaintext = body.to_plaintext(&[1024]).unwrap().1;
+    let error = open(&keys, &sent).unwrap_err();
+    assert_eq!(error, ProtoError::HeaderMismatch("content_commitment"));
+    let opened = open_redacted(&sent).unwrap();
+    assert!(validate(opened).body().quote.is_none());
+    sent.aad.push(0);
+    assert!(open_redacted(&sent).is_err(), "everything else is checked");
+}

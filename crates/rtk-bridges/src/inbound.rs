@@ -77,7 +77,7 @@ enum Proposer {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Asked {
     /// The proposal as it is said to the space, which may or may not have heard it yet.
-    Kept(Dialogue),
+    Kept(Box<Dialogue>),
     /// It was said, or there was nobody to ask.
     Said,
 }
@@ -268,7 +268,7 @@ impl<T> Bridge<T> {
         let marker = crate::store::key("operation-asked", &(config.id, event_id))?;
         let ask = match self.store.get::<Asked>(marker.clone()).await? {
             Some(Asked::Said) => return Ok(()),
-            Some(Asked::Kept(ask)) => Some(ask),
+            Some(Asked::Kept(ask)) => Some(*ask),
             None => match self.operation_ask(config, operation, proposer).await? {
                 Some((ask, typed_by)) => self.keep_ask(config.id, &marker, ask, typed_by).await?,
                 None => None,
@@ -321,7 +321,7 @@ impl<T> Bridge<T> {
                     waiting.push(entry);
                     crate::store::put(tx, &key, &waiting)?;
                 }
-                crate::store::put(tx, &marker, &Asked::Kept(kept))?;
+                crate::store::put(tx, &marker, &Asked::Kept(Box::new(kept)))?;
                 Ok(None)
             })
             .await?;

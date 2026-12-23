@@ -2652,7 +2652,7 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         Outcome::CasConflict,
     );
 
-    // What Bob approves, Alice sees as his: only his device takes it back.
+    // What Bob approves, Alice sees as his. She administers the space, so she ends it all the same.
     let request = api::completed(c.call::<ops::Join>(&join).await).request;
     let listed = async |by: &api::Api| {
         let page = api::completed(by.call::<ops::JoinList>(&page).await);
@@ -2677,13 +2677,29 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     until(async || listed(&a).await == Some(his)).await;
     reported(
         a.call::<ops::JoinApprove>(&decide(false)).await,
-        Outcome::CasConflict,
-    );
-    reported(
-        b.call::<ops::JoinApprove>(&decide(false)).await,
         Outcome::DurablyQueued,
     );
     until(async || listed(&a).await.is_none() && listed(&b).await.is_none()).await;
+    // Nor does an invitation of Bob's outlast her word, although her device sent none.
+    confer("hosts", "invite").await;
+    let bobs = f.members[1].endpoint();
+    let invitation = bobs.invite(f.space, carol).await.unwrap();
+    let asked = f.members[2].endpoint().consider_invitation(invitation);
+    let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
+        panic!("the fixture's manifest allows the join");
+    };
+    let cursor = async |of: usize| {
+        let info = f.members[of].endpoint().space_info(f.space).await;
+        info.unwrap().cursor
+    };
+    let before = cursor(0).await;
+    reported(
+        a.call::<ops::SpaceInviteWithdraw>(&target).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || cursor(0).await > before && cursor(1).await >= cursor(0).await).await;
+    let refused = bobs.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     a.close().await;
     b.close().await;
     f.close().await;

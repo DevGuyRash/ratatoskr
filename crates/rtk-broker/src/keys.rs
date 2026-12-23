@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 use crate::error::{BrokerError, BrokerResult};
 
 const SEED_FILE: &str = "broker.seed";
+/// The label of the key that object-store journals carry.
+const OBJECT_JOURNAL: &[u8] = b"object-journal";
 const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 
 /// The broker's keys.
@@ -34,6 +36,8 @@ pub struct BrokerKeys {
     franking: BrokerFrankingKey,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
+    kt_journal: Zeroizing<[u8; 32]>,
+    object_journal: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
     kt_host: TransparencySigningKey,
@@ -71,6 +75,8 @@ impl BrokerKeys {
             franking,
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
+            kt_journal: derive(seed, b"kt-journal")?,
+            object_journal: derive(seed, OBJECT_JOURNAL)?,
             kt_log,
             webhook: derive(seed, b"webhook")?,
             kt_host,
@@ -217,6 +223,18 @@ impl BrokerKeys {
         }
     }
 
+    /// The key that marks this broker's own KT records in the journal. Whoever can write to the
+    /// journal's store does not hold it.
+    pub(crate) fn kt_journal(&self) -> &[u8] {
+        self.kt_journal.as_slice()
+    }
+
+    /// What the keys of this broker's object-store journals are derived from, unless its cluster
+    /// shares a key file.
+    pub(crate) fn object_journal(&self) -> &Zeroizing<[u8; 32]> {
+        &self.object_journal
+    }
+
     pub(crate) fn kt_log(&self) -> &TransparencySigningKey {
         &self.kt_log
     }
@@ -297,6 +315,29 @@ fn derive(seed: &[u8; 32], label: &[u8]) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let mut out = Zeroizing::new([0u8; 32]);
     hkdf_sha256(SALT, seed, &info, out.as_mut()).map_err(|e| BrokerError::from_outcome(&e))?;
     Ok(out)
+}
+
+/// Write the key that a single broker's object-store journals carry, which it derives from the seed
+/// in `state`, to the new private file `target`. Named as `journal.object_store.key` it lets the
+/// brokers of a cluster go on with those journals.
+pub fn export_journal_key(state: &Path, target: &Path) -> BrokerResult<()> {
+    let unusable = |path: &Path, error: std::io::Error| {
+        BrokerError::Config(format!("{}: {error}", path.display()))
+    };
+    let path = state.join(SEED_FILE);
+    let seed = read_seed(&path).map_err(|error| unusable(&path, error))?;
+    let mut text =
+        Zeroizing::new(data_encoding::HEXLOWER.encode(derive(&seed, OBJECT_JOURNAL)?.as_slice()));
+    text.push('\n');
+    let mut file = rtk_crypto::private_fs::create(target).map_err(|e| unusable(target, e))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| unusable(target, error))
+}
+
+/// Whether `state` holds a broker's seed.
+pub(crate) fn has_seed(state: &Path) -> bool {
+    state.join(SEED_FILE).exists()
 }
 
 fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {

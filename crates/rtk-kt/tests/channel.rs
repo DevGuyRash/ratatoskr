@@ -78,8 +78,20 @@ fn update(
     }
     ReleaseUpdate {
         signatures: vec![
-            sign_release(&signer(10, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            sign_release(&signer(11, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(
+                &signer(10, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                &artifact,
+            )
+            .unwrap(),
+            sign_release(
+                &signer(11, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                &artifact,
+            )
+            .unwrap(),
         ],
         artifact,
         log_leaf: leaf,
@@ -109,7 +121,17 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
         channel.accept(&lacking, b"version two", now),
         Err(KtError::ReleaseSignatureInvalid)
     );
+    let evidence = channel.accept(&first, b"version two", now).unwrap();
+    assert_eq!(evidence.signers.len(), 2);
+    assert_eq!(evidence.witnesses.len(), 2);
+    assert_eq!((evidence.witnessed_at, evidence.log_size), (now, 1));
+    // Offered again it is fine, but only while the witnesses still vouch for the log.
     channel.accept(&first, b"version two", now).unwrap();
+    let later = now.saturating_add(DurationMs::from_hours(2));
+    assert_eq!(
+        channel.accept(&first, b"version two", later),
+        Err(KtError::ReleaseNotLogged)
+    );
     drop(channel);
     let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
     assert_eq!(channel.accepted().unwrap(), Some(first.artifact.clone()));
@@ -130,19 +152,57 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
         to_version: 1,
         digest: old.artifact.digest,
         signatures: vec![
-            sign_downgrade(&signer(10, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
-            sign_downgrade(&signer(11, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
+            sign_downgrade(
+                &signer(10, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                2,
+                &old.artifact,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(11, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                2,
+                &old.artifact,
+            )
+            .unwrap(),
         ],
     });
     channel.accept(&old, b"version one", now).unwrap();
+    // Version two was withdrawn. Its entry is still in the log, and can be proven under today's
+    // head, but it is not what the log releases now.
+    let mut withdrawn = first.clone();
+    withdrawn.checkpoint = old.checkpoint.clone();
+    withdrawn.inclusion_proof = log.inclusion(first.log_index).unwrap();
+    assert_eq!(
+        channel.accept(&withdrawn, b"version two", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
     drop(channel);
     assert_eq!(
         ReleaseChannel::open(&path, trust())
             .unwrap()
             .accepted()
             .unwrap(),
-        Some(old.artifact)
+        Some(old.artifact.clone())
     );
+    // The log's operator logs it once more, as the newest entry. Its signatures still hold.
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    let head = old.checkpoint.head().clone();
+    let again = update(&mut log, 2, b"version two", Some(&head), now);
+    assert_eq!(
+        channel.accept(&again, b"version two", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
+    // What is installed is still accepted, and so is what comes after the withdrawn version.
+    let mut held = update(&mut log, 1, b"version one", Some(&head), now);
+    held.downgrade = old.downgrade.clone();
+    channel.accept(&held, b"version one", now).unwrap();
+    let head = held.checkpoint.head().clone();
+    let next = update(&mut log, 3, b"version three", Some(&head), now);
+    channel.accept(&next, b"version three", now).unwrap();
     let mut other = trust();
     other.origin = "untrusted.example/log".into();
     assert!(ReleaseChannel::open(&path, other).is_err());
@@ -271,10 +331,28 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
         channel.accept(&release, b"rotated release", now),
         Err(KtError::ReleaseSignatureInvalid)
     );
-    release.signatures = keys[1..3]
-        .iter()
-        .map(|key| sign_release(key, &release.artifact).unwrap())
-        .collect();
+    let sign = |generation| {
+        keys[1..3]
+            .iter()
+            .map(|key| sign_release(key, &trust.origin, generation, &release.artifact).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (sign(0), sign(1));
+    // The signers that stayed cannot have released it before the change took effect.
+    release.signatures = before;
+    assert_eq!(
+        channel.accept(&release, b"rotated release", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    release.signatures = after;
+    // An installation that a server never told of the change does not accept what follows it.
+    let unaware = directory.path().join("unaware.db");
+    assert_eq!(
+        ReleaseChannel::open(&unaware, trust.clone())
+            .unwrap()
+            .accept(&release, b"rotated release", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
     channel.accept(&release, b"rotated release", now).unwrap();
     drop(channel);
     assert_eq!(

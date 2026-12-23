@@ -27,6 +27,12 @@ pub trait HasOutcome {
     fn proposal(&self) -> Option<crate::ProposalId> {
         None
     }
+
+    /// Why, for the person who asked, where the outcome alone leaves them guessing. It names nothing
+    /// they gave as input.
+    fn explanation(&self) -> Option<String> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {

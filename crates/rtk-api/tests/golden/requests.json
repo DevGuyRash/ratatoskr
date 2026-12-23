@@ -656,6 +656,7 @@
     "thread": null
   },
   "message.edit": {
+    "automatic": null,
     "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

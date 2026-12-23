@@ -80,7 +80,14 @@ impl BrokerConfig {
             ));
         }
         match self.journal.targets()? {
-            JournalTargets::ObjectStore(_) => {}
+            JournalTargets::ObjectStore(store) => {
+                if store.key.is_none() && self.lease != LeaseConfig::Single {
+                    return Err(BrokerError::Config(format!(
+                        "the brokers of a cluster share their object-store journals, so \
+                         journal.object_store.key must name the same key on every node. {MAKE_KEY}"
+                    )));
+                }
+            }
             JournalTargets::Separate {
                 authority,
                 evidence,
@@ -203,8 +210,8 @@ pub struct StateConfig {
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
-    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
-    /// without independent journals still accepts, so a server for others leaves it out.
+    /// This broker runs inside a member's own daemon (§5.1). Restored without independent journals,
+    /// it still lets messages flow; a server for others leaves this out and does not.
     #[serde(default)]
     pub embedded: bool,
 }
@@ -314,6 +321,11 @@ pub struct ObjectStoreConfig {
     /// The owner-only file holding the access-key ID, the secret access key and an optional
     /// session token, one per line. It is read for each request, so it can be rotated in place.
     pub credentials: PathBuf,
+    /// The owner-only file with the key the journals' objects are authenticated with, as 64 hex
+    /// digits. The brokers of a cluster share their journals and so this key; a single broker
+    /// needs none, because it derives one from its seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
     /// The CA (PEM) the store's certificate chains to; the public roots when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<PathBuf>,
@@ -348,6 +360,12 @@ pub enum JournalTarget {
         ca: PathBuf,
     },
 }
+
+/// Where the key file of a cluster's object-store journals comes from.
+pub(crate) const MAKE_KEY: &str = "If a single broker already wrote these journals, export the key \
+     they carry with `rtk-broker --export-journal-key STATE_DIR journal.key`. For new journals make \
+     one with `(umask 077; openssl rand -hex 32 > journal.key)`. Copy the file to each node, but \
+     never into the bucket";
 
 /// The sequencer lease coordinator (§18.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]

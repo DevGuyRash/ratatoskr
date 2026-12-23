@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub enum RestoreFailure {
     Unavailable,
     HashChainGap,
+    /// This object of the journal was not written by the broker, or not for its place.
+    Forged(String),
     BehindWitness,
     LocalOnly,
 }
@@ -24,6 +26,16 @@ impl JournalHealth {
         Self {
             head: None,
             failures: vec![RestoreFailure::Unavailable],
+        }
+    }
+    /// The health of a journal whose read failed with `error`.
+    pub fn unreadable(error: &crate::StoreError) -> Self {
+        Self {
+            head: None,
+            failures: vec![match error {
+                crate::StoreError::Forged(object) => RestoreFailure::Forged(object.clone()),
+                _ => RestoreFailure::Unavailable,
+            }],
         }
     }
     pub fn complete(&self) -> bool {
@@ -61,14 +73,25 @@ pub enum RestoreDecision {
 }
 
 impl RestoreDecision {
-    /// Embedded restore only gates authority and E2/E3 work (§5.1). Other failures use §19.
+    /// Whether only the execution evidence is in doubt (§19 step 4): the authority journal is
+    /// complete, and the evidence journal is whole as far as it goes and has no independent store
+    /// that could show that it goes to the end. Then ordinary messages flow, and only authority
+    /// events and E2/E3 work are gated. In every other case nothing but reads is served (step 3):
+    /// without a complete authority journal, whoever was removed after the backup is back.
+    pub fn evidence_gap_only(&self) -> bool {
+        matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|failure| *failure == (JournalKind::Evidence, RestoreFailure::LocalOnly)))
+    }
+
+    /// Whether the journals are whole as far as they go, and only lack an independent store that
+    /// could show that they go to the end. A broker inside its owner's own daemon then lets
+    /// messages flow (§5.1).
     pub fn local_only(&self) -> bool {
         matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|(_, f)| *f == RestoreFailure::LocalOnly))
     }
 
-    /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available under a
-    /// LocalOnly gate. Unprovable history, including embedded restore without an independent
-    /// store, is `outcome-unknown: evidence-gap` (spec 03 §8). Only an actual journal outage is
+    /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available where
+    /// [`Self::evidence_gap_only`] holds. Unprovable history, including a restore without an
+    /// independent store, is `outcome-unknown: evidence-gap` (spec 03 §8). Only an actual journal outage is
     /// `journal-unavailable`.
     pub fn refusal(&self) -> Option<rtk_types::Outcome> {
         match self {
@@ -100,10 +123,10 @@ pub trait RestoreStore: crate::PrimaryStore {
         decision: &RestoreDecision,
     ) -> impl std::future::Future<Output = crate::StoreResult<()>> + Send;
     /// Gates authority and E2/E3 work. This outcome alone does not identify the gate level:
-    /// LocalOnly restore still permits ordinary sends and E1. On every startup, the restore
+    /// a gap in the execution evidence alone still permits ordinary sends and E1. On every startup, the restore
     /// driver must inspect/replay the journals and record the resulting `RestoreDecision`
     /// before serving. Service dispatch/admission/link/webhook/bridge/notice gates use that
-    /// decision's `local_only()` distinction, not the refusal alone (§5.1 versus §19).
+    /// decision's `evidence_gap_only()` distinction, not the refusal alone (§19 steps 3 and 4).
     fn restore_refusal(
         &self,
     ) -> impl std::future::Future<Output = crate::StoreResult<Option<rtk_types::Outcome>>> + Send;
@@ -133,7 +156,7 @@ pub async fn inspect_journal<J: JournalStore>(
 ) -> JournalHealth {
     let head = match journal.head(scope).await {
         Ok(h) => h,
-        Err(_) => return JournalHealth::unavailable(),
+        Err(error) => return JournalHealth::unreadable(&error),
     };
     let mut failures = Vec::new();
     if head.scope != scope || applied_through > head.position {
@@ -152,6 +175,10 @@ pub async fn inspect_journal<J: JournalStore>(
             Ok(e) => e,
             Err(crate::StoreError::Unavailable) => {
                 failures.push(RestoreFailure::Unavailable);
+                break;
+            }
+            Err(crate::StoreError::Forged(object)) => {
+                failures.push(RestoreFailure::Forged(object));
                 break;
             }
             Err(_) => {

@@ -98,6 +98,19 @@ impl OpenedDropBox {
     }
 }
 impl OpenedDropBox {
+    /// Seal `content` to the box's receiver. This runs in the poster's own tool: what goes into a
+    /// secret box is for the receiver's custodian alone, and no endpoint on the way sees it (§7.11).
+    pub fn seal(&self, content: &[u8]) -> Result<Vec<u8>> {
+        if content.is_empty() || content.len() > MAX_DEPOSIT - 4096 {
+            return Err(Error::malformed());
+        }
+        let key: age::x25519::Recipient = self
+            .receiver
+            .age_recipient
+            .parse()
+            .map_err(|_| Error::malformed())?;
+        age::encrypt(&key, content).map_err(|_| Error::malformed())
+    }
     pub fn seal_external(&self, content: &[u8]) -> Result<Deposit> {
         if content.len() > MAX_DEPOSIT - 4096 {
             return Err(Error::malformed());

@@ -167,6 +167,7 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
             handle,
             envelopes: Vec::new(),
             policy: vec![1, 2, 3],
+            authority: None,
         }),
     );
     compose.derivative_policy = DerivativePolicy {
@@ -361,6 +362,26 @@ async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
         .expect("the platform is asked to delete");
     let body: serde_json::Value = serde_json::from_slice(&delete.body).unwrap();
     assert_eq!(body["ts"], "post-1");
+}
+
+/// The bridge answered its invitation, and the attachment ended before anybody took the answer up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_detached_before_it_was_admitted_stays_out() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let answered = s.bridge.serve_handoffs(s.space).await.unwrap().answered;
+    assert_eq!(answered, [s.id]);
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();
+    let (_, offer) = held.offers.into_iter().next().unwrap();
+    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&offer).unwrap();
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let refused = attach::admit(&s.alice.endpoint, &s.a, None, offer).await;
+    assert_eq!(refused.err().unwrap().0, rtk_types::Outcome::NotAdmitted);
+    let info = s.alice.endpoint.space_info(s.space).await.unwrap();
+    assert!(!info.members.contains(&s.member.principal));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -685,7 +706,7 @@ async fn the_admission_handoff_belongs_to_the_registrant_and_the_named_bridge_al
     let registration = s.adopted().await;
     // Admitted once: a repeated pass finds nothing left to admit.
     assert!(
-        attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, s.space)
+        attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
             .await
             .unwrap()
             .is_empty()
@@ -1105,7 +1126,7 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
             ))
             .await
             .unwrap();
-        s.a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+        s.a.wait_accepted(outbox, sdk::WAIT).await.unwrap_err();
     }
     Box::pin(s.admitted()).await;
     let listed = rtk_bridges::principal::attachments(&s.alice.endpoint, &s.a, s.space)
@@ -1114,9 +1135,9 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
     assert_eq!(
         listed
             .iter()
-            .map(|(attachment, live)| (attachment.declaration.registration, *live))
+            .map(|attachment| attachment.registration)
             .collect::<Vec<_>>(),
-        [(s.id, true)]
+        [s.id]
     );
     // And the bridge adopts it from behind the same crowd.
     s.adopted().await;

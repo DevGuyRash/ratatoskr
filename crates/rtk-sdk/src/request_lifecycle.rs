@@ -95,6 +95,7 @@ pub(crate) fn ensure(
 }
 
 pub(crate) fn store(ctx: &Ctx<'_>, space: SpaceId, lifecycle: &RequestLifecycle) -> Result<()> {
+    crate::request_close::changed(ctx.tx, space, lifecycle.id())?;
     ctx.tx.put(
         LIFECYCLE,
         &crate::request::key(space, lifecycle.id()),

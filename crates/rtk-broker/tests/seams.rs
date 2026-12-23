@@ -534,8 +534,8 @@ fn headers_without_date(reply: &Reply) -> Vec<(String, Vec<u8>)> {
 /// unknown link, a redeemed one, a malformed ID and a URL with a query (which would carry a
 /// credential) all get one not-found, identical to every other in status, headers and body and
 /// held to the same floor, and a query never reaches the service. A link that stalls fills only
-/// its own share of the links pool: its next fetch is refused `overloaded` while other links
-/// serve. Posters that wait for somebody else's decision hold no worker, however many they are.
+/// its caller's share of the links pool: the next fetch from there is refused `overloaded` while
+/// other links serve, and while this one is fetched from another address. Posters that wait for somebody else's decision hold no worker, however many they are.
 /// Without a link service every link is not found.
 async fn links(env: Env) {
     let boxes = Arc::new(Boxes::default());
@@ -638,7 +638,20 @@ async fn links(env: Env) {
     assert!(refused.headers.contains_key("retry-after"));
     let other = https.request("GET", "/l/rep", Vec::new(), &[]).await;
     assert_eq!(other.status, 200, "other links still serve");
-    boxes.release.add_permits(share);
+    let mut neighbour = Https::new(broker.addr, &env.ca);
+    neighbour.local_address = Some([127, 0, 0, 2].into());
+    let calls = boxes.calls.load(Ordering::SeqCst);
+    let served = neighbour.request("GET", "/l/slow", Vec::new(), &[]);
+    let release = async {
+        while boxes.calls.load(Ordering::SeqCst) == calls {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        boxes.release.add_permits(share + 1);
+    };
+    let (served, ()) = tokio::time::timeout(WAIT, async { tokio::join!(served, release) })
+        .await
+        .expect("another address has a share of its own");
+    assert_eq!(served.status, 200);
     for stalled in stalled {
         assert_eq!(stalled.await.unwrap().status, 200);
     }

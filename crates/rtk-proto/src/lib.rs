@@ -173,7 +173,7 @@ pub use consent::{
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
     RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
-    UseEffect, UseRequest, UseResult,
+    UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
@@ -201,7 +201,7 @@ pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
     GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,
-    ValidatedMessage,
+    ValidatedMessage, WakeCleared,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,

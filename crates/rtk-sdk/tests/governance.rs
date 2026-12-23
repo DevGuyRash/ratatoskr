@@ -241,23 +241,28 @@ async fn a_denial_for_a_role_refuses_whoever_holds_it() {
     let mut narrowed = held.unwrap().unwrap().statement;
     narrowed.base_version = Some(narrowed.version);
     narrowed.version += 1;
-    narrowed.rules.push(
-        rtk_proto::ConsentRule::new(
-            rtk_proto::ConsentSubject::Role {
-                space,
-                role: "worker".into(),
-            },
-            rtk_proto::ConsentAction::Admission,
-            rtk_proto::ConsentDecision::Deny,
-            None,
-            rtk_proto::ConsentScope::Global,
-            None,
-            false,
-            None,
-            None,
-        )
-        .unwrap(),
-    );
+    for action in [
+        rtk_proto::ConsentAction::Admission,
+        rtk_proto::ConsentAction::Wake,
+    ] {
+        narrowed.rules.push(
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Role {
+                    space,
+                    role: "worker".into(),
+                },
+                action,
+                rtk_proto::ConsentDecision::Deny,
+                None,
+                rtk_proto::ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
     bob.endpoint.narrow_consent(narrowed).await.unwrap();
 
     // Alice invites bob into another space, before and after she holds the role.
@@ -270,6 +275,26 @@ async fn a_denial_for_a_role_refuses_whoever_holds_it() {
         let invitation = alice.endpoint.invite(other, bob.principal).await.unwrap();
         bob.endpoint.consider_invitation(invitation).await.unwrap()
     };
+    // And she wakes him in the space they share.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let wake = async || {
+        let text = rtk_proto::TextPayload {
+            text: "are you there?".into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(space, thread, Payload::Text(text));
+        compose.wake = rtk_types::WakeLevel::Normal;
+        compose.wake_targets.insert(bob.principal);
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        bob.endpoint.dispatch(message).await.unwrap().level
+    };
+    assert_eq!(wake().await, rtk_types::WakeLevel::Normal);
     let before = invite().await;
     assert!(
         matches!(before, rtk_sdk::JoinDecision::Offer(_)),
@@ -303,6 +328,7 @@ async fn a_denial_for_a_role_refuses_whoever_holds_it() {
     })
     .await;
     assert_eq!(invite().await, rtk_sdk::JoinDecision::Declined);
+    assert_eq!(wake().await, rtk_types::WakeLevel::None);
     a.close().await;
     b.close().await;
 }

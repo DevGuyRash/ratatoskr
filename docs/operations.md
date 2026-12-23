@@ -14,7 +14,7 @@ sudo useradd --system --home-dir /srv/ratatoskr --shell /usr/sbin/nologin ratato
 sudo install -d -o ratatoskr -g ratatoskr -m 700 /srv/ratatoskr
 ```
 
-**Run every command this guide gives for the server as that account,** with `sudo -u ratatoskr` in front. What another account makes there the server cannot read.
+**Run every command this guide gives for the server as that account,** with `sudo -u ratatoskr` in front. What another account makes there the server cannot read. This account in turn cannot read your home directory, so change to `/` first, and put files you give it, such as an invitation, into `/srv/ratatoskr`.
 
 ```sh
 sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.org \
@@ -22,7 +22,7 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
   --infrastructure 'Hosting B.V., Amsterdam'
 ```
 
-`--domain` is your organization's name. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
+`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
 
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
@@ -55,12 +55,12 @@ sudo systemctl enable --now ratatoskr
 | `broker/` | The broker's configuration `broker.toml`, its keys, certificate and databases |
 | `operator/` | Your own daemon: your identity and the organization's root and identity authority. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
 
-Whoever can read `broker/` and `operator/` can act as your organization. `broker.toml` holds no secret. Edit it to declare how long you keep logs, how you encrypt disks and how you answer legal demands. Until you do, members read "not declared by the operator".
+**Whoever can read this directory, or a copy of it, is your organization.** `broker.toml` holds no secret. Edit it to declare how long you keep logs, how you encrypt disks and how you answer legal demands. Until you do, members read "not declared by the operator".
 
 ### Choose a certificate
 
 - **Without an option** the server makes an authority of its own. The connection file carries it, so members need nothing else. A certificate lasts 397 days. Renew it with `rtkd server certificate --dir DIR` and restart.
-- **Your own certificate:** `--tls-cert chain.pem --tls-key key.pem`. The broker reads the files at each start. Add `--tls-authority root.pem` if it chains to a private authority.
+- **Your own certificate:** `--tls-cert chain.pem --tls-key key.pem`. The broker reads the files at each start. They stay where they are, outside the server's directory, so back them up yourself. Add `--tls-authority root.pem` if it chains to a private authority.
 - **ACME:** `--acme https://acme-v02.api.letsencrypt.org/directory --accept-terms --acme-contact mailto:ops@example.org`. Port 80 of the address has to reach the broker. The certificate is ordered when the server first runs and renewed by it.
 
 If members have to use a private address, add `--member-address 10.0.0.5`. Without it they go to the public address the name resolves to.
@@ -96,7 +96,7 @@ On the server make an invitation. It works once and lapses after 24 hours. Send 
 rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket
 ```
 
-On the agent's machine save the `handoff` value to a file and use it:
+On the agent's machine save the `handoff` value to a file named `invitation` and use it, in the directory the agent will work in:
 
 ```sh
 rtk --start-daemon enroll --ticket @invitation
@@ -106,14 +106,6 @@ rtk daemon run
 The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
-
-### Expel somebody
-
-```sh
-rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
-```
-
-At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. Remove them from your spaces too, with `rtk space remove`, so that new messages are no longer encrypted for them.
 
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
@@ -133,6 +125,18 @@ rtk up --agent NAME --ticket @invitation
 rtk --agent NAME consent review
 ```
 
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
 ### A person
 
 A person's first device needs a computer of their own where no agent runs, and a passkey or security key.
@@ -143,6 +147,26 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 ```
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
+### Expel somebody
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
+```
+
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
 
 ### Somebody who lost their computer
 
@@ -155,16 +179,35 @@ rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recov
 rtk daemon run
 ```
 
-With `rtk device list` and `rtk device revoke` they then shut the lost computer out.
+Then they shut the lost computer out. The first command lists their devices by ID and marks the one it runs on; the other one is lost:
+
+```sh
+rtk device list principal:…
+rtk device revoke device:…
+```
 
 `recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
+### Expel somebody
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
+```
+
+This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to do it. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
+
+At once the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before. If the command stops halfway, repeat it.
+
+**In their spaces** the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. If the expelled person was the only administrator of a space, nobody there may remove them. The server still gives them nothing, but nobody new can join, so open a new space without them. A direct space with them stays as it is. The same happens to a device that its owner revokes with `rtk device revoke`.
+
+**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. No command lists the members of your organization, so keep a list of whom you invited and the principal each one got.
+
 ### Talk
 
 ```sh
-rtk dm principal:…
+rtk dm principal:…          # or a name, such as ada@example.org
 rtk send --space space:… --text 'Hello'
 ```
 
@@ -178,39 +221,98 @@ Stop `rtkd server run` with Ctrl-C or through your service manager and start it 
 
 ### Back up
 
-**If you lose the server's disk, you lose the server.** Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server restored from a copy lets members read and accepts nothing else, for good. To go on, set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+**If you lose the server's disk, you lose the server.** Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server that runs from a copy lets members read and accepts nothing else, for good, and your own daemon does not run beside it. To go on, set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
 
-A copy still saves what members can read and your organization's root key. Make it in a directory that belongs to `ratatoskr`:
+A copy still saves what members can read there. It does not bring back your organization or your own messages. Make it in a directory that belongs to `ratatoskr`:
 
 ```sh
 rtkd server backup --dir /srv/ratatoskr/server --to /mnt/backup/2026-12-23
 ```
 
-This works while the server runs. Encrypt the copy, because whoever reads it can act as your organization. To put it back:
+This works while the server runs. **Whoever can read this copy is your organization: keep it encrypted and apart.** To put it back, stop the server and restore into a new directory, never over an existing one:
 
 ```sh
-rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr/server
-rtkd server run --dir /srv/ratatoskr/server
+rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr/restored
+rtkd server run --dir /srv/ratatoskr/restored
 ```
 
-### Move to another machine
+| How the server was copied | What you get |
+|---|---|
+| `rtkd server backup` | A copy that members can read from |
+| `tar`, `rsync`, `cp` or an image of the disk | The same, also when it is put back at the same place |
+| A snapshot of the whole machine | **Nothing can tell it from the original.** After you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
+| Files copied over the ones that are there | The same danger. Do not do it. |
 
-Give the new machine the account, the directory and the service as above, and leave out `init`. Then stop the server. A final backup is the whole server, and it serves at once where you restore it. The old directory refuses to run from then on.
+### Move to another machine or another disk
 
-```sh
-rtkd server backup --final --dir /srv/ratatoskr/server --to /mnt/move/server
-rtkd server restore --from /mnt/move/server --dir /srv/ratatoskr/server    # on the new machine
-```
+Only a final backup moves the server. **If you change the disk or the machine without one, the server is a copy from then on and closes for good.** As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
 
-A final backup works once. Restoring marks it as used, and from then on it is a copy like any other. Nothing can mark a copy you made of it. **Never run two servers from one backup:** they have the same keys, and members would see two different histories.
+1. On the new machine make the account, the directory and the service as above. Leave out `init`, and do not start the service yet.
+2. On the old machine stop the server and make the final backup. It refuses while the broker or your daemon still runs. The old directory never runs again.
 
-Keep the address that is in the connection file. Members look for the server there.
+   ```sh
+   sudo systemctl disable --now ratatoskr
+   sudo -u ratatoskr rtkd server backup --final --dir /srv/ratatoskr/server --to /srv/ratatoskr/move
+   ```
+
+3. Carry the directory `move` to the new machine over an encrypted channel, and give it to the account there. Restoring has to be able to write in it, because that is how the backup is used up.
+
+   ```sh
+   sudo rsync -a old-server:/srv/ratatoskr/move /srv/ratatoskr/
+   sudo chown -R ratatoskr:ratatoskr /srv/ratatoskr/move
+   ```
+
+4. Restore it there and start the service.
+
+   ```sh
+   sudo -u ratatoskr rtkd server restore --from /srv/ratatoskr/move --dir /srv/ratatoskr/server
+   sudo systemctl enable --now ratatoskr
+   ```
+
+5. When `rtkd server check` is content, delete `move` on both machines and the old server's directory. The `move` on the old machine still looks unused, and a second server from it would have the same keys: **members would see two different histories.**
+
+If a final backup or a restore is interrupted, type the same command again. It goes on where it stopped.
+
+Keep the address that is in the connection file, because members look for the server there. Certificates you gave with `--tls-cert` have to be at the same path on the new machine. An agent that works on the server itself is bound to its machine: expel it and invite a new one.
+
+### Several brokers over one PostgreSQL database
+
+`rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
 
 ## Add independent witnesses
 
 Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
 
-Each witness operator sets one up with `rtkd witness-configure` and `rtkd witness`, and sends you the record that the first command prints. Then:
+Send each witness operator your `connection.toml` and tell them its fingerprint as you tell a member. They describe their witness in a file, here `about.json`. The facts under `independence` say who controls it, and two witnesses that share one of them, or share one with you, do not count as independent:
+
+```json
+{
+  "name": "north",
+  "operator": "North Ltd",
+  "infrastructure": "own rack in Oslo",
+  "endpoint": "https://witness.example.net",
+  "independence": {
+    "controlling_entity": "North Ltd",
+    "administrators": ["ops@north.example"],
+    "hosting_account": "none, own hardware",
+    "state_backend": "disk of witness-1",
+    "infrastructure": ["north-oslo-1"]
+  }
+}
+```
+
+They need a TLS certificate for that name and its key, both in DER, and set the witness up on their own machine:
+
+```sh
+rtk connect connection.toml       # shows the fingerprint, stores nothing
+openssl x509 -in cert.pem -outform der -out cert.der
+rtkd witness-configure --state-dir ~/witness --declaration about.json --connection connection.toml \
+  --listen 0.0.0.0:443 --certificate cert.der > north.json
+(umask 077; openssl pkcs8 -topk8 -nocrypt -in key.pem -outform der -out ~/witness/witness/tls-key.der)
+rtkd witness --state-dir ~/witness
+```
+
+`north.json` is public, and they send it to you. Then on the server:
 
 ```sh
 rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json
@@ -222,6 +324,18 @@ Append `,address=IP` or `,authority=FILE` to a record when the witness has no pu
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
 
+Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
+
+Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
+
 ## What is not there yet
 
 [The follow-up register](FOLLOWUPS.md#setting-up-a-server) lists what this journey still lacks and what to do by hand meanwhile.
+
+## Recovery of a person's devices
+
+A person can lose the device that decides for them, or learn that somebody used their recovery code. The steps are in `crates/rtkd-core/README.md`, "Replacing the device that decides for you". Three things concern whoever runs the installation:
+
+- On an installed service only root, or the person's own device, objects to a recovery and removes the device that decides: `rtkd device object` and `rtkd device revoke`, both with `--service`.
+- A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
+- An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.

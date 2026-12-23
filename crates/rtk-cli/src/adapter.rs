@@ -70,6 +70,7 @@ async fn answer(client: &SurfaceClient) -> Result<(), (Outcome, &'static str)> {
         client,
         &dto::InboxPresentedRequest {
             messages: result.shown,
+            named: result.named,
         },
     )
     .await

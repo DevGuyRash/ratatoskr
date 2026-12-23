@@ -301,9 +301,11 @@ pub enum RecoveryDecision {
     Applied(RecoveryEvent),
 }
 
-/// Starts or resolves a recovery objection window.  The window must be at least 24 hours.
+/// Starts or resolves the objection window of the recovery `event`, which the journal holds first at
+/// `announced`. The window must be at least 24 hours.
 pub fn evaluate_recovery(
     event: RecoveryEvent,
+    announced: crate::JournalPoint,
     now: Timestamp,
     device_vetoes: &[(
         Signed<crate::controller::DeviceControllerVeto>,
@@ -320,14 +322,29 @@ pub fn evaluate_recovery(
     }
     let digest = event.digest()?;
     let window = event.sequenced_at..event.window_ends;
-    let vetoed = crate::controller::has_device_veto(
-        event.principal,
-        digest,
-        device_vetoes,
-        device_set,
-        now,
-        &window,
-    );
+    let recovered = event
+        .device
+        .filter(|_| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey);
+    let vetoed = match recovered {
+        Some(recovered) => crate::controller::has_objection(
+            event.principal,
+            digest,
+            device_vetoes,
+            device_set,
+            announced,
+            recovered,
+            now,
+            &window,
+        ),
+        None => crate::controller::has_device_veto(
+            event.principal,
+            digest,
+            device_vetoes,
+            device_set,
+            now,
+            &window,
+        ),
+    };
     if vetoed
         || crate::controller::has_recovery_veto(
             event.principal,
