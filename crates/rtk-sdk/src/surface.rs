@@ -42,6 +42,16 @@ impl Content {
     }
 }
 
+/// A message as an archive or a restored backup returns it.
+pub struct HistoricalMessage {
+    pub message: MessageRef,
+    pub author: PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub at: rtk_types::Timestamp,
+    pub body: SealedBodyView,
+}
+
 impl From<DecodedValue> for ValueView {
     fn from(value: DecodedValue) -> Self {
         match value {
@@ -116,6 +126,34 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// A message read from this endpoint's archive of a space or from a restored backup (§7.3,
+    /// §7.9). It is history: a request in it is not a request, and what only the live store can
+    /// establish (how a reply resolves, who was mentioned, later edits) is not claimed.
+    pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
+        let supersedes = supersedes(&held.body.payload);
+        let content = content(&self.inner.registry, None, held.body.payload)?;
+        Ok(MessageView {
+            message: held.message,
+            author: held.author,
+            thread: held.thread,
+            kind: held.kind,
+            state: MessageStateView::Archived,
+            trust: held.body.lineage.trust_floor.into(),
+            text: content.text,
+            provenance: content.provenance,
+            content: content.content,
+            secret: content.secret,
+            reply_to: held.body.reply_to,
+            reply: None,
+            mentions: Vec::new(),
+            refs: held.body.refs.iter().map(artifact).collect::<Result<_>>()?,
+            attachments: attachments(held.body.attachments),
+            supersedes,
+            superseded_by: None,
+            at: held.at,
+        })
+    }
+
     /// A message of a link's snapshot (§13.4). The link's creator vouches for it; nothing here was
     /// validated by this endpoint.
     pub fn snapshot_view(
@@ -127,11 +165,6 @@ impl Endpoint {
             return Err(Outcome::PolicyDenied.into());
         }
         let kind = message.payload.kind();
-        let trust = if matches!(message.payload, Payload::External(_)) {
-            TrustFloorView::External
-        } else {
-            TrustFloorView::MemberVerified
-        };
         let supersedes = supersedes(&message.payload);
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
@@ -140,7 +173,8 @@ impl Endpoint {
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
-            trust,
+            // A snapshot does not carry its messages' lineage, so it claims none for them.
+            trust: TrustFloorView::External,
             text: content.text,
             provenance: content.provenance,
             content: content.content,
@@ -205,7 +239,11 @@ pub(crate) fn held_view(
     let supersedes = supersedes(&view.payload);
     let content = match view.payload {
         Payload::Report(bytes) => report(ctx, &bytes)?,
-        Payload::Introduction(bytes) => introduction(ctx, &bytes)?,
+        Payload::Introduction(bytes) => {
+            let human =
+                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+            introduced(&bytes, human)
+        }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
     };
     let state = match held.status {
@@ -225,17 +263,7 @@ pub(crate) fn held_view(
             .map(|(state, meta)| reply(state, meta)),
         mentions,
         refs: view.refs.iter().map(artifact).collect::<Result<_>>()?,
-        attachments: view
-            .attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| dto::AttachmentInfo {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
+        attachments: attachments(view.attachments),
         supersedes,
         superseded_by,
         ..withheld(held, state, view.lineage.trust_floor.into())
@@ -265,6 +293,18 @@ fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView
         superseded_by: None,
         at: held.annotation.statement.delivered_at,
     }
+}
+
+fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {
+    held.into_iter()
+        .enumerate()
+        .map(|(index, attachment)| dto::AttachmentInfo {
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            name: attachment.name,
+            media_type: attachment.media_type,
+            size: attachment.size,
+        })
+        .collect()
 }
 
 fn supersedes(payload: &Payload) -> Option<MessageRef> {
@@ -443,12 +483,26 @@ fn content(
         Payload::Extension { body, .. } => Content::typed(MessageContent::Extension {
             body: untyped(&body),
         }),
-        // These two need the endpoint's keys or identity: `held_view` reads them from the held
-        // message, and a copy of one shows only its kind.
-        Payload::Report(_) => Content::typed(MessageContent::Report {
-            reported: Vec::new(),
-        }),
-        Payload::Introduction(_) => Content::typed(MessageContent::Malformed),
+        // The next two need the endpoint's keys or identity: `held_view` reads them from the held
+        // message, and a copy claims nothing about what was reported or introduced.
+        Payload::Report(bytes) => {
+            match rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(&bytes) {
+                Ok((reason, packets)) => Content::with_text(
+                    reason,
+                    MessageContent::Report {
+                        reported: packets
+                            .iter()
+                            .map(|packet| ReportedMessage::Unverified {
+                                source: packet.source,
+                                outcome: Outcome::NotVisible,
+                            })
+                            .collect(),
+                    },
+                ),
+                Err(_) => Content::typed(MessageContent::Malformed),
+            }
+        }
+        Payload::Introduction(bytes) => introduced(&bytes, false),
     })
 }
 
@@ -567,19 +621,18 @@ fn domain_text(name: &str, body: &[u8]) -> Option<String> {
 
 /// An introduction is airlock content: its note never enters a model context (§12.9), so only a
 /// human's endpoint shows it.
-fn introduction(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
+fn introduced(bytes: &[u8], human: bool) -> Content {
     let Ok(introduction) = rtk_codec::from_slice::<rtk_proto::IntroductionPayload>(bytes) else {
-        return Ok(Content::typed(MessageContent::Malformed));
+        return Content::typed(MessageContent::Malformed);
     };
-    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-    Ok(Content {
+    Content {
         text: human.then_some(introduction.note),
         ..Content::typed(MessageContent::Introduction {
             subject: introduction.subject,
             proposed_space: introduction.proposed_space,
             note_withheld: !human,
         })
-    })
+    }
 }
 
 /// A report as its moderator reads it (§9.4): each packet sealed to this device is opened and

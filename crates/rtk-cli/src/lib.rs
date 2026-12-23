@@ -81,6 +81,7 @@ pub(crate) struct NativeOpen {
 
 pub mod command;
 mod link;
+pub mod session;
 mod ticket;
 mod transfer;
 pub mod workspace;
@@ -107,6 +108,12 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error(
+        "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
+    )]
+    NoDaemon,
+    #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
+    NoAgent,
 }
 
 impl HasOutcome for SurfaceError {
@@ -118,7 +125,8 @@ impl HasOutcome for SurfaceError {
                 parameter: *parameter,
             },
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
-            Self::Authentication | Self::PrivateState => Outcome::PolicyDenied,
+            Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
+            Self::NoAgent => Outcome::NotFound,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -554,13 +562,34 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
-        Self::start_with_binary(state_dir, daemon_binary()).await
+        Self::start_owned(state_dir, session::Start::default()).await
+    }
+
+    /// As [`Self::start`], started as `start` says.
+    pub async fn start_owned(
+        state_dir: impl AsRef<Path>,
+        start: session::Start,
+    ) -> Result<Self, SurfaceError> {
+        Self::spawn(state_dir.as_ref(), &daemon_binary(), start).await
     }
 
     /// Start an owned daemon using an explicit executable path.
     pub async fn start_with_binary(
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
+    ) -> Result<Self, SurfaceError> {
+        Self::spawn(
+            state_dir.as_ref(),
+            binary.as_ref(),
+            session::Start::default(),
+        )
+        .await
+    }
+
+    async fn spawn(
+        state_dir: &Path,
+        binary: &Path,
+        start: session::Start,
     ) -> Result<Self, SurfaceError> {
         #[cfg(unix)]
         let mut interrupt =
@@ -570,7 +599,7 @@ impl DaemonLease {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|_| SurfaceError::Startup)?;
-        let state_dir = state_dir.as_ref().to_owned();
+        let state_dir = state_dir.to_owned();
         #[cfg(windows)]
         rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
             if error.kind() == io::ErrorKind::PermissionDenied {
@@ -587,12 +616,14 @@ impl DaemonLease {
         let (_, token) =
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
-        let mut child = Command::new(binary.as_ref())
+        let mut child = Command::new(binary)
             .env_remove("RTK_MCP_OAUTH_TOKEN")
             .env_remove("RTK_MCP_INTROSPECTION_AUTHORIZATION")
             .args(["run", "--state-dir"])
             .arg(&state_dir)
             .args(["--token-stdin", "--resume-embedded"])
+            .args(start.share.then_some("--share-token"))
+            .args(start.person.then_some("--person"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -658,6 +689,11 @@ impl DaemonLease {
         &self.client
     }
 
+    /// Wait until the daemon ends by itself.
+    async fn ended(&mut self) {
+        let _ = self.child.wait().await;
+    }
+
     pub async fn shutdown(mut self) {
         let grace = Duration::from_secs(5);
         let stopped = tokio::time::timeout(grace, async {
@@ -712,6 +748,7 @@ pub struct Invocation {
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
     pub(crate) ticket: Option<ticket::Pending>,
+    pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     pub(crate) bundle_output: Option<PathBuf>,
@@ -729,6 +766,7 @@ impl Invocation {
             native_open: None,
             native_public_open: None,
             ticket: None,
+            decision: None,
             uploads: Vec::new(),
             passphrase: None,
             bundle_output: None,
@@ -809,12 +847,24 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match call_media_note(result) {
+            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
                 Some(note) => format!("{note}\n{text}"),
                 None => text,
             }
         },
     )
+}
+
+/// PRD §20.1: a proposal is shown in the fixed wording of its decision, which the confirming
+/// device renders again and signs. A secret's decision is rendered on that device only.
+fn proposal_text(result: &serde_json::Value) -> Option<String> {
+    let proposal = serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Proposal>>(
+        result.get("proposal")?.clone(),
+    )
+    .ok()?
+    .decode()
+    .ok()?;
+    Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the

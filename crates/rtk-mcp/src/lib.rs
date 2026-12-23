@@ -532,6 +532,7 @@ where
 /// Build the local client used by the binary. Tool discovery remains available without it.
 pub async fn configured_server(
     state_dir: Option<&Path>,
+    agent: Option<&str>,
     start_daemon: bool,
 ) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
     let socket = socket_from_environment(state_dir);
@@ -548,9 +549,20 @@ pub async fn configured_server(
     if start_daemon {
         let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
         let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
-        let lease = DaemonLease::start(state).await?;
-        let client = lease.client().clone();
-        return Ok((McpServer::new(Some(client)), Some(lease)));
+        let agent = agent.map(|name| rtk_cli::session::Agent {
+            name,
+            create: false,
+        });
+        let (client, lease) = rtk_cli::session::connect(
+            &state,
+            agent,
+            Some(rtk_cli::session::Start {
+                share: true,
+                person: false,
+            }),
+        )
+        .await?;
+        return Ok((McpServer::new(Some(client)), lease));
     }
     Ok((McpServer::new(None), None))
 }
