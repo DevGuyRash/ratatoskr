@@ -3693,7 +3693,6 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if let Some(right) = right_name(admission_right) {
         outbox::require_lasting(ctx, &record, right)?;
     }
-    let replaces = readmission.then_some(candidate.device);
     if let Some(intent) = requested {
         crate::join::verify_intent(
             ctx.tx,
