@@ -18,6 +18,10 @@ Lifetime maxima use the existing `rtk_types::Param` registry and its `bound-viol
 
 The HTTP assembler parses canonical `PublicLinkUrl`s before dispatch, rejects query credentials without logging them, never sets cookies or follows redirects, and preserves the supplied response headers. All read/deposit/ticket entry points include the fact-lookup future and validation inside a common 25 ms minimum response delay. `serve` maps hidden states to byte-identical 404 responses. Storage and network scheduling can exceed that floor; it is not a proof of identical timing distributions under arbitrary load. Route every GET under `/r` to `pages::locator_page` without inspecting a locator. Its bytes and headers are constant. `pages::Instructions::render` supplies plain text; gateway roots may use the same instruction model.
 
+## In the daemon
+
+`link.create` makes an L3 link when the request names the gateway member, its origin and its declaration; the caller receives the public URL, the reader's `Authorization` value and the signed creation, which the gateway takes as a `links` entry of its configuration. A secret drop box is a `post` request with `secret_intake`, the metadata every deposit is imported under; the daemon's custodian derives the box's receiver key, imports each deposit and holds it for the creator's activation. A request with a `shortener` has the daemon shorten the link and remove the short URL once the link ends. An installation's embedded broker is reopened on every start, on the port it had, so links serve until their own expiry.
+
 ## Tickets, requests, deposits and pastes
 
 A receiving endpoint ends a deposit it will not accept with `deposits::REJECT`, which tells a waiting poster at once and reserves nothing. A deposit that lapsed unredeemed can be posted again. The answer to a deposit that was redeemed but has not yet landed has content type `deposits::PENDING_CONTENT`, so the uniform not-found always means that nothing was redeemed.
