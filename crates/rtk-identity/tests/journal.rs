@@ -2737,3 +2737,44 @@ fn a_contested_recovery_changes_no_device_any_more() {
     before.insert(3, (19 * HOUR, removed(&c.new.key)));
     assert_eq!(void(&before), [] as [u64; 0]);
 }
+
+/// PRD §19: a recovery that brings no controllers is written and read as recoveries were before
+/// they could bring any, on its way to the authority and in the journal.
+#[test]
+fn a_recovery_reads_with_and_without_controllers() {
+    let p = Principal::new();
+    let new = Recovered::new(&p);
+    let rotation = RecoveryKeyRotation {
+        principal: p.id,
+        new_key: p.recovery.verifying_key(),
+        rotated_at: at(9 * HOUR),
+    };
+    for controllers in [None, Some(new.named(&p, &p.recovery))] {
+        let IdentityEvent::Record(record) = new.announced(controllers.clone()) else {
+            unreachable!()
+        };
+        let bytes = rtk_codec::to_vec(&record).unwrap();
+        assert_eq!(
+            rtk_codec::from_slice::<IdentityRecord>(&bytes).unwrap(),
+            record
+        );
+        let IdentityRecord::Recovery { announcement, .. } = record else {
+            unreachable!()
+        };
+        let admission = RecoveryAdmission {
+            certificate: new.certificate.clone(),
+            rotation: Signed::sign(rotation.clone(), &p.recovery).unwrap(),
+            device_signature: new
+                .key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            announcement,
+            controllers,
+        };
+        let bytes = rtk_codec::to_vec(&admission).unwrap();
+        assert_eq!(
+            rtk_codec::from_slice::<RecoveryAdmission>(&bytes).unwrap(),
+            admission
+        );
+    }
+}
