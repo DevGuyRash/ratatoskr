@@ -710,36 +710,38 @@ fn consent_lattice_lapses_to_ask_and_never_weakens_non_allow_rules() {
 /// not make its holder a person the org certified.
 #[test]
 fn a_space_role_named_like_a_kind_of_principal_is_not_that_kind() {
-    let org = rtk_types::OrgId::from_bytes([42; 16]);
+    let partner = rtk_types::OrgId::from_bytes([42; 16]);
     let policy = AgentConsentPolicy {
-        own_org: Some(org),
-        allowed_org_roles: [(org, "human".to_owned())].into_iter().collect(),
+        own_org: Some(rtk_types::OrgId::from_bytes([41; 16])),
+        allowed_org_roles: [(partner, "human".to_owned())].into_iter().collect(),
         ..Default::default()
     };
-    let contact = |kind| {
+    let admission = |kind| {
         let world = ConsentWorld {
             sender: Some(rtk_types::PrincipalId::from_bytes([43; 16])),
-            sender_org: Some(org),
+            sender_org: Some(partner),
             sender_kind: Some(kind),
+            sender_rights: [Right::new("invite").unwrap()].into_iter().collect(),
+            space_confidentiality: Some(rtk_types::Confidentiality::Sealed),
             sender_roles: [(SpaceId::from_bytes([44; 16]), "human".to_owned())]
                 .into_iter()
                 .collect(),
             ..Default::default()
         };
         default_consent(
-            ConsentAction::Contact,
+            ConsentAction::Admission,
             PrincipalKind::Agent,
             &world,
             Some(&policy),
         )
     };
     assert!(matches!(
-        contact(PrincipalKind::Agent),
+        admission(PrincipalKind::Agent),
         ConsentResult::Deny { .. }
     ));
     assert!(matches!(
-        contact(PrincipalKind::Human),
-        ConsentResult::Allow { .. }
+        admission(PrincipalKind::Human),
+        ConsentResult::Ask
     ));
 }
 
