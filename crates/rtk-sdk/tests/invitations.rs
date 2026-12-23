@@ -377,7 +377,8 @@ async fn a_restart_at_any_step_costs_nobody_the_space() {
     team.invite(ALICE, BOB).await;
     let mut lost = 0;
     let mut steps = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         for who in [ALICE, BOB] {
             failpoints::set(STEP, Action::Error);
             let step = team.pass(who).await;
@@ -685,5 +686,90 @@ async fn a_removed_member_can_return() {
         .await;
     team.say(BOB, &[ALICE]).await;
     team.say(ALICE, &[BOB]).await;
+    team.close().await;
+}
+
+/// Bob's manifest refuses, and ends the exchange before Alice hears that her invitation arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_is_heard_although_the_reply_before_it_was_lost() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7421, 2).await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.invite(ALICE, BOB).await;
+    failpoints::set(STEP, Action::Error);
+    let lost = team.pass(ALICE).await;
+    failpoints::remove(STEP);
+    assert!(matches!(lost, Err(rtk_sdk::SdkError::Failpoint(_))));
+    team.pass(BOB).await.unwrap();
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Ended(
+            Outcome::DeclinedByRecipientPolicy
+        ))
+    );
+    team.close().await;
+}
+
+/// The laptop cannot take the invitation, for a reason of its own. The phone holds it for Bob, who
+/// may still accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_cannot_join_does_not_answer_for_the_others() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7431, 2).await;
+    let phone = team.link(BOB, 7438).await;
+    let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
+    team.space = team.members[ALICE]
+        .endpoint
+        .create_named_space(
+            team.world.pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "requires".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    required: [locator.clone()].into(),
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    let alice = (&team.members[ALICE], &team.clients[ALICE]);
+    team.world.publish(alice.0, alice.1, team.space).await;
+    let withdrawal = rtk_policy::CapabilityWithdrawal {
+        capability: locator,
+        withdrawn_at: team.world.pki.now(),
+        reason: "found broken".into(),
+    };
+    let signed = rtk_proto::Signed::sign(withdrawal, &team.world.pki.release).unwrap();
+    let laptop = &team.members[BOB].endpoint;
+    laptop.withdraw_capability(signed).await.unwrap();
+    team.answer(phone, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    let _ = team.pass(BOB).await;
+    let _ = team.pass(BOB).await;
+    team.pass(ALICE).await.unwrap();
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    team.pass(phone).await.unwrap();
+    sdk::accept_from_airlock(&team.members[phone], team.space).await;
+    team.until("the phone's join", async || team.is_in(phone).await)
+        .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    assert!(!team.is_in(BOB).await);
     team.close().await;
 }

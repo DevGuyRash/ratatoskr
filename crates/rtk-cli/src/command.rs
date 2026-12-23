@@ -1155,7 +1155,7 @@ fn principal_target(target: &str) -> PrincipalTarget {
 }
 
 fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, SurfaceError> {
-    use rtk_sdk::reexport::policy::{SpaceTemplate, TemplateDocument};
+    use rtk_policy::{SpaceTemplate, TemplateDocument};
     let operation = OperationId::SpaceCreate;
     let Some(name) = args.name.clone() else {
         let raw = json_arguments(args.args.as_deref())?;

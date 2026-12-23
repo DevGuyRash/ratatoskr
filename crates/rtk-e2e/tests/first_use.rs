@@ -478,6 +478,13 @@ fn a_team_fills_with_agents_that_never_met() {
             );
         }
     }
+    // A `swarm` fills the same way.
+    let swarm = ["space", "create", "--name", "crawl", "--template", "swarm"];
+    let swarm = machine.done(None, &[&swarm[..], &["--without-separation"]].concat());
+    for agent in &agents[1..] {
+        let invite = ["invite", text(&swarm, "space"), text(agent, "principal")];
+        assert_eq!(machine.done(None, &invite)["accepted"], true);
+    }
     machine.stop_daemon();
 }
 
