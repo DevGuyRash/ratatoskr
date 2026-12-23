@@ -704,6 +704,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
             &value.args,
         )?
         .render(value.approval.space_id)),
+        crate::bridge_approval::EGRESS_OP => {
+            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
+                .render(value.approval.space_id))
+        }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

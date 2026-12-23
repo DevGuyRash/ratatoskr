@@ -542,6 +542,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                     let output = match spec.decode_request(&bytes).unwrap() {
                         Request::MessageSend(args) => {
                             *stored.lock().unwrap() = Some(MessageView {
+                                provenance: None,
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
                                 thread,

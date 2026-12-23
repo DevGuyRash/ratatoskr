@@ -79,10 +79,6 @@ impl BridgeAttachment {
         }
     }
 
-    fn args(&self) -> Result<Vec<u8>> {
-        Ok(rtk_codec::to_vec(self)?)
-    }
-
     /// The wording the ceremony shows for these arguments.
     pub(crate) fn render(&self, space: SpaceId) -> String {
         let mode = match self.mode {
@@ -108,6 +104,35 @@ impl BridgeAttachment {
             self.stance,
             self.statement
         )
+    }
+}
+
+/// A registration whose approval covers deliveries that do not exist yet: what the approvers
+/// sign, and whose approval of it never counts.
+pub(crate) trait Standing: Serialize + Clone + Send + Sync + 'static {
+    const OP: &'static str;
+    fn registration(&self) -> RegistrationId;
+    fn scope(&self, space: SpaceId) -> ApprovalScope;
+    /// The requester (PRD §6.9), and anyone the registration itself admits.
+    fn excluded(&self) -> Vec<PrincipalId>;
+    /// The request every approval of this registration names: one registration, one request.
+    fn request_id(&self) -> RequestId {
+        RequestId::from_bytes(*self.registration().as_bytes())
+    }
+    fn args(&self) -> Result<Vec<u8>> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+}
+impl Standing for BridgeAttachment {
+    const OP: &'static str = OP;
+    fn registration(&self) -> RegistrationId {
+        self.registration
+    }
+    fn scope(&self, space: SpaceId) -> ApprovalScope {
+        BridgeAttachment::scope(self, space)
+    }
+    fn excluded(&self) -> Vec<PrincipalId> {
+        vec![self.bridge, self.attacher]
     }
 }
 
@@ -159,19 +184,20 @@ impl StandingApproval {
     }
 }
 
-/// The approvers an attachment's approvals are counted against: the space's members who hold
+/// The approvers a registration's approvals are counted against: the space's members who hold
 /// `approval:sign`, never the attacher, who is the requester (as for every other request, PRD
 /// §6.9), and never the bridge being attached.
 fn named_approvers(
     record: &SpaceRecord,
-    attachment: &BridgeAttachment,
+    standing: &impl Standing,
     now: Timestamp,
 ) -> BTreeSet<PrincipalId> {
+    let excluded = standing.excluded();
     record
         .policy
         .rights
         .keys()
-        .filter(|principal| **principal != attachment.bridge && **principal != attachment.attacher)
+        .filter(|principal| !excluded.contains(principal))
         .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
@@ -179,17 +205,17 @@ fn named_approvers(
 
 /// The decision an attachment's approvals are judged against, as the attacher's own commit point
 /// sees it. A bridge judging the same approvals later changes what it cannot know.
-fn decision<'a>(
+fn decision<'a, S: Standing>(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &SpaceRecord,
-    attachment: &'a BridgeAttachment,
+    attachment: &'a S,
     args: &'a [u8],
     schema: &'a str,
 ) -> Result<Decision<'a>> {
     Ok(Decision {
         space: record.space,
         generation: record.policy.generation,
-        op: OP,
+        op: S::OP,
         args,
         schema,
         scope: attachment.scope(record.space),
@@ -203,8 +229,8 @@ fn decision<'a>(
     })
 }
 
-fn schema(ctx: &crate::endpoint::Ctx<'_>) -> String {
-    ctx.inner.registry.resolve(OP).args_schema_id
+fn schema<S: Standing>(ctx: &crate::endpoint::Ctx<'_>) -> String {
+    ctx.inner.registry.resolve(S::OP).args_schema_id
 }
 
 fn ask_key(space: SpaceId, request: RequestId) -> Vec<u8> {
@@ -243,7 +269,80 @@ pub(crate) fn record_ask(
     )
 }
 
+/// The registry operation registering an egress webhook is.
+pub const EGRESS_OP: &str = "webhook:register";
+
+/// An egress webhook the space is asked to approve (PRD §17.3 "Registration rights"): the member's
+/// endpoint will send matching messages, as plaintext, to a sink outside Ratatoskr.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressWebhook {
+    pub registration: RegistrationId,
+    /// Whose endpoint sends. Its own approval never counts, as for a bridge.
+    pub registrant: PrincipalId,
+    pub selector: String,
+    /// What the registration's own text says of the sink, its effect scope, its signing and what
+    /// control is lost.
+    pub statement: String,
+    /// The digest of the whole registration, so nothing about it can change after approval.
+    pub digest: [u8; 32],
+    pub reach_bound: u64,
+    pub expires: Timestamp,
+}
+impl EgressWebhook {
+    pub(crate) fn render(&self, space: SpaceId) -> String {
+        format!(
+            "Register egress webhook {} of {} in space {space}. {}\n",
+            self.registration, self.registrant, self.statement
+        )
+    }
+}
+impl Standing for EgressWebhook {
+    const OP: &'static str = EGRESS_OP;
+    fn registration(&self) -> RegistrationId {
+        self.registration
+    }
+    fn scope(&self, space: SpaceId) -> ApprovalScope {
+        ApprovalScope::Standing {
+            selector: format!(
+                "messages of space {space} matching {} sent by webhook {}",
+                self.selector, self.registration
+            ),
+            reach_bound: self.reach_bound,
+            expiry: self.expires,
+        }
+    }
+    fn excluded(&self) -> Vec<PrincipalId> {
+        vec![self.registrant]
+    }
+}
+
 impl Endpoint {
+    /// The request that asks the space to approve `webhook`, as for a bridge attachment.
+    pub async fn egress_webhook_request(
+        &self,
+        space: SpaceId,
+        webhook: &EgressWebhook,
+    ) -> Result<ApprovalRequest> {
+        self.standing_request(space, webhook).await
+    }
+    /// Judge the approvals held for `webhook` as its commit point does.
+    pub async fn egress_webhook_approval(
+        &self,
+        space: SpaceId,
+        webhook: &EgressWebhook,
+    ) -> Result<StandingApproval> {
+        self.standing_approval(space, webhook).await
+    }
+    /// Spend the approvals `webhook` relied on.
+    pub async fn consume_egress_webhook_approval(
+        &self,
+        space: SpaceId,
+        webhook: &EgressWebhook,
+        standing: &StandingApproval,
+    ) -> Result<()> {
+        self.consume_standing(space, webhook, standing).await
+    }
+
     /// The request that asks the space to approve `attachment`: send it with
     /// [`request_approval`](Self::request_approval) so the approvers see it, and approve it with
     /// [`approve`](Self::approve) and [`approve_with_ceremony`](Self::approve_with_ceremony).
@@ -251,6 +350,48 @@ impl Endpoint {
         &self,
         space: SpaceId,
         attachment: &BridgeAttachment,
+    ) -> Result<ApprovalRequest> {
+        self.standing_request(space, attachment).await
+    }
+
+    /// The approval request someone sent in `message`, for this member to decide with
+    /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
+    /// the requester wrote beside them is.
+    pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
+        self.run_changed(move |ctx| {
+            crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let rtk_proto::Payload::ApprovalRequest(ask) =
+                rtk_proto::SealedBody::from_plaintext(&plaintext)?.payload
+            else {
+                return Err(Outcome::Malformed.into());
+            };
+            // Only a decision a human confirms is prepared this way: nothing here may turn into a
+            // signed approval on the asking caller's word.
+            if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(ApprovalRequest {
+                space: message.space,
+                thread: held.header.statement.thread,
+                request: ask.request_id,
+                request_generation: ask.request_generation,
+                op: ask.op,
+                args: ask.args,
+                scope: ask.scope,
+            })
+        })
+        .await
+    }
+
+    async fn standing_request<S: Standing>(
+        &self,
+        space: SpaceId,
+        attachment: &S,
     ) -> Result<ApprovalRequest> {
         let attachment = attachment.clone();
         self.run(move |ctx| {
@@ -260,7 +401,7 @@ impl Endpoint {
                 thread: record.main_thread,
                 request: attachment.request_id(),
                 request_generation: ceremony::REQUEST_GENERATION,
-                op: OP.into(),
+                op: S::OP.into(),
                 args: attachment.args()?,
                 scope: attachment.scope(space),
             })
@@ -305,11 +446,19 @@ impl Endpoint {
         space: SpaceId,
         attachment: &BridgeAttachment,
     ) -> Result<StandingApproval> {
+        self.standing_approval(space, attachment).await
+    }
+
+    async fn standing_approval<S: Standing>(
+        &self,
+        space: SpaceId,
+        attachment: &S,
+    ) -> Result<StandingApproval> {
         let attachment = attachment.clone();
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let args = attachment.args()?;
-            let schema = schema(ctx);
+            let schema = schema::<S>(ctx);
             let request = attachment.request_id();
             let held =
                 approval::held_for(ctx, space, request, None, |owner| owner == (space, request))?;
@@ -330,6 +479,15 @@ impl Endpoint {
         &self,
         space: SpaceId,
         attachment: &BridgeAttachment,
+        standing: &StandingApproval,
+    ) -> Result<()> {
+        self.consume_standing(space, attachment, standing).await
+    }
+
+    async fn consume_standing<S: Standing>(
+        &self,
+        space: SpaceId,
+        attachment: &S,
         standing: &StandingApproval,
     ) -> Result<()> {
         let request = attachment.request_id();
@@ -358,12 +516,22 @@ impl Endpoint {
         standing: &StandingApproval,
         at: Timestamp,
     ) -> Result<()> {
+        self.verify_standing(space, attachment, standing, at).await
+    }
+
+    async fn verify_standing<S: Standing>(
+        &self,
+        space: SpaceId,
+        attachment: &S,
+        standing: &StandingApproval,
+        at: Timestamp,
+    ) -> Result<()> {
         let attachment = attachment.clone();
         let standing = standing.clone();
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let args = attachment.args()?;
-            let schema = schema(ctx);
+            let schema = schema::<S>(ctx);
             let held: Vec<Held> = standing
                 .approvals
                 .iter()

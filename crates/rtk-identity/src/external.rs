@@ -460,7 +460,7 @@ impl ExternalRoleBinding {
         #[cfg(not(feature = "openpgp"))]
         {
             let _ = armored;
-            Err(IdentityError::OpenPgpUnavailable)
+            Err(IdentityError::ExternalKeyUnavailable)
         }
         #[cfg(feature = "openpgp")]
         {
@@ -509,7 +509,7 @@ pub fn verify_openpgp_revocation(
     #[cfg(not(feature = "openpgp"))]
     {
         let _ = (key, certificate, revocation, sequenced_at);
-        Err(IdentityError::OpenPgpUnavailable)
+        Err(IdentityError::ExternalKeyUnavailable)
     }
     #[cfg(feature = "openpgp")]
     {

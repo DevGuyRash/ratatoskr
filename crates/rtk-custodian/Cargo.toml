@@ -40,7 +40,7 @@ adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
 adapter-reference = ["adapter-http"]
 # Cryptographic signing and MAC adapters: git commit objects and sshsig, JWT, Standard Webhooks
 # signing and verification (the ingest `verify-mac` operation).
-adapter-crypto = ["dep:ssh-key"]
+adapter-crypto = ["dep:ssh-key", "dep:rtk-webhooks"]
 # Decryption adapters over CCA-secure formats only: age, HPKE and integrity-protected OpenPGP.
 adapter-decrypt = ["dep:age", "dep:pgp", "dep:hpke-rs", "dep:hpke-rs-crypto", "dep:hpke-rs-rust-crypto"]
 # The custodian state store on PostgreSQL (the default store is SQLite).
@@ -64,6 +64,7 @@ rtk-secrets.workspace = true
 rtk-delivery.workspace = true
 rtk-net.workspace = true
 rtk-links.workspace = true
+rtk-webhooks = { workspace = true, optional = true }
 rtk-ipc.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
@@ -113,6 +114,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true
 rtk-testkit.workspace = true
+rtk-webhooks.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 rustls.workspace = true

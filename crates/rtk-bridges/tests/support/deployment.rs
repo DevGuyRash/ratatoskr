@@ -17,6 +17,8 @@ pub struct Deployment {
     pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
     pub ca: TestCa,
     pub port: u16,
+    /// The one address inside this host the broker may send a webhook to.
+    pub hook_port: u16,
     pub dir: tempfile::TempDir,
 }
 impl Deployment {
@@ -43,6 +45,7 @@ impl Deployment {
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
         let leases = Leases::single(keys.broker_id());
+        let hook_port = rtk_testkit::free_port();
         let broker = BrokerBuilder::new(
             SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
             SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
@@ -82,6 +85,7 @@ impl Deployment {
             namespace: None,
             probationary: false,
         }])
+        .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
         .start()
         .await
         .unwrap();
@@ -91,6 +95,7 @@ impl Deployment {
             broker,
             ca,
             port,
+            hook_port,
             dir,
         }
     }

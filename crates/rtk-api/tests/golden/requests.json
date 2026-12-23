@@ -22,6 +22,13 @@
     "scope": "space",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "approval.propose": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
   "approval.revoke": {
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1055,7 +1062,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "stance": {
       "class": "e3-at-most-once"
-    }
+    },
+    "include": [
+      "kind",
+      "wake-granted"
+    ],
+    "signing_handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "webhook.remove": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"

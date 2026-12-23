@@ -101,6 +101,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             key_package_ref: kp.reference(),
             inviter_principal: alice.certificate.principal,
             join_consent: Some(identity_consent),
+            sequenced_at: w.now,
         };
         let policy = EndpointAdmissionPolicy {
             space: target,

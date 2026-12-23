@@ -29,6 +29,13 @@ pub const STATUS: &str = "link.deposit-status";
 /// The endpoint reports the sequenced message: `Signed<DepositLanded>`; the reply is empty.
 pub const LANDED: &str = "link.deposit-landed";
 
+/// The receiving endpoint refuses one task for good: `Signed<DepositReject>`; the reply is
+/// empty. Nothing is redeemed, and a poster still waiting is told.
+pub const REJECT: &str = "link.deposit-reject";
+/// The content type of the answer to a `POST` whose deposit was redeemed but has not yet
+/// landed in the space.
+pub const PENDING_CONTENT: &str = "application/vnd.ratatoskr.deposit-pending";
+
 /// The most deposit tasks one poll returns.
 pub const MAX_TASKS: usize = 16;
 
@@ -69,6 +76,16 @@ pub struct DepositScreen {
     pub screened: crate::dropbox::ScreenedDeposit,
 }
 statement!(DepositScreen, "ratatoskr.link.deposit-screen/1");
+
+/// The receiving endpoint's refusal of one task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepositReject {
+    pub space: SpaceId,
+    pub link: LinkId,
+    pub task: [u8; 32],
+    pub outcome: Outcome,
+}
+statement!(DepositReject, "ratatoskr.link.deposit-reject/1");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepositStatus {
@@ -144,6 +161,19 @@ pub struct ReceiverIdentity(age::x25519::Identity);
 impl ReceiverIdentity {
     pub fn generate() -> Self {
         Self(age::x25519::Identity::generate())
+    }
+    /// The identity a custodian derives for one box from its own key material, so that it keeps
+    /// no key per box.
+    pub fn from_secret(secret: &[u8; 32]) -> Result<Self> {
+        Ok(Self(crate::linkbox::identity_from_secret(secret)?))
+    }
+    /// Open a sealed deposit of a secret box. Only the custodian holding the box's identity
+    /// calls this.
+    pub fn open_sealed(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let binary = crate::linkbox::bounded_age(ciphertext)?;
+        Ok(zeroize::Zeroizing::new(
+            age::decrypt(&self.0, &binary).map_err(|_| Error::denied())?,
+        ))
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 256 {
