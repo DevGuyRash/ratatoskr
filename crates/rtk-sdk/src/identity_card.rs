@@ -191,11 +191,7 @@ fn devices_digest(card: &IdentityCard) -> Result<[u8; 32]> {
 /// The cards of all members of `space` but `newcomer`, which joins only if it can check the
 /// certificate of every device in the group. Fails with `policy-input-stale` while the log does
 /// not show the devices of one of them.
-fn members(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    newcomer: PrincipalId,
-) -> Result<Vec<IdentityCard>> {
+fn members(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Vec<IdentityCard>> {
     let members: BTreeSet<_> = crate::space::roster(ctx, space)?
         .into_iter()
         .map(|member| member.principal)
@@ -451,9 +447,7 @@ impl Endpoint {
             ciphertext_hash: place.hash,
         };
         let space = welcome.invitation.statement.space;
-        let cards = self
-            .fetch_sealed(space, &sealed, place.size, blobs)
-            .await?;
+        let cards = self.fetch_sealed(space, &sealed, place.size, blobs).await?;
         self.run_changed(move |ctx| {
             let cards: Vec<IdentityCard> = rtk_codec::from_slice_with_limits(
                 &cards,

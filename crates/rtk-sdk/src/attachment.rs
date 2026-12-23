@@ -573,8 +573,7 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let count = size.max(1).div_ceil(CHUNK_SIZE as u64);
-        let mut opener =
-            AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
+        let mut opener = AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
         let mut plaintext = Zeroizing::new(Vec::new());
         for index in 0..count {
             let bytes = blobs
