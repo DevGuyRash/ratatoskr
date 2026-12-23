@@ -961,7 +961,16 @@ pub(crate) fn compact_approval(proposal: &Proposal) -> Result<Proposal> {
     Ok(result)
 }
 pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Proposal> {
-    let mut typed: TypedDecision = crate::store::stored("ceremony decision", &proposal.decision)?;
+    let typed = crate::store::stored("ceremony decision", &proposal.decision)?;
+    with_args(proposal, typed, args)
+}
+/// [`restore_approval`] of a proposal another member sent, or `None` where it decided something
+/// else. One that does not decode is that member's fault, not a fault of this endpoint's storage.
+pub(crate) fn restore_received(proposal: &Proposal, args: &[u8]) -> Result<Option<Proposal>> {
+    let typed = rtk_codec::from_slice(&proposal.decision)?;
+    Ok(with_args(proposal, typed, args).ok())
+}
+fn with_args(proposal: &Proposal, mut typed: TypedDecision, args: &[u8]) -> Result<Proposal> {
     let TypedDecision::HumanApproval(value) = &mut typed else {
         return Err(Outcome::Malformed.into());
     };

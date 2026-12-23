@@ -454,19 +454,18 @@ async fn admit_offer(
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
-/// read it. The bridge adopts the attachment from this message and nothing else.
-pub async fn publish(
+/// read it. The space's members judge it where it is sequenced: the attachment begins there.
+pub async fn announce(
     endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
     registration: &Registration,
-) -> Result<()> {
+) -> Result<rtk_sdk::OutboxId> {
     let config = registration.config();
     let bridge = registration
         .bridge()
         .await?
         .ok_or(Error(Outcome::NotFound))?;
     let info = endpoint.space_info(config.space).await.map_err(mapped)?;
-    let outbox = endpoint
+    endpoint
         .send(rtk_sdk::Compose::new(
             config.space,
             info.main_thread,
@@ -479,13 +478,24 @@ pub async fn publish(
             )?),
         ))
         .await
-        .map_err(mapped)?;
+        .map_err(mapped)
+}
+
+/// [`announce`] the attachment and wait until it stands.
+pub async fn publish(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let outbox = announce(endpoint, registration).await?;
     client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
     Ok(())
 }
 
 /// Detach: journal-first. Once this returns the authority journal records the removal; the
 /// bridge endpoint observes it before its next post, and queued work never reaches the platform.
+/// The members read what the bridge seals and none of them reads that journal, so the caller then
+/// ends the attachment in the space ([`rtk_sdk::Endpoint::announce_detached`]).
 pub async fn detach(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
@@ -498,12 +508,6 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
-    // The bridge is still a member: whoever reads it is told that it speaks for the platform no
-    // more. Detaching again says so again, should this not have been queued.
-    endpoint
-        .announce_detached(registration.config().space, registration.config().id)
-        .await
-        .map_err(mapped)?;
     journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 

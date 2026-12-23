@@ -794,7 +794,12 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
-    Ok(if name == crate::space_management::LEAVE_CONTROL {
+    // The end of a bridge's attachment stops content from leaving, so nothing holds it up.
+    let ends = [
+        crate::space_management::LEAVE_CONTROL,
+        crate::bridge_approval::DETACHED,
+    ];
+    Ok(if ends.contains(&name.as_str()) {
         true
     } else if name == space::ADMISSION_CONTROL {
         verdict(space::check_admission_data(

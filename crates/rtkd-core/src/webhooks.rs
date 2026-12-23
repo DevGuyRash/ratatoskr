@@ -1539,7 +1539,7 @@ impl Round<'_> {
             rtk_proto::Payload::External(payload) => Some(
                 endpoint
                     .external(
-                        config.space,
+                        job.message,
                         view.facts.author,
                         view.facts.at,
                         payload.clone(),

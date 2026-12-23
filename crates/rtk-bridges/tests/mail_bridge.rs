@@ -699,7 +699,7 @@ async fn signed_mail() {
                 let read = s
                     .alice
                     .endpoint
-                    .external(s.space, view.facts.author, view.facts.at, payload)
+                    .external(row.message, view.facts.author, view.facts.at, payload)
                     .await
                     .unwrap();
                 if String::from_utf8(read.body.clone()).unwrap().trim_end() == text {
