@@ -170,6 +170,14 @@ impl From<StoredEvent> for VerifiedEvent {
 }
 
 impl VerifiedEvent {
+    /// A Teams `adaptiveCard/action`, whose sender's client waits for a typed answer.
+    pub(crate) fn is_card_action(&self) -> bool {
+        self.platform == Platform::Teams
+            && serde_json::from_slice::<serde_json::Value>(&self.body).is_ok_and(|event| {
+                event.get("type").and_then(|v| v.as_str()) == Some("invoke")
+                    && event.get("name").and_then(|v| v.as_str()) == Some("adaptiveCard/action")
+            })
+    }
     /// Authenticated file metadata. Binary content is fetched separately through custody
     /// and re-encrypted with the SDK; platform URLs never become native attachment keys.
     pub fn files(&self) -> Result<Vec<Result<IncomingFile>>> {

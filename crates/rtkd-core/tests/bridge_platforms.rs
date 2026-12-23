@@ -884,6 +884,46 @@ async fn discord() {
         serde_json::to_value(r.base.bob.principal).unwrap()
     );
 
+    // Bob uses a slash command. Discord shows it as failed unless it is answered in three seconds;
+    // it is, though Discord stumbles over the first try, and he alone is told that nothing has run.
+    r.fake.fail_next(Fault::RateLimited);
+    let options = serde_json::json!([{"name": "service", "type": 3, "value": "web"}]);
+    let used = r.fake.command("human-3", "deploy", options);
+    awaited("the command to be answered", || async {
+        r.fake.told(&used).is_some()
+    })
+    .await;
+    let (waited, answer) = r.fake.told(&used).unwrap();
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    assert_eq!(
+        (&answer["type"], &answer["data"]["flags"]),
+        (&4.into(), &64.into())
+    );
+    let told = answer["data"]["content"].as_str().unwrap();
+    assert!(told.contains("Nothing has run") && told.contains("confirms it"));
+    // It is a proposal for Bob, and runs as nobody's operation until he confirms it.
+    awaited("the proposal to reach Bob", || async {
+        r.heard()
+            .await
+            .iter()
+            .any(|message| message["operation"]["name"] == "deploy")
+    })
+    .await;
+    // The session drops and repeats the command: it is not answered or proposed again.
+    r.fake.disconnect(false);
+    r.fake.repeat_last();
+    r.fake.says("human-3", "did that work", false);
+    r.hears("did that work").await;
+    assert_eq!(r.fake.told(&used).unwrap(), (waited, answer));
+    assert_eq!(
+        r.heard()
+            .await
+            .iter()
+            .filter(|message| message["operation"]["name"] == "deploy")
+            .count(),
+        1
+    );
+
     r.burn(message).await;
     awaited("the message to be deleted", || async {
         r.fake.posts()[0].deleted
@@ -1087,6 +1127,33 @@ async fn teams() {
         serde_json::to_value(r.base.bob.principal).unwrap()
     );
     assert_eq!(r.heard_texts().await, ["I will be late", "Bob here"]);
+
+    // A card's button waits for a typed answer, which its client shows whoever pressed it. A
+    // command typed to a bot is an ordinary message, and the 200 it got is all it waits for.
+    let mut pressed = r
+        .fake
+        .activity("invoke", "activity-4", "user-9", "", false, seconds());
+    let mut body: serde_json::Value = serde_json::from_slice(&pressed.body).unwrap();
+    body["name"] = "adaptiveCard/action".into();
+    body["value"] = serde_json::json!({"action": {"type": "Action.Execute", "verb": "deploy"}});
+    pressed.body = serde_json::to_vec(&body).unwrap();
+    let (status, answer) = pressed.answered(&r.ca, &r.url).await;
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!((status, &answer["statusCode"]), (200, &200.into()));
+    assert_eq!(answer["type"], "application/vnd.microsoft.activity.message");
+    assert!(
+        answer["value"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing has run")
+    );
+    awaited("the button to be heard", || async {
+        r.heard()
+            .await
+            .iter()
+            .any(|message| message["operation"]["name"] == "teams.action")
+    })
+    .await;
 
     r.burn(message).await;
     awaited("the activity to be deleted", || async {

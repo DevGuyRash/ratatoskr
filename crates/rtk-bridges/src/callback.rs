@@ -46,6 +46,8 @@ pub enum Check<A, G> {
 pub enum Answer {
     /// Stored, or authentic and nothing to take in. The platform does not retry.
     Accepted,
+    /// Stored, and whoever pressed a card's button is told what becomes of it.
+    Proposed,
     /// Not authentic, or not in the platform's grammar.
     Refused(Outcome),
     /// Authentic or not yet decided, and not stored: the platform should send it again.
@@ -66,7 +68,7 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
         let deadline =
             std::time::Duration::from_millis(rtk_types::defaults::INGEST_ACK_DEADLINE.as_millis());
         match tokio::time::timeout(deadline, self.take(headers, body)).await {
-            Ok(Ok(())) => Answer::Accepted,
+            Ok(Ok(asked)) => asked,
             Ok(Err(Error(outcome))) => match outcome {
                 Outcome::Malformed
                 | Outcome::SignatureInvalid
@@ -81,7 +83,7 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
         }
     }
 
-    async fn take(&self, headers: &http::HeaderMap, body: Zeroizing<Vec<u8>>) -> Result<()> {
+    async fn take(&self, headers: &http::HeaderMap, body: Zeroizing<Vec<u8>>) -> Result<Answer> {
         // Before an attachment is ready there is nowhere for an event to go, and nothing about
         // it is kept; the platform is asked to try again.
         let mut serving = Vec::new();
@@ -140,7 +142,7 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
             Delivered::Event(event) => event,
             Delivered::Ignored(outcome) => {
                 tracing::debug!(%outcome, "platform delivery acknowledged and not taken in");
-                return Ok(());
+                return Ok(Answer::Accepted);
             }
         };
         // The hook reports the whole repository or bot: what was said in a conversation this
@@ -155,9 +157,16 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
                 .iter()
                 .any(|registration| message.addressed_to(registration.config()))
         {
-            return Ok(());
+            return Ok(Answer::Accepted);
         }
-        store_event(&self.bridge.store, source, event).await
+        // A Teams card's button waits for its answer; a command there is an ordinary message.
+        let waits = event.is_card_action();
+        store_event(&self.bridge.store, source, event).await?;
+        Ok(if waits {
+            Answer::Proposed
+        } else {
+            Answer::Accepted
+        })
     }
 }
 
@@ -246,7 +255,6 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for GithubSecret<A, G> {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         Err(rtk_webhooks::Error::new(
             Outcome::CapabilityAbsent,

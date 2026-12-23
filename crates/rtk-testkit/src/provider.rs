@@ -70,20 +70,24 @@ pub struct Callback {
 impl Callback {
     /// Deliver to `url`, whose certificate `ca` issued. Returns the status the provider sees.
     pub async fn deliver(&self, ca: &TestCa, url: &str) -> u16 {
+        self.answered(ca, url).await.0
+    }
+    /// The same, with what the answer says.
+    pub async fn answered(&self, ca: &TestCa, url: &str) -> (u16, String) {
         let client = reqwest::Client::builder()
             .tls_certs_only([reqwest::Certificate::from_der(&ca.cert_der()).expect("the test CA")])
             .no_proxy()
             .build()
             .expect("a client");
-        client
+        let response = client
             .post(url)
             .headers(self.headers.clone())
             .body(self.body.clone())
             .send()
             .await
-            .expect("the bridge answers")
-            .status()
-            .as_u16()
+            .expect("the bridge answers");
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap_or_default())
     }
 }
 
@@ -122,6 +126,14 @@ struct Inner {
     session: Option<Session>,
     identified: usize,
     resumed: usize,
+    /// Discord commands and buttons someone used, by their ID.
+    interactions: BTreeMap<String, Interaction>,
+}
+struct Interaction {
+    token: String,
+    used: std::time::Instant,
+    /// The one answer it took, and how long that was in coming.
+    answer: Option<(std::time::Duration, Value)>,
 }
 
 pub struct ProviderFake {
@@ -183,6 +195,7 @@ impl ProviderFake {
             session: None,
             identified: 0,
             resumed: 0,
+            interactions: BTreeMap::new(),
         }));
         let connector = (provider == Provider::Teams).then(Connector::new);
         let jwks = connector
@@ -504,6 +517,34 @@ impl ProviderFake {
         self.dispatch("MESSAGE_CREATE", message);
         id
     }
+    /// Someone uses a slash command in the guild's channel. Their client shows it as failed unless
+    /// it is answered over the API within three seconds. Returns the interaction's ID.
+    pub fn command(&self, user: &str, name: &str, options: Value) -> String {
+        let id = snowflake();
+        let token = random_hex();
+        lock(&self.state).interactions.insert(
+            id.clone(),
+            Interaction {
+                token: token.clone(),
+                used: std::time::Instant::now(),
+                answer: None,
+            },
+        );
+        self.dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": id, "application_id": known::BOT, "type": 2, "token": token, "version": 1,
+                "guild_id": known::GUILD, "channel_id": known::CHANNEL,
+                "member": {"user": {"id": user, "username": user}},
+                "data": {"id": "1", "name": name, "type": 1, "options": options},
+            }),
+        );
+        id
+    }
+    /// What the person who used `interaction` was told, and how long they waited for it.
+    pub fn told(&self, interaction: &str) -> Option<(std::time::Duration, Value)> {
+        lock(&self.state).interactions[interaction].answer.clone()
+    }
     /// The gateway tells of a message this fake holds, as it does for the bot's own.
     pub fn tells(&self, post: &Posted) {
         self.dispatch(
@@ -724,6 +765,13 @@ impl Inner {
                 json!({"token_type": "Bearer", "expires_in": 3599, "access_token": token}),
             ));
         }
+        if let Some(rest) = path.strip_prefix("/api/v10/interactions/") {
+            assert!(
+                authorization.is_none(),
+                "an interaction's own token authorizes its answer"
+            );
+            return Some(self.told(rest, body));
+        }
         if !self.authorized(authorization) {
             return Some(json_reply(401, json!({"message": "Bad credentials"})));
         }
@@ -744,6 +792,36 @@ impl Inner {
             None => {}
         }
         Some(self.write(method, path, headers, body))
+    }
+
+    /// `{id}/{token}/callback`: one answer, within three seconds of its use.
+    fn told(&mut self, path: &str, body: &[u8]) -> Response {
+        let mut parts = path.split('/');
+        let (id, token) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let faulty = self.faults.pop_front().is_some();
+        let known = self
+            .interactions
+            .get_mut(id)
+            .filter(|held| held.token == token && parts.next() == Some("callback"))
+            .filter(|held| held.used.elapsed() < std::time::Duration::from_secs(3));
+        let Some(interaction) = known else {
+            return json_reply(
+                404,
+                json!({"code": 10062, "message": "Unknown interaction"}),
+            );
+        };
+        if faulty {
+            return json_reply(500, json!({"message": "Internal Server Error"}));
+        }
+        if interaction.answer.is_some() {
+            return json_reply(
+                400,
+                json!({"code": 40060, "message": "Interaction has already been acknowledged."}),
+            );
+        }
+        let answer = serde_json::from_slice(body).expect("a JSON answer");
+        interaction.answer = Some((interaction.used.elapsed(), answer));
+        StatusCode::NO_CONTENT.into_response()
     }
 
     fn authorized(&self, authorization: Option<&str>) -> bool {
