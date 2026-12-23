@@ -1941,7 +1941,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up/3:request",
+      "$id": "urn:ratatoskr:cli.json.up/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -2636,7 +2636,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -2771,7 +2771,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2830,7 +2830,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3270,7 +3270,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -3974,7 +3974,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/5:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -4799,7 +4799,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/4:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -4903,7 +4903,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/4:request",
+      "$id": "urn:ratatoskr:cli.json.dm/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -13285,7 +13285,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13349,7 +13349,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read one role document.",
@@ -13376,6 +13376,171 @@
     "description": "Create a sequenced role document naming its rights, holders and reason.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -13398,8 +13563,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13453,6 +13625,7 @@
             "role",
             "if_generation",
             "rights",
+            "constraints",
             "holders",
             "parents",
             "reason"
@@ -13463,18 +13636,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create/4:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13528,6 +13721,7 @@
         "role",
         "if_generation",
         "rights",
+        "constraints",
         "holders",
         "parents",
         "reason"
@@ -13543,6 +13737,171 @@
     "description": "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -13565,8 +13924,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13620,6 +13986,7 @@
             "role",
             "if_generation",
             "rights",
+            "constraints",
             "holders",
             "parents",
             "reason"
@@ -13630,18 +13997,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit/4:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13695,6 +14082,7 @@
         "role",
         "if_generation",
         "rights",
+        "constraints",
         "holders",
         "parents",
         "reason"
@@ -13710,6 +14098,171 @@
     "description": "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -13732,8 +14285,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13787,6 +14347,7 @@
             "role",
             "if_generation",
             "rights",
+            "constraints",
             "holders",
             "parents",
             "reason"
@@ -13797,18 +14358,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority/4:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13862,6 +14443,7 @@
         "role",
         "if_generation",
         "rights",
+        "constraints",
         "holders",
         "parents",
         "reason"

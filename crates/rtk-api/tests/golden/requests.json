@@ -670,7 +670,8 @@
     "role": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "holders": [],
-    "reason": "review rights"
+    "reason": "review rights",
+    "constraints": []
   },
   "role.edit": {
     "expires": null,
@@ -680,7 +681,8 @@
     "role": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "holders": [],
-    "reason": "review rights"
+    "reason": "review rights",
+    "constraints": []
   },
   "role.get": {
     "role": "",
@@ -699,7 +701,8 @@
     "role": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "holders": [],
-    "reason": "review rights"
+    "reason": "review rights",
+    "constraints": []
   },
   "run": {
     "command": [],

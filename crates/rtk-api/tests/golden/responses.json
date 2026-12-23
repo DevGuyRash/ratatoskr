@@ -758,11 +758,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/4"
+    "schema": "cli.json.dm/5"
   },
   "enroll": {
     "operation": "enroll",
@@ -8239,11 +8242,13 @@
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],
         "authority_generation": 1,
-        "edit": null
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/4"
+    "schema": "cli.json.role.create/5"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8262,11 +8267,13 @@
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],
         "authority_generation": 1,
-        "edit": null
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/4"
+    "schema": "cli.json.role.edit/5"
   },
   "role.get": {
     "operation": "role.get",
@@ -8285,11 +8292,13 @@
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],
         "authority_generation": 1,
-        "edit": null
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.get/3"
+    "schema": "cli.json.role.get/4"
   },
   "role.list": {
     "operation": "role.list",
@@ -8308,14 +8317,16 @@
             "version": 3,
             "holders": [],
             "authority_generation": 1,
-            "edit": null
+            "edit": null,
+            "constraints": [],
+            "expires": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.list/3"
+    "schema": "cli.json.role.list/4"
   },
   "role.replace-authority": {
     "operation": "role.replace-authority",
@@ -8334,11 +8345,13 @@
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],
         "authority_generation": 1,
-        "edit": null
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/4"
+    "schema": "cli.json.role.replace-authority/5"
   },
   "run": {
     "operation": "run",
@@ -8487,11 +8500,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/4"
+    "schema": "cli.json.space.create/5"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -8506,11 +8522,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/5"
+    "schema": "cli.json.space.fork/6"
   },
   "space.get": {
     "operation": "space.get",
@@ -8525,11 +8544,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.get/3"
+    "schema": "cli.json.space.get/4"
   },
   "space.invite": {
     "operation": "space.invite",
@@ -8578,14 +8600,17 @@
               "template.team"
             ],
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "label_text": ""
+            "label_text": "",
+            "confirmation": {
+              "state": "confirmed"
+            }
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.list/3"
+    "schema": "cli.json.space.list/4"
   },
   "space.policy.set_envelope": {
     "operation": "space.policy.set_envelope",
@@ -8622,11 +8647,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/4"
+    "schema": "cli.json.space.update/5"
   },
   "state.history": {
     "operation": "state.history",
@@ -8719,11 +8747,14 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/4"
+    "schema": "cli.json.template.apply/5"
   },
   "template.get": {
     "operation": "template.get",
@@ -8831,12 +8862,15 @@
             "template.team"
           ],
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "label_text": ""
+          "label_text": "",
+          "confirmation": {
+            "state": "confirmed"
+          }
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/3"
+    "schema": "cli.json.up/4"
   },
   "webhook.get": {
     "operation": "webhook.get",
