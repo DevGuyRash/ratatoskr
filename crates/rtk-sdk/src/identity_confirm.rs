@@ -152,7 +152,9 @@ impl Endpoint {
                         ctx.tx.put(
                             REMOVAL_DECIDED,
                             device.as_bytes(),
-                            &rtk_broker::wire::RemovalGround::Confirmed(Box::new(confirmation)),
+                            &rtk_broker::wire::RemovalGround::Confirmed(Box::new(
+                                confirmation.clone(),
+                            )),
                         )?;
                         Confirmed::Done(IdentityOutcome::RemovalDecided(device))
                     }

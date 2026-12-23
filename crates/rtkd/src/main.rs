@@ -1915,7 +1915,6 @@ async fn run(
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
                 context.agents.attach().await;
-                context.lifecycle.introductions.notify_one();
             })
         });
         // Keep the principal's identity journal current and publish its state in KT.
