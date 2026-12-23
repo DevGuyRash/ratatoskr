@@ -259,7 +259,6 @@ impl Custodian {
         found: impl Fn() -> bool,
     ) -> Result<Checked> {
         let now = self.now();
-        let me = self.inner.keys.custodian_id();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
             let mut record = txn
@@ -277,9 +276,13 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("lineage ledger missing"))?;
             let policy = record.bundle.policy.clone();
-            record
-                .state
-                .admit_comparison(&policy, me, use_name, now, &mut ledger)?;
+            record.state.admit_comparison(
+                &policy,
+                keys.named_in(&policy),
+                use_name,
+                now,
+                &mut ledger,
+            )?;
             if ledger.tier() == rtk_secrets::ledger::Tier::L {
                 txn.registry_mut().ledgers_mut().insert(lineage, ledger);
                 txn.put_handle(handle, record.clone());

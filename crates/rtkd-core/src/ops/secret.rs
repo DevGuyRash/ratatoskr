@@ -1,9 +1,6 @@
 use super::*;
 use rtk_crypto::OsRng;
-use rtk_custodian::{
-    PolicyBundle,
-    protocol::{CreatorContext, ValueSource},
-};
+use rtk_custodian::protocol::{CreatorContext, ValueSource};
 use rtk_policy::CapabilityIssuer;
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
 use rtk_secrets::{
@@ -12,8 +9,8 @@ use rtk_secrets::{
     custody::CapabilityEvidence,
     ledger::Charge,
     policy::{
-        Acknowledgments, ContainedForm, Destination, ParameterRule, PolicyCredential, Recipient,
-        Reveal, UseClause, UseForm, UsePolicy,
+        Acknowledgments, ContainedForm, Destination, ParameterRule, Recipient, Reveal, UseClause,
+        UseForm, UsePolicy,
     },
 };
 use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, UseClass};
@@ -260,6 +257,7 @@ async fn backup(
             "a custody backup needs the opt-in declaration, word for word",
         ));
     }
+    peer(&context)?.exports_custody()?;
     let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
         .decode(input.recovery_key.as_bytes())
         .ok()
@@ -416,12 +414,13 @@ async fn restore(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
+    peer(&context)?.exports_custody()?;
     let backup = input
         .backup
         .decode()
         .map_err(|_| Error::malformed("custody backup"))?;
     let connection = peer(&context)?.http_creator(endpoint.principal()).await?;
-    let plan = stage_restore(connection.socket(), connection.token(), &backup).await?;
+    let plan = stage_restore(&connection, &backup).await?;
     crate::api::completed(
         OperationId::SecretRestore,
         handoff(&connection, plan.request, None)?,
@@ -430,22 +429,24 @@ async fn restore(
 
 /// The handoff the CLI streams a value or recovery key through, straight to the custodian:
 /// its socket and request, with the creator channel's token beside the socket, readable only
-/// by this user.
+/// by this user. A system install's custodian, in whose directory the socket is, put it there.
 fn handoff(
     connection: &crate::custody::CreatorConnection,
     request: rtk_types::RequestId,
     proposal: Option<rtk_types::ProposalId>,
 ) -> Result<rtk_api::dto::SecretIngestPlan> {
-    let mut token_file =
-        rtk_crypto::private_fs::create(connection.socket().with_extension("token"))?;
-    token_file.write_all(
-        connection
-            .token()
-            .authorization_header()
-            .as_str()
-            .as_bytes(),
-    )?;
-    token_file.sync_all()?;
+    if connection.hands_off() {
+        let mut token_file =
+            rtk_crypto::private_fs::create(connection.socket().with_extension("token"))?;
+        token_file.write_all(
+            connection
+                .token()
+                .authorization_header()
+                .as_str()
+                .as_bytes(),
+        )?;
+        token_file.sync_all()?;
+    }
     Ok(rtk_api::dto::SecretIngestPlan {
         custodian_socket: connection.socket().to_string_lossy().into_owned(),
         request,
@@ -454,12 +455,11 @@ fn handoff(
 }
 
 async fn stage_restore(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     backup: &rtk_proto::CustodyBackup,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
     let body = serde_json::to_vec(backup).map_err(|_| Error::malformed("custody backup"))?;
-    custodian_request(socket, token, "/v1/restores", body).await
+    custodian_request(connection, "/v1/restores", body).await
 }
 
 async fn prepare_put(
@@ -669,7 +669,7 @@ async fn prepare_put(
     drop(_write);
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
-    let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
+    let plan = prepare_import(&connection, &import).await?;
     let plan = handoff(&connection, plan.request, Some(proposal.id))?;
     crate::api::completed(
         OperationId::SecretPut,
@@ -678,19 +678,17 @@ async fn prepare_put(
 }
 
 async fn prepare_import(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     import: &crate::ingest_http::HttpImport,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
     let body =
         serde_json::to_vec(import).map_err(|_| Error::malformed("secret import metadata"))?;
-    custodian_request(socket, token, "/v1/imports", body).await
+    custodian_request(connection, "/v1/imports", body).await
 }
 
 /// POST `body` to the custodian's creator listener and read the plan it answers.
 async fn custodian_request(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     route: &str,
     body: Vec<u8>,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
@@ -698,19 +696,19 @@ async fn custodian_request(
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
-    let stream = rtk_ipc::connect_stream(socket).await?;
+    let stream = rtk_ipc::connect_stream(connection.socket()).await?;
     let peer = rtk_ipc::peer_credentials(&stream)?;
-    if peer.uid != rtk_ipc::current_user_id() {
+    if peer.uid != connection.uid() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "custodian creator peer",
         ));
     }
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "custodian import channel"))?;
     let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let _ = connection.await;
+        let _ = driver.await;
     }));
     let request = Request::builder()
         .method("POST")
@@ -719,7 +717,7 @@ async fn custodian_request(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(
             http::header::AUTHORIZATION,
-            token.authorization_header().as_str(),
+            connection.token().authorization_header().as_str(),
         )
         .body(Full::new(Bytes::from(body)))
         .map_err(|_| Error::malformed("custodian import request"))?;
@@ -836,26 +834,7 @@ async fn plan_record(
             current.creator.root,
         ),
     };
-    let mut holder = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
-    let credential = PolicyCredential::mint(
-        policy.clone(),
-        &issuer,
-        holder,
-        endpoint.endpoint().now(),
-        policy.expires,
-        &mut OsRng,
-    )
-    .map_err(domain)?;
-    let bundle = PolicyBundle {
-        policy: policy.clone(),
-        root: None,
-        relays: Vec::new(),
-        token: credential.token().to_bytes(),
-        grant: None,
-    }
-    .encode()
-    .map_err(domain)?;
+    let bundle = crate::secret_state::policy_bundle(&policy, &issuer, endpoint.endpoint().now())?;
     let request = IngestRequest {
         space: metadata.space,
         display_name: metadata.display_name.clone(),
@@ -949,9 +928,11 @@ pub(crate) async fn plan_deposit(
     match crate::secret_state::load(&context.state_dir, handle) {
         Ok(held) => {
             // The same deposit again: the custodian is asked under the record already kept.
+            let issuer =
+                crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), &held)?;
             request.policy = crate::secret_state::policy_bundle(
-                endpoint.policy_keys(false).await?.as_ref(),
-                &held,
+                &held.policy,
+                &issuer,
                 endpoint.endpoint().now(),
             )?;
             record = held;
@@ -1496,6 +1477,17 @@ fn peer(context: &DispatchContext) -> Result<&crate::custody::CustodianPeer> {
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))
 }
 
+/// How long the person confirming lets something live, as a date and as the time from the proposal.
+fn lifetime(expires: rtk_types::Timestamp, from: rtk_types::Timestamp) -> String {
+    let minutes = expires.saturating_since(from).as_millis() / 60_000;
+    let (count, unit) = match minutes {
+        0..120 => (minutes, "minutes"),
+        120..2_880 => (minutes / 60, "hours"),
+        _ => (minutes / 1_440, "days"),
+    };
+    format!("until {} (about {count} {unit})", expires.rfc3339())
+}
+
 /// The confirming device renders these typed fields after obtaining ProposalGet, together with
 /// the controller grants it signed for the pass-through uses. It signs the custodian's
 /// activation-and-grants digest of exactly what it showed, never requester-supplied prose.
@@ -1511,22 +1503,23 @@ pub fn render_activation(
     }
     let mut text = match &created {
         None => format!(
-            "Activate imported secret {} for principal {} until {}. Importer already saw the value. Policy generation {}.\n",
+            "Activate imported secret {} for principal {} {}. Importer already saw the value. Policy generation {}.\n",
             policy.handle,
             policy.creator,
-            policy.expires.as_millis(),
+            lifetime(policy.expires, proposal.created_at),
             policy.generation.0
         ),
         Some(created) => format!(
-            "Activate secret {} ({:?}) for principal {} until {}. {} Policy generation {}.\n",
+            "Activate secret {} ({:?}) for principal {} {}. {} Policy generation {}.\n",
             policy.handle,
             created.display_name,
             policy.creator,
-            policy.expires.as_millis(),
+            lifetime(policy.expires, proposal.created_at),
             created.creation.rendered(),
             policy.generation.0
         ),
     };
+    text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
     use std::fmt::Write;
     for clause in &policy.uses {
         let _ = writeln!(
@@ -1542,12 +1535,12 @@ pub fn render_activation(
         let grant = &grant.statement;
         let _ = writeln!(
             text,
-            "Controller grant {:?} of use {:?} to principal {} at {:?} until {}: {}.",
+            "Controller grant {:?} of use {:?} to principal {} at {:?} {}: {}.",
             grant.kind,
             grant.use_name,
             grant.recipient,
             grant.destination,
-            grant.expires.as_millis(),
+            lifetime(grant.expires, proposal.created_at),
             grant.acknowledgment
         );
     }
@@ -2030,11 +2023,11 @@ pub fn render_reveal(
         let grant = &grant.statement;
         let _ = writeln!(
             text,
-            "Controller grant {:?} of {:?} to principal {} until {}: {}.",
+            "Controller grant {:?} of {:?} to principal {} {}: {}.",
             grant.kind,
             grant.use_name,
             grant.recipient,
-            grant.expires.as_millis(),
+            lifetime(grant.expires, proposal.created_at),
             grant.acknowledgment
         );
     }

@@ -83,6 +83,8 @@ impl Deployment {
             authorities: vec![pki.authority_cert.clone()],
             namespace: None,
             probationary: false,
+            generation: 0,
+            signers: None,
         }])
         .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
         .start()

@@ -1,0 +1,497 @@
+//! Both ends of a system install's custodian (PRD §17.5 "Linux, system install", §7.11, §25 F2).
+//!
+//! The custodian runs as a service of its own under the dedicated `rtk-custodian` user and
+//! admits exactly one client, the endpoint or bridge it was installed for, by `SO_PEERCRED` and
+//! a seed only the two of them are given. The class it states is SC-2; it is in force only
+//! while both sides find the construction whole: the installation unchanged and root's alone,
+//! the custodian's process under its own user with its keys private to that user, a release
+//! signer's record that the harness proved this construction with this build, and the
+//! statement's digest in the custodian key's KT entry. Each side checks again on every call, so
+//! damage to an installation withdraws the class at the next use, and S2 is refused.
+use super::{
+    Answer, Calls, Command, Conformance, ConformanceInput, CustodianClass, CustodianInfo, Opened,
+    decode, domain, encode, open_role,
+};
+use crate::{
+    Error, Result,
+    platform::ServiceSeparation,
+    service::{CONSTRUCTION, Installation, Service, credential, custody_root, notify_ready},
+    supervisor::token_from_entropy,
+};
+use rtk_ipc::{AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization};
+use rtk_types::Outcome;
+use std::{
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use zeroize::Zeroizing;
+
+/// The connections one custodian serves at once; its one client makes one per call.
+const MAX_CONNECTIONS: usize = 64;
+/// How long a connected client may take to state its call.
+const CALL_WAIT: Duration = Duration::from_secs(10);
+/// How long a client waits for an answer, as the supervised custodian's client does.
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// A call is preceded by the digest of the conformance statement its client has seen published,
+/// or zeroes while it has none it accepts.
+const DIGEST: usize = 32;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The class statement an installed custodian makes: the same document at every start of the
+/// same build, so that its digest stays the published one.
+fn stated(installation: &Installation) -> impl FnOnce([u8; 32]) -> ConformanceInput {
+    let record = installation.conformance();
+    if let Err(error) = &record {
+        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
+    }
+    move |build_digest| {
+        let issued_at = record
+            .as_ref()
+            .map(|record| record.conformance.issued_at)
+            .unwrap_or_default();
+        ConformanceInput {
+            issued_at,
+            facts: Conformance {
+                claimed: if record.is_ok() {
+                    CustodianClass::Sc2
+                } else {
+                    CustodianClass::Sc3
+                },
+                signed_build_statement: record.is_ok(),
+                // The statement is of the class once it is published. Until the client reports that
+                // it is, the custodian withholds the class (`establish_conformance`).
+                kt_digest_bound: true,
+                every_construction_listed: true,
+                reproducible_harness_pass: record.is_ok(),
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest,
+            constructions: vec![if record.is_ok() { CONSTRUCTION } else { "none" }.into()],
+        }
+    }
+}
+
+/// Whether this process is the custodian the installation describes: under the dedicated user,
+/// running the installed executable, with its keys where only that user can reach them.
+fn whole(installation: &Installation) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    installation.verify()?;
+    let own = rtk_ipc::current_user_id();
+    let root = std::fs::symlink_metadata(custody_root())?;
+    if own != installation.custodian_uid()
+        || !root.is_dir()
+        || root.uid() != own
+        || root.mode() & 0o077 != 0
+    {
+        return Err(Error::absent(
+            "the custodian's keys are not private to its own user",
+        ));
+    }
+    Ok(())
+}
+
+/// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
+/// conformance record says the construction was proved with, and the programs the administrator
+/// put beside them.
+fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
+    #[cfg(feature = "cell-hypervisor")]
+    {
+        let named = installation
+            .conformance()
+            .ok()
+            .and_then(|record| record.conformance.cell_init);
+        match named {
+            Some(digest) => rtk_custodian::CellBackend::hypervisor_signed(
+                &crate::service::cell_init(),
+                &crate::service::veiled_programs(),
+                digest,
+            ),
+            None => rtk_custodian::CellBackend::Unconstructed(
+                "no conformance record of this installation names an rtk-cell-init".into(),
+            ),
+        }
+    }
+    #[cfg(not(feature = "cell-hypervisor"))]
+    {
+        let _ = installation;
+        rtk_custodian::CellBackend::Unavailable
+    }
+}
+
+/// Run the custodian of `service` until `stop`, as its installed unit does.
+pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
+    let installation = Arc::new(Installation::load()?);
+    if rtk_ipc::current_user_id() != installation.custodian_uid() {
+        return Err(Error::denied(
+            "an installed custodian runs only as its own user",
+        ));
+    }
+    installation.verify_self()?;
+    let client = installation.service_uid(service)?;
+    let state = service.custodian_state();
+    crate::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
+    let cancellation = CancellationToken::new();
+    let Opened {
+        custodian,
+        info,
+        mut restores,
+    } = open_role(
+        &state,
+        Some(cells(&installation)),
+        stated(&installation),
+        cancellation.clone(),
+    )
+    .await?;
+    restores.replaceable = false;
+    custodian.establish_conformance(false);
+    let socket = service.custodian_socket();
+    let (tokens, token) = token_from_entropy(credential("link")?)?;
+    let listener =
+        IpcListener::bind(&socket, PeerAuthorization::new(client, tokens.clone())).await?;
+    let (failed, mut failures) = mpsc::unbounded_channel();
+    let calls = Arc::new(Calls {
+        custodian: custodian.clone(),
+        info: std::sync::RwLock::new(Arc::new(info)),
+        codes: Default::default(),
+        restores,
+        runtime_directory: socket
+            .parent()
+            .ok_or_else(|| Error::malformed("custodian runtime directory"))?
+            .to_owned(),
+        gate_uid: client,
+        creator_uid: installation.operator_uid(),
+        tokens,
+        token,
+        installed: true,
+        cancellation: cancellation.clone(),
+        sessions: TaskTracker::new(),
+        failed,
+    });
+    // As for its client: the check that reads the whole executable comes before the first call.
+    let _ = installation.verify();
+    notify_ready()?;
+    let monitor = custodian.run_authority_monitor(cancellation.cancelled());
+    tokio::pin!(stop, monitor);
+    let connections = TaskTracker::new();
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            () = cancellation.cancelled() => break,
+            () = &mut monitor => break,
+            Some(error) = failures.recv() => {
+                // One creator's or tool's session ended badly; the custodian serves on.
+                tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
+            }
+            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let Ok(connection) = accepted else { continue };
+                let (calls, installation) = (calls.clone(), installation.clone());
+                connections.spawn(async move {
+                    // Another user, or one without the seed, ends here.
+                    let Ok(stream) = connection.authenticate().await else {
+                        return;
+                    };
+                    if let Err(error) = serve_call(stream, &calls, &installation).await {
+                        tracing::debug!(%error, "custodian call");
+                    }
+                });
+            }
+            // Accepting waits for room; a finished call makes some.
+            () = tokio::time::sleep(Duration::from_millis(5)),
+                if connections.len() >= MAX_CONNECTIONS => {}
+        }
+    }
+    drop(listener);
+    // An admitted call finishes; its durable effects are not abandoned.
+    connections.close();
+    let _ = tokio::time::timeout(Duration::from_secs(10), connections.wait()).await;
+    calls.stop().await;
+    Ok(())
+}
+
+async fn serve_call(
+    mut stream: AuthenticatedStream,
+    calls: &Calls,
+    installation: &Arc<Installation>,
+) -> Result<()> {
+    let bytes = tokio::time::timeout(CALL_WAIT, stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE))
+        .await
+        .map_err(|_| Error::refused(Outcome::TimedOut, "custodian call"))??;
+    let Some((published, command)) = bytes.split_first_chunk::<DIGEST>() else {
+        return Err(Error::malformed("custodian call"));
+    };
+    // What is published of a key this custodian has rotated since earns nothing.
+    let mut established = *published
+        == calls
+            .info()
+            .conformance
+            .statement
+            .digest()
+            .map_err(domain)?;
+    if established {
+        let installation = installation.clone();
+        established = tokio::task::spawn_blocking(move || match whole(&installation) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %error, "this custodian reports SC-3");
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+    }
+    calls.custodian.establish_conformance(established);
+    let answer = calls.answer(command).await?;
+    stream.send(&encode(&answer)?).await?;
+    Ok(())
+}
+
+/// Leave a creator's token beside its socket. The directory's name is unguessable and it cannot
+/// be listed, and the socket admits only the operator's own user, so the file adds what a user
+/// install's owner-only one does: it tells one client of that user from another.
+pub(super) fn hand_off(socket: &Path, token: &ClientToken) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut file = rtk_crypto::private_fs::create(socket.with_extension("token"))?;
+    file.write_all(token.authorization_header().as_str().as_bytes())?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// The client's side of the installed custodian that serves `service`.
+pub struct ServicePeer {
+    service: Service,
+    installation: Arc<Installation>,
+    token: ClientToken,
+    /// Whether this host is a container, where the §17.5 system row does not apply.
+    container: bool,
+    /// The digest of the conformance statement this client verified for the installed build.
+    accepted: Mutex<Option<[u8; 32]>>,
+    /// The digest the principal's KT entry was last seen to publish.
+    published: Mutex<Option<[u8; 32]>>,
+    /// The custodian key this client certified last, and whether that entry carried it.
+    certified: Mutex<Option<(rtk_crypto::X25519Public, bool)>>,
+}
+impl ServicePeer {
+    /// The custodian installed for `service`, which this process runs as.
+    pub fn open(service: Service) -> Result<Self> {
+        let installation = Installation::load()?;
+        if rtk_ipc::current_user_id() != installation.service_uid(service)? {
+            return Err(Error::denied(
+                "an installed service runs only as its own user",
+            ));
+        }
+        installation.verify_self()?;
+        // Every later check reads only what changed; the first, which reads the whole
+        // executable, is made before anyone waits for an answer.
+        let _ = installation.verify();
+        let (_, token) = token_from_entropy(credential("link")?)?;
+        Ok(Self {
+            service,
+            installation: Arc::new(installation),
+            token,
+            container: crate::platform::container_detected(),
+            accepted: Mutex::new(None),
+            published: Mutex::new(None),
+            certified: Mutex::new(None),
+        })
+    }
+    pub fn installation(&self) -> &Installation {
+        &self.installation
+    }
+    pub(super) fn custodian_uid(&self) -> u32 {
+        self.installation.custodian_uid()
+    }
+
+    /// Connect to the custodian and find out whether what it runs in is the §17.5 construction.
+    /// A connection to any process but the custodian's own user is refused outright.
+    async fn connect(&self) -> Result<(AuthenticatedStream, Result<ServiceSeparation>)> {
+        let stream = rtk_ipc::connect_with_server_uid(
+            self.service.custodian_socket(),
+            &self.token,
+            self.installation.custodian_uid(),
+        )
+        .await
+        .map_err(|error| match error {
+            rtk_ipc::IpcError::Io(_) => Error::refused(
+                Outcome::TargetUnavailable,
+                "the installed custodian is not running",
+            ),
+            error => error.into(),
+        })?;
+        let installation = self.installation.clone();
+        let whole = tokio::task::spawn_blocking(move || installation.verify())
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "installation check"))?;
+        let separation = if self.container {
+            Err(Error::absent(
+                "separate-container custodian construction is not built",
+            ))
+        } else {
+            whole.and_then(|()| {
+                ServiceSeparation::observe(&stream, &custody_root()).map_err(|_| {
+                    Error::absent(
+                        "the custodian does not run as its own user with its keys private to it",
+                    )
+                })
+            })
+        };
+        Ok((stream, separation))
+    }
+
+    /// One command. A lost answer after the custodian took the call is `outcome-unknown`; the
+    /// call is never sent twice.
+    pub(super) async fn call(&self, command: &[u8]) -> Result<Vec<u8>> {
+        let (mut stream, separation) = self.connect().await?;
+        let digest = match separation {
+            Ok(_) => self.established(),
+            Err(_) => None,
+        };
+        let mut frame = Zeroizing::new(Vec::with_capacity(DIGEST + command.len()));
+        frame.extend_from_slice(&digest.unwrap_or_default());
+        frame.extend_from_slice(command);
+        if frame.len() > rtk_ipc::MAX_FRAME_SIZE {
+            return Err(Error::malformed("custodian call size"));
+        }
+        let exchange = async {
+            stream.send(&frame).await?;
+            stream.recv().await
+        };
+        match tokio::time::timeout(ANSWER_WAIT, exchange).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the custodian's answer was lost",
+            )),
+            Err(_) => Err(Error::refused(Outcome::TimedOut, "custodian call deadline")),
+        }
+    }
+
+    /// The statement digest both verified and published, if they are one.
+    fn established(&self) -> Option<[u8; 32]> {
+        let accepted = *lock(&self.accepted);
+        accepted.filter(|digest| *lock(&self.published) == Some(*digest))
+    }
+
+    async fn describe(&self) -> Result<CustodianInfo> {
+        match decode(&self.call(&encode(&Command::Describe)?).await?)? {
+            Answer::Description(info) => Ok(*info),
+            _ => Err(Error::malformed("custodian description reply")),
+        }
+    }
+
+    /// Whether the statement in `info` earns SC-2 here once published: signed by this custodian,
+    /// for the installed build, naming this construction and no other, which a pinned release
+    /// signer recorded as proved with that build.
+    fn accept(&self, info: &CustodianInfo) -> Result<[u8; 32]> {
+        self.installation.conformance()?;
+        let statement = info
+            .conformance
+            .verify(&info.identity.statement_key)
+            .map_err(|_| Error::absent("the custodian's conformance statement is not its own"))?;
+        if statement.custodian_key != info.identity.custodian_key
+            || statement.build_digest != self.installation.build()
+            || statement.constructions != [CONSTRUCTION]
+            || statement.claimed != CustodianClass::Sc2
+            || statement.earned_once_published != CustodianClass::Sc2
+        {
+            return Err(Error::absent(
+                "the custodian's conformance statement does not describe this installation",
+            ));
+        }
+        statement.digest().map_err(domain)
+    }
+
+    /// Certify the custodian, at the class its construction earns now, for the next publication
+    /// of the principal's KT entry (§4.1, §7.11).
+    pub(crate) async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+        let info = self.describe().await?;
+        let (_, separation) = self.connect().await?;
+        let accepted = self.accept(&info);
+        *lock(&self.accepted) = accepted.as_ref().ok().copied();
+        *lock(&self.certified) = Some((info.identity.custodian_key, false));
+        let class = if separation.is_ok() && accepted.is_ok() {
+            CustodianClass::Sc2
+        } else {
+            CustodianClass::Sc3
+        };
+        endpoint
+            .certify_custodian(
+                info.identity.custodian_key,
+                class,
+                info.conformance.statement.digest().map_err(domain)?,
+            )
+            .await
+            .map_err(domain)
+    }
+
+    /// Record whether the principal's current KT entry carries what [`Self::certify`] certified.
+    pub(crate) fn publication(&self, published: bool) {
+        if let Some((_, carried)) = &mut *lock(&self.certified) {
+            *carried = published;
+        }
+        *lock(&self.published) = if published {
+            *lock(&self.accepted)
+        } else {
+            None
+        };
+    }
+
+    /// Whether the principal's KT entry was last seen to carry `key` as this custodian's.
+    pub(crate) fn carries(&self, key: rtk_crypto::X25519Public) -> bool {
+        *lock(&self.certified) == Some((key, true))
+    }
+
+    /// The classes this installation provides now, with the reason when SC-2 is not among them.
+    /// `veiled_unavailable` is the custodian's own report at start.
+    pub async fn classes(&self, veiled_unavailable: bool) -> Result<rtk_api::dto::ClassReport> {
+        use crate::platform::{
+            ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,
+        };
+        let separation = self.separation().await;
+        let mut host = HostProbe::unsupported(Platform::Linux);
+        host.container_detected = self.container;
+        let mut report = class_report(
+            &classify(
+                &host,
+                ClassContext {
+                    install: InstallType::System,
+                    custody: match &separation {
+                        Ok(separation) => Custody::VerifiedService(separation),
+                        Err(_) => Custody::Local,
+                    },
+                    ..Default::default()
+                },
+            ),
+            veiled_unavailable,
+        )?;
+        if let Err(error) = separation {
+            report.s2_guidance = Some(format!("SC-2 is not in force: {error}"));
+        }
+        Ok(report)
+    }
+
+    /// The evidence for SC-2 as it stands now, or why there is none (`capability-absent`).
+    pub async fn separation(&self) -> Result<ServiceSeparation> {
+        let (_, separation) = self.connect().await?;
+        let separation = separation?;
+        if lock(&self.accepted).is_none() {
+            // The reason, when the installed record or the statement is at fault.
+            self.accept(&self.describe().await?)?;
+        }
+        if self.established().is_none() {
+            return Err(Error::absent(
+                "the custodian's conformance digest is not in this principal's key-transparency entry yet",
+            ));
+        }
+        Ok(separation)
+    }
+}

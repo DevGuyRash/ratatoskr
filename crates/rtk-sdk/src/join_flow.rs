@@ -307,7 +307,7 @@ impl Endpoint {
                         continue;
                     };
                     if crate::receive::verdict(
-                        facts.kt_evidence(device, &trust.kt, trust, ctx.now, half),
+                        facts.kt_evidence(ctx.tx, device, &trust.kt, trust, ctx.now, half),
                     )?
                     .is_err()
                     {

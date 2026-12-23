@@ -70,9 +70,8 @@ pub(crate) async fn use_secret(
             Some(reason),
         )
     };
-    if context.classes.custodian == CustodianClass::Sc3
-        || context.classes.enforcement == EnforcementClass::X0
-    {
+    let classes = context.current_classes().await;
+    if classes.custodian == CustodianClass::Sc3 || classes.enforcement == EnforcementClass::X0 {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
             "S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
