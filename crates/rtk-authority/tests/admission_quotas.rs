@@ -522,3 +522,73 @@ async fn a_first_device_names_the_recovery_signer_once_and_it_recovers() {
     assert_eq!(record.first_recovery_key(), Some(code.verifying_key()));
     assert_eq!(record.devices.len(), 2);
 }
+
+/// The org keeps the controllers it manages (§25 F1): a recovery that brings others is refused
+/// whole, and one for somebody whose controllers are their own is taken.
+#[tokio::test]
+async fn a_recovery_brings_no_controllers_to_a_principal_the_org_manages() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    for (n, kind, taken) in [
+        (7, PrincipalKind::Agent, false),
+        (8, PrincipalKind::Human, true),
+    ] {
+        let (enrolled, first) = f.enroll(&a, n, kind).await;
+        let principal = enrolled.credential.statement.principal_id;
+        let code = rtk_identity::RecoveryCode::generate(&mut f.rng);
+        let binding = rtk_identity::RecoveryBinding {
+            principal,
+            key: code.verifying_key(),
+            bound_at: f.clock.now(),
+        };
+        a.bind_recovery_signer(Signed::sign(binding, &first).unwrap())
+            .await
+            .unwrap();
+        f.clock.advance(DurationMs::from_millis(1));
+        let device = DeviceId::from_bytes([n + 100; 16]);
+        let (mut admission, _, key) = recovery(&mut f, principal, &code, device);
+        let controller = SigningKey::generate(&mut f.rng, KeyClass::Controller);
+        let named = rtk_identity::ControllerRecovery {
+            principal,
+            device,
+            set: ControllerSet::new(
+                1,
+                vec![KeyMaterial::Ed25519(controller.verifying_key())],
+                1,
+                1,
+            )
+            .unwrap(),
+            at: f.clock.now(),
+        };
+        let holding = rtk_identity::ControllerHolding {
+            principal,
+            device,
+            key: controller.verifying_key(),
+        };
+        let standing = rtk_identity::DeviceStanding {
+            principal,
+            device,
+            host: rtk_identity::HostMark::new(principal, Some(b"machine"), None),
+            serves_agents: false,
+            controllers: vec![Signed::sign(holding, &controller).unwrap()],
+            classes: None,
+            at: f.clock.now(),
+        };
+        let announcement = rtk_identity::RecoveryAnnouncement::recovered_with(
+            &admission.certificate.statement,
+            named.set.clone(),
+        );
+        admission.announcement = Signed::sign(announcement, &key).unwrap();
+        admission.controllers = Some(rtk_identity::RecoveredControllers {
+            named: Signed {
+                signature: code.sign(&named).unwrap(),
+                statement: named,
+            },
+            standing: Signed::sign(standing, &key).unwrap(),
+        });
+        let answer = a.recover_device(admission).await;
+        assert_eq!(answer.is_ok(), taken, "{kind:?}: {:?}", answer.err());
+        let devices = a.principal(principal).await.unwrap().devices;
+        assert_eq!(devices.len(), if taken { 2 } else { 1 });
+    }
+}
