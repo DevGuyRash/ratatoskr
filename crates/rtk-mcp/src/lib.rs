@@ -122,11 +122,14 @@ impl McpServer {
 
     /// Use the local API once. A daemon that is gone, or that no longer knows this credential,
     /// has done nothing with the request, which then goes to the installation's next daemon.
-    async fn reach<T>(
+    async fn reach<T, F>(
         &self,
         client: &SurfaceClient,
-        attempt: impl AsyncFn(SurfaceClient) -> Result<T, SurfaceError>,
-    ) -> Result<T, SurfaceError> {
+        attempt: impl Fn(SurfaceClient) -> F,
+    ) -> Result<T, SurfaceError>
+    where
+        F: Future<Output = Result<T, SurfaceError>>,
+    {
         let Some(installation) = &self.installation else {
             return attempt(client.clone()).await;
         };
@@ -279,6 +282,7 @@ impl McpServer {
                 Some("MCP tool delegation is disabled"),
             )
         } else {
+            let bytes = bytes.as_slice();
             match &self.client {
                 Some(client) if spec.streaming => {
                     let mut values = Vec::new();
@@ -290,8 +294,8 @@ impl McpServer {
                     let deadline = Duration::from_secs(60);
                     let result = tokio::time::timeout(deadline, async {
                         let mut stream = self
-                            .reach(client, async |client| {
-                                client.open_stream(spec, &bytes, deadline).await
+                            .reach(client, |client| async move {
+                                client.open_stream(spec, bytes, deadline).await
                             })
                             .await?;
                         while let Some(body) = stream.next_response().await? {
@@ -324,8 +328,8 @@ impl McpServer {
                     }
                 }
                 Some(client) => match self
-                    .reach(client, async |client| {
-                        client.call(spec, &bytes, Duration::from_secs(60)).await
+                    .reach(client, |client| async move {
+                        client.call(spec, bytes, Duration::from_secs(60)).await
                     })
                     .await
                 {
