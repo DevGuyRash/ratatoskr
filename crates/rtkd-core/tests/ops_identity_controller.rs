@@ -5769,6 +5769,16 @@ async fn two_daemons_of_one_principal_share_one_view() {
         .await
         .unwrap();
     phone.record_principal(facts).await.unwrap();
+    // The person's daemons accept the same.
+    let first = f.members[0].endpoint();
+    let manifest = first.consent_manifest(principal).await.unwrap().unwrap();
+    phone
+        .configure_consent(
+            Some(manifest.statement),
+            first.agent_policy().await.unwrap(),
+        )
+        .await
+        .unwrap();
     support::synchronize(
         phone,
         &f.broker_signer,
