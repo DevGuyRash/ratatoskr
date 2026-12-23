@@ -41,6 +41,7 @@ mod reminder;
 mod reports;
 pub mod request;
 pub mod secret;
+mod security;
 pub mod space;
 pub mod thread;
 pub mod transfer;
@@ -421,7 +422,8 @@ pub async fn dispatch_with_caller(
         AvailabilityDeclare | AvailabilityList => {
             directory::availability(operation, request, context).await
         }
-        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
+        | DeviceAcceptAlerts | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
         CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
@@ -464,7 +466,7 @@ pub async fn dispatch_with_caller(
         SpaceRecovery | SpaceRecover => {
             Box::pin(recovery::dispatch(operation, request, context)).await
         }
-        NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
+        NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
         | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
@@ -483,6 +485,7 @@ pub async fn dispatch_with_caller(
         | MessageDerived
         | Summarize
         | DerivativeConsentPublish
+        | ConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet
@@ -537,6 +540,7 @@ pub async fn dispatch_with_caller(
         | JoinList
         | JoinGet
         | Andon
+        | AndonList
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve | LocatorRotate => {
@@ -562,6 +566,7 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
+        SecurityAnswer => security::dispatch(operation, request, context).await,
         StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
         | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };

@@ -376,14 +376,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
-            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes())));
+            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. {} The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes()), rtk_labels::ux::recovery_loss("this code")));
             text.push_str(&match recipient {
                 Some(recipient) => format!("It is released once, only to the native client whose key is {}, sealed to that key, and never through an agent's API answer.\n", hex(&recipient.to_bytes())),
                 None => "It is released once, only to the native client on this device that confirms this, and never through an agent's API answer.\n".to_owned(),
             });
         }
         TypedDecision::FirstDeviceEnrollment(decision) => {
-            text.push_str(&format!("Enroll device {} (key {}) as the first device of human principal {} with the invitation {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on this device: the second controller key and the recovery signer are part of this enrollment. The recovery code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. Losing every device and the recovery code loses this identity, and every encrypted message not kept in a backup, an archive or a member's re-share cannot be recovered. The recovery code is released once, only to the native client whose key is {}, sealed to that key.\n",
+            text.push_str(&format!("Enroll device {} (key {}) as the first device of human principal {} with the invitation {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on this device: the second controller key and the recovery signer are part of this enrollment. The recovery code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. {} The recovery code is released once, only to the native client whose key is {}, sealed to that key.\n",
                 decision.device,
                 hex(&decision.device_key.to_bytes()),
                 proposal.principal,
@@ -391,6 +391,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 decision.controllers.keys().first().map_or_else(String::new, render_key),
                 decision.controllers.keys().get(1).map_or_else(String::new, render_key),
                 hex(&decision.recovery_key.to_bytes()),
+                rtk_labels::ux::recovery_loss("the recovery code"),
                 hex(&decision.recipient.to_bytes()),
             ));
         }

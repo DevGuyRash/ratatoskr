@@ -47,6 +47,8 @@ pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
+pub mod operator_files;
+#[cfg(any(unix, windows))]
 pub mod ops;
 pub mod org_root;
 pub mod platform;

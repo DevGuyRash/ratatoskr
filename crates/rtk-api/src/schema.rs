@@ -830,6 +830,7 @@ impl WireSchema for rtk_labels::evidence::EvidenceManifest {
     }
 }
 
+serde_enums!(rtk_proto::Severity; rtk_proto::Severity::Low, rtk_proto::Severity::Medium, rtk_proto::Severity::High, rtk_proto::Severity::Critical);
 serde_enums!(rtk_proto::Resolution; rtk_proto::Resolution::ConfirmedDone, rtk_proto::Resolution::ConfirmedNotDone, rtk_proto::Resolution::Abandoned);
 serde_enums!(rtk_proto::ConsentAction; rtk_proto::ConsentAction::Contact, rtk_proto::ConsentAction::Admission, rtk_proto::ConsentAction::Wake, rtk_proto::ConsentAction::Mention, rtk_proto::ConsentAction::ReplyNotification, rtk_proto::ConsentAction::Dispatch, rtk_proto::ConsentAction::Secrets, rtk_proto::ConsentAction::Derivatives, rtk_proto::ConsentAction::Observation, rtk_proto::ConsentAction::SpacePosture);
 

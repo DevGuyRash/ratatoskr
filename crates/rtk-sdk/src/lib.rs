@@ -147,7 +147,9 @@ mod transparency;
 mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
-pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
+pub use transparency::{
+    KtSource, MonitorState, OperatorObservation, TransparencyStatus, alert_id, describe_alert,
+};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
@@ -201,6 +203,7 @@ mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
+pub use security_answers::HeldVisibility;
 mod outbound;
 mod outbox;
 mod posts;
@@ -223,6 +226,7 @@ mod request;
 mod request_lifecycle;
 mod safety;
 mod search;
+mod security_answers;
 mod summary;
 #[cfg(feature = "surface")]
 mod surface;

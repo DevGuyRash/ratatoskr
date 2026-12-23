@@ -656,6 +656,31 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+/// A structured defect report (§11.8). It goes to the space's owner role, whoever holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefectReportRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The space's main thread when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    /// What is defective.
+    pub target: String,
+    /// Steps to reproduce.
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    #[schemars(with = "Via<rtk_proto::Severity>")]
+    pub severity: rtk_proto::Severity,
+    /// What makes two reports the same defect. Derived from `target` and `observed` when omitted.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
 /// Resolve a request's outstanding attempt. An explicit attempt must belong to the request.
 /// The endpoint derives the effect, next epoch, device and timestamp from authenticated
 /// state and signs the reconciliation record.
@@ -734,6 +759,23 @@ pub struct AndonRequest {
     #[schemars(with = "Via<rtk_proto::AndonScope>")]
     pub scope: rtk_proto::AndonScope,
     pub raised: bool,
+}
+
+/// One scope's andon in force (§14.5): which of the two controls are raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonView {
+    #[schemars(with = "Via<rtk_proto::AndonScope>")]
+    pub scope: rtk_proto::AndonScope,
+    /// No new work starts.
+    pub pause_dispatch: bool,
+    /// Work already running is interrupted.
+    pub stop_execution: bool,
+}
+
+/// The andons in force in a space, as far as this endpoint has received it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonsInForce {
+    pub andons: Vec<AndonView>,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.

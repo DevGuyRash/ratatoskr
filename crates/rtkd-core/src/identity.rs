@@ -565,7 +565,8 @@ pub(crate) async fn confirm(
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
-        | IdentityOutcome::Rotated => {
+        | IdentityOutcome::Rotated
+        | IdentityOutcome::AlertsAccepted => {
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }

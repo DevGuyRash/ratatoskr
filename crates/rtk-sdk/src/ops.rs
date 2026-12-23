@@ -1263,6 +1263,7 @@ impl Endpoint {
                 }
                 if let Some(old) = &old {
                     rtk_policy::validate_narrowing(old, new)?;
+                    crate::identity_bindings::retain_manifest(ctx, old)?;
                 }
                 ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
@@ -2620,21 +2621,7 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
-            let record = space::load(ctx.tx, message.space)?;
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let me = ctx.principal()?;
-            if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            let mut envelope = record.policy.envelope()?;
-            let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
-            envelope.retention = held.header.statement.retention_class;
-            let message_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
-            if ctx.now < current_floor.max(message_floor) {
-                return Err(Outcome::BurnConflictsRetentionFloor.into());
-            }
+            check_burn(ctx, message)?;
             Ok(Signed::sign(
                 BurnRequest {
                     target: message,
@@ -2647,20 +2634,78 @@ impl Endpoint {
         .await
     }
 
-    /// Send a `defect-report` (§11.8) to the principal that owns the target, woken at normal.
+    /// Send a `defect-report` (§11.8) to the space's owner role, once for `key` and `intent`
+    /// as [`send_idempotent`](Self::send_idempotent) reads them. A defect that keeps recurring
+    /// escalates: it asks for an urgent wake of that role instead of a normal one.
     pub async fn report_defect(
         &self,
         space: SpaceId,
-        thread: ThreadId,
-        owner: PrincipalId,
+        thread: Option<ThreadId>,
         report: DefectReport,
+        recurring: bool,
+        key: RequestId,
+        intent: [u8; 32],
     ) -> Result<OutboxId> {
-        let mut compose = Compose::new(space, thread, Payload::DefectReport(report));
-        compose.audience = Audience::Principals(BTreeSet::from([owner]));
-        compose.wake = WakeLevel::Normal;
-        compose.wake_targets = BTreeSet::from([owner]);
-        self.send(compose).await
+        self.run_changed(move |ctx| {
+            crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                let owners = owner_role(ctx, &record)?;
+                let mut compose = Compose::new(
+                    space,
+                    thread.unwrap_or(record.main_thread),
+                    Payload::DefectReport(report),
+                );
+                compose.wake_targets = owners.clone();
+                compose.wake_targets.remove(&ctx.principal()?);
+                if !compose.wake_targets.is_empty() {
+                    compose.wake = if recurring {
+                        WakeLevel::Urgent
+                    } else {
+                        WakeLevel::Normal
+                    };
+                }
+                compose.audience = Audience::Principals(owners);
+                crate::outbox::queue(ctx, compose)
+            })
+        })
+        .await
     }
+}
+
+/// The role a defect report goes to: the current members the space's `owner` role names, or its
+/// creator, who holds the owner's rights, where nobody published one (§6.1, §11.8).
+fn owner_role(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<BTreeSet<PrincipalId>> {
+    let mut owners = crate::mention::current_holders(&record.policy, "owner").map_or_else(
+        || BTreeSet::from([record.policy.creator]),
+        |(_, holders)| holders,
+    );
+    let members = space::info(ctx, record.space)?.members;
+    owners.retain(|owner| members.contains(owner));
+    if owners.is_empty() {
+        return Err(Outcome::UnregisteredTarget.into());
+    }
+    Ok(owners)
+}
+
+/// Whether this principal may burn `message` now: its own, or any with `burn` in the space, once
+/// the retention floor of the space and of the message has passed (§6.10, §8.3).
+pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    let record = space::load(ctx.tx, message.space)?;
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let me = ctx.principal()?;
+    if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    let mut envelope = record.policy.envelope()?;
+    let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+    envelope.retention = held.header.statement.retention_class;
+    let message_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+    if ctx.now < current_floor.max(message_floor) {
+        return Err(Outcome::BurnConflictsRetentionFloor.into());
+    }
+    Ok(())
 }
 
 /// A notice as members hold it.

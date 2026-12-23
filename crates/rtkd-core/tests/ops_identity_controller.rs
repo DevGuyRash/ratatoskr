@@ -5606,5 +5606,84 @@ async fn two_daemons_of_one_principal_share_one_view() {
         daemon.close().await;
     }
     drop(d_runtime);
+}
+
+/// §7.6: an alert about something the principal did add is cleared by its owner, in a ceremony
+/// that shows the entry. An alert the owner did not name stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
+    let f = Fixture::new().await;
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let before = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(before.state, SelfMonitorState::Unchecked);
+
+    let proof = endpoint
+        .identity_facts(f.members[0].principal())
+        .await
+        .unwrap()
+        .kt
+        .last()
+        .cloned()
+        .unwrap();
+    let (trust, _, _) = endpoint.monitoring_inputs().await.unwrap();
+    let direct: Vec<_> = trust
+        .witnesses
+        .witnesses
+        .iter()
+        .map(|witness| (witness.name.clone(), proof.checkpoint.clone()))
+        .collect();
+    // This device has not been told of the controller set the log lists.
+    let mut known = proof.lookup.entry.clone();
+    assert!(known.controller_set.take().is_some());
+    endpoint.expect_kt_entry(known).await.unwrap();
+    let observe = async || {
+        endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                direct.clone(),
+            )
+            .await
+            .unwrap()
+    };
+    observe().await;
+    let raised = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(raised.state, SelfMonitorState::Alert);
+    assert_eq!(raised.alerts.len(), 1);
+    assert!(raised.alerts[0].description.contains("controller set"));
+
+    reported(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec!["00".into()],
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    let proposal = proposed(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec![raised.alerts[0].id.clone()],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let still = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(still.alerts, raised.alerts, "asking clears nothing");
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let after = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(after.state, SelfMonitorState::Fresh);
+    assert!(after.alerts.is_empty());
+    // What was accepted is expected from now on.
+    assert_eq!(observe().await.state, rtk_sdk::MonitorState::Fresh);
+    a.close().await;
     f.close().await;
 }
