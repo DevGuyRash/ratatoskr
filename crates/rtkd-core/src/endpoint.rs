@@ -1193,6 +1193,9 @@ impl EndpointRuntime {
                 None => false,
             };
             if !(on_its_way && alive) || started.elapsed() >= crate::supervisor::START_PATIENCE {
+                // Why it was refused is asked of the broker too, which takes this lock.
+                drop(session);
+                drop(slot);
                 return Err(crate::renewal::session_refusal(
                     self,
                     error,
@@ -1456,6 +1459,8 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
             return Err(crate::renewal::session_refusal(self, error, "agent broker session").await);
         }
         crate::renewal::catch_up(self, &client).await?;
@@ -1549,6 +1554,8 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
             return Err(
                 crate::renewal::session_refusal(self, error, "remote broker session").await,
             );
