@@ -53,8 +53,10 @@ async fn space_with(
     space
 }
 
-fn secret(id: u8, generation: u64, class: MraClass) -> OfferedSecret {
+fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
+        creator: creator.principal,
+        relay: None,
         handle: SecretHandleId::from_bytes([id; 16]),
         generation: Generation(generation),
         uses: vec![("deploy".into(), UseClass::Mediated(class))],
@@ -97,7 +99,7 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
     let space = space_with(&pki, &creator, &creators, &[&agent, &other]).await;
     let elsewhere = space_with(&pki, &creator, &creators, &[&agent]).await;
 
-    let offered = secret(2, 1, MraClass::Mra1);
+    let offered = secret(&creator, 2, 1, MraClass::Mra1);
     let given = ask(&creators, space, &agent, offered.clone(), WAIT)
         .await
         .unwrap();
@@ -111,10 +113,10 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
         "the same offer keeps its answer"
     );
     for (wider, what) in [
-        (secret(3, 1, MraClass::Mra1), "another secret"),
-        (secret(2, 2, MraClass::Mra1), "another generation"),
+        (secret(&creator, 3, 1, MraClass::Mra1), "another secret"),
+        (secret(&creator, 2, 2, MraClass::Mra1), "another generation"),
         (
-            secret(2, 1, MraClass::Mra4),
+            secret(&creator, 2, 1, MraClass::Mra4),
             "a wider use of the same secret",
         ),
     ] {
@@ -124,6 +126,13 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
             "{what}"
         );
     }
+    let mut relayed = offered.clone();
+    relayed.relay = Some(rtk_types::RequestId::from_bytes([1; 16]));
+    assert_eq!(
+        ask(&creators, space, &agent, relayed, SILENCE).await,
+        Err(Outcome::PolicyInputStale),
+        "a relay of it"
+    );
     assert_eq!(
         ask(&creators, elsewhere, &agent, offered.clone(), SILENCE).await,
         Err(Outcome::PolicyInputStale),
@@ -172,21 +181,114 @@ async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
         .await
         .unwrap();
     assert_eq!(
-        answer(secret(1, 2, MraClass::Mra1)).await,
+        answer(secret(&creator, 1, 2, MraClass::Mra1)).await,
         Some(Outcome::PolicyDenied),
         "a second share of what it holds"
     );
     assert_eq!(
-        answer(secret(1, 3, MraClass::Mra1)).await,
+        answer(secret(&creator, 1, 3, MraClass::Mra1)).await,
         None,
         "its next generation"
     );
     common::refuse_secrets(&pki, &agent).await;
     assert_eq!(
-        answer(secret(4, 1, MraClass::Mra1)).await,
+        answer(secret(&creator, 4, 1, MraClass::Mra1)).await,
         Some(Outcome::DeclinedByRecipientPolicy)
     );
     creators.close().await;
+    agents.close().await;
+}
+
+/// A yes is for one share: until it lapses, the recipient takes no other share of that secret,
+/// whoever offers it, so two relays within its hour cannot both move uses to one custodian.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipient_says_yes_to_one_relay_of_a_secret_at_a_time() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7231, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7232, PrincipalKind::Agent).await;
+    let other = Member::enroll(&pki, 7233, PrincipalKind::Human).await;
+    for (a, b) in [(&creator, &agent), (&creator, &other), (&agent, &other)] {
+        introduce(a, b).await;
+    }
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    let others = BrokerClient::start(other.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents, &others] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent, &other]).await;
+    let relay = |request: u8| OfferedSecret {
+        relay: Some(rtk_types::RequestId::from_bytes([request; 16])),
+        ..secret(&creator, 5, 1, MraClass::Mra1)
+    };
+    let refusal = async |asker: &BrokerClient, offer| {
+        ask(asker, space, &agent, offer, WAIT)
+            .await
+            .unwrap()
+            .refusal
+    };
+    assert_eq!(refusal(&creators, relay(1)).await, None);
+    assert_eq!(
+        refusal(&creators, relay(1)).await,
+        None,
+        "the same relay, asked again"
+    );
+    for asker in [&creators, &others] {
+        assert_eq!(
+            refusal(asker, relay(2)).await,
+            Some(Outcome::PolicyDenied),
+            "another share while the first may be on its way"
+        );
+    }
+    clock.advance(defaults::CONSENT_FRESHNESS.saturating_add(DurationMs::from_mins(1)));
+    for member in [&creator, &agent, &other] {
+        member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    }
+    assert_eq!(
+        refusal(&creators, relay(3)).await,
+        None,
+        "the first yes lapsed unused"
+    );
+    for client in [creators, agents, others] {
+        client.close().await;
+    }
+}
+
+/// Whoever passes a secret on does not lend it their name: its creator needs the recipient's
+/// consent too (§12.9 "whose secrets I accept").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_does_not_hide_whose_secret_it_is() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let relayer = Member::enroll(&pki, 7241, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7242, PrincipalKind::Agent).await;
+    introduce(&relayer, &agent).await;
+    let relayers = BrokerClient::start(relayer.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&relayers, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &relayer, &relayers, &[&agent]).await;
+    let offer = |id: u8, creator| OfferedSecret {
+        creator,
+        relay: Some(rtk_types::RequestId::from_bytes([id; 16])),
+        ..secret(&relayer, id, 1, MraClass::Mra1)
+    };
+    let refusal = async |offer| {
+        ask(&relayers, space, &agent, offer, WAIT)
+            .await
+            .unwrap()
+            .refusal
+    };
+    assert_eq!(refusal(offer(6, relayer.principal)).await, None);
+    // Nothing is known of this creator, so no rule of the agent's own organization covers it.
+    assert_eq!(
+        refusal(offer(7, PrincipalId::from_bytes([77; 16]))).await,
+        Some(Outcome::DeclinedByRecipientPolicy)
+    );
+    relayers.close().await;
     agents.close().await;
 }
 

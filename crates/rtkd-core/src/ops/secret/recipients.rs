@@ -62,11 +62,12 @@ fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
 }
 
 /// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
-/// own endpoint's answer, whether it takes one from this principal.
+/// own endpoint's answer, whether it takes one from this principal, created or by the relay `relay`.
 pub(super) async fn admit(
     client: &rtk_sdk::BrokerClient,
     space: SpaceId,
     policy: &UsePolicy,
+    relay: Option<rtk_types::RequestId>,
     recipients: &[SecretRecipient],
 ) -> Result<()> {
     // What is known of a recipient without it is decided without asking anyone.
@@ -80,6 +81,8 @@ pub(super) async fn admit(
     let offered = rtk_sdk::OfferedSecret {
         handle: policy.handle,
         generation: policy.generation,
+        creator: policy.creator,
+        relay,
         uses: policy
             .uses
             .iter()

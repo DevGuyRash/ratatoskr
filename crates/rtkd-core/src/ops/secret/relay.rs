@@ -339,6 +339,8 @@ pub(super) async fn relay(
         );
     };
     let (principal, permitted) = target(&endpoint, &held.policy, &input.to).await?;
+    let peer = peer(&context)?;
+    peer.seals_to_others()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
     let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
     else {
@@ -346,8 +348,6 @@ pub(super) async fn relay(
     };
     let child = child(&held, recipient, &input)?;
     child.validate(sdk.now()).map_err(domain)?;
-    recipients::admit(&client, held.space, &child, std::slice::from_ref(recipient)).await?;
-    let peer = peer(&context)?;
     // A creator's endpoint hands its own secret over here where no use did yet. For one the
     // custodian holds already this changes nothing.
     match peer
@@ -363,6 +363,36 @@ pub(super) async fn relay(
         }
         _ => return Err(Error::malformed("relaying custodian reply")),
     }
+    // Asked last: a yes holds the recipient to this one relay for as long as it stands, so one
+    // that its own custodian would refuse for want of uses does not ask.
+    if held.policy.budget.mode == BudgetMode::Partitioned {
+        let left = match peer
+            .gate(GateCall::Explain {
+                handle: input.handle,
+            })
+            .await?
+        {
+            GateAnswer::Explained(explained) => explained.handle.budget_remaining(),
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "relaying custodian"));
+            }
+            _ => return Err(Error::malformed("relaying custodian reply")),
+        };
+        if left.is_some_and(|left| u64::from(input.uses.unwrap_or(0)) > left) {
+            return Err(Error::refused(
+                Outcome::SecretBudgetExhausted,
+                "more uses than are left here",
+            ));
+        }
+    }
+    recipients::admit(
+        &client,
+        held.space,
+        &child,
+        Some(input.request_id),
+        std::slice::from_ref(recipient),
+    )
+    .await?;
     let holder = sdk.device_key().to_bytes();
     let call = RelayCall {
         request: RelayRequest {

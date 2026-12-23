@@ -468,6 +468,9 @@ async fn prepare_put(
             ));
         }
     };
+    if !others.is_empty() {
+        peer(&context)?.seals_to_others()?;
+    }
     let others = recipients::custodians(&endpoint, metadata.space, &others).await?;
     // The slot this put fills: a new handle, or the next generation of an active secret the
     // caller created in this space (§7.11 "rotate"). A rotation by import keeps its lineage
@@ -783,7 +786,7 @@ async fn plan_record(
     )?;
     if !others.is_empty() {
         let client = endpoint.sequencer().await?;
-        recipients::admit(&client, metadata.space, &policy, others).await?;
+        recipients::admit(&client, metadata.space, &policy, None, others).await?;
     }
     if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
         for clause in &mut policy.uses {
@@ -907,6 +910,8 @@ async fn plan_record(
             .collect(),
         recipients: custodians,
         authority: Some(authority),
+        message: None,
+        ended: false,
     };
     Ok((record, request))
 }
@@ -1949,6 +1954,8 @@ async fn install(
         .await
         .map_err(domain)?;
     let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
+    record.message = Some(message);
+    crate::secret_state::save(&context.state_dir, &record)?;
     Ok((record, message))
 }
 

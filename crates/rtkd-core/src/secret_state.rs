@@ -71,6 +71,12 @@ pub(crate) struct Record {
     /// This device's statement of the secret's policy issuer, for its recipients.
     #[serde(default)]
     pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
+    /// The `secret` message it was sent in: burning that ends the secret everywhere (§7.11).
+    #[serde(default)]
+    pub message: Option<rtk_types::MessageRef>,
+    /// That message burned, and the handle was revoked for it.
+    #[serde(default)]
+    pub ended: bool,
 }
 
 /// A custodian and the key it signs its statements with, from KT.
@@ -79,8 +85,16 @@ pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 /// A secret another principal, or another device of this one, sealed to this device's custodian.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Received {
+    /// The space it was created in, whose rights and revocations hold for it wherever a copy of
+    /// its message was posted.
     pub space: rtk_types::SpaceId,
     pub message: rtk_types::MessageRef,
+    /// The message is from the secret's creator, or a relayed share's from its relayer: burning
+    /// it is theirs to do. Anybody else may post a copy.
+    pub original: bool,
+    /// The custodian has it. Before that only the issuer is kept, which the custodian may have
+    /// pinned already.
+    pub accepted: bool,
     pub policy: UsePolicy,
     pub payload: SecretPayload,
     /// What this endpoint verified about it, as its custodian was told.
@@ -116,7 +130,21 @@ pub(crate) fn load_received(state: &Path, handle: SecretHandleId) -> Result<Opti
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }
-/// Every secret received here.
+pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()> {
+    match std::fs::remove_file(state.join(RECEIVED).join(format!("{handle}.rce"))) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(error)),
+        _ => Ok(()),
+    }
+}
+/// Every secret created here.
+pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
+    let mut all = Vec::new();
+    for handle in handles(state, RECORDS)? {
+        all.extend(load_from(state, RECORDS, handle)?);
+    }
+    Ok(all)
+}
+/// Every secret received here, in custody or on its way there.
 pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
     let mut all = Vec::new();
     for handle in handles(state, RECEIVED)? {
@@ -409,7 +437,7 @@ impl Usable {
         me: rtk_types::PrincipalId,
         sequencer: rtk_crypto::VerifyingKey,
     ) -> Result<Self> {
-        if let Some(received) = load_received(state, handle)? {
+        if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
             let mut sources = vec![(received.policy.creator, Some(received.device))];
             for relayer in relayers(&received.payload)? {
                 sources.push((relayer, None));
