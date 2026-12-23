@@ -26,8 +26,10 @@ pub struct Who {
 /// What somebody is called, and on whose word.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Name {
-    /// The reader's own agent, with the name it has on this device.
-    OwnAgent(Option<String>),
+    /// An agent of this device, with the name it has here.
+    OwnAgent(String),
+    /// An agent whose first device one of the reader's own devices admitted.
+    Admitted,
     /// A handle the key-transparency log gives it.
     Logged(String),
     /// A handle only its credential carries: the log does not confirm it.
@@ -41,28 +43,27 @@ impl Who {
         let own = facts::load(ctx.tx, ctx.principal()?)?;
         let here: Option<String> = ctx.tx.get(OWN_AGENTS, principal.as_bytes())?;
         let credential = known.as_ref().map(|facts| &facts.credential.statement);
-        // A device of the reader's admitted its first one: the reader made it, on this machine or
-        // on another. Nobody else can sign that.
-        let sponsored = known
-            .as_ref()
-            .zip(own.as_ref())
-            .is_some_and(|(agent, own)| {
-                agent.sponsored_admission().is_some()
-                    && matches!(
-                        agent.chain.first().map(|first| first.certificate.statement.admitted_by),
-                        Some(Admitter::Device(device)) if own.entry(device).is_some()
+        // A key of the reader's own signed the certificate of its first device. The ID of the device
+        // that signed proves nothing: whoever writes the credential could name any.
+        let sponsored = known.as_ref().zip(own.as_ref()).is_some_and(|(agent, own)| {
+            agent.sponsored_admission().is_some()
+                && agent.chain.first().is_some_and(|first| {
+                    matches!(
+                        first.certificate.statement.admitted_by,
+                        Admitter::Device(device) if own.keys_of(device).any(|key| *key == first.signer)
                     )
-            });
+                })
+        });
         // Text that is no handle is not shown as one.
         let handle = |raw: &str| {
             rtk_identity::normalize_handle(raw)
                 .ok()
                 .map(|handle| handle.as_str())
         };
-        let name = if here.is_some()
-            || sponsored && credential.is_some_and(|held| held.kind == PrincipalKind::Agent)
-        {
+        let name = if let Some(here) = here {
             Name::OwnAgent(here)
+        } else if sponsored && credential.is_some_and(|held| held.kind == PrincipalKind::Agent) {
+            Name::Admitted
         } else if let Some(name) = known
             .as_ref()
             .and_then(|facts| facts.active_handles().find_map(handle))

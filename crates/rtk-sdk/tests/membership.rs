@@ -697,6 +697,27 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
     );
 }
 
+/// Whoever writes an agent's credential can name a device of the reader's as the one that admitted it.
+/// Only the key of that device makes it the reader's own.
+#[tokio::test]
+async fn an_agent_counts_as_ones_own_only_by_a_key_of_ones_own_device() {
+    let pki = common::system_pki();
+    let bob = Member::enroll(&pki, 9803, PrincipalKind::Human).await;
+    let mut agent = Member::enroll(&pki, 9804, PrincipalKind::Agent).await;
+    let own = common::sponsor(&pki, &bob, &mut agent, 9805).await;
+    let mut forger = Member::enroll(&pki, 9806, PrincipalKind::Human).await;
+    forger.device = bob.device;
+    let mut agent = Member::enroll(&pki, 9807, PrincipalKind::Agent).await;
+    let forged = common::sponsor(&pki, &forger, &mut agent, 9808).await;
+    for agent in [&own, &forged] {
+        introduce(&bob, agent).await;
+    }
+    let own = bob.endpoint.who(own.principal).await.unwrap();
+    assert_eq!(own.name, rtk_sdk::Name::Admitted);
+    let forged = bob.endpoint.who(forged.principal).await.unwrap();
+    assert_eq!(forged.name, rtk_sdk::Name::None, "{forged}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_dm_introduces_strangers_through_the_airlock_and_asks_contact_consent_otherwise() {
     use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
