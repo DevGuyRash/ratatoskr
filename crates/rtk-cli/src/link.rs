@@ -13,7 +13,8 @@ use serde_json::Value;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-const MAX_HANDOFF: u32 = 8192;
+/// A URL handoff is small; an L3 link's carries its signed creation.
+const MAX_HANDOFF: u32 = 64 * 1024;
 
 /// A lifetime like `30m`, `2h`, `1d` or `7d`.
 pub fn parse_expiry(text: &str) -> Option<DurationMs> {
@@ -66,8 +67,27 @@ pub async fn deliver(
     let read = crate::transfer::download(client, id, u64::from(size), timeout, &mut *bytes).await;
     crate::transfer::discard(client, id, timeout).await;
     read?;
+    // An L3 link has no key: its handoff is what the gateway operator imports and what its
+    // readers send (§13.5).
+    if result.get("level").and_then(Value::as_str) == Some("L3") {
+        let handoff: rtk_api::dto::LinkGatewayHandoff =
+            serde_json::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+        result.insert(
+            "share_url".into(),
+            Value::String(handoff.public_url.clone()),
+        );
+        result.insert("authorization".into(), Value::String(handoff.authorization));
+        result.insert("gateway_creation".into(), handoff.creation);
+        return Ok(Some(Zeroizing::new(handoff.public_url)));
+    }
     let credential = rtk_sdk::links::LinkCredential::parse(&bytes).map_err(|e| e.outcome())?;
-    let url = credential.share_url().map_err(|e| e.outcome())?;
+    // A shortened link is shared by its short URL with the same key appended, which the
+    // shortener never sees (§13.7).
+    let url = match result.get("short_url").and_then(Value::as_str) {
+        Some(short) => credential.share_url_at(short),
+        None => credential.share_url(),
+    }
+    .map_err(|e| e.outcome())?;
     result.insert("share_url".into(), Value::String(url.to_string()));
     Ok(Some(url))
 }

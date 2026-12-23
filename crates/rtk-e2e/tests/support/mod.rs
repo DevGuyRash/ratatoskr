@@ -300,9 +300,26 @@ impl Daemon {
         self.client.call::<O>(input, WAIT).await.unwrap()
     }
     pub async fn cli(&self, args: &[&str], input: Option<&[u8]>) -> (ExitStatus, Value) {
+        let (status, bytes) = self.run_cli(true, args, input).await;
+        let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
+        (status, value)
+    }
+    /// What a person reads: the CLI's output without `--json`.
+    pub async fn cli_human(&self, args: &[&str]) -> (ExitStatus, String) {
+        let (status, bytes) = self.run_cli(false, args, None).await;
+        (status, String::from_utf8(bytes).expect("CLI wrote text"))
+    }
+    async fn run_cli(
+        &self,
+        json: bool,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> (ExitStatus, Vec<u8>) {
         let mut command = Command::new(binary("rtk-cli", "rtk").await);
+        if json {
+            command.arg("--json");
+        }
         command
-            .arg("--json")
             .args(args)
             .env_clear()
             .env("RTK_API_SOCKET", self.state.path().join("api/rtkd.sock"))
@@ -333,8 +350,7 @@ impl Daemon {
                 .join(format!("cli-{}.err", process.child.id())),
         )
         .unwrap();
-        let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
-        (status, value)
+        (status, bytes)
     }
 }
 pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {

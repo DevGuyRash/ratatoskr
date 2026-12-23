@@ -13,9 +13,16 @@ pub(super) async fn dispatch(
         endpoint.set_display_name(display_name)?;
     }
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
+    // Another agent uses the broker its installation has: it starts that one if need be, and
+    // never chooses a different one for everybody.
+    let owner = context.agents.installation_of(&endpoint).await;
+    if owner.is_some() && input.broker.is_some() {
+        return Err(Error::denied("the installation chooses its broker"));
+    }
+    let host = owner.as_ref().unwrap_or(&endpoint);
     let broker = input.broker.as_deref().or(config.broker_endpoint());
     let embedded_broker = if let Some(broker) = broker {
-        if let Err(error) = endpoint.start_remote_broker(broker).await {
+        if let Err(error) = host.start_remote_broker(broker).await {
             return crate::api::reported(
                 operation,
                 error.outcome(),
@@ -25,7 +32,7 @@ pub(super) async fn dispatch(
         }
         false
     } else {
-        if let Err(error) = endpoint.start_embedded_broker().await {
+        if let Err(error) = host.start_embedded_broker().await {
             return crate::api::reported(
                 operation,
                 error.outcome(),
@@ -35,6 +42,10 @@ pub(super) async fn dispatch(
         }
         true
     };
+    match &owner {
+        Some(owner) => endpoint.attach_with(owner).await?,
+        None => context.agents.attach().await,
+    }
     let (_space, info) = endpoint.ensure_solo().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,

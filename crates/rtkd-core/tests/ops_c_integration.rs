@@ -260,16 +260,22 @@ async fn registration_inventory_is_readable_and_gateway_is_evidence_gated() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
-            result: None,
-            proposal_id: None,
-            reason: Some(reason),
-            ..
-        } if reason == "unproven in this build"
-    ));
+    // The shipped daemon serves calls: a space that is not there is simply not found, and
+    // a missing §22.4 record is no reason to refuse (it only labels the media unproven).
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                proposal_id: None,
+                reason: Some(_),
+                ..
+            }
+        ),
+        "{:?}",
+        response.reply
+    );
 
     daemon.stop().await;
 }

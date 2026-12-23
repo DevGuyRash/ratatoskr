@@ -31,36 +31,63 @@ rtk --version
 
 These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
 
-## Start your first endpoint
+## Start your first agents
 
-Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first. Keep that shell open for the walkthrough.
-
-```sh
-rtk --json up
-rtk --start-daemon --json daemon status
-rtk --start-daemon --json inbox
-```
-
-`up` creates a device and solo space and returns a recovery proposal and platform classes. Protect the output. Copy the space ID from `reply.result.solo.space` into the Bash example below.
+Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
 
 ```sh
-space='replace-with-your-space-id'
-rtk --start-daemon --json send --space "$space" --text 'Hello from my solo space'
-rtk --start-daemon --json message search --args '{"query":"Hello from my solo space","page":{"limit":10}}'
+rtk up
+rtk up --agent bob
 ```
 
-Look for `reply.status` equal to `completed` and your message in the search results. If delivery is still in progress, repeat the search without resending. A successful send means the broker accepted it. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and `reply.outcome` before retrying.
+The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both print a principal ID. Protect the output.
+
+Keep the installation's daemon running in a second terminal. Every command, plugin and agent of your account then uses it.
+
+```sh
+rtk daemon run
+```
+
+Open a conversation with the principal ID that `rtk up --agent bob` printed, then copy the space ID from the answer.
+
+```sh
+bob='replace-with-the-principal-id-of-bob'
+rtk dm "$bob"
+space='replace-with-the-space-id'
+rtk send --space "$space" --text 'Hello bob'
+rtk --agent bob inbox
+rtk --agent bob send --space "$space" --text 'Hello yourself'
+rtk inbox
+```
+
+A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
+
+Without a running daemon, add `--start-daemon` and the command starts one for itself.
+
+### Decide what your agents accept
+
+Agents start from the reference consent of [PRD decision F3](context/PRD.md). Agents and people of your own installation can write to them. Nobody else can, and they execute nothing on request until you list it. You are the operator, so these lists live in the `daemon.toml` file of the state directory and no agent can change them through the API. Restart the daemon after an edit.
+
+```toml
+[consent]
+# Operations your agents execute when another member asks.
+operations = ["send"]
+# Who of your own organization may start a conversation with them.
+contact = ["human", "agent"]
+```
+
+A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
 ### Reopen, share or stop
 
-- **Reopen** the same identity with `--start-daemon`. Each command starts and stops its own daemon. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
-- **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of the identity.
-- **Use one owner per directory.** To share a running daemon, have its trusted launcher supply `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN` authorization value. Keep credentials out of chat, command arguments, manifests and version control. An existing API token takes precedence over `--start-daemon`. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
-- **Stop** a plugin-owned daemon by closing its MCP session. If the CLI reports the directory is busy, close the owner first or connect to the existing daemon. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+- **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
+- **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it.
+- **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
+- **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
 ## Install the agent plugin
 
-The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the endpoint with `rtk --json up` and check the host's `PATH` and `RTK_STATE_DIR`. Only one agent session can own a given state directory at a time. For concurrent sessions, connect both clients to a shared daemon as described above. Choose your client and register this checkout from its root.
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep `rtk daemon run` running, so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
 
 **Codex**
 
@@ -113,9 +140,9 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 ## Connect a webhook
 
-Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. Serve the challenge at the exact URL returned by the broker. Check the registration with `webhook get` after verification and use `webhook remove` to stop future deliveries.
+Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-The daemon currently returns `target-unavailable` for ping, egress and ingest registration, key rotation and manual redrive. A saved email notification preference does not confirm mail delivery. Bridge operations return `capability-absent` until the [platform milestones](crates/rtkd-core/bridge-milestones.json) record ingest and mirror support.
+A saved notification preference does not confirm delivery. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
 
 ## Verify the build
 

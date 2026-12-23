@@ -456,11 +456,7 @@ fn content(
     };
     crate::delegate::require(ctx, &operation)?;
     let record = crate::space::load(ctx.tx, message.space)?;
-    let rules = record
-        .policy
-        .authority
-        .get(&ctx.principal()?)
-        .map(|a| &a.statement.rules);
+    let rules = record.policy.rules(ctx.principal()?);
     if !gateway.independent()
         && (record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
             || !rules.is_some_and(|r| r.host_exports))

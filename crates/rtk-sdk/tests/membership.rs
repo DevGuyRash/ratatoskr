@@ -480,6 +480,41 @@ async fn growth_is_shown_before_the_next_send_and_held_until_a_human_confirms_it
     let _ = (&team.pki, &team.alice);
 }
 
+/// A human who was away for the whole confirmation window is asked again, not locked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_growth_nobody_confirmed_in_its_window_can_still_be_confirmed() {
+    let team = team_with_growth().await;
+    let (bob, space) = (&team.bob, team.space);
+    let mut settings = bob.endpoint.operational_defaults().await.unwrap();
+    settings.airlock_window = rtk_types::DurationMs::from_secs(3);
+    bob.endpoint
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    let first = bob
+        .endpoint
+        .membership_changes(space)
+        .await
+        .unwrap()
+        .proposal
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.now() > first.expiry
+    })
+    .await;
+    common::confirm_growth(bob, space).await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "back again".into())
+        .await
+        .unwrap();
+    team.clients[1].wait_accepted(id, WAIT).await.unwrap();
+    for client in team.clients {
+        client.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn growth_pauses_agent_automation_until_its_policy_acknowledges_it() {
     let team = team_with_growth().await;

@@ -21,9 +21,8 @@ use std::{
     net::SocketAddr,
     path::Path as FsPath,
     sync::{Arc, Mutex},
-    time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -344,12 +343,8 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
         .layer(DefaultBodyLimit::max(20_000))
         .with_state(shared.clone());
     context.ready()?;
-    let http = serve(
-        listener,
-        tokio_rustls::TlsAcceptor::from(tls),
-        router,
-        shared.cancel.clone(),
-    );
+    let http =
+        crate::inbound_https::serve(listener, move || tls.clone(), router, shared.cancel.clone());
     tokio::pin!(http);
     let mut http_finished = false;
     let result = loop {
@@ -374,38 +369,6 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
     result.and(cleanup)
 }
 
-async fn serve(
-    listener: TcpListener,
-    tls: tokio_rustls::TlsAcceptor,
-    router: Router,
-    cancel: CancellationToken,
-) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    let result = loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break Ok(()),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { break Err(Error::refused(Outcome::Failed, "witness TLS task")); } },
-            accepted = listener.accept(), if tasks.len() < 32 => {
-                let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                let tls = tls.clone(); let router = router.clone(); let cancel = cancel.clone();
-                tasks.spawn(async move {
-                    let connection = async {
-                        let stream = match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await { Ok(Ok(stream)) => stream, _ => return };
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_buf_size(32 * 1024);
-                        let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(router)).await;
-                    };
-                    // HTTP state is discarded on cancellation/deadline, never resumed in place.
-                    tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::time::timeout(Duration::from_secs(30), connection) => {} }
-                });
-            },
-        }
-    };
-    cancel.cancel();
-    tasks.shutdown().await;
-    result
-}
 fn response(status: http::StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
     let mut response =
         (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response();

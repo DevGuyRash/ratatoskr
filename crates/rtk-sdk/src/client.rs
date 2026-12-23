@@ -264,7 +264,8 @@ impl BrokerClient {
     /// Send a device-signed domain request inside the authenticated session. The domain
     /// owns its wire types and verifies the returned statement. No automatic retry occurs:
     /// after an ambiguous disconnect a caller must use its domain's idempotency contract.
-    /// Requests and pending responses share the bounded evidence window.
+    /// Requests and pending responses share the bounded evidence window. A request for a
+    /// withdrawn mechanism is refused here (§23.4).
     pub async fn domain_request<T>(
         &self,
         cap: rtk_types::CapabilityId,
@@ -277,9 +278,11 @@ impl BrokerClient {
         if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
             return Err(Outcome::Malformed.into());
         }
+        let used = cap.clone();
         let body = self
             .endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_usable(ctx.tx, [&used])?;
                 let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 let bytes = rtk_codec::to_vec(&signed)?;
                 if bytes.len() > 1024 * 1024 {
@@ -430,19 +433,24 @@ impl BrokerClient {
     pub async fn wait_accepted(&self, id: OutboxId, timeout: Duration) -> Result<Seq> {
         let mut changes = self.endpoint.changes();
         self.flush();
-        tokio::time::timeout(timeout, async {
+        let accepted = tokio::time::timeout(timeout, async {
             loop {
                 match self.endpoint.outbox_status(id).await? {
                     OutboxStatus::Accepted { seq } => return Ok(seq),
                     OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued => {}
+                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
                 self.flush();
             }
         })
         .await
-        .map_err(|_| SdkError::Outcome(Outcome::DurablyQueued))?
+        .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
+        match (accepted, self.endpoint.outbox_status(id).await?) {
+            // Say what it waits for: a broker that answers does not help it.
+            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (accepted, _) => accepted,
+        }
     }
 
     /// Append an execution-evidence event to the broker's journal and wait for its durable
@@ -1127,7 +1135,7 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session_key: key.verifying_key(),
         nonce,
-        offer: CapabilityOffer::local(endpoint.inner.supported.iter().cloned())?,
+        offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
@@ -1669,10 +1677,11 @@ async fn handle_frame(
         if let Some(id) = inflight.sends.remove(&frame.corr) {
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
-            let annotation = accepted.annotation;
+            let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
             let taken = match endpoint
                 .run_changed(move |ctx| {
+                    outbox::note_wake(ctx.tx, id, wake)?;
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await
@@ -1878,14 +1887,19 @@ impl Endpoint {
 
     /// The typed denial a recipient returned for one of this endpoint's messages.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| {
-            ctx.tx.get(
-                kind::DENIAL,
-                &crate::store::seq_key(message.space, message.seq),
-            )
-        })
-        .await
+        self.run(move |ctx| denial(ctx.tx, message)).await
     }
+}
+
+/// The typed denial a recipient returned for this endpoint's `message`.
+pub(crate) fn denial(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<Option<Outcome>> {
+    tx.get(
+        kind::DENIAL,
+        &crate::store::seq_key(message.space, message.seq),
+    )
 }
 
 #[cfg(test)]

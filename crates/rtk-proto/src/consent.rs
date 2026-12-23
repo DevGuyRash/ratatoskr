@@ -324,6 +324,10 @@ pub enum BindingRole {
     /// The OpenPGP key the email bridge encrypts relay-sealed mail to (§4.11, §17.6). It
     /// authorizes nothing else: no statement, no recovery.
     MailEncryption,
+    /// The OpenPGP or S/MIME key whose signature on inbound mail makes it the principal's own
+    /// (§4.11 "source authentication of signed inbound email", §17.6). It authorizes nothing else:
+    /// no statement, no recovery, and nothing is encrypted to it.
+    MailSigning,
 }
 
 impl BindingRole {
@@ -333,13 +337,19 @@ impl BindingRole {
             Self::Controller => "controller",
             Self::RecoverySigner => "recovery-signer",
             Self::MailEncryption => "mail-encryption",
+            Self::MailSigning => "mail-signing",
         }
     }
     /// The role a key-transparency attribute names, if it names one.
     pub fn from_kt_name(name: &str) -> Option<Self> {
-        [Self::Controller, Self::RecoverySigner, Self::MailEncryption]
-            .into_iter()
-            .find(|role| role.kt_name() == name)
+        [
+            Self::Controller,
+            Self::RecoverySigner,
+            Self::MailEncryption,
+            Self::MailSigning,
+        ]
+        .into_iter()
+        .find(|role| role.kt_name() == name)
     }
 }
 
