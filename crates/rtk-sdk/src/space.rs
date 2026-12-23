@@ -3478,7 +3478,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         &record,
         &identity.certificate.statement,
         epoch,
-        "invite",
+        admission_path(statement.join_intent.is_some()),
         commit.delivered_at,
     )?;
     crate::label_state::advance(ctx, space)?;
@@ -3557,11 +3557,7 @@ pub(crate) fn commit_accepted(
                         &record,
                         certificate,
                         snapshot.epoch,
-                        if invitation.statement.join_intent.is_some() {
-                            "approved-join-request"
-                        } else {
-                            "invite"
-                        },
+                        admission_path(invitation.statement.join_intent.is_some()),
                         annotation.statement.delivered_at,
                     )?;
                 }
@@ -3718,6 +3714,16 @@ pub(crate) fn process_commit(
     Ok(consents)
 }
 
+/// How a device came into the space, as every member records it, whether it committed the Add,
+/// received it or joined by it: a readmitter's view must agree with the restored device's own.
+fn admission_path(requested: bool) -> &'static str {
+    if requested {
+        "approved-join-request"
+    } else {
+        "invite"
+    }
+}
+
 /// Record a merged commit's effects on the space: new members' default rights and the
 /// membership generation, this device's own removal, and the cursor.
 pub(crate) fn record_commit(
@@ -3740,12 +3746,19 @@ pub(crate) fn record_commit(
         record.membership_generation = record.membership_generation.saturating_add(1);
         record.grown_at = Some(ctx.now);
         for added in &summary.adds {
+            let data: AdmissionData = ctx
+                .tx
+                .get(
+                    kind::ADMISSION_DATA,
+                    &admission_data_key(space, added.key_package_ref, summary.committer.device),
+                )?
+                .ok_or_else(|| crate::store::missing("admission data"))?;
             crate::label_state::record_admission(
                 ctx,
                 &record,
                 &added.certificate,
                 summary.to_epoch,
-                "admission-commit",
+                admission_path(data.join_intent.is_some()),
                 admitted_at,
             )?;
             let added_rights = expected_rights(&record.policy, added.certificate.principal);
