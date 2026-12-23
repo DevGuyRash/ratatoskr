@@ -519,7 +519,7 @@ fn main() {
             std::process::exit(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
         }
     }
-    let code = match entry() {
+    let code = match rtk_env::on_main_stack(entry) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("{}", error);

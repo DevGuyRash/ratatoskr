@@ -20,6 +20,10 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    rtk_env::on_main_stack(serve)
+}
+
+fn serve() -> ExitCode {
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;

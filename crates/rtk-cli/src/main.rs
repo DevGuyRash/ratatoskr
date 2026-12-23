@@ -6,6 +6,7 @@ fn main() {
         .enable_all()
         .build()
         .expect("surface runtime");
-    let code = runtime.block_on(rtk_cli::command::run(std::env::args_os()));
+    let code =
+        rtk_env::on_main_stack(|| runtime.block_on(rtk_cli::command::run(std::env::args_os())));
     std::process::exit(code);
 }
