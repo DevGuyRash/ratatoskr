@@ -663,8 +663,8 @@ catalogue! {
     SubscriptionList: "subscription.list", 1, PageRequest => Page<SubscriptionOffer>, Read, false, "List the open offers to follow a thread; following or unfollowing it settles one.";
     QuorumArrange: "quorum.arrange", 1, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; the broker evaluates the condition and learns it.";
     QuorumList: "quorum.list", 1, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
-    QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes of the caller are held back, or clear them; the broker applies them, so they are disclosed to host.";
-    QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the caller's quiet hours and whether the broker applies them.";
+    QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes are held back, or clear them; the broker applies them, so they are disclosed to host. An agent may lengthen its own; shortening or clearing them takes the owner of the installation.";
+    QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the quiet hours this device applies and the ones the broker applies, which any of the caller's devices may have chosen.";
     SubscriptionRequest: "subscription.request", 2, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 3, PageRequest => Page<ReputationInput>, Read, false, "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.";
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
@@ -703,10 +703,10 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 4, JoinRequest => JoinView, Identity, false, "Request admission, or redeem a join link; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    MessageSend: "message.send", 6, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Read one pending join request, as its approver or as its requester.";
     SpaceAutoAdmit: "space.auto_admit", 1, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
-    MessageSend: "message.send", 6, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 4, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
@@ -756,7 +756,7 @@ catalogue! {
     DefectReport: "defect.report", 1, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";

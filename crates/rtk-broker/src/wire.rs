@@ -109,6 +109,10 @@ pub mod ops {
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
     pub const QUIET_HOURS: &str = "authority.quiet-hours";
+    /// [`QuietHoursRead`](super::QuietHoursRead).
+    pub const QUIET_HOURS_READ: &str = "authority.quiet-hours-read";
+    /// [`QuietHoursCurrent`](super::QuietHoursCurrent).
+    pub const QUIET_HOURS_CURRENT: &str = "authority.quiet-hours-current";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -797,6 +801,18 @@ pub struct QuietHoursSubmit {
     pub hours: Option<rtk_types::QuietHours>,
 }
 
+/// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
+/// have chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRead {}
+
+/// The choice in force at the broker, or none if the principal never made one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursCurrent {
+    /// The choice.
+    pub choice: Option<QuietHoursSubmit>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -1408,6 +1424,8 @@ frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
 frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
+frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
+frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);

@@ -817,9 +817,12 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
     let local_ceiling = LOCAL_WAKE_CEILING.min(crate::quiet_hours::ceiling(ctx)?);
-    if !record
-        .policy
-        .holds_at(entry.sender, "wake:multicast", ctx.now)
+    // A role or group mention wakes no more than one member without `wake:multicast` (§6.8). The
+    // one a sender names is that member; of several, only the one that holds the claim is woken.
+    if header.wake_targets.len() > 1
+        && !record
+            .policy
+            .holds_at(entry.sender, "wake:multicast", ctx.now)
         && validated
             .body()
             .mentions

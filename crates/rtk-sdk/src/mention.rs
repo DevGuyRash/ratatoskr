@@ -156,6 +156,16 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
         }
         *membership_epoch = current;
     }
+    // What every recipient would hold back is refused here, where the sender learns of it.
+    if compose.wake_targets.len() > 1
+        && mentions
+            .iter()
+            .any(|mention| matches!(mention.target, MentionTarget::Role { .. }))
+        && compose.request.is_none()
+        && !record.policy.holds_at(me, "wake:multicast", ctx.now)
+    {
+        return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+    }
     compose.mentions = mentions;
     Ok(())
 }
@@ -370,6 +380,12 @@ impl Endpoint {
             crate::space::load(ctx.tx, space)?;
             let key = rtk_codec::to_vec(&(space, sender))?;
             let generation = ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0);
+            if allow && ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
+            {
+                // Only an agent's controller may loosen its consent (§12.9), and no controller
+                // statement carries this allowance yet (docs/FOLLOWUPS.md).
+                return Err(Outcome::CapabilityAbsent.into());
+            }
             if allow {
                 if may_pull(ctx.tx, ctx.now, space, sender)? {
                     return Ok(Ok(()));
@@ -400,8 +416,7 @@ impl Endpoint {
         .await?
     }
 
-    /// Complete the exact rendered pull allowance. Agent devices cannot sign a loosening;
-    /// their controller's manifest must authorize it (§12.9). Human devices require CC-1/2.
+    /// Complete the exact rendered pull allowance on a separated device of the human (CC-1/2).
     pub async fn confirm_mention_pull(
         &self,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
