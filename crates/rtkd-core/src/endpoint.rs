@@ -505,7 +505,7 @@ impl EndpointRuntime {
         if let Some(source) = self.kt_source().await {
             return Ok(source);
         }
-        let (broker, ..) = self.broker_http_parameters().await?;
+        let broker = self.broker_origin().await?;
         Ok(rtk_sdk::KtSource {
             network: self.link_network(&broker).await?,
             broker,

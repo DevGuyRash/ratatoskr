@@ -149,7 +149,7 @@ impl Delegates {
         credential: DelegateCredential,
     ) -> Result<()> {
         let Cell {
-            mut child,
+            child,
             mut gate,
             listener,
             ..
