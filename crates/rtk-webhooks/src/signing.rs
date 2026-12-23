@@ -39,9 +39,9 @@ impl MacInput<'_> {
     }
 }
 
-/// Implemented by the custodian IPC client. Sign and verify are separate rights. The
-/// implementation checks handle policy and journaled attempt context before signing egress.
-/// No webhook HMAC secret is ever supplied to this crate.
+/// Whoever holds a shared secret computes with it here, and this crate never sees one. A member's
+/// secrets are in a custodian, which verifies for the member and signs only what it sends itself
+/// (§7.11 "Where the output goes"), so `sign_webhook` serves a broker's own ping keys.
 pub trait MacAdapter: Send + Sync {
     fn sign_webhook(
         &self,
@@ -49,7 +49,6 @@ pub trait MacAdapter: Send + Sync {
         id: &str,
         timestamp: &str,
         body: &[u8],
-        attempt: rtk_delivery::CallPermit,
     ) -> impl Future<Output = Result<[u8; 32]>> + Send;
     fn verify(
         &self,
@@ -68,7 +67,6 @@ impl MacAdapter for NoMac {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> Result<[u8; 32]> {
         Err(Error::new(
             rtk_types::Outcome::CapabilityAbsent,
@@ -175,7 +173,6 @@ impl WebhookSigner {
         body: &[u8],
         mac: &impl MacAdapter,
         compute: &rtk_crypto::ComputePool,
-        attempt: Option<rtk_delivery::CallPermit>,
     ) -> Result<String> {
         validate_event_id(id)?;
         parse_timestamp(timestamp)?;
@@ -196,19 +193,7 @@ impl WebhookSigner {
             }
             Self::CompatHmac(handle) => Ok(format!(
                 "v1,{}",
-                BASE64.encode(
-                    &mac.sign_webhook(
-                        *handle,
-                        id,
-                        timestamp,
-                        body,
-                        attempt.ok_or_else(|| Error::new(
-                            rtk_types::Outcome::JournalUnavailable,
-                            "webhook MAC requires journaled attempt"
-                        ))?
-                    )
-                    .await?
-                )
+                BASE64.encode(&mac.sign_webhook(*handle, id, timestamp, body).await?)
             )),
         }
     }
@@ -229,7 +214,6 @@ impl SignedWebhookHeaders {
         body: &[u8],
         mac: &impl MacAdapter,
         compute: &rtk_crypto::ComputePool,
-        attempt: Option<rtk_delivery::CallPermit>,
     ) -> Result<Self> {
         if keys.is_empty() || keys.len() > MAX_SIGNATURE_ENTRIES {
             return Err(Error::malformed("signing key count"));
@@ -237,10 +221,7 @@ impl SignedWebhookHeaders {
         let timestamp = (now.as_millis() / 1000).to_string();
         let mut signatures = Vec::with_capacity(keys.len());
         for key in keys {
-            signatures.push(
-                key.sign(id, &timestamp, body, mac, compute, attempt)
-                    .await?,
-            );
+            signatures.push(key.sign(id, &timestamp, body, mac, compute).await?);
         }
         Ok(Self {
             webhook_id: id.to_owned(),

@@ -610,6 +610,9 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
                 &["invite", "admit", "secret:create", "secret:use"],
                 // A paste is an L1 or L2 link of a note (§13.10).
                 &["declassify", "link:create:L1", "link:create:L2"],
+                // What this principal's endpoint did outside, for a webhook or a notice, is
+                // journaled here (§10.3), and nobody else could say how it ended.
+                &["reconcile"],
             ]
             .concat(),
         );

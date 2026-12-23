@@ -50,6 +50,7 @@ on_both! {
     the_broker_enforces_header_claims_only => header_only;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
+    host_terminated_events_wait_for_their_member_across_a_restart => host_ingest;
 }
 
 fn right(name: &str) -> Right {
@@ -1964,5 +1965,142 @@ async fn key_rotation(env: Env) {
     );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// PRD §17.3 I-2: an authentic event is stored before it is acknowledged, waits for the device that
+/// registered through a restart, and is gone once that device has sealed it. The secret outlives
+/// the restart too, though it is stored nowhere, and a removed registration takes nothing.
+async fn host_ingest(env: Env) {
+    use rtk_broker::wire::{
+        IngestHook, IngestHookAction as Action, IngestHookStatus, WebhookRemove, WebhookRemoved,
+    };
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut policy = with_reader(owner_id.principal, member_id.principal);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .insert(right("webhook:register:ingest"));
+    let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member]).await;
+    let id = rtk_types::RegistrationId::from_bytes(random16());
+    let ask = |action| IngestHook { space, action };
+    let declare = ask(Action::Declare {
+        registration: id,
+        sender: rtk_webhooks::ingest::Sender::from_capability(
+            "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
+        )
+        .unwrap(),
+        origin: "https://localhost".into(),
+        key: None,
+        expires: now().saturating_add(DurationMs::from_hours(1)),
+    });
+    assert_eq!(refused(&member.call(&declare).await), Outcome::PolicyDenied);
+    let declared = open_or_refusal::<IngestHookStatus>(&owner.call(&declare).await).unwrap();
+    let secret = declared.secret.expect("shown when it is made");
+    let inspected =
+        open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Inspect(id))).await).unwrap();
+    assert_eq!(inspected.secret, None);
+
+    let path = format!("/ratatoskr-ingest/{id}");
+    let event = |secret: &str, id: &str, body: &str| {
+        let key = data_encoding::BASE64
+            .decode(&secret.as_bytes()[6..])
+            .unwrap();
+        let at = (now().as_millis() / 1000).to_string();
+        let tag = rtk_crypto::hmac_sha256(&key, format!("{id}.{at}.{body}").as_bytes());
+        [
+            ("webhook-id", id.to_owned()),
+            ("webhook-timestamp", at),
+            (
+                "webhook-signature",
+                format!("v1,{}", data_encoding::BASE64.encode(&tag)),
+            ),
+        ]
+    };
+    let https = Https::new(broker.addr, &env.ca);
+    let post = async |https: &Https, headers: &[(&str, String)], body: &str| {
+        https
+            .request("POST", &path, body.as_bytes().to_vec(), headers)
+            .await
+            .status
+    };
+    let first = event(&secret, "evt-1", "the pump stopped");
+    assert_eq!(post(&https, &first, "the pump stopped").await, 200);
+    assert_eq!(post(&https, &first, "the pump exploded").await, 401);
+    // What waits is the registering device's alone.
+    assert_eq!(
+        refused(&member.call(&ask(Action::Take(id))).await),
+        Outcome::NotFound
+    );
+    broker.stop().await;
+    owner.abort();
+    member.abort();
+
+    let broker = env.start(Start::default()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    assert_eq!(post(&https, &first, "the pump stopped").await, 200, "again");
+    let next = event(&secret, "evt-2", "running again");
+    assert_eq!(post(&https, &next, "running again").await, 200);
+    for expected in ["the pump stopped", "running again"] {
+        let mut taken = Vec::new();
+        for _ in 0..2 {
+            let status =
+                open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await)
+                    .unwrap();
+            taken.push(status.event.expect("it stays until it is sealed"));
+        }
+        assert_eq!(taken[0].body, expected.as_bytes());
+        assert_eq!(taken[0].key, taken[1].key);
+        open_or_refusal::<IngestHookStatus>(
+            &owner
+                .call(&ask(Action::Sealed {
+                    registration: id,
+                    event: taken[0].key,
+                }))
+                .await,
+        )
+        .unwrap();
+    }
+    let empty =
+        open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await).unwrap();
+    assert!(empty.event.is_none());
+    let rotated = open_or_refusal::<IngestHookStatus>(
+        &owner
+            .call(&ask(Action::Rotate {
+                registration: id,
+                key: None,
+            }))
+            .await,
+    )
+    .unwrap()
+    .secret
+    .unwrap();
+    assert_ne!(rotated, secret);
+    for (secret, id) in [(&rotated, "evt-3"), (&secret, "evt-4")] {
+        assert_eq!(post(&https, &event(secret, id, "both"), "both").await, 200);
+    }
+
+    open_or_refusal::<WebhookRemoved>(
+        &owner
+            .call(&WebhookRemove {
+                space,
+                registration: id,
+            })
+            .await,
+    )
+    .unwrap();
+    let late = event(&rotated, "evt-5", "too late");
+    assert_eq!(post(&https, &late, "too late").await, 404);
+    owner.close().await;
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    assert_eq!(post(&https, &late, "too late").await, 404);
     broker.stop().await;
 }

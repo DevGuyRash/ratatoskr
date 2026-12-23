@@ -23,7 +23,12 @@ const MAX_CERTIFICATE: usize = 256 * 1024;
 pub enum BindingSignature {
     Ed25519(Signature),
     Sshsig(String),
-    OpenPgp { signer: Vec<u8>, armored: String },
+    OpenPgp {
+        signer: Vec<u8>,
+        armored: String,
+    },
+    /// A detached CMS signature by an S/MIME key.
+    Cms(Vec<u8>),
 }
 impl From<BindingSignature> for AttestationSignature {
     fn from(signature: BindingSignature) -> Self {
@@ -31,6 +36,7 @@ impl From<BindingSignature> for AttestationSignature {
             BindingSignature::Ed25519(signature) => Self::Ed25519(signature),
             BindingSignature::Sshsig(armored) => Self::Sshsig(armored),
             BindingSignature::OpenPgp { signer, armored } => Self::OpenPgp { signer, armored },
+            BindingSignature::Cms(signature) => Self::Cms(signature),
         }
     }
 }
