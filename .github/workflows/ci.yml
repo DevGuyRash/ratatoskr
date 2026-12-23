@@ -6,7 +6,30 @@
 {
   "name": "Ratatoskr CI",
   "on": {
-    "workflow_dispatch": {},
+    "workflow_dispatch": {
+      "inputs": {
+        "tests": {
+          "description": "Instead of the whole check: a JSON list of cargo test arguments, one machine each, with NAME=value before them for the environment",
+          "type": "string",
+          "default": "[]"
+        },
+        "commit": {
+          "description": "The commit those tests are for",
+          "type": "string",
+          "default": ""
+        },
+        "build": {
+          "description": "Arguments of a cargo build to run before them",
+          "type": "string",
+          "default": ""
+        },
+        "windows": {
+          "description": "Instead of the whole check: the first use on Windows",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
     "push": {
       "branches": [
         "ci/github"
@@ -17,7 +40,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ github.ref }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows) && github.run_id || github.ref }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -76,7 +99,7 @@
         },
         {
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
-          "run": "set -euo pipefail\n[[ \"$(id -u)\" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }\n# Nothing here needs these, and test programs take the space.\nsudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift\nsudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y\necho 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf\nsudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod \"linux-modules-extra-$(uname -r)\"\n# Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.\nsudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n# The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.\nsudo chmod a+rw /dev/kvm\nsudo chmod a+r /boot/vmlinuz-*\nsudo cp \"/boot/vmlinuz-$(uname -r)\" \"/usr/lib/modules/$(uname -r)/vmlinuz\"\nfor program in /usr/sbin/*; do\n  [[ -e \"/usr/bin/${program##*/}\" ]] || sudo ln -s \"$program\" /usr/bin/\ndone\n[[ -e /usr/lib/ld-linux-x86-64.so.2 ]] || sudo ln -s x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/\npg_dir=/usr/lib/postgresql/18/bin\nfor tool in postgres initdb pg_ctl pg_basebackup psql; do\n  version=\"$(\"${pg_dir}/${tool}\" --version)\"\n  [[ \"$version\" == *\"(PostgreSQL) 18.\"* ]] || { echo \"PostgreSQL 18 required: $tool\" >&2; exit 1; }\ndone\nprintf '%s\\n' \"$pg_dir\" >> \"$GITHUB_PATH\"\nprintf 'RTK_PG_BIN=%s\\n' \"$pg_dir\" >> \"$GITHUB_ENV\"\ndf -h /\n"
+          "run": ".github/linux/setup.sh"
         },
         {
           "name": "Install the supply-chain tools",
@@ -104,11 +127,12 @@
             "retention-days": 7
           }
         }
-      ]
+      ],
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "always()",
+      "if": "${{ always() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -151,6 +175,124 @@
             "if-no-files-found": "error",
             "retention-days": 30
           }
+        }
+      ]
+    },
+    "chosen": {
+      "name": "${{ matrix.tests }}",
+      "if": "${{ (inputs.tests || '[]') != '[]' }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "tests": "${{ fromJSON(inputs.tests || '[]') }}"
+        }
+      },
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "target/ci",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": "target/ci/.github/linux/setup.sh"
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build what the tests start",
+          "if": "${{ inputs.build }}",
+          "env": {
+            "BUILD": "${{ inputs.build }}"
+          },
+          "run": "set -euo pipefail\nread -ra arguments <<< \"$BUILD\"\ncargo build --locked \"${arguments[@]}\"\n"
+        },
+        {
+          "name": "Run the named tests",
+          "env": {
+            "TESTS": "${{ matrix.tests }}"
+          },
+          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee target/output.log || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' target/output.log)\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+        },
+        {
+          "name": "Keep the output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "output-${{ strategy.job-index }}",
+            "path": "target/output.log",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    },
+    "windows-walk": {
+      "name": "Windows: first use (${{ matrix.profile }})",
+      "if": "${{ inputs.windows }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 120,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "profile": [
+            "debug",
+            "release"
+          ]
+        }
+      },
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "target/ci",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "./target/ci/.github/windows/setup.ps1"
+        },
+        {
+          "name": "Build as the README says",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo build --locked ${{ matrix.profile == 'release' && '--release' || '' }} -p rtk-cli -p rtkd -p rtk-mcp\n"
+        },
+        {
+          "name": "Walk through the first use",
+          "shell": "pwsh",
+          "run": "./target/ci/.github/windows/walk.ps1 -Programs target/${{ matrix.profile }}"
         }
       ]
     }
