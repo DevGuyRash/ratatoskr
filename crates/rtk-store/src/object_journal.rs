@@ -47,6 +47,8 @@ struct Known {
     /// later head. These heads let the pages of one inspection share a single walk instead of
     /// each starting again from the end of the journal.
     waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
+    /// Scopes whose last head write may still land.
+    unresolved: BTreeSet<Scope>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -376,26 +378,28 @@ where
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
             .await?;
-        if object.status == StatusCode::NOT_FOUND {
-            return Ok((
-                HeadDocument {
-                    head: JournalHead::genesis(scope),
-                    holder: BrokerId::from_bytes([0; 32]),
-                    revision: 0,
-                },
-                None,
-            ));
-        }
-        if !object.status.is_success() {
+        let mut sound = !self.known().unresolved.contains(&scope);
+        let document = if object.status == StatusCode::NOT_FOUND {
+            HeadDocument {
+                head: JournalHead::genesis(scope),
+                holder: BrokerId::from_bytes([0; 32]),
+                revision: 0,
+            }
+        } else if object.status.is_success() {
+            let document: HeadDocument = decode(&object.body)?;
+            if document.head.scope != scope || object.tag.is_none() {
+                return Err(StoreError::Invalid(
+                    "object head scope or ETag mismatch".into(),
+                ));
+            }
+            sound &= self.verify_retention(&object).is_ok();
+            document
+        } else {
             return Err(StoreError::Unavailable);
-        }
-        let document: HeadDocument = decode(&object.body)?;
-        if document.head.scope != scope || object.tag.is_none() {
-            return Err(StoreError::Invalid(
-                "object head scope or ETag mismatch".into(),
-            ));
-        }
-        if self.verify_retention(&object).is_err() {
+        };
+        if !sound {
+            // An earlier write of the head may still be on its way: writing the head again
+            // makes that write's condition fail for good, so what is read here stays true.
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
@@ -471,28 +475,56 @@ where
         Ok(None)
     }
     /// Resolve a commit whose answer was lost, so that the caller is not told of an outcome
-    /// that a write still on its way changes later. Writing the head again under its present
-    /// ETag makes the condition of any earlier write fail for good.
+    /// that a write still on its way changes later.
     async fn resolve_commit(&self, committed: JournalHead) -> StoreResult<AppendOutcome> {
         for _ in 0..4 {
-            let (document, tag) = self
-                .load_head(committed.scope)
+            let head = match self.load_head(committed.scope).await {
+                Ok((document, _)) => document.head,
+                // Something wrote the head meanwhile, perhaps that very commit.
+                Err(StoreError::Fenced) => continue,
+                Err(_) => return Err(StoreError::CommitUnknown),
+            };
+            if head.position < committed.position {
+                // It did not land, and no longer can.
+                return Err(StoreError::Unavailable);
+            }
+            // Another holder may have taken over or appended since, so the head alone does not
+            // tell whether this entry is in the chain.
+            let there = self
+                .read_from(committed.scope, committed.position, 1)
                 .await
                 .map_err(|_| StoreError::CommitUnknown)?;
-            if document.head == committed {
-                return Ok(AppendOutcome::Committed(committed));
-            }
-            match self.save_head(&document, tag).await {
-                // It did not land, and no longer can.
-                Ok(_) => return Err(StoreError::Unavailable),
-                // Something else wrote the head meanwhile, perhaps that very commit.
-                Err(StoreError::Fenced) => {}
-                Err(_) => return Err(StoreError::CommitUnknown),
-            }
+            return if there
+                .first()
+                .is_some_and(|entry| entry.hash() == committed.hash)
+            {
+                Ok(AppendOutcome::Committed(committed))
+            } else {
+                Err(StoreError::Fenced)
+            };
         }
         Err(StoreError::CommitUnknown)
     }
+    /// Write the head under its ETag. While the outcome of a write is unknown, the next read of
+    /// the head writes it again first (`load_head`).
     async fn save_head(
+        &self,
+        document: &HeadDocument,
+        tag: Option<String>,
+    ) -> StoreResult<Option<String>> {
+        let written = self.write_head(document, tag).await;
+        match &written {
+            Ok(_) => {
+                self.known().unresolved.remove(&document.head.scope);
+            }
+            Err(StoreError::CommitUnknown) => {
+                self.known().unresolved.insert(document.head.scope);
+            }
+            Err(_) => {}
+        }
+        written
+    }
+    async fn write_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
