@@ -229,7 +229,7 @@ impl Endpoint {
                 rtk_identity::DeviceSetRemoval {
                     principal,
                     device,
-                    removed_at: ctx.now,
+                    removed_at: facts.next_change_at(ctx.now),
                 },
                 ctx.inner.keys().signing(),
             )?;

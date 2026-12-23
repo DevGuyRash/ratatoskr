@@ -524,7 +524,8 @@ pub(crate) async fn revoke(
                     principal: runtime.principal(),
                     device,
                 },
-                at: removal.statement.removed_at,
+                // The broker takes a request of now, and the removal may be dated later.
+                at: removal.statement.removed_at.min(runtime.endpoint().now()),
                 compromised_since: None,
             }
         }

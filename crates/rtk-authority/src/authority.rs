@@ -225,6 +225,29 @@ impl PrincipalRecord {
             .map(|recovery| recovery.signer)
             .or(self.recovery_key)
     }
+
+    /// The latest date a change to this principal's device set may carry at `now`. Its device dates
+    /// a change after everything in the history, and a clock that ran ahead may have written that.
+    /// Any later date is refused, so nobody signs a change that only begins to count in years.
+    pub(crate) fn latest_change(&self, now: Timestamp) -> Timestamp {
+        // The devices' clocks and this one differ by a little.
+        const SKEW: DurationMs = DurationMs::from_mins(1);
+        self.devices
+            .iter()
+            .map(|device| device.statement.issued_at)
+            .chain(
+                self.recovery_binding
+                    .iter()
+                    .map(|binding| binding.statement.bound_at),
+            )
+            .chain(
+                self.recoveries
+                    .iter()
+                    .map(|recovery| recovery.rotation.statement.rotated_at),
+            )
+            .fold(now, Timestamp::max)
+            .saturating_add(SKEW)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorityNotification {
@@ -1073,7 +1096,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 &admission,
                 &self.config.authority,
                 &self.root,
-                self.clock.now(),
                 plan.kind,
                 plan.recovery_key,
             )?;
@@ -1277,7 +1299,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     proof,
                     self.root.certified(&record.authority_certificate),
                     &self.root,
-                    record.enrollment.credential.statement.issued_at,
                     record.enrollment.credential.statement.kind,
                     record.first_recovery_key(),
                 )?
@@ -1685,7 +1706,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || record.recovery_key.is_some_and(|key| key != bound.key)
             || bound.key == first.device_key
             || bound.bound_at < first.issued_at
-            || bound.bound_at > self.clock.now()
+            || bound.bound_at > record.latest_change(self.clock.now())
         {
             return Err(denied());
         }
