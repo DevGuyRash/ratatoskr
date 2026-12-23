@@ -28,10 +28,11 @@ pub enum SecurityQuestion {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
     },
-    /// Who could find this space?
+    /// Who could find this space, or me? Without a space it is asked about the caller.
     Visibility {
-        #[schemars(with = "Via<SpaceId>")]
-        space: SpaceId,
+        #[serde(default)]
+        #[schemars(with = "Option<Via<SpaceId>>")]
+        space: Option<SpaceId>,
     },
     /// Has this message left the group?
     Disclosures {

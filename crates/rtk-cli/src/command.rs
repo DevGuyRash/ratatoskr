@@ -1322,7 +1322,7 @@ fn security_invocation(args: &SecurityArgs) -> Result<Invocation, SurfaceError> 
             space: parse_id(id()?)?,
         },
         "visibility" => SecurityQuestion::Visibility {
-            space: parse_id(id()?)?,
+            space: args.id.as_deref().map(parse_id).transpose()?,
         },
         "disclosures" => SecurityQuestion::Disclosures {
             message: parse_value(id()?)?,

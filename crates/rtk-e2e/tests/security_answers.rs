@@ -147,12 +147,24 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let visibility = asked
         .ask(
             &["security", "visibility", &space_id],
-            SecurityQuestion::Visibility { space },
+            SecurityQuestion::Visibility { space: Some(space) },
         )
         .await;
     assert!(matches!(
         visibility.answer(),
         TypedAnswer::Visibility(Visibility::Private)
+    ));
+
+    // Nobody asked to be listed and no handle was issued.
+    let mine = asked
+        .ask(
+            &["security", "visibility"],
+            SecurityQuestion::Visibility { space: None },
+        )
+        .await;
+    assert!(matches!(
+        mine.answer(),
+        TypedAnswer::Visibility(Visibility::PrincipalPrivate)
     ));
 
     // The ledger tells the message that left from the one that did not.

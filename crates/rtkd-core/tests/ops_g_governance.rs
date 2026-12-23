@@ -1667,7 +1667,9 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
     );
 
     assert!(matches!(
-        ask(SecurityQuestion::Visibility { space }).await.answer(),
+        ask(SecurityQuestion::Visibility { space: Some(space) })
+            .await
+            .answer(),
         TypedAnswer::Visibility(Visibility::Private)
     ));
 

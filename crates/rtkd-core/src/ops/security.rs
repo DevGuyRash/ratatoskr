@@ -41,7 +41,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         SecurityQuestion::TwoPerson { space } => {
             SecurityAnswer::conversation(endpoint.conversation(space).await.map_err(domain)?)
         }
-        SecurityQuestion::Visibility { space } => visibility(&runtime, space).await?,
+        SecurityQuestion::Visibility { space: Some(space) } => visibility(&runtime, space).await?,
+        SecurityQuestion::Visibility { space: None } => own_visibility(&runtime).await?,
         SecurityQuestion::Disclosures { message } => {
             let evidence = synchronize(&runtime, &[message.space]).await;
             SecurityAnswer::disclosure(
@@ -171,16 +172,7 @@ async fn visibility(
         {
             HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
             HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
-                card: ux::PublicCard {
-                    name: card.name,
-                    description: card.description,
-                    capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
-                    label: card.label,
-                    label_history: card.label_history,
-                    join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
-                    owner: card.owner,
-                    issued_at: card.issued_at,
-                },
+                card: public_card(*card)?,
             }),
             held => {
                 let (handles, mut unknown) = live_handles(runtime, space).await;
@@ -195,6 +187,64 @@ async fn visibility(
             }
         },
     )
+}
+
+fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
+    let availability = card.availability.as_ref();
+    Ok(ux::PublicCard {
+        capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
+        accepts_introductions: availability.map(|declared| declared.accepts_introductions),
+        wake_tier: availability
+            .map(|declared| kebab(&declared.wake_tier))
+            .transpose()?,
+        join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
+        bridges: card
+            .egress
+            .bridges
+            .iter()
+            .map(|bridge| {
+                Ok(format!(
+                    "{}, {}",
+                    kebab(&bridge.platform)?,
+                    kebab(&bridge.mode)?
+                ))
+            })
+            .collect::<Result<_>>()?,
+        webhooks: card.egress.webhooks,
+        notify_registrations: card.egress.notify_registrations,
+        name: card.name,
+        description: card.description,
+        accepted_operations: card.accepted_operations,
+        gateway: card.gateway,
+        handle: card.handle,
+        label: card.label,
+        label_history: card.label_history,
+        owner: card.owner,
+        issued_at: card.issued_at,
+    })
+}
+
+/// Who can find the caller: the broker holds its listing, so without the broker there is no
+/// answer.
+async fn own_visibility(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
+    let listing = runtime.sequencer().await?.listing().await.map_err(domain)?;
+    Ok(match (listing.visibility, listing.card) {
+        (rtk_types::Discoverability::Listed, Some(card)) => {
+            SecurityAnswer::visibility(ux::Visibility::Listed {
+                card: public_card(card)?,
+            })
+        }
+        (rtk_types::Discoverability::Listed, None) => {
+            return Err(Error::refused(Outcome::PolicyInputStale, "directory card"));
+        }
+        (rtk_types::Discoverability::Unlisted, _) => {
+            SecurityAnswer::visibility(ux::Visibility::PrincipalUnlisted)
+                .without(["who knows your handle: whoever was told it can pass it on".to_owned()])
+        }
+        (rtk_types::Discoverability::Private, _) => {
+            SecurityAnswer::visibility(ux::Visibility::PrincipalPrivate)
+        }
+    })
 }
 
 /// The live L0 links of `space`, as the broker lists them.

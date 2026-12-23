@@ -188,6 +188,7 @@ impl ConversationAnswer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Visibility {
+    /// A space that is in no directory and has no handle.
     Private,
     /// Found only by someone given one of these live L0 handles.
     Unlisted {
@@ -195,9 +196,11 @@ pub enum Visibility {
         handles: Vec<LinkId>,
     },
     /// In the directory, with the card exactly as the public sees it.
-    Listed {
-        card: PublicCard,
-    },
+    Listed { card: PublicCard },
+    /// The asking principal, who is in no directory and has no handle.
+    PrincipalPrivate,
+    /// The asking principal, whom only somebody who knows its handle can find.
+    PrincipalUnlisted,
 }
 /// A directory card's public fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -205,6 +208,15 @@ pub struct PublicCard {
     pub name: String,
     pub description: String,
     pub capabilities: Vec<String>,
+    pub accepted_operations: Vec<String>,
+    pub accepts_introductions: Option<bool>,
+    pub wake_tier: Option<String>,
+    pub gateway: Option<String>,
+    pub handle: Option<String>,
+    /// The platforms it is bridged to, each with its mode.
+    pub bridges: Vec<String>,
+    pub webhooks: u32,
+    pub notify_registrations: u32,
     #[schemars(with = "String")]
     pub label: ConfidentialityLabel,
     pub label_history: String,
@@ -218,6 +230,12 @@ impl Visibility {
     pub fn render(&self) -> String {
         match self {
             Self::Private => "Private: only its members and the host know it exists.".into(),
+            Self::PrincipalPrivate => {
+                "Private: only members of your spaces and the host know you exist.".into()
+            }
+            Self::PrincipalUnlisted => {
+                "Unlisted: reachable by whoever knows your handle; no search finds you.".into()
+            }
             Self::Unlisted { handles } => format!(
                 "Unlisted: reachable by whoever was given one of its {} live L0 handle{}; no search finds it.",
                 handles.len(),
