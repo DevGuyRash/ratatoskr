@@ -456,6 +456,19 @@ pub(crate) fn shared_secret(
             "a webhook secret is shown once, when it is made: its policy must be reveal never",
         ));
     }
+    usable_custody(context)
+}
+/// This endpoint uses a webhook's secret itself, and a custodian it can drive refuses every such
+/// use (§7.11, §17.5): say so before anyone is told of a webhook that could never work.
+pub(crate) fn usable_custody(context: &DispatchContext) -> Result<()> {
+    if context.classes.custodian == rtk_types::CustodianClass::Sc3
+        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    {
+        return Err(Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "a webhook's shared secret needs a custodian under its own service identity: use a system install, or a key pair (ed25519)",
+        ));
+    }
     Ok(())
 }
 /// What follows the origin in a sink's URL.

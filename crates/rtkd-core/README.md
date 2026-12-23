@@ -46,7 +46,24 @@ For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both side
 rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 ```
 
-The metadata declares an imported `mac-key` of length 0 with `reveal` set to `never` and one bound use, `deliver_event` of the adapter `webhook-v1` (`deliver_keyed_event` for an E2 sink), for the sink's origin and exact `path`. The command prints `webhook_secret` once, for the sink. Register with its handle as `signing_handle`. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
+```json
+{
+  "space": "space:…", "display_name": "build hook", "kind": "mac-key", "origin": "import",
+  "value_len": 0, "declared_entropy_bits": 256, "recipients": ["principal:…"],
+  "policy": {
+    "bound_uses": [{
+      "adapter": "webhook-v1", "operation": "deliver_event",
+      "parameters": {"path": {"kind": "enumeration", "values": ["/hook"]}},
+      "destination": {"kind": "origin", "origin": "https://sink.example.org", "method": null, "path_prefix": null},
+      "charged": false, "rate": {"uses": 100, "per": 60000}
+    }],
+    "budget": {"mode": "none"}, "expiry": 1800000000000, "reveal": "never",
+    "acknowledgments": ["acknowledged: reveal-equivalent"], "require_charged": false
+  }
+}
+```
+
+The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
 ```toml
 [webhooks]
