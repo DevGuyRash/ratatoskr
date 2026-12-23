@@ -66,13 +66,18 @@ impl Endpoint {
                 .tx
                 .scan::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &[])?
             {
-                // The daemon's own word, and so is every key it signed with before.
                 let issued = approval.credential.statement;
-                if approval.authority.key != authority || issued.principal_id == principal {
+                let facts = crate::facts::load(ctx.tx, issued.principal_id)?;
+                // Issued under a key replaced since, and either signed again with this one or left
+                // out then.
+                let member = approval.authority.key == authority
+                    || facts
+                        .as_ref()
+                        .is_some_and(|facts| facts.authority.key == authority);
+                if !member || issued.principal_id == principal {
                     continue;
                 }
-                let seen = crate::facts::load(ctx.tx, issued.principal_id)?
-                    .map(|facts| facts.credential.statement);
+                let seen = facts.map(|facts| facts.credential.statement);
                 let renewed = seen
                     .as_ref()
                     .filter(|seen| renews(seen, &issued, ctx.now))
