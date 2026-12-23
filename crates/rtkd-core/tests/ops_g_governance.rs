@@ -1047,7 +1047,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
         .unwrap();
     drop(client);
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
-    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.status.outcome == Some(Outcome::NotAdmitted))).await;
     // The approver marks the exchange failed once the broker has taken the decline for the
     // requester, so the requester can see the result first: wait for the approver's own record.
     until(async || {
@@ -1172,7 +1172,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     // The queued decision reaches requester and inviter through independent async paths.
     until(async || {
         for viewer in [&a, &c] {
-            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted)) {
+            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.status.outcome == Some(Outcome::NotAdmitted)) {
                 return false;
             }
         }
@@ -1297,7 +1297,8 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
                     request: second.request,
                 })
                 .await,
-            );
+            )
+            .status;
             assert!(
                 progress.outcome.is_none(),
                 "join validation failed: {progress:?}"

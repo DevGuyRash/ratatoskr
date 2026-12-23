@@ -215,17 +215,22 @@ async fn an_initiator_who_may_not_approve_attaches_on_the_approval_of_those_who_
         .await
         .unwrap_err();
     assert_eq!(own.outcome(), Outcome::PolicyDenied);
-    sdk::eventually(&b.carol.endpoint, || async {
-        matches!(
-            b.carol
-                .endpoint
-                .bridge_attach_asks(b.space)
-                .await
-                .map(|asks| asks.len()),
-            Ok(1)
-        )
+    // Bob is asked. She, who asks and may not approve, is not.
+    let asked = world::until(&b.bob.endpoint, || async {
+        let asks = b.bob.endpoint.approval_asks(b.space).await.ok()?;
+        (!asks.is_empty()).then_some(asks)
     })
     .await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].requester, b.carol.principal);
+    assert!(
+        b.carol
+            .endpoint
+            .approval_asks(b.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let carol_holds = |plan: &AttachPlan| {
         let plan = plan.clone();
         let b = &b;
