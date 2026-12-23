@@ -42,10 +42,13 @@ pub(crate) const MAX_CIPHERTEXT: usize = 700 * 1024;
 /// receiver still asks.
 const SWEEP: Duration = Duration::from_secs(10 * 60);
 
+/// The waiting posters of each deposit: its link, and what wakes them.
+type ByDeposit = BTreeMap<[u8; 32], (LinkId, Weak<Notify>)>;
+
 /// The posters waiting to be told what became of their deposits.
 #[derive(Default)]
 pub(crate) struct Posters {
-    waiting: Mutex<BTreeMap<[u8; 32], (LinkId, Weak<Notify>)>>,
+    waiting: Mutex<ByDeposit>,
     /// The spaces that deposits may wait in.
     spaces: Mutex<BTreeSet<SpaceId>>,
 }
@@ -181,10 +184,7 @@ impl Posted {
             }
         }
         // It may have been taken or refused, or its link may have ended, at the last moment.
-        Ok(self
-            .until(shared, Duration::ZERO, |standing| Some(standing))
-            .await?
-            .flatten())
+        Ok(self.until(shared, Duration::ZERO, Some).await?.flatten())
     }
 
     /// What the poster is told in the end. The deposit is in the queue, so only its receiver or

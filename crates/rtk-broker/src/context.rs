@@ -43,6 +43,9 @@ pub struct Caller {
     pub credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
 }
 
+/// For each member, the journaled broker consent bytes and the filter parsed from them.
+pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilter>)>;
+
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
@@ -69,7 +72,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
-    pub(crate) consent: Mutex<HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilter>)>>,
+    pub(crate) consent: Mutex<Consents>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
