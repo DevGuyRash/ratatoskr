@@ -230,13 +230,15 @@ fn floored(record: &SpaceRecord, granted: &BTreeSet<Right>) -> bool {
 
 /// The org-signed postures the receivers of a conferral judge the template floor by: one for
 /// every device in the space of each principal it brings a floor right. A device whose posture
-/// this endpoint does not hold is a stale input, never a pass.
+/// this endpoint does not hold is a stale input, never a pass, but where the space asks for no
+/// separation: there its controller keys are counted here, from its credential.
 pub(crate) fn postures(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     roster: &[DeviceCertificate],
     conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
 ) -> Result<Vec<Signed<crate::MemberPosture>>> {
+    let floor = &record.policy.policy.floor;
     roster
         .iter()
         .filter(|member| {
@@ -244,9 +246,23 @@ pub(crate) fn postures(
                 .get(&member.principal)
                 .is_some_and(|rights| floored(record, rights))
         })
-        .map(|member| {
-            crate::posture::signed(ctx.tx, member.device)?
-                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+        .filter_map(|member| {
+            crate::posture::signed(ctx.tx, member.device)
+                .and_then(|posture| match posture {
+                    None if floor.without_separation() => {
+                        let facts = crate::facts::load(ctx.tx, member.principal)?
+                            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                        let set = &facts.credential.statement.controller_set;
+                        let keys = set.as_ref().map_or(0, |set| set.keys().len());
+                        if keys < usize::from(floor.min_controller_keys) {
+                            return Err(Outcome::SeparationRequired.into());
+                        }
+                        Ok(None)
+                    }
+                    None => Err(Outcome::PolicyInputStale.into()),
+                    held => Ok(held),
+                })
+                .transpose()
         })
         .collect()
 }
@@ -274,10 +290,14 @@ pub(crate) fn check_floor(
             return Err(Outcome::SeparationRequired.into());
         }
         for member in devices {
-            let presented = postures
+            let presented = match postures
                 .iter()
                 .find(|posture| posture.statement.device == member.device)
-                .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+            {
+                Some(presented) => presented,
+                None if floor.without_separation() => continue,
+                None => return Err(Outcome::SeparationRequired.into()),
+            };
             let posture = crate::posture::presented(
                 ctx.tx,
                 &ctx.inner.trust,

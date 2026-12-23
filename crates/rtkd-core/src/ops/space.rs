@@ -404,18 +404,10 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
     })
 }
 
-/// A creator without controller separation is told both ways to a group space (§25 F1).
-fn create_error(error: rtk_sdk::SdkError) -> Error {
-    if error.outcome() == Outcome::SeparationRequired {
-        return Error::refused(
-            Outcome::SeparationRequired,
-            "whoever administers this space needs a controller its agents cannot reach: link a \
-             second device of yours, or create the space with `rtk space create --name NAME \
-             --without-separation`, which every member reads before joining",
-        );
-    }
-    domain(error)
-}
+/// What a creator without controller separation is told: both ways to a group space (§25 F1).
+const SEPARATE_OR_ACCEPT: &str = "whoever administers this space needs a controller its agents \
+    cannot reach: link a second device of yours, or create the space with `rtk space create --name \
+    NAME --without-separation`, which every member reads before joining";
 
 async fn create(
     operation: OperationId,
@@ -430,26 +422,30 @@ async fn create(
         SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
         _ => SpaceKind::Group,
     };
-    let space = if let Ok(client) = endpoint.sequencer().await {
-        let space = endpoint
-            .endpoint()
-            .create_pending_named_space(template, kind, options)
-            .await
-            .map_err(create_error)?;
-        endpoint
-            .endpoint()
-            .publish_space(&client, space)
-            .await
-            .map_err(domain)?;
-        client.flush();
-        space
-    } else {
-        endpoint
-            .endpoint()
-            .create_named_space(template, kind, options)
-            .await
-            .map_err(create_error)?
+    let sdk = endpoint.endpoint();
+    let client = endpoint.sequencer().await.ok();
+    let created = match &client {
+        Some(_) => {
+            sdk.create_pending_named_space(template, kind, options)
+                .await
+        }
+        None => sdk.create_named_space(template, kind, options).await,
     };
+    let space = match created {
+        Err(error) if error.outcome() == Outcome::SeparationRequired => {
+            return crate::api::reported(
+                operation,
+                Outcome::SeparationRequired,
+                None,
+                Some(SEPARATE_OR_ACCEPT),
+            );
+        }
+        created => created.map_err(domain)?,
+    };
+    if let Some(client) = client {
+        sdk.publish_space(&client, space).await.map_err(domain)?;
+        client.flush();
+    }
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));

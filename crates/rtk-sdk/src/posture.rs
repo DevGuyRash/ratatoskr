@@ -121,6 +121,14 @@ pub(crate) fn floor(
         .controller_set
         .as_ref()
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+    if policy.floor.without_separation() {
+        // The weakest class is enough here, and that is what an absent declaration stands for.
+        return if set.keys().len() < usize::from(policy.floor.min_controller_keys) {
+            Err(Outcome::SeparationRequired.into())
+        } else {
+            Ok(())
+        };
+    }
     let posture =
         current(tx, trust, device, now)?.ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     if posture.principal != principal
@@ -141,13 +149,8 @@ pub(crate) fn floor(
             on_agent_host: p.on_agent_host,
         })
         .collect();
-    let separation = if policy.floor.without_separation() {
-        rtk_identity::controller_set_class(&keys, set.use_threshold())
-            .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?
-    } else {
-        rtk_identity::check_template_floor(&keys, set.use_threshold())
-            .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?
-    };
+    let separation = rtk_identity::check_template_floor(&keys, set.use_threshold())
+        .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?;
     if keys.len() < usize::from(policy.floor.min_controller_keys)
         || separation > policy.floor.max_separation
     {
