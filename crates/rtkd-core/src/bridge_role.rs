@@ -49,9 +49,11 @@ pub struct BridgeConfig {
     /// The spaces this operator serves. A bridge that is not yet a member can see nothing of a
     /// space, so the operator names the ones whose invitations it answers.
     pub spaces: Vec<SpaceId>,
-    /// The platform workspace, repository or mailbox account the bridge serves.
+    /// The platform workspace, repository or mailbox account the bridge serves. Voice: the ID of the
+    /// provider's Call Control application, which serves this bridge alone.
     pub workspace: String,
-    /// The conversation on the platform that attachments of this bridge mirror.
+    /// The conversation on the platform that attachments of this bridge mirror. Voice: the number
+    /// of the telephone that may join, as `+15550100`.
     pub target: String,
     /// The custodian handle of the platform credential.
     pub credential: SecretHandleId,
@@ -161,6 +163,7 @@ impl Role {
             rtk_bridges::Platform::Github
                 | rtk_bridges::Platform::Sms
                 | rtk_bridges::Platform::Teams
+                | rtk_bridges::Platform::Voice
         );
         match &self.config.inbound {
             None if called => {
@@ -179,11 +182,12 @@ impl Role {
                 let missing = match platform {
                     rtk_bridges::Platform::Github => inbound.signing_secret.is_none(),
                     rtk_bridges::Platform::Teams => inbound.app_id.is_none(),
+                    rtk_bridges::Platform::Voice => inbound.public_key.is_none(),
                     _ => false,
                 };
                 if missing {
                     return Err(Error::malformed(
-                        "bridge callback authentication (signing_secret or app_id)",
+                        "bridge callback authentication (signing_secret, app_id or public_key)",
                     ));
                 }
             }
@@ -198,11 +202,13 @@ impl Role {
             BridgePlatform::Discord => rtk_bridges::Platform::Discord,
             BridgePlatform::Sms => rtk_bridges::Platform::Sms,
             BridgePlatform::Teams => rtk_bridges::Platform::Teams,
-            // Voice needs rtk-calls media, which this build does not have (PRD §17.6).
+            BridgePlatform::Voice if cfg!(all(unix, feature = "voice")) => {
+                rtk_bridges::Platform::Voice
+            }
             BridgePlatform::Voice => {
                 return Err(Error::refused(
                     Outcome::CapabilityAbsent,
-                    "voice bridge needs call media",
+                    "the voice bridge is not built into this daemon",
                 ));
             }
         })
@@ -261,6 +267,10 @@ async fn run<G: Gate + 'static>(
             return;
         }
     };
+    #[cfg(all(unix, feature = "voice"))]
+    if platform == rtk_bridges::Platform::Voice {
+        return crate::phone::run(context, uses, workers, role, stop).await;
+    }
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut callback: Option<Callback<G>> = None;
@@ -292,6 +302,65 @@ async fn run<G: Gate + 'static>(
     }
 }
 
+/// The host could obtain a certificate for a name of its own, and so read what the platform sends
+/// (PRD §17.3 I-1).
+pub(crate) async fn outside_broker(
+    runtime: &crate::endpoint::EndpointRuntime,
+    inbound: &InboundConfig,
+) -> Result<()> {
+    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let host = inbound.destination()?;
+    if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == host.host()) {
+        return Err(Error::denied("a bridge callback on the broker's host"));
+    }
+    Ok(())
+}
+/// The bridge's own connection to its platform, as an ingest registration that judges what the
+/// platform sends under `profile` with `key`.
+pub(crate) fn registration(
+    runtime: &crate::endpoint::EndpointRuntime,
+    role: &Role,
+    inbound: &InboundConfig,
+    profile: rtk_webhooks::Result<VerifiedProfile>,
+    key: TrustedKey,
+) -> Result<IngestRegistration> {
+    IngestRegistration::new(
+        IngestConfig {
+            // Attachments, not registrations of a space, say where an event goes.
+            id: rtk_types::RegistrationId::from_bytes([0; 16]),
+            registrant: runtime.principal(),
+            device: runtime.endpoint().device(),
+            space: role
+                .config
+                .spaces
+                .first()
+                .copied()
+                .unwrap_or(SpaceId::from_bytes([0; 16])),
+            capability: rtk_proto::CapabilityRef(Vec::new()),
+            origin: inbound.destination()?.origin().as_str().to_owned(),
+        },
+        profile.map_err(refused)?,
+        Placement::Member {
+            member_controlled_domain: true,
+            tls_passthrough: true,
+            host_holds_secret: false,
+        },
+        false,
+        Ok(()),
+        rtk_types::defaults::DEDUP_RETENTION,
+        vec![key],
+    )
+    .map_err(refused)
+}
+/// Telnyx's public key, in base64 as its portal shows it.
+pub(crate) fn telnyx_key(text: &str) -> Result<[u8; 32]> {
+    data_encoding::BASE64
+        .decode(text.as_bytes())
+        .ok()
+        .and_then(|key| key.try_into().ok())
+        .ok_or_else(|| Error::malformed("Telnyx public key"))
+}
+
 /// What judges the platform's deliveries for `bridge`, from the operator's provisioning.
 async fn receiver<G: Gate + 'static>(
     context: &DispatchContext,
@@ -307,13 +376,7 @@ async fn receiver<G: Gate + 'static>(
         .inbound
         .as_ref()
         .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
-    let url = inbound.destination()?;
-    // The host could obtain a certificate for a name of its own, and so read what the platform
-    // sends (PRD §17.3 I-1).
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
-    if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == url.host()) {
-        return Err(Error::denied("a bridge callback on the broker's host"));
-    }
+    outside_broker(runtime, inbound).await?;
     let verifying = |handle| -> Result<Transport<G>> {
         let (profile, origin) =
             profile(&secret_state::load(&context.state_dir, handle)?, "verify")?;
@@ -335,35 +398,7 @@ async fn receiver<G: Gate + 'static>(
     );
     let source = format!("{}/{}", platform.name(), role.config.workspace);
     let registration = |profile: rtk_webhooks::Result<VerifiedProfile>, key: TrustedKey| {
-        IngestRegistration::new(
-            IngestConfig {
-                // The bridge's own connection to its platform: attachments, not registrations of
-                // a space, say where an event goes.
-                id: rtk_types::RegistrationId::from_bytes([0; 16]),
-                registrant: runtime.principal(),
-                device: runtime.endpoint().device(),
-                space: role
-                    .config
-                    .spaces
-                    .first()
-                    .copied()
-                    .unwrap_or(SpaceId::from_bytes([0; 16])),
-                capability: rtk_proto::CapabilityRef(Vec::new()),
-                origin: url.origin().as_str().to_owned(),
-            },
-            profile.map_err(refused)?,
-            Placement::Member {
-                member_controlled_domain: true,
-                tls_passthrough: true,
-                host_holds_secret: false,
-            },
-            false,
-            Ok(()),
-            rtk_types::defaults::DEDUP_RETENTION,
-            vec![key],
-        )
-        .map(Box::new)
-        .map_err(refused)
+        registration(runtime, role, inbound, profile, key).map(Box::new)
     };
     let mut mac = Secrets::None(rtk_webhooks::signing::NoMac);
     let check = match platform {
@@ -380,21 +415,15 @@ async fn receiver<G: Gate + 'static>(
             })
         }
         rtk_bridges::Platform::Sms => match &inbound.public_key {
-            Some(key) => {
-                let key: [u8; 32] = data_encoding::BASE64
-                    .decode(key.as_bytes())
-                    .ok()
-                    .and_then(|key| key.try_into().ok())
-                    .ok_or_else(|| Error::malformed("Telnyx public key"))?;
-                Check::Signed(Verifier::Telnyx {
-                    registration: registration(
-                        VerifiedProfile::telnyx(source),
-                        TrustedKey::Ed25519(
-                            rtk_webhooks::Ed25519VerifyingKey::from_bytes(&key).map_err(refused)?,
-                        ),
-                    )?,
-                })
-            }
+            Some(key) => Check::Signed(Verifier::Telnyx {
+                registration: registration(
+                    VerifiedProfile::telnyx(source),
+                    TrustedKey::Ed25519(
+                        rtk_webhooks::Ed25519VerifyingKey::from_bytes(&telnyx_key(key)?)
+                            .map_err(refused)?,
+                    ),
+                )?,
+            }),
             None => Check::Twilio {
                 verify: verifying(role.config.credential)?,
                 read,
@@ -521,13 +550,13 @@ async fn carrier(
     Ok(space)
 }
 
-async fn round<G: Gate + 'static>(
+/// The bridge as the endpoint, the broker session and the credential's record make it now.
+pub(crate) async fn assemble<G: Gate + 'static>(
     context: &Arc<DispatchContext>,
     uses: &Arc<SecretUse<G>>,
     workers: &Workers,
     role: &Role,
-    callback: Option<&Callback<G>>,
-) -> Result<()> {
+) -> Result<Assembled<G>> {
     let platform = role.platform()?;
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
@@ -565,6 +594,34 @@ async fn round<G: Gate + 'static>(
         )
         .with_kt(runtime.kt_source().await),
     );
+    Ok(Assembled {
+        runtime,
+        bridge,
+        transport,
+        store,
+    })
+}
+pub(crate) struct Assembled<G> {
+    pub(crate) runtime: Arc<crate::endpoint::EndpointRuntime>,
+    pub(crate) bridge: Arc<Bridge<Arc<Transport<G>>>>,
+    transport: Arc<Transport<G>>,
+    store: BridgeStore,
+}
+
+async fn round<G: Gate + 'static>(
+    context: &Arc<DispatchContext>,
+    uses: &Arc<SecretUse<G>>,
+    workers: &Workers,
+    role: &Role,
+    callback: Option<&Callback<G>>,
+) -> Result<()> {
+    let Assembled {
+        runtime,
+        bridge,
+        transport,
+        store,
+    } = assemble(context, uses, workers, role).await?;
+    let handle = role.config.credential;
     if let Some(callback) = callback
         && !callback.taking()
     {
@@ -606,7 +663,7 @@ async fn round<G: Gate + 'static>(
                 transport: transport.clone(),
                 credential: handle,
                 store,
-                clock,
+                clock: Arc::new(rtk_env::SystemClock),
             },
             files,
             spaces,

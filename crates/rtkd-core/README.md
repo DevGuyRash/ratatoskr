@@ -88,9 +88,40 @@ A member without a listener can use placement `i2` with the broker's own name as
 
 ## Bridge process
 
-`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs. Email, Slack and Discord take no such section.
+`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs. Email, Slack and Discord take no such section.
 
 The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint.
+
+### Telephone calls
+
+`rtkd bridge voice` lets the person who holds one telephone take part in a space's calls (feature `voice`). The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. The provider is Telnyx, the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
+
+1. The person dials the bridge's number. Caller ID proves nothing, so that call is turned away. If the space has a call and the bridge holds `call:join`, the bridge rings the number its attachment names: whoever answers holds that telephone.
+2. They are told that the bridge's operator, Telnyx and the carriers hear everything, and press 1 to join. A voicemail box does not. Until then nothing crosses in either direction.
+3. The bridge joins and tells the space whose voice it carries. `call.media_status` lists the telephone under `phones` with who hears the call on the way, and the space's declared destinations have named them since the attachment.
+4. The telephone plays only the members whose own consent names this attachment, or this platform and operator. The person is told how many they cannot hear, and that the call is recorded before their voice is in the recording.
+
+The call is let go when either side hangs up, the space's call ends, the space accepts no sends, the bridge is detached or loses `call:join`, whoever attached it loses `bridge:attach`, the daemon stops, or the provider's stream is silent for about 20 seconds. The rights and each speaker's consent are read again every second. A telephone is not rung again, and nothing is said again, when the provider's answer or the journal's was lost; a person who may not know that they are recorded is let go instead. Audio stops at the bridge first. A hangup the provider could not be told about is on record and is told again, also after a restart. Telnyx ends any leg after four hours.
+
+```toml
+# bridge.toml
+operator = "Acme Corp"
+spaces = ["space:…"]
+workspace = "1494404757140276705"   # the Call Control application, used by this bridge alone
+target = "+15550100099"             # the telephone that may join
+credential = "secret:…"
+
+[inbound]
+url = "https://bridge.example.org/telnyx"
+public_key = "…"                    # the account's public key, from Telnyx's portal
+
+[inbound.listener]
+listen = "0.0.0.0:8443"
+certificate = "/etc/rtkd/bridge.pem"
+key = "/etc/rtkd/bridge.key"
+```
+
+Set the application's webhook to `url`. The audio stream comes to the same listener, under `url` followed by `/media/`. The credential is a Telnyx API key with the one bound use `send`: its `account` is the application's ID, a slash and the calling number, and its `gateway` is `wss://` and the host and port of `url`. The custodian streams a call nowhere else. `daemon.toml` needs the `[calls]` section any participant needs.
 
 ## Authority service
 

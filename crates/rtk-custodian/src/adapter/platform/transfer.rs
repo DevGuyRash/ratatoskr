@@ -1188,7 +1188,9 @@ fn phone(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Value)>
             action(call, "reject"),
             json!({"cause": "USER_BUSY", "command_id": command_id}),
         ),
-        PhoneCommand::Hangup { call } => (action(call, "hangup"), json!({"command_id": command_id})),
+        PhoneCommand::Hangup { call } => {
+            (action(call, "hangup"), json!({"command_id": command_id}))
+        }
     })
 }
 

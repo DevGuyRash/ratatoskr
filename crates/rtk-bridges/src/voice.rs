@@ -9,11 +9,13 @@ use crate::error::mapped;
 use crate::mirror::fresh_request;
 use crate::outbound::{Delivery, Phone, PlatformTransport};
 use crate::registration::Registration;
+use crate::store::key;
 use crate::{Error, Result};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
-use rtk_proto::{DerivativePolicy, DerivativeValue};
+use rtk_proto::DerivativePolicy;
 use rtk_sdk::EffectOutcome;
-use rtk_types::{MessageRef, Outcome, PrincipalId, Timestamp};
+use rtk_types::{MessageRef, Outcome, PrincipalId, RegistrationId, Timestamp};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod audio;
@@ -35,6 +37,10 @@ pub struct Incoming {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Incoming(Incoming),
+    /// Somebody picked up a telephone the bridge rang.
+    Answered {
+        leg: String,
+    },
     /// The leg is over, whoever ended it.
     Ended {
         leg: String,
@@ -61,8 +67,7 @@ pub async fn event(
         )
         .await
         .map_err(mapped)?;
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).map_err(crate::error::malformed)?;
+    let json: serde_json::Value = serde_json::from_slice(&body).map_err(crate::error::malformed)?;
     let text = |path: &str| json.pointer(path).and_then(serde_json::Value::as_str);
     let field = |path: &str| -> Result<String> {
         let value = text(path).ok_or(Error(Outcome::Malformed))?;
@@ -77,6 +82,11 @@ pub async fn event(
                 to: field("/data/payload/to")?,
             })
         }
+        Some("call.answered") if text("/data/payload/direction") != Some("incoming") => {
+            Event::Answered {
+                leg: field("/data/payload/call_control_id")?,
+            }
+        }
         Some("call.hangup") => Event::Ended {
             leg: field("/data/payload/call_control_id")?,
         },
@@ -88,7 +98,7 @@ pub async fn event(
 /// Whether the provider itself opened the connection to `url`: it signs the exact address it was
 /// given, with the time.
 pub fn authentic_stream(
-    key: &ed25519_dalek::VerifyingKey,
+    key: &[u8; 32],
     headers: &http::HeaderMap,
     url: &str,
     now: Timestamp,
@@ -109,9 +119,10 @@ pub fn authentic_stream(
         now,
         rtk_types::defaults::SIGNATURE_FRESHNESS,
     );
-    let authentic = key
-        .verify_strict(format!("{timestamp}|{url}").as_bytes(), &signature)
-        .is_ok();
+    let authentic = ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| {
+        key.verify_strict(format!("{timestamp}|{url}").as_bytes(), &signature)
+            .is_ok()
+    });
     if fresh && authentic {
         Ok(())
     } else {
@@ -123,9 +134,14 @@ pub fn authentic_stream(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     /// The stream carries this leg's audio.
-    Started { leg: String },
+    Started {
+        leg: String,
+    },
     /// Mu-law audio at 8 kHz, and its place among the others: frames can arrive out of order.
-    Audio { chunk: u64, payload: Vec<u8> },
+    Audio {
+        chunk: u64,
+        payload: Vec<u8>,
+    },
     /// The person pressed a key.
     Key(char),
     Stopped,
@@ -148,7 +164,8 @@ impl Frame {
                 let format = "/start/media_format";
                 let rate = json.pointer(&format!("{format}/sample_rate"));
                 if field(&format!("{format}/encoding"))? != "PCMU"
-                    || rate.and_then(serde_json::Value::as_u64) != Some(u64::from(audio::PHONE_RATE))
+                    || rate.and_then(serde_json::Value::as_u64)
+                        != Some(u64::from(audio::PHONE_RATE))
                 {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
@@ -157,7 +174,11 @@ impl Frame {
                 Self::Started { leg: leg.into() }
             }
             // Only the person's own voice was asked for.
-            "media" if json.pointer("/media/track").is_some_and(|track| track != "inbound") => {
+            "media"
+                if json
+                    .pointer("/media/track")
+                    .is_some_and(|track| track != "inbound") =>
+            {
                 Self::Other
             }
             "media" => {
@@ -194,14 +215,25 @@ impl Frame {
     }
 }
 
+/// The leg a bridge last placed, on record until the provider has been told to end it: a bridge that
+/// comes back hangs up what it left behind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placed {
+    pub registration: RegistrationId,
+    /// The announcement of the call it was placed for.
+    pub about: MessageRef,
+    /// Unknown until the provider names it.
+    pub leg: Option<String>,
+}
+
 /// What became of something the bridge did to a telephone call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Done {
     /// The provider took it. Ringing names the new leg.
-    Taken {
-        leg: Option<String>,
-    },
-    /// It refused, so nothing happened: a leg that is over takes no command.
+    Taken { leg: Option<String> },
+    /// The provider has no such call any more.
+    Over,
+    /// It was refused, here or by the provider, so nothing happened.
     Refused,
     /// The answer was lost. A call that may be ringing is not placed again.
     Unknown,
@@ -210,6 +242,8 @@ pub enum Done {
 impl<T: PlatformTransport> Bridge<T> {
     /// Do `phone` as one journaled external effect of this bridge (PRD §10.6, §7.10). Ringing
     /// records, before the telephone rings, that the call `about` announced leaves the space.
+    /// [`Done::Unknown`] covers an outcome the journal could not take, too: whoever asked must not
+    /// ask for the same again. An error means that nothing was attempted.
     pub async fn phone(
         &self,
         registration: &Registration,
@@ -234,7 +268,12 @@ impl<T: PlatformTransport> Bridge<T> {
                 now,
             )
             .await?;
-        Ok(match self.run(registration, &delivery, request).await? {
+        let outcome = match self.run(registration, &delivery, request).await {
+            Ok(outcome) => outcome,
+            Err(error) if crate::bridge::transient(&error.0) => return Ok(Done::Unknown),
+            Err(error) => return Err(error),
+        };
+        Ok(match outcome {
             EffectOutcome::Done { response, .. } => Done::Taken {
                 leg: serde_json::from_slice::<serde_json::Value>(&response.body)
                     .ok()
@@ -245,9 +284,25 @@ impl<T: PlatformTransport> Bridge<T> {
                     }),
             },
             EffectOutcome::Recovered { .. } => Done::Taken { leg: None },
+            EffectOutcome::FailedDefinite { response, .. }
+                if !rings && matches!(response.status, Some(404 | 410 | 422)) =>
+            {
+                Done::Over
+            }
             EffectOutcome::FailedDefinite { .. } => Done::Refused,
             _ => Done::Unknown,
         })
+    }
+
+    pub async fn placed(&self) -> Result<Option<Placed>> {
+        self.store.get(key("voice-placed", &())?).await
+    }
+    pub async fn place(&self, placed: Option<Placed>) -> Result<()> {
+        let key = key("voice-placed", &())?;
+        match placed {
+            Some(placed) => self.store.put(key, placed).await,
+            None => self.store.delete(key).await,
+        }
     }
 
     /// Whose voices may reach the telephone now (PRD §12.9, §17.6 "each author opts in per
@@ -266,7 +321,7 @@ impl<T: PlatformTransport> Bridge<T> {
             .map_err(mapped)?;
         // A voice has no policy of its own as a message does: its speaker's projection decides.
         let policy = DerivativePolicy {
-            bridge: DerivativeValue::Allow,
+            bridge_platforms: [config.platform.name().to_owned()].into(),
             ..Default::default()
         };
         Ok(speakers

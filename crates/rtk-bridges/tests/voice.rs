@@ -60,8 +60,7 @@ async fn only_the_providers_own_posts_say_that_a_call_came_or_ended() {
         )],
     )
     .unwrap();
-    let pool =
-        rtk_crypto::ComputePool::new(1.try_into().unwrap(), 8.try_into().unwrap()).unwrap();
+    let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 8.try_into().unwrap()).unwrap();
     let post = |kind: &str, direction: &str| {
         serde_json::to_vec(&json!({"data": {
             "id": "event-1", "event_type": kind, "occurred_at": "1970-01-01T00:16:40Z",
@@ -73,7 +72,14 @@ async fn only_the_providers_own_posts_say_that_a_call_came_or_ended() {
         .unwrap()
     };
     let judge = async |headers: http::HeaderMap, body: Vec<u8>| {
-        event(&registration, &headers, Zeroizing::new(body), at(NOW), &pool).await
+        event(
+            &registration,
+            &headers,
+            Zeroizing::new(body),
+            at(NOW),
+            &pool,
+        )
+        .await
     };
     let leg = || "v3:leg".to_owned();
     for (body, expected) in [
@@ -85,13 +91,13 @@ async fn only_the_providers_own_posts_say_that_a_call_came_or_ended() {
                 to: "+12025550101".into(),
             }),
         ),
-        (
-            post("call.hangup", "outgoing"),
-            Event::Ended { leg: leg() },
-        ),
+        (post("call.hangup", "outgoing"), Event::Ended { leg: leg() }),
         // The bridge's own calls are reported too: they are no invitation to call back.
         (post("call.initiated", "outgoing"), Event::Other),
-        (post("call.answered", "outgoing"), Event::Other),
+        (
+            post("call.answered", "outgoing"),
+            Event::Answered { leg: leg() },
+        ),
     ] {
         assert_eq!(
             judge(signed(&key, NOW, &body), body).await.unwrap(),
@@ -116,7 +122,8 @@ fn a_stream_is_the_providers_only_with_its_signature_over_this_address() {
     let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
     let url = "wss://bridge.example.test/voice/media/token-1";
     let judge = |headers: &http::HeaderMap| {
-        authentic_stream(&key.verifying_key(), headers, url, at(NOW)).map_err(|e| e.outcome())
+        authentic_stream(key.verifying_key().as_bytes(), headers, url, at(NOW))
+            .map_err(|e| e.outcome())
     };
     assert_eq!(judge(&signed(&key, NOW, url.as_bytes())), Ok(()));
     let mut twice = signed(&key, NOW, url.as_bytes());

@@ -1,6 +1,6 @@
 //! The call and speaking-policy state as the space's members agree on it (PRD §6.14, §25 B4): the
 //! part a newly admitted device is handed and every state anchor covers ([`crate::newcomer`]).
-use super::{CallSession, MODE, STATE, SpeakingPolicy, save, speaking_policy};
+use super::{CallPhone, CallSession, MODE, STATE, SpeakingPolicy, save, speaking_policy};
 use crate::{Result, endpoint::Ctx};
 use rtk_calls::machine::Call;
 use rtk_types::{DeviceId, MessageRef, Outcome, SpaceId, ThreadId, Timestamp};
@@ -25,6 +25,7 @@ struct Standing {
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,
     recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    phones: BTreeMap<DeviceId, CallPhone>,
     checked: Option<Timestamp>,
 }
 
@@ -44,6 +45,7 @@ pub(crate) fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Vec<u8>>> 
             thread: s.thread,
             muted: s.muted,
             recordings: s.recordings,
+            phones: s.phones,
             checked: s.checked,
         });
     let snapshot = Snapshot {
@@ -98,6 +100,7 @@ pub(crate) fn install(
                 answers: BTreeMap::new(),
                 muted: standing.muted,
                 recordings: standing.recordings,
+                phones: standing.phones,
                 checked: standing.checked,
             },
         )?;

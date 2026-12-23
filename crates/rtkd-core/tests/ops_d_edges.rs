@@ -404,24 +404,18 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
     // A platform whose ingest/mirror evidence is not recorded stays unavailable (PRD §25 E3).
     outcome(
         daemon
-            .call::<ops::BridgeAttach>(&attach(Platform::Voice))
-            .await,
-        Outcome::CapabilityAbsent,
-    );
-    outcome(
-        daemon
             .call::<ops::BridgeAttach>(&attach(Platform::Matrix))
             .await,
         Outcome::CapabilityAbsent,
     );
-    // The email bridge has its evidence, but a solo space cannot carry a bridge (`bridge:attach`
-    // does not exist there), so no ceremony is offered for it.
-    outcome(
-        daemon
-            .call::<ops::BridgeAttach>(&attach(Platform::Email))
-            .await,
-        Outcome::PolicyDenied,
-    );
+    // The email and voice bridges have theirs, but a solo space cannot carry a bridge
+    // (`bridge:attach` does not exist there), so no ceremony is offered for one.
+    for platform in [Platform::Email, Platform::Voice] {
+        outcome(
+            daemon.call::<ops::BridgeAttach>(&attach(platform)).await,
+            Outcome::PolicyDenied,
+        );
+    }
     outcome(
         daemon
             .call::<ops::BridgeDetach>(&RegistrationRequest { registration })

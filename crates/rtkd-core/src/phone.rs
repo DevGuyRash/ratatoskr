@@ -1,0 +1,1190 @@
+//! Telephones in calls (PRD §6.14 "Phone participants join through the phone bridge", §17.6 "Phone:
+//! voice", §25 E3): the voice bridge's process between the telephony provider and the bridge
+//! member's own participation in the space's call.
+//!
+//! The bridge serves one telephone, the number its attachment names. Caller ID proves nothing, so a
+//! call from that number is turned away and the number is called back: whoever answers holds it.
+//! They hear who will listen, and nothing passes in either direction until they press a key. Then
+//! the bridge's device joins the call as any member's device does, says in the space whose voice it
+//! carries, and exchanges audio with its own media process. The forwarder and the broker see one more
+//! participant and no key.
+//!
+//! What reaches the telephone is what each speaker's own opt-in for this attachment allows, judged
+//! again every second. A call that ends, a space that no longer holds, a detached bridge, a lost
+//! stream or a stopping daemon all end the same way: audio stops here first, the device leaves the
+//! call, and the provider is told to hang up for as long as it has not.
+use crate::{
+    Error, Result,
+    bridge_callback::{Transport, refused},
+    bridge_role::{Assembled, InboundConfig, Role, assemble, outside_broker, registration},
+    inbound_https::serve,
+    notify_worker::SecretUse,
+    ops::DispatchContext,
+};
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures::{SinkExt, StreamExt};
+use rtk_api::{OperationId, dto};
+use rtk_bridges::{
+    bridge::Bridge,
+    outbound::Phone,
+    registration::Registration,
+    transport::Gate,
+    voice::{self, Done, Event, Frame, Placed, audio},
+};
+use rtk_sdk::calls::{CallCommand, CallSession, CallStanding};
+use rtk_types::{DeviceId, HasOutcome, MessageRef, Outcome};
+use rtk_webhooks::{
+    ingest::{IngestRegistration, VerifiedProfile},
+    signing::TrustedKey,
+    workers::Workers,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    time::Duration,
+};
+use tokio::{
+    sync::mpsc,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::derive_accept_key,
+        protocol::{CloseFrame, Role as Side, WebSocketConfig, frame::coding::CloseCode},
+    },
+};
+use tokio_util::sync::CancellationToken;
+
+/// How often the attachment, its admission and what is left of an earlier call are looked after.
+const TICK: Duration = Duration::from_secs(5);
+/// How often a running call is judged again: consent, recordings, the call and the attachment.
+const WATCH: Duration = Duration::from_secs(1);
+/// A telephone rings for 30 seconds; its stream opens when somebody answers.
+const RINGS: Duration = Duration::from_secs(45);
+/// How long somebody who answered has to press the key.
+const ASKED: Duration = Duration::from_secs(45);
+/// How long the provider's stream may be silent or gone. It sends a packet every 20 ms, and
+/// reconnects within four seconds when it can.
+const LOST: Duration = Duration::from_secs(10);
+/// How long a call may go without this device's media before the telephone is let go.
+const UNHEARD: Duration = Duration::from_secs(15);
+/// One write to the provider's stream. A peer that takes nothing for this long is lost.
+const WRITE: Duration = Duration::from_secs(2);
+/// How far the audio may fall behind the clock before the rest is let go.
+const BEHIND: Duration = Duration::from_millis(200);
+/// Frames nobody can read before the stream is given up.
+const MALFORMED: u32 = 50;
+/// How long the last words to the space and the provider may take when the daemon stops.
+const FAREWELL: Duration = Duration::from_secs(5);
+/// Calls turned away at once. More than these keep ringing until their callers give up.
+const REFUSALS: usize = 8;
+const JOIN_KEY: char = '1';
+
+type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+type Line<G> = Bridge<Arc<Transport<G>>>;
+
+/// What the listener needs to judge what the provider sends, once the endpoint is up.
+struct Judge {
+    registration: IngestRegistration,
+    pool: rtk_crypto::ComputePool,
+}
+/// What the listener and the worker share.
+struct Desk {
+    judge: RwLock<Option<Arc<Judge>>>,
+    key: [u8; 32],
+    /// Where the provider opens a call's stream: the callback's own address, over `wss`.
+    media: String,
+    events: mpsc::Sender<Event>,
+    /// Events taken lately, by the provider's ID. It repeats what was not answered in time.
+    seen: Mutex<VecDeque<String>>,
+    /// The one stream that is expected, and who takes it.
+    expected: Mutex<Option<(String, mpsc::Sender<Socket>)>>,
+}
+impl Desk {
+    fn expect(&self, stream: Option<(String, mpsc::Sender<Socket>)>) {
+        *self.expected.lock().unwrap_or_else(PoisonError::into_inner) = stream;
+    }
+    fn repeated(&self, id: &str) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.iter().any(|held| held == id)
+    }
+    fn remember(&self, id: String) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push_back(id);
+        if seen.len() > 256 {
+            seen.pop_front();
+        }
+    }
+}
+
+/// The provider reports a call. It repeats a report that is not answered with success.
+async fn report(
+    State(desk): State<Arc<Desk>>,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> StatusCode {
+    let Ok(body) = body else {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    };
+    let judge = desk
+        .judge
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(judge) = judge else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let judged = voice::event(
+        &judge.registration,
+        &headers,
+        zeroize::Zeroizing::new(body.to_vec()),
+        now,
+        &judge.pool,
+    )
+    .await;
+    match judged {
+        Ok((id, event)) => {
+            if event == Event::Other || desk.repeated(&id) {
+                return StatusCode::OK;
+            }
+            if desk.events.try_send(event).is_err() {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+            desk.remember(id);
+            StatusCode::OK
+        }
+        Err(error) => {
+            tracing::info!(outcome = %error.0, "telephone report refused");
+            match error.0 {
+                Outcome::Malformed => StatusCode::BAD_REQUEST,
+                Outcome::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::UNAUTHORIZED,
+            }
+        }
+    }
+}
+
+/// The provider opens the audio stream of a call. Only the one that is expected is taken, and only
+/// from the provider: a refusal in the `4xx` range also tells it not to try again.
+async fn stream(
+    State(desk): State<Arc<Desk>>,
+    Path(token): Path<String>,
+    mut request: Request,
+) -> Response {
+    let headers = request.headers();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let url = format!("{}/{token}", desk.media);
+    if voice::authentic_stream(&desk.key, headers, &url, now).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let taker = desk
+        .expected
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(expected, _)| {
+            rtk_crypto::sha256(expected.as_bytes()) == rtk_crypto::sha256(token.as_bytes())
+        })
+        .map(|(_, taker)| taker.clone());
+    let Some(taker) = taker else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let named = |name: header::HeaderName, value: &str| {
+        headers
+            .get(name)
+            .and_then(|held| held.to_str().ok())
+            .is_some_and(|held| held.eq_ignore_ascii_case(value))
+    };
+    let accept = headers
+        .get(header::SEC_WEBSOCKET_KEY)
+        .map(|key| derive_accept_key(key.as_bytes()))
+        .and_then(|accept| HeaderValue::from_str(&accept).ok());
+    let (true, true, Some(accept)) = (
+        named(header::UPGRADE, "websocket"),
+        named(header::SEC_WEBSOCKET_VERSION, "13"),
+        accept,
+    ) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        let Ok(Ok(upgraded)) = timeout(WRITE, upgrade).await else {
+            return;
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(voice::MAX_FRAME))
+            .max_frame_size(Some(voice::MAX_FRAME))
+            .max_write_buffer_size(256 * 1024);
+        let socket = WebSocketStream::from_raw_socket(
+            hyper_util::rt::TokioIo::new(upgraded),
+            Side::Server,
+            Some(config),
+        )
+        .await;
+        let _ = taker.try_send(socket);
+    });
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    response
+}
+
+struct Listener {
+    tls: Arc<RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+impl Listener {
+    async fn start(
+        inbound: &InboundConfig,
+        desk: Arc<Desk>,
+        stop: CancellationToken,
+    ) -> Result<Self> {
+        let path = inbound.path()?;
+        let tls = Arc::new(RwLock::new(inbound.listener.tls()?));
+        let listener = tokio::net::TcpListener::bind(inbound.listener.listen).await?;
+        let router = Router::new()
+            .route(&path, post(report))
+            .route(&format!("{path}/media/{{token}}"), get(stream))
+            .layer(DefaultBodyLimit::max(rtk_bridges::ingest::MAX_EVENT))
+            .with_state(desk);
+        let current = tls.clone();
+        let task = tokio::spawn(serve(
+            listener,
+            move || {
+                current
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            },
+            router,
+            stop,
+        ));
+        Ok(Self { tls, task })
+    }
+}
+
+/// Serve `role`, the voice bridge, until `stop`.
+pub(crate) async fn run<G: Gate + 'static>(
+    context: Arc<DispatchContext>,
+    uses: Arc<SecretUse<G>>,
+    workers: Workers,
+    role: Role,
+    stop: CancellationToken,
+) {
+    let (events, mut reported) = mpsc::channel(16);
+    let desk = match desk(&role, events) {
+        Ok(desk) => Arc::new(desk),
+        Err(error) => {
+            tracing::error!(%error, "voice bridge provisioning");
+            return;
+        }
+    };
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listener: Option<Listener> = None;
+    let mut serving: Option<Serving<G>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = ticker.tick() => {
+                if let Some(inbound) = &role.config.inbound {
+                    if listener.as_ref().is_none_or(|listener| listener.task.is_finished()) {
+                        match Listener::start(inbound, desk.clone(), stop.child_token()).await {
+                            Ok(started) => listener = Some(started),
+                            Err(error) => tracing::error!(%error, "voice bridge listener"),
+                        }
+                    } else if let (Some(listener), Ok(tls)) = (&listener, inbound.listener.tls()) {
+                        // A renewed certificate; one that cannot be read leaves the last in place.
+                        *listener.tls.write().unwrap_or_else(PoisonError::into_inner) = tls;
+                    }
+                }
+                look(&context, &uses, &workers, &role, &desk, &mut serving).await;
+            }
+            Some(event) = reported.recv() => {
+                // The space may have attached the bridge since the last look.
+                if serving.as_ref().is_none_or(|serving| serving.registration.is_none()) {
+                    look(&context, &uses, &workers, &role, &desk, &mut serving).await;
+                }
+                if let Some(serving) = &mut serving {
+                    serving.take(&context, &role, &desk, event).await;
+                }
+            }
+        }
+    }
+    if let Some(call) = serving.and_then(|serving| serving.call) {
+        call.stop.cancel();
+        // What it could not finish is on record for the next start.
+        let _ = timeout(FAREWELL * 2, call.task).await;
+    }
+    if let Some(listener) = listener {
+        let _ = listener.task.await;
+    }
+}
+
+/// Take the bridge as it is now into `serving`, and end what an earlier call left behind.
+async fn look<G: Gate + 'static>(
+    context: &Arc<DispatchContext>,
+    uses: &Arc<SecretUse<G>>,
+    workers: &Workers,
+    role: &Role,
+    desk: &Desk,
+    serving: &mut Option<Serving<G>>,
+) {
+    let (assembled, registration) = match attend(context, uses, workers, role, desk).await {
+        Ok(attended) => attended,
+        // No endpoint, broker or credential yet is the normal state of a starting bridge.
+        Err(error) => {
+            tracing::debug!(outcome = %error.outcome(), "voice bridge round skipped");
+            return;
+        }
+    };
+    if !serving.as_ref().is_some_and(Serving::busy)
+        && let Err(error) = settle(&assembled).await
+    {
+        tracing::debug!(outcome = %error.outcome(), "an earlier telephone call is still to be ended");
+    }
+    match serving {
+        Some(serving) => {
+            serving.assembled = assembled;
+            serving.registration = registration;
+        }
+        None => {
+            *serving = Some(Serving {
+                assembled,
+                registration,
+                call: None,
+                refusals: JoinSet::new(),
+            });
+        }
+    }
+}
+
+fn desk(role: &Role, events: mpsc::Sender<Event>) -> Result<Desk> {
+    let inbound = role
+        .config
+        .inbound
+        .as_ref()
+        .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
+    let number = role.config.target.strip_prefix('+').unwrap_or_default();
+    if !(7..=15).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::malformed("the telephone's number (target)"));
+    }
+    let key = inbound
+        .public_key
+        .as_deref()
+        .ok_or_else(|| Error::malformed("Telnyx public key"))
+        .and_then(crate::bridge_role::telnyx_key)?;
+    let address = inbound
+        .url
+        .strip_prefix("https://")
+        .ok_or_else(|| Error::malformed("bridge callback URL"))?;
+    Ok(Desk {
+        judge: RwLock::new(None),
+        key,
+        media: format!("wss://{address}/media"),
+        events,
+        seen: Mutex::default(),
+        expected: Mutex::default(),
+    })
+}
+
+/// One look after the attachment: answer admission, adopt what was announced, notice a detachment.
+/// Returns the bridge as it is now, with its live attachment.
+async fn attend<G: Gate + 'static>(
+    context: &Arc<DispatchContext>,
+    uses: &Arc<SecretUse<G>>,
+    workers: &Workers,
+    role: &Role,
+    desk: &Desk,
+) -> Result<(Assembled<G>, Option<Registration>)> {
+    let assembled = assemble(context, uses, workers, role).await?;
+    let bridge = &assembled.bridge;
+    for space in &role.config.spaces {
+        if let Err(error) = bridge.serve_handoffs(*space).await {
+            tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");
+        }
+    }
+    if let Err(error) = bridge.adopt().await {
+        tracing::warn!(outcome = %error.0, "bridge adoption failed");
+    }
+    let mut live = None;
+    for id in bridge.attachments().await.map_err(refused)? {
+        let Ok(registration) = bridge.registration(id).await else {
+            continue;
+        };
+        if let Err(error) = bridge.sync(&registration).await {
+            tracing::debug!(outcome = %error.0, "attachment not checked");
+        }
+        if bridge.serving(&registration).await {
+            live = Some(registration);
+        }
+    }
+    let judging = desk
+        .judge
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if !judging {
+        let inbound = role
+            .config
+            .inbound
+            .as_ref()
+            .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
+        outside_broker(&assembled.runtime, inbound).await?;
+        let judge = Judge {
+            registration: registration(
+                &assembled.runtime,
+                role,
+                inbound,
+                VerifiedProfile::telnyx(format!("voice/{}", role.config.workspace)),
+                TrustedKey::Ed25519(
+                    rtk_webhooks::Ed25519VerifyingKey::from_bytes(&desk.key).map_err(refused)?,
+                ),
+            )?,
+            pool: rtk_crypto::ComputePool::new(
+                std::num::NonZeroUsize::MIN,
+                std::num::NonZeroUsize::MIN.saturating_add(31),
+            )
+            .map_err(refused)?,
+        };
+        *desk.judge.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(judge));
+    }
+    Ok((assembled, live))
+}
+
+/// Hang up the leg a call that is over left behind.
+async fn settle<G: Gate + 'static>(assembled: &Assembled<G>) -> Result<()> {
+    let bridge = &assembled.bridge;
+    let Some(left) = bridge.placed().await.map_err(refused)? else {
+        return Ok(());
+    };
+    if let Some(leg) = left.leg {
+        let registration = bridge
+            .registration(left.registration)
+            .await
+            .map_err(refused)?;
+        let done = bridge
+            .phone(&registration, left.about, Phone::Hangup { leg })
+            .await
+            .map_err(refused)?;
+        if !matches!(done, Done::Taken { .. } | Done::Over) {
+            return Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "telephone hangup",
+            ));
+        }
+    }
+    bridge.place(None).await.map_err(refused)
+}
+
+/// The bridge while it can serve, and the telephone it carries.
+struct Serving<G> {
+    assembled: Assembled<G>,
+    registration: Option<Registration>,
+    call: Option<Running>,
+    /// Calls being turned away.
+    refusals: JoinSet<()>,
+}
+struct Running {
+    stop: CancellationToken,
+    events: mpsc::Sender<Event>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl<G: Gate + 'static> Serving<G> {
+    fn busy(&self) -> bool {
+        self.call
+            .as_ref()
+            .is_some_and(|call| !call.task.is_finished())
+    }
+    async fn take(
+        &mut self,
+        context: &Arc<DispatchContext>,
+        role: &Role,
+        desk: &Arc<Desk>,
+        event: Event,
+    ) {
+        while self.refusals.try_join_next().is_some() {}
+        let Some(registration) = self.registration.clone() else {
+            return;
+        };
+        let bridge = self.assembled.bridge.clone();
+        let runtime = self.assembled.runtime.clone();
+        match event {
+            // One telephone, once: any other caller is turned away beside the call that runs.
+            Event::Incoming(incoming) if self.busy() || role.config.target != incoming.from => {
+                if self.refusals.len() < REFUSALS {
+                    self.refusals.spawn(async move {
+                        let about = nothing(registration.config().space);
+                        let leg = incoming.leg;
+                        let _ = bridge
+                            .phone(&registration, about, Phone::Reject { leg })
+                            .await;
+                    });
+                }
+            }
+            event if self.busy() => {
+                if let Some(call) = &self.call {
+                    let _ = call.events.try_send(event);
+                }
+            }
+            Event::Incoming(incoming) => {
+                let (events, reported) = mpsc::channel(16);
+                let stop = CancellationToken::new();
+                let telephone = Telephone {
+                    context: context.clone(),
+                    runtime,
+                    bridge,
+                    registration,
+                    desk: desk.clone(),
+                    operator: spoken(&role.config.operator),
+                    caller: format!("voice:{}/{}", role.config.workspace, role.config.target),
+                    events: reported,
+                    stop: stop.clone(),
+                };
+                self.call = Some(Running {
+                    stop,
+                    events,
+                    task: tokio::spawn(telephone.answer(incoming.leg)),
+                });
+            }
+            // Somebody picked up a telephone this daemon rang and then forgot.
+            Event::Answered { leg } => {
+                let left = Placed {
+                    registration: registration.config().id,
+                    about: nothing(registration.config().space),
+                    leg: Some(leg),
+                };
+                if bridge.place(Some(left)).await.is_ok() {
+                    let _ = settle(&self.assembled).await;
+                }
+            }
+            Event::Ended { .. } | Event::Other => {}
+        }
+    }
+}
+
+/// A stand-in for "no call": ending a telephone call discloses nothing about any message.
+fn nothing(space: rtk_types::SpaceId) -> MessageRef {
+    MessageRef {
+        space,
+        seq: rtk_types::Seq(0),
+        header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+    }
+}
+/// `text` as it can be read aloud: one short line.
+fn spoken(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .take(80)
+        .collect()
+}
+
+/// Why a telephone is let go.
+enum End {
+    /// The person hung up, or never came.
+    Gone,
+    /// The call, the space or the attachment no longer carries it.
+    Over(Outcome),
+}
+impl From<Error> for End {
+    fn from(error: Error) -> Self {
+        Self::Over(error.outcome())
+    }
+}
+
+/// One telephone, from the ring to the hangup.
+struct Telephone<G> {
+    context: Arc<DispatchContext>,
+    runtime: Arc<crate::endpoint::EndpointRuntime>,
+    bridge: Arc<Line<G>>,
+    registration: Registration,
+    desk: Arc<Desk>,
+    operator: String,
+    caller: String,
+    events: mpsc::Receiver<Event>,
+    stop: CancellationToken,
+}
+impl<G: Gate + 'static> Telephone<G> {
+    fn space(&self) -> rtk_types::SpaceId {
+        self.registration.config().space
+    }
+    /// The space's call, while there is one.
+    async fn call(&self) -> Result<Option<CallSession>> {
+        Ok(self
+            .runtime
+            .endpoint()
+            .call_sessions()
+            .await
+            .map_err(refused)?
+            .into_iter()
+            .find(|(space, _)| *space == self.space())
+            .and_then(|(_, session)| session.ok())
+            .filter(|session| session.call.is_active()))
+    }
+    async fn driver(&self) -> Result<&crate::calls::CallDriver> {
+        self.runtime
+            .calls(self.context.config.active_calls()?)
+            .await
+    }
+
+    /// Turn the ringing call away and, when the space has a call, ring its number back.
+    async fn answer(mut self, incoming: String) {
+        let call = self.call().await.ok().flatten();
+        let about = call
+            .as_ref()
+            .map_or_else(|| nothing(self.space()), |call| call.announcement);
+        let rejected = self
+            .bridge
+            .phone(&self.registration, about, Phone::Reject { leg: incoming })
+            .await;
+        // A call the provider no longer knows is one its caller gave up on, or a report somebody
+        // kept and sent again: nobody waits for an answer to it.
+        if !matches!(rejected, Ok(Done::Taken { .. })) {
+            return;
+        }
+        let Some(call) = call else {
+            tracing::info!("a telephone called while its space had no call");
+            return;
+        };
+        // The space decides that this bridge may join its calls; a telephone does not ring for one
+        // that would be refused.
+        let rights = self
+            .runtime
+            .endpoint()
+            .authority_view(self.space(), self.runtime.principal())
+            .await;
+        if !rights.is_ok_and(|view| {
+            view.rights
+                .iter()
+                .any(|right| right.as_str() == "call:join")
+        }) {
+            tracing::warn!("this bridge does not hold call:join in its space");
+            return;
+        }
+        let ended = self.carry(call.announcement).await;
+        match ended {
+            Ok(()) | Err(End::Gone) => tracing::info!("telephone call ended"),
+            Err(End::Over(outcome)) => tracing::info!(%outcome, "telephone call let go"),
+        }
+        self.desk.expect(None);
+    }
+
+    async fn carry(&mut self, about: MessageRef) -> std::result::Result<(), End> {
+        let mut token = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut token);
+        let token = data_encoding::HEXLOWER.encode(&token);
+        let (taker, sockets) = mpsc::channel(1);
+        self.desk.expect(Some((token.clone(), taker)));
+        let mut placed = Placed {
+            registration: self.registration.config().id,
+            about,
+            leg: None,
+        };
+        self.place(&placed).await?;
+        let rung = self
+            .bridge
+            .phone(
+                &self.registration,
+                about,
+                Phone::Ring {
+                    stream_url: format!("{}/{token}", self.desk.media),
+                },
+            )
+            .await;
+        let rung = match rung {
+            Ok(rung) => rung,
+            Err(error) => {
+                self.forget().await;
+                return Err(End::Over(error.0));
+            }
+        };
+        match rung {
+            Done::Taken { leg } => {
+                placed.leg = leg;
+                self.place(&placed).await?;
+            }
+            Done::Refused | Done::Over => {
+                self.forget().await;
+                return Err(End::Over(Outcome::TargetUnavailable));
+            }
+            // It may be ringing. It is not rung again; if somebody answers, the stream says which
+            // leg it is.
+            Done::Unknown => {}
+        }
+        let mut stream = Stream::new(sockets);
+        let result = self.connected(&mut placed, &mut stream).await;
+        // Nothing crosses from here on, whatever the provider and the space still have to be told.
+        stream.close().await;
+        let farewell = async {
+            if let Ok(driver) = self.driver().await {
+                let _ = driver
+                    .dispatch(
+                        OperationId::CallLeave,
+                        rtk_api::Request::CallLeave(dto::CallRequest {
+                            announcement: about,
+                        }),
+                    )
+                    .await;
+            }
+            self.hang_up(&placed).await;
+        };
+        if self.stop.is_cancelled() {
+            let _ = timeout(FAREWELL, farewell).await;
+        } else {
+            farewell.await;
+        }
+        result
+    }
+    async fn place(&self, placed: &Placed) -> Result<()> {
+        self.bridge
+            .place(Some(placed.clone()))
+            .await
+            .map_err(refused)
+    }
+    async fn forget(&self) {
+        let _ = self.bridge.place(None).await;
+    }
+    /// End the leg. One the provider could not be told about stays on record and is told again.
+    async fn hang_up(&self, left: &Placed) {
+        let Some(leg) = left.leg.clone() else {
+            return self.forget().await;
+        };
+        match self
+            .bridge
+            .phone(&self.registration, left.about, Phone::Hangup { leg })
+            .await
+        {
+            Ok(Done::Taken { .. } | Done::Over) => self.forget().await,
+            Ok(Done::Refused | Done::Unknown) | Err(_) => {}
+        }
+    }
+    /// Say `text` on the telephone. Whether it was said.
+    async fn say(&self, placed: &Placed, text: String) -> bool {
+        let Some(leg) = placed.leg.clone() else {
+            return false;
+        };
+        matches!(
+            self.bridge
+                .phone(&self.registration, placed.about, Phone::Say { leg, text })
+                .await,
+            Ok(Done::Taken { .. })
+        )
+    }
+    /// What the provider reports of this leg while it is served. Another leg somebody picked up was
+    /// rung by an earlier life of this daemon.
+    fn ended(&self, placed: &mut Placed, event: Option<Event>) -> std::result::Result<(), End> {
+        match event {
+            Some(Event::Ended { leg }) if placed.leg.as_ref() == Some(&leg) => Err(End::Gone),
+            Some(Event::Answered { leg }) if placed.leg.is_none() => {
+                placed.leg = Some(leg);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn connected(
+        &mut self,
+        placed: &mut Placed,
+        stream: &mut Stream,
+    ) -> std::result::Result<(), End> {
+        // Somebody answers.
+        let deadline = Instant::now() + RINGS;
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
+                _ = tokio::time::sleep_until(deadline) => return Err(End::Gone),
+                event = self.events.recv() => self.ended(placed, event)?,
+                frame = stream.next() => match frame {
+                    Ok(Frame::Started { leg }) => {
+                        if placed.leg.as_ref().is_some_and(|held| *held != leg) {
+                            return Err(End::Over(Outcome::TargetMismatch));
+                        }
+                        placed.leg = Some(leg);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(end) => return Err(end),
+                },
+            }
+        }
+        self.place(placed).await?;
+        // They are told what this telephone lets others hear, and choose.
+        let greeting = format!(
+            "This is a call in a Ratatoskr space, through a bridge operated by {}. The bridge, Telnyx and the telephone carriers hear everything said in it. To join, press 1.",
+            self.operator
+        );
+        if !self.say(placed, greeting).await {
+            return Err(End::Over(Outcome::TargetUnavailable));
+        }
+        let deadline = Instant::now() + ASKED;
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
+                _ = tokio::time::sleep_until(deadline) => return Err(End::Gone),
+                event = self.events.recv() => self.ended(placed, event)?,
+                frame = stream.next() => match frame {
+                    Ok(Frame::Key(JOIN_KEY)) => break,
+                    Ok(_) => {}
+                    Err(end) => return Err(end),
+                },
+            }
+        }
+        self.join(placed.about).await?;
+        self.talk(placed, stream).await
+    }
+
+    /// Join the call as this device, and say whose voice it will carry before it carries any.
+    async fn join(&self, announcement: MessageRef) -> std::result::Result<(), End> {
+        let joined = self
+            .driver()
+            .await?
+            .dispatch(
+                OperationId::CallJoin,
+                rtk_api::Request::CallJoin(dto::CallRequest { announcement }),
+            )
+            .await?;
+        if joined["reply"]["status"] != "completed" {
+            let outcome = joined["reply"]["outcome"]
+                .as_str()
+                .and_then(|outcome| outcome.parse().ok())
+                .unwrap_or(Outcome::Failed);
+            return Err(End::Over(outcome));
+        }
+        let endpoint = self.runtime.endpoint();
+        let session = endpoint.call_session(announcement).await.map_err(refused)?;
+        let told = endpoint
+            .call_command(
+                announcement.space,
+                session.thread,
+                CallCommand::Phone {
+                    announcement,
+                    caller: self.caller.clone(),
+                },
+            )
+            .await
+            .map_err(refused)?;
+        let client = self.runtime.sequencer().await?;
+        client.flush();
+        client
+            .wait_accepted(told, Duration::from_secs(10))
+            .await
+            .map_err(refused)?;
+        Ok(())
+    }
+
+    /// Exchange audio until something ends it.
+    async fn talk(
+        &mut self,
+        placed: &mut Placed,
+        stream: &mut Stream,
+    ) -> std::result::Result<(), End> {
+        let announcement = placed.about;
+        let mut from = audio::FromPhone::default();
+        let mut to = audio::ToPhone::<DeviceId>::default();
+        let mut watch = Watch::default();
+        self.watch(announcement, &mut watch).await?;
+        let mut heard_at = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        let mut watcher = tokio::time::interval(WATCH);
+        watcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // What the person is being told, one thing at a time.
+        let mut saying: Option<(Notice, SayTask)> = None;
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
+                event = self.events.recv() => self.ended(placed, event)?,
+                said = async { match &mut saying { Some((_, task)) => task.await, None => std::future::pending().await } } => {
+                    let Some((notice, _)) = saying.take() else {
+                        continue;
+                    };
+                    match (said, &notice) {
+                        (Ok(Ok(Done::Taken { .. })), _) => watch.told(notice),
+                        // Nothing was said: it is still to be said.
+                        (Ok(Ok(Done::Refused) | Err(_)), _) => {}
+                        (Ok(Ok(Done::Over)), _) => return Err(End::Gone),
+                        // It may have been said, so it is not said again. Whoever may not know that
+                        // they are recorded does not stay in the call.
+                        (_, Notice::Recorded(_)) => {
+                            return Err(End::Over(Outcome::OutcomeUnknown { reason: None }));
+                        }
+                        (_, Notice::Withheld(_)) => watch.told(notice),
+                    }
+                }
+                _ = watcher.tick() => {
+                    self.watch(announcement, &mut watch).await?;
+                    to.retain(|speaker| watch.audible.contains(speaker));
+                    if saying.is_none() && let Some(notice) = watch.untold() {
+                        let (bridge, registration) = (self.bridge.clone(), self.registration.clone());
+                        let leg = placed.leg.clone().unwrap_or_default();
+                        let text = notice.text();
+                        saying = Some((notice, SayTask(tokio::spawn(async move {
+                            bridge.phone(&registration, announcement, Phone::Say { leg, text }).await
+                        }))));
+                    }
+                }
+                due = ticker.tick() => {
+                    // A host that fell behind does not play its backlog.
+                    if due.elapsed() > BEHIND {
+                        ticker.reset();
+                    }
+                    // Nobody is recorded who has not been told so.
+                    let voice = from.frame().filter(|_| watch.recorded == watch.recorded_told);
+                    let voice = voice.and_then(|samples| rtk_calls::audio::PcmFrame::new(samples).ok());
+                    match self.driver().await?.voice(announcement, voice).await {
+                        Ok((_, frames)) => {
+                            heard_at = Instant::now();
+                            for frame in frames {
+                                if watch.audible.contains(&frame.sender) {
+                                    to.push(frame.sender, frame.pcm.samples().to_vec());
+                                }
+                            }
+                        }
+                        // The media may be on its way back: a new epoch, or a new forwarder leg.
+                        Err(error) if heard_at.elapsed() < UNHEARD => {
+                            tracing::debug!(outcome = %error.outcome(), "no call audio for the telephone");
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    stream.play(to.frame()).await;
+                }
+                frame = stream.next() => match frame? {
+                    // The provider numbers on across a new connection of the same leg.
+                    Frame::Audio { chunk, payload } => from.push(chunk, payload),
+                    Frame::Started { leg } if placed.leg.as_ref() != Some(&leg) => {
+                        return Err(End::Over(Outcome::TargetMismatch));
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// What a running call has come to: whether it still carries this telephone, who may be heard on
+    /// it, and what the person must be told.
+    async fn watch(
+        &self,
+        announcement: MessageRef,
+        watch: &mut Watch,
+    ) -> std::result::Result<(), End> {
+        let endpoint = self.runtime.endpoint();
+        // The attachment, the right it came from and this device's own right to be in the call are
+        // asked for again while it runs, not only when it began.
+        if !self.bridge.serving(&self.registration).await {
+            return Err(End::Over(Outcome::PolicyDenied));
+        }
+        let session = endpoint.call_session(announcement).await.map_err(refused)?;
+        if !session.call.is_active()
+            || !session
+                .call
+                .participants()
+                .contains_key(&self.runtime.device())
+        {
+            return Err(End::Over(Outcome::TargetUnavailable));
+        }
+        if let CallStanding::Stopped(outcome) | CallStanding::Out(outcome) = endpoint
+            .call_standing(announcement)
+            .await
+            .map_err(refused)?
+        {
+            return Err(End::Over(outcome));
+        }
+        let mut speakers = endpoint
+            .call_speakers(announcement)
+            .await
+            .map_err(refused)?;
+        speakers.remove(&self.runtime.device());
+        let allowed = self
+            .bridge
+            .heard_by_phone(&self.registration, speakers.values().copied().collect())
+            .await
+            .map_err(refused)?;
+        watch.withheld = speakers
+            .values()
+            .filter(|speaker| !allowed.contains(speaker))
+            .collect::<BTreeSet<_>>()
+            .len();
+        watch.audible = speakers
+            .into_iter()
+            .filter(|(_, principal)| allowed.contains(principal))
+            .map(|(device, _)| device)
+            .collect();
+        watch.recorded = session.recordings;
+        watch
+            .recorded_told
+            .retain(|device, ledger| watch.recorded.get(device) == Some(ledger));
+        Ok(())
+    }
+}
+
+/// A word to the person that is on its way. It ends with the call it belongs to.
+struct SayTask(tokio::task::JoinHandle<rtk_bridges::Result<Done>>);
+impl Future for SayTask {
+    type Output = std::result::Result<rtk_bridges::Result<Done>, tokio::task::JoinError>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+impl Drop for SayTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Default)]
+struct Watch {
+    /// Devices whose owners let their voices reach this telephone.
+    audible: BTreeSet<DeviceId>,
+    /// How many people in the call do not.
+    withheld: usize,
+    withheld_told: usize,
+    recorded: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    recorded_told: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+}
+enum Notice {
+    Recorded(BTreeMap<DeviceId, rtk_proto::LedgerId>),
+    Withheld(usize),
+}
+impl Notice {
+    fn text(&self) -> String {
+        match self {
+            Self::Recorded(_) => "This call is being recorded.".into(),
+            Self::Withheld(1) => {
+                "One person here has not allowed their voice on a telephone. You will not hear them.".into()
+            }
+            Self::Withheld(count) => format!(
+                "{count} people here have not allowed their voices on a telephone. You will not hear them."
+            ),
+        }
+    }
+}
+impl Watch {
+    fn untold(&self) -> Option<Notice> {
+        if self.recorded != self.recorded_told {
+            Some(Notice::Recorded(self.recorded.clone()))
+        } else {
+            (self.withheld > self.withheld_told).then_some(Notice::Withheld(self.withheld))
+        }
+    }
+    fn told(&mut self, notice: Notice) {
+        match notice {
+            Notice::Recorded(ledgers) => self.recorded_told = ledgers,
+            Notice::Withheld(count) => self.withheld_told = count,
+        }
+    }
+}
+
+/// The provider's audio stream of one leg, across the connections that carry it.
+struct Stream {
+    sockets: mpsc::Receiver<Socket>,
+    socket: Option<Socket>,
+    /// When the provider last said anything.
+    alive: Instant,
+    malformed: u32,
+    opened: bool,
+}
+impl Stream {
+    fn new(sockets: mpsc::Receiver<Socket>) -> Self {
+        Self {
+            sockets,
+            socket: None,
+            alive: Instant::now(),
+            malformed: 0,
+            opened: false,
+        }
+    }
+    /// The next frame. Cancelling this loses none. A connection that breaks or goes silent is
+    /// dropped, and the provider opens another; one that does not come in time ends the call.
+    async fn next(&mut self) -> std::result::Result<Frame, End> {
+        loop {
+            let limit = if self.opened {
+                self.alive + LOST
+            } else {
+                // Nobody has answered yet: the caller's own deadline runs.
+                Instant::now() + RINGS
+            };
+            tokio::select! {
+                biased;
+                socket = self.sockets.recv() => match socket {
+                    Some(socket) => {
+                        self.socket = Some(socket);
+                        self.alive = Instant::now();
+                        self.opened = true;
+                    }
+                    None => return Err(End::Over(Outcome::TargetUnavailable)),
+                },
+                message = async {
+                    match &mut self.socket {
+                        Some(socket) => socket.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        self.alive = Instant::now();
+                        match Frame::parse(text.as_str()) {
+                            Ok(Frame::Stopped) => return Err(End::Gone),
+                            Ok(frame) => return Ok(frame),
+                            Err(error) => {
+                                self.malformed += 1;
+                                tracing::debug!(outcome = %error.0, "unreadable stream frame");
+                                if self.malformed > MALFORMED {
+                                    return Err(End::Over(Outcome::Malformed));
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => self.socket = None,
+                },
+                _ = tokio::time::sleep_until(limit) => {
+                    if self.socket.take().is_none() {
+                        return Err(End::Over(Outcome::TimedOut));
+                    }
+                    // Silent for too long: it may still come back on a connection of its own.
+                    self.alive = Instant::now();
+                }
+            }
+        }
+    }
+    async fn play(&mut self, payload: Vec<u8>) {
+        let Some(socket) = &mut self.socket else {
+            return;
+        };
+        let sent = timeout(WRITE, socket.send(Message::text(Frame::play(&payload)))).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            self.socket = None;
+        }
+    }
+    /// End the stream for good: the provider does not reopen one that closed normally.
+    async fn close(&mut self) {
+        self.sockets.close();
+        if let Some(mut socket) = self.socket.take() {
+            let _ = timeout(
+                WRITE,
+                socket.close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "".into(),
+                })),
+            )
+            .await;
+        }
+    }
+}

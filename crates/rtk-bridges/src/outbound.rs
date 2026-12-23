@@ -189,12 +189,21 @@ enum Body {
 pub enum Phone {
     /// Ring the attachment's number and carry the call's audio over `stream_url`: from its answer
     /// on, the carrier and the provider hear what is said in the call.
-    Ring { stream_url: String },
+    Ring {
+        stream_url: String,
+    },
     /// The bridge's own words to the person on the telephone.
-    Say { leg: String, text: String },
+    Say {
+        leg: String,
+        text: String,
+    },
     /// Turn away a call that nobody answered.
-    Reject { leg: String },
-    Hangup { leg: String },
+    Reject {
+        leg: String,
+    },
+    Hangup {
+        leg: String,
+    },
 }
 impl Phone {
     fn ends(&self) -> bool {
@@ -789,7 +798,7 @@ impl Delivery {
         match self.body {
             Body::Notice(_) => OutboundKind::NotifyNotice,
             Body::Delete { .. } => OutboundKind::BurnDeletion,
-            Body::Phone(phone) if phone.ends() => OutboundKind::PhoneEnd,
+            Body::Phone(ref phone) if phone.ends() => OutboundKind::PhoneEnd,
             _ => platform.outbound_kind(),
         }
     }
@@ -800,7 +809,7 @@ impl Delivery {
             match self.body {
                 Body::Notice(_) => "notify",
                 Body::Delete { .. } => "delete",
-                Body::Phone(phone) if phone.ends() => "end",
+                Body::Phone(ref phone) if phone.ends() => "end",
                 _ => "post",
             }
         )

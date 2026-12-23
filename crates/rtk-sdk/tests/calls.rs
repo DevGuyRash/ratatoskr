@@ -898,6 +898,86 @@ async fn revoking_call_join_removes_the_participant_at_the_sequenced_change() {
     t.close().await;
 }
 
+/// PRD §6.14, §17.6: a participation carries a telephone only where its device declared a voice bridge
+/// to the space, whose words name who hears the call. Everyone holds the same, a newcomer too.
+#[tokio::test]
+async fn only_a_declared_voice_bridge_carries_a_telephone() {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    let carry = |caller: &str| CallCommand::Phone {
+        announcement: message,
+        caller: caller.into(),
+    };
+    let phone = "voice:application/+15550100099";
+    // Not in the call, and then in it without having declared where its audio goes.
+    t.raw(&t.b, &t.bc, carry(phone), Outcome::PolicyDenied)
+        .await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
+    t.raw(&t.b, &t.bc, carry(phone), Outcome::PolicyDenied)
+        .await;
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: "Phone calls through a provider and the carriers".into(),
+        kind: DestinationKind::Bridge {
+            platform: "voice".into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some("Acme".parse().unwrap()),
+            infrastructure: Some("Acme".parse().unwrap()),
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let declared =
+        t.b.endpoint
+            .publish_bridge_destination(t.space, destination.clone(), false)
+            .await
+            .unwrap();
+    t.bc.wait_accepted(declared, WAIT).await.unwrap();
+    for caller in ["", "two\nlines", &"x".repeat(129)] {
+        t.raw(&t.b, &t.bc, carry(caller), Outcome::PolicyDenied)
+            .await;
+    }
+    t.command(&t.b, &t.bc, carry(phone)).await;
+    let carried = [(
+        t.b.device,
+        rtk_sdk::calls::CallPhone {
+            caller: phone.into(),
+            heard_by: format!(
+                "{}; bridge operated by Acme on infrastructure of Acme",
+                destination.name
+            ),
+        },
+    )];
+    let c = t.admit(15003, &[]).await;
+    let members = [&t.a.endpoint, &t.b.endpoint, &c.member.endpoint];
+    eventually(&c.member.endpoint, || async {
+        c.member.endpoint.call_session(message).await.is_ok()
+    })
+    .await;
+    for endpoint in members {
+        assert_eq!(
+            endpoint.call_session(message).await.unwrap().phones,
+            carried.clone().into()
+        );
+    }
+    agree(&members, message).await;
+    // The telephone leaves with the device that carried it.
+    let leave = CallCommand::Leave {
+        announcement: message,
+    };
+    t.command(&t.b, &t.bc, leave).await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        let state = endpoint.call_session(message).await.unwrap();
+        assert!(state.phones.is_empty());
+    }
+    c.close().await;
+    t.close().await;
+}
+
 /// The call as a member holds it, other than the SDP the owner and the participants trade.
 async fn standing(endpoint: &rtk_sdk::Endpoint, message: rtk_types::MessageRef) -> Vec<u8> {
     let state = endpoint.call_session(message).await.unwrap();
@@ -908,6 +988,7 @@ async fn standing(endpoint: &rtk_sdk::Endpoint, message: rtk_types::MessageRef) 
         state.thread,
         &state.muted,
         &state.recordings,
+        &state.phones,
     ))
     .unwrap()
 }

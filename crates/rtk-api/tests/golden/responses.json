@@ -299,11 +299,18 @@
         ],
         "recorders": [],
         "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "phones": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "caller": "voice:1494404757140276705/+15550100099",
+            "heard_by": "Phone calls through Telnyx and the telephone carriers"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/6"
+    "schema": "cli.json.call.end/7"
   },
   "call.join": {
     "operation": "call.join",
@@ -324,11 +331,18 @@
         ],
         "recorders": [],
         "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "phones": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "caller": "voice:1494404757140276705/+15550100099",
+            "heard_by": "Phone calls through Telnyx and the telephone carriers"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/6"
+    "schema": "cli.json.call.join/7"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -349,11 +363,18 @@
         ],
         "recorders": [],
         "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "phones": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "caller": "voice:1494404757140276705/+15550100099",
+            "heard_by": "Phone calls through Telnyx and the telephone carriers"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/6"
+    "schema": "cli.json.call.leave/7"
   },
   "call.list": {
     "operation": "call.list",
@@ -376,14 +397,21 @@
             ],
             "recorders": [],
             "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "phones": [
+              {
+                "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "caller": "voice:1494404757140276705/+15550100099",
+                "heard_by": "Phone calls through Telnyx and the telephone carriers"
+              }
+            ]
           }
         ],
         "next_cursor": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.list/1"
+    "schema": "cli.json.call.list/2"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -404,11 +432,18 @@
         ],
         "recorders": [],
         "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "phones": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "caller": "voice:1494404757140276705/+15550100099",
+            "heard_by": "Phone calls through Telnyx and the telephone carriers"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/6"
+    "schema": "cli.json.call.mute/7"
   },
   "call.record": {
     "operation": "call.record",
@@ -451,13 +486,20 @@
           ],
           "recorders": [],
           "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "phones": [
+            {
+              "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "caller": "voice:1494404757140276705/+15550100099",
+              "heard_by": "Phone calls through Telnyx and the telephone carriers"
+            }
+          ]
         },
         "wake_outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/6"
+    "schema": "cli.json.call.start/7"
   },
   "checkpoint": {
     "operation": "checkpoint",

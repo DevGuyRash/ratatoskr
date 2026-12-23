@@ -45,6 +45,8 @@ pub mod monitoring;
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
 pub mod ops;
+#[cfg(all(unix, feature = "voice"))]
+mod phone;
 pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]

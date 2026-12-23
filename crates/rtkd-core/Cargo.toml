@@ -11,6 +11,8 @@ publish.workspace = true
 [features]
 default = []
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
+# Telephones in calls: the voice bridge, which needs both a bridge and call media (§6.14, §17.6).
+voice = ["notify", "calls", "rtk-bridges/voice", "dep:tokio-tungstenite"]
 openpgp = ["rtk-authority/openpgp"]
 smime = ["rtk-authority/smime", "rtk-sdk/smime"]
 opaque = ["rtk-authority/opaque"]
@@ -54,6 +56,7 @@ rtk-custodian.workspace = true
 tracing.workspace = true
 rtk-api.workspace = true
 rtk-calls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 rtk-codec.workspace = true
 rtk-crypto = { workspace = true, features = ["webauthn"] }
 rtk-proto.workspace = true

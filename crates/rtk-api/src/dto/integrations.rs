@@ -805,6 +805,18 @@ pub struct CallRequest {
     pub announcement: MessageRef,
 }
 
+/// Somebody on a telephone in a call, carried by a bridge member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallPhone {
+    /// The bridge's device: its voice in the call is this person's.
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// The telephone as the bridge asserts it. Only the bridge vouches for who that is.
+    pub caller: String,
+    /// Who hears the call on the way: the provider, the carriers and any speech service.
+    pub heard_by: String,
+}
+
 /// A call as the space's members hold it, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallView {
@@ -823,6 +835,8 @@ pub struct CallView {
     /// Participants recording the call, each to a declared and ledgered plaintext destination.
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub recorders: Vec<DeviceId>,
+    /// Participants whose voice is somebody's on a telephone.
+    pub phones: Vec<CallPhone>,
     pub active: bool,
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display
