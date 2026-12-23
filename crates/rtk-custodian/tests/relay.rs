@@ -454,7 +454,10 @@ async fn a_policy_its_creator_did_not_sign_is_refused_at_receipt() {
     // The value sealed again under a wider policy, with the creator's signature of the first.
     let mut wider = policy.clone();
     wider.budget = partitioned(vec![slice(b.id(), 9_000)]);
-    let forged = seal(&Creator::new(1), &wider, &[&b]).await;
+    // Somebody else's issuer, under the creator's name.
+    let mut other = Creator::new(2);
+    other.principal = creator.principal;
+    let forged = seal(&other, &wider, &[&b]).await;
     let mut bundle = PolicyBundle::decode(&forged.policy).unwrap();
     bundle.token = PolicyBundle::decode(&honest.policy).unwrap().token;
     let mut swapped = forged.clone();
@@ -515,14 +518,14 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     assert!(denied(
         &refused(&|call| call.facts.revoked = vec![creator.principal.as_bytes().to_vec()]).await
     ));
-    assert_eq!(
-        b.custodian
+    // More uses than the parent has is a wider policy; the daemon asks first and says so in words.
+    assert!(denied(
+        &b.custodian
             .relay(b.relay(&policy, &child_of(&policy, &c, 11), &c))
             .await
             .unwrap_err()
-            .outcome(),
-        Outcome::SecretBudgetExhausted
-    );
+            .outcome()
+    ));
     let mut wider = first.clone();
     wider.expires = policy.expires.saturating_add(DurationMs::from_mins(1));
     assert!(denied(
@@ -821,7 +824,6 @@ async fn a_retired_generation_is_gone_and_only_a_later_one_comes_in() {
 
     let mut second = first.clone();
     second.generation = rtk_types::Generation(2);
-    second.lineage = rtk_types::LineageId::from_bytes(random16());
     let renewed = seal(&creator, &second, &[&b]).await;
     b.custodian.accept(renewed, facts()).await.unwrap();
     // The end of the first generation, told late, does not touch the second.
