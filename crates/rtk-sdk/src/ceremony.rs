@@ -79,6 +79,8 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
+    /// CER-7d: what is recorded about a request whose evidence has a gap.
+    ReconcileEvidenceGap(GapResolution),
     /// Local enrollment recovery handoff. Only the public recovery verifier and, when the code
     /// is released through an API, the key of the native client it is sealed to are rendered.
     RecoverySetup(RecoverySetupDecision),
@@ -171,7 +173,9 @@ impl TypedDecision {
             TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
                 CeremonyClass::AcknowledgeContradiction
             }
-            TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
+                CeremonyClass::AcknowledgeEvidenceGap
+            }
             TypedDecision::Admission(context) => match context {
                 rtk_links::admission::AdmissionContext::Ticket { .. } => {
                     CeremonyClass::ApproveOnRedeem
@@ -291,6 +295,17 @@ pub struct EvidenceGapDecision {
     pub space: SpaceId,
     /// The request.
     pub request: RequestId,
+}
+
+/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapResolution {
+    /// The space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+    /// What is recorded about it.
+    pub resolution: rtk_proto::Resolution,
 }
 
 /// A proposal with its rendering: exactly the text a conforming client shows and the digest its
@@ -545,6 +560,23 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 "Request {} in space {} is outcome-unknown: evidence-gap. It will not be run \
                  again. Acknowledge?\n",
                 gap.request, gap.space
+            ));
+        }
+        TypedDecision::ReconcileEvidenceGap(gap) => {
+            text.push_str(&format!(
+                "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
+                 attempted for it is incomplete, so nobody can tell from it whether its effect \
+                 happened.\n{}\n",
+                gap.request,
+                gap.space,
+                match gap.resolution {
+                    rtk_proto::Resolution::ConfirmedDone =>
+                        "Record that it happened? It will not be run again.",
+                    rtk_proto::Resolution::ConfirmedNotDone =>
+                        "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
+                    rtk_proto::Resolution::Abandoned =>
+                        "Abandon it? It will not be run again, and whether it happened stays unknown.",
+                }
             ));
         }
     }

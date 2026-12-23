@@ -209,7 +209,7 @@ mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
-pub use security_answers::HeldVisibility;
+pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
 mod posts;
@@ -272,8 +272,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
-    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
-    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
+    IntroductionDecision, RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
     complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
     render as render_proposal,
 };

@@ -21,6 +21,15 @@ pub enum HeldVisibility {
     ListingPending,
 }
 
+/// What an endpoint found of the catalog's conditions and bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedConditions {
+    /// Each condition that was checked, and whether it holds.
+    pub conditions: std::collections::BTreeMap<String, bool>,
+    /// The bounds that do not hold.
+    pub bounds: std::collections::BTreeSet<rtk_types::Param>,
+}
+
 impl Endpoint {
     /// How `device` came to act for its principal, from the principal's authenticated device-set
     /// chain and the recovery events of its journal (§4.6). Visible to its own principal and to
@@ -170,6 +179,20 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the policy the broker was last given shows `space` otherwise than its sealed
+    /// policy does now.
+    pub async fn published_visibility_differs(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let published: Option<rtk_broker::SpacePolicy> =
+                ctx.tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+            Ok(published.is_some_and(|published| {
+                published.visibility != record.policy.policy.discoverability
+            }))
+        })
+        .await
+    }
+
     /// Every ledger entry of `message`'s space that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
@@ -291,35 +314,46 @@ impl Endpoint {
         .await
     }
 
-    /// The conditions of the assurance catalog this endpoint can check in `space`, each with
-    /// whether it holds now (§3.9, §7.6, §8.5). A condition not named here is not checked.
-    pub async fn checked_conditions(
-        &self,
-        space: SpaceId,
-    ) -> Result<std::collections::BTreeMap<String, bool>> {
+    /// The bounds and conditions of the assurance catalog this endpoint can check in `space`
+    /// (§3.9, §7.6, §8.5). A condition not named in the result is not checked.
+    pub async fn checked_conditions(&self, space: SpaceId) -> Result<CheckedConditions> {
         self.run(move |ctx| {
+            use rtk_types::Param;
             let policy = space::load(ctx.tx, space)?.policy;
             let marks = crate::facts::marks(ctx.tx)?;
             let fresh = |at: Option<rtk_types::Timestamp>, bound| {
                 at.is_some_and(|at| at <= ctx.now && ctx.now.saturating_since(at) <= bound)
             };
-            Ok([
-                ("fresh KT head", fresh(marks.kt_at, policy.kt_max_staleness)),
-                (
-                    "k independent witnesses",
-                    marks.kt_witnesses >= policy.witness_k,
-                ),
-                (
-                    "endpoints sync within the configured freshness bound",
-                    fresh(
-                        marks.burn.map(|(_, at)| at),
-                        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-                    ),
-                ),
-            ]
-            .into_iter()
-            .map(|(name, holds)| (name.to_owned(), holds))
-            .collect())
+            let kt = fresh(marks.kt_at, policy.kt_max_staleness);
+            let witnessed = marks.kt_witnesses >= policy.witness_k;
+            let burns = fresh(
+                marks.burn.map(|(_, at)| at),
+                rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+            );
+            let mut conditions = std::collections::BTreeMap::from([
+                ("fresh KT head".to_owned(), kt),
+                ("k independent witnesses".to_owned(), witnessed),
+            ]);
+            // This device being late refutes the condition; its being in time says nothing about
+            // the other endpoints the condition is about.
+            if !burns {
+                conditions.insert(
+                    "endpoints sync within the configured freshness bound".to_owned(),
+                    false,
+                );
+            }
+            Ok(CheckedConditions {
+                conditions,
+                bounds: [
+                    (kt, Param::KtMaxStaleness),
+                    (witnessed, Param::KtWitnessK),
+                    (burns, Param::BurnSyncMaxStaleness),
+                ]
+                .into_iter()
+                .filter(|(holds, _)| !holds)
+                .map(|(_, bound)| bound)
+                .collect(),
+            })
         })
         .await
     }

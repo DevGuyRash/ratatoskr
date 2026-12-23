@@ -43,6 +43,7 @@ pub fn exchange(
         Request::ExtInstall(args) => Box::pin(unary::<ops::ExtInstall>(client, args)),
         Request::ExtGrant(args) => Box::pin(unary::<ops::ExtGrant>(client, args)),
         Request::ExtInvoke(args) => Box::pin(unary::<ops::ExtInvoke>(client, args)),
+        Request::ExtRemove(args) => Box::pin(unary::<ops::ExtRemove>(client, args)),
         Request::ExtSwap(args) => Box::pin(unary::<ops::ExtSwap>(client, args)),
         Request::SpaceInventory(args) => Box::pin(unary::<ops::SpaceInventory>(client, args)),
         Request::SpaceLabelsSet(args) => Box::pin(unary::<ops::SpaceLabelsSet>(client, args)),

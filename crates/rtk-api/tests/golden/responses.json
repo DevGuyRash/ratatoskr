@@ -10807,7 +10807,8 @@
                 "call_started": null,
                 "may_reconcile": true
               }
-            ]
+            ],
+            "unplaced": 0
           }
         },
         "text": "1 effect may or may not have happened.",
@@ -10975,5 +10976,15 @@
       "status": "completed"
     },
     "schema": "cli.json.inbox.presented/1"
+  },
+  "ext.remove": {
+    "operation": "ext.remove",
+    "reply": {
+      "result": {
+        "instance": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.ext.remove/1"
   }
 }

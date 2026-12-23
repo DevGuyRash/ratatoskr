@@ -1670,17 +1670,24 @@ async fn a_defect_report_goes_to_whoever_holds_the_owner_role() {
     assert_eq!(*wake, rtk_types::WakeLevel::Normal);
 
     // Once the role names somebody else, the next report goes there.
-    let mut owner = role(f.space, 0, "send");
-    owner.role = "owner".into();
-    owner.holders = vec![f.members[1].principal()];
     reported(
-        a.call::<ops::RoleCreate>(&owner).await,
+        a.call::<ops::RoleCreate>(&RoleWriteRequest {
+            role: "owner".into(),
+            holders: vec![f.members[1].principal()],
+            ..role(f.space, 0, "send")
+        })
+        .await,
         Outcome::DurablyQueued,
     );
+    let owner = RoleRequest {
+        space: f.space,
+        role: "owner".into(),
+    };
     until(async || {
-        let endpoint = f.members[0].endpoint();
-        let holders = endpoint.role_members(f.space, "owner".into()).await;
-        !holders.unwrap().is_empty()
+        matches!(
+            a.call::<ops::RoleGet>(&owner).await.reply,
+            Reply::Completed { .. }
+        )
     })
     .await;
     a.call::<ops::DefectReport>(&report(3, "cannot find -lssl"))
@@ -2292,6 +2299,21 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         .await,
     );
     assert_eq!(published.disclosed_to_host.len(), 1);
+    // §20: the consent panel marks what the host was told, and only that.
+    let panel = api::completed(
+        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Consent {})
+            .await,
+    );
+    let rtk_labels::TypedAnswer::Consent(panel) = panel.answer() else {
+        panic!("UX-9")
+    };
+    let told: Vec<_> = panel
+        .rules
+        .iter()
+        .filter(|rule| rule.disclosed_to_host)
+        .map(|rule| (rule.rule, rule.decision.as_str()))
+        .collect();
+    assert_eq!(told, [(0, "ask")]);
     let thread = f.members[1]
         .endpoint()
         .space_info(f.space)

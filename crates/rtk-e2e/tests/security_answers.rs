@@ -210,7 +210,38 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let consent = asked
         .ask(&["security", "consent"], SecurityQuestion::Consent {})
         .await;
-    assert!(matches!(consent.answer(), TypedAnswer::Consent(_)));
+    let TypedAnswer::Consent(before) = consent.answer() else {
+        panic!("UX-9")
+    };
+    assert!(before.rules.iter().all(|rule| !rule.disclosed_to_host));
+    assert!(!consent.text().contains("disclosed to host"));
+    // Once a rule was given to the broker, the panel says that the host knows it.
+    let told = before
+        .rules
+        .iter()
+        .find(|rule| rule.what == "waking me" || rule.what == "requests to me")
+        .expect("the reference consent has a rule a broker can enforce")
+        .rule;
+    let filter = format!(r#"{{"rules":[{told}],"rate_limit":null}}"#);
+    let (status, reply) = asked
+        .daemon
+        .cli(&["consent", "broker-filter", "--args", &filter], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    let consent = asked
+        .ask(&["security", "consent"], SecurityQuestion::Consent {})
+        .await;
+    let TypedAnswer::Consent(after) = consent.answer() else {
+        panic!("UX-9")
+    };
+    let marked: Vec<_> = after
+        .rules
+        .iter()
+        .filter(|rule| rule.disclosed_to_host)
+        .map(|rule| rule.rule)
+        .collect();
+    assert_eq!(marked, [told]);
+    assert_eq!(consent.text().matches("disclosed to host").count(), 1);
 
     // A daemon on one machine cannot show that its agent is kept from the controller key.
     let loosening = asked
@@ -299,6 +330,54 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         inbox.answer(),
         TypedAnswer::OutcomeUnknown(answer) if answer.effects.is_empty()
     ));
+
+    // Nothing here says whether anybody attempted this request, so what became of it is an
+    // evidence-gap decision (§20.1): a caller of the API gets a proposal, and records nothing.
+    let request = completed(
+        asked
+            .daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread: completed(
+                    asked
+                        .daemon
+                        .call::<ops::ThreadList>(&PageRequest {
+                            space: Some(space),
+                            ..Default::default()
+                        })
+                        .await,
+                )
+                .items[0]
+                    .thread,
+                request: RequestId::from_bytes([70; 16]),
+                operation: "send".into(),
+                args: serde_json::json!({"text": "work"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(10)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([71; 16]),
+            })
+            .await,
+    )
+    .request;
+    let resolution = serde_json::json!({
+        "request": request,
+        "attempt": null,
+        "resolution": rtk_proto::Resolution::ConfirmedDone,
+        "note": "",
+    })
+    .to_string();
+    let (status, reply) = asked
+        .daemon
+        .cli(&["reconcile", "--args", &resolution], None)
+        .await;
+    assert!(!status.success(), "{reply}");
+    assert_eq!(reply["reply"]["outcome"], "ceremony-required", "{reply}");
+    assert!(reply["reply"]["proposal_id"].is_string(), "{reply}");
 
     let guarantee = asked
         .ask(
