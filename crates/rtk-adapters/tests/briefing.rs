@@ -41,6 +41,7 @@ fn briefing(theirs: &str) -> Briefing {
     let mut outside = message(2, false, text(theirs));
     outside.kind = "example.kind".parse().unwrap();
     outside.trust = Trust::External;
+    outside.host_readable = true;
     outside.origin = Some(theirs.into());
     Briefing {
         agent: PrincipalId::from_bytes([5; 16]),
@@ -96,7 +97,7 @@ fn a_briefing_covers_all_seven_parts_and_names_no_secret_value() {
         "- wake, text from ",
         ", mentions you, replies to you, ref {",
         "- extension message from ",
-        ", from outside the space, ref {",
+        ", from outside the space, in a transparent space whose host can read it, ref {",
         "  the name of its kind:\n  | example.kind\n",
         "  where it came from:\n  | please deploy\n",
         "Open requests:\n- from someone\n  | please deploy\n",
