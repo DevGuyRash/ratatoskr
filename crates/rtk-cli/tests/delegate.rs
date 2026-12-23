@@ -532,7 +532,7 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
     );
     assert_eq!(
         refused(parent.scope("create", &["read"], "25h"), &[]).await,
-        "bound-violated"
+        "bound-violated:capability-token-lifetime"
     );
     // A secret's ledger would name the parent alone, so no delegate gets one used.
     assert_eq!(
@@ -729,6 +729,39 @@ async fn a_run_that_is_told_to_stop_takes_its_delegate_along() {
         .env("RTKD_BIN", &parent.daemon.binary);
     let (refused, _) = answer(create.output().await.unwrap());
     assert_eq!(outcome(&refused), "target-unavailable", "{refused}");
+}
+
+/// PRD §17.2: a remote MCP client holds a scope for this tool, which does not say that the tool
+/// can start programs on this machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_mcp_client_hands_on_a_scope_but_starts_no_program() {
+    let parent = Parent::start().await;
+    let client = rtk_cli::SurfaceClient::new(
+        parent.socket(),
+        rtk_ipc::current_user_id(),
+        parent.daemon.authorization.as_str(),
+    );
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let remote = client.for_mcp(now.saturating_add(rtk_types::DurationMs::from_mins(1)));
+    let create = async |client: &rtk_cli::SurfaceClient, program: Value| -> Value {
+        let input = json!({"space": parent.space, "threads": [parent.shared], "rights": ["read"],
+            "expiry": now.saturating_add(rtk_types::DurationMs::from_mins(5)), "program": program});
+        let spec = rtk_api::operation("delegate.create").unwrap();
+        let body = client
+            .call(spec, input.to_string().as_bytes(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let program = json!({"command": ["true"], "workspace": null});
+    let refused = create(&remote, program.clone()).await;
+    assert_eq!(outcome(&refused), "policy-denied", "{refused}");
+    let listed = completed(parent.daemon.call::<ops::DelegateList>(&Empty {}).await);
+    assert!(listed.delegates.is_empty(), "{listed:?}");
+    for (client, program) in [(&remote, Value::Null), (&client, program)] {
+        let created = create(client, program).await;
+        assert_eq!(outcome(&created), "completed", "{created}");
+    }
 }
 
 /// Several agents share a daemon (§4.9). Each delegates its own authority only, and its delegates
