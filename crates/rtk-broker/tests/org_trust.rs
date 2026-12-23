@@ -444,7 +444,7 @@ async fn busy_authority(env: Env) {
     beside.busy.store(true, Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     beside.busy.store(false, Ordering::SeqCst);
-    assert_eq!(kept(&mut client, &env).await, []);
+    assert!(kept(&mut client, &env).await.is_empty());
     drop(client);
     stop.await;
 }
