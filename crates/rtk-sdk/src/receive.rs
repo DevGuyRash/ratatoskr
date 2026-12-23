@@ -420,18 +420,8 @@ fn validate_steps(
             }
         }
         Payload::Secret(secret) => {
-            crate::handoff::check_secret_constraints(ctx, record, secret).map_err(at_step(5))?;
-            let result = crate::consent::decide(
-                ctx,
-                rtk_proto::ConsentAction::Secrets,
-                record,
-                sender.principal,
-                Some(header.thread),
-            )
-            .map_err(at_step(5))?;
-            if !result.is_allow() {
-                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
-            }
+            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
+                .map_err(at_step(5))?;
         }
         _ => {}
     }

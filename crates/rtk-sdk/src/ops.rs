@@ -408,7 +408,22 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
+        Payload::Secret(secret) if !own && !history_only => {
+            crate::secret_consent::hold(ctx, message, secret)?;
+        }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::secret_consent::OFFER if !own && !history_only => {
+                crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
+            }
+            crate::secret_consent::ANSWER if !own && !history_only => {
+                crate::secret_consent::answered(
+                    ctx,
+                    record.space,
+                    annotation,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
                     ctx,

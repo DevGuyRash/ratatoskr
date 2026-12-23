@@ -5,7 +5,7 @@
 
 use crate::store::kind;
 use crate::{Endpoint, Result};
-use rtk_crypto::X25519Public;
+use rtk_crypto::{VerifyingKey, X25519Public};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_proto::{CustodianKeyCertificate, Signed};
 use rtk_types::{CustodianClass, DeviceId};
@@ -17,6 +17,8 @@ const OWN: &[u8] = b"own-custodian-key";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnCustodian {
     certificate: Signed<CustodianKeyCertificate>,
+    statement_key: VerifyingKey,
+    earlier: Vec<X25519Public>,
     conformance: [u8; 32],
 }
 
@@ -24,6 +26,8 @@ impl OwnCustodian {
     fn attribute(&self) -> KtAttribute {
         KtAttribute::CustodianConformance {
             custodian_key: self.certificate.statement.custodian_key,
+            statement_key: self.statement_key,
+            earlier: self.earlier.clone(),
             digest: self.conformance,
         }
     }
@@ -32,6 +36,8 @@ impl OwnCustodian {
     pub(crate) fn stated(stated: &rtk_identity::DeviceCustodian) -> Self {
         Self {
             certificate: stated.certificate.clone(),
+            statement_key: stated.statement_key,
+            earlier: stated.earlier.clone(),
             conformance: stated.conformance,
         }
     }
@@ -43,6 +49,8 @@ impl OwnCustodian {
         rtk_identity::DeviceCustodian {
             principal,
             certificate: self.certificate,
+            statement_key: self.statement_key,
+            earlier: self.earlier,
             conformance: self.conformance,
         }
     }
@@ -91,18 +99,21 @@ pub(crate) fn publish(entry: &mut KtEntry, device: DeviceId, own: Option<&OwnCus
 }
 
 impl Endpoint {
-    /// Certify `custodian_key` as this device's custodian at `class`, with the digest of the
-    /// conformance statement it earns the class with. The next publication of the principal's KT
-    /// entry carries it. Certifying what is already certified changes nothing.
+    /// Certify `custodian_key` as this device's custodian at `class`, with the key it signs its
+    /// statements with and the digest of the conformance statement it earns the class with. The
+    /// next publication of the principal's KT entry carries it. Certifying what is already
+    /// certified changes nothing.
     pub async fn certify_custodian(
         &self,
         custodian_key: X25519Public,
+        statement_key: VerifyingKey,
         class: CustodianClass,
         conformance: [u8; 32],
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             if own(ctx)?.is_some_and(|held| {
                 held.conformance == conformance
+                    && held.statement_key == statement_key
                     && held.certificate.statement.custodian_key == custodian_key
                     && held.certificate.statement.custodian_class == class
             }) {
@@ -122,6 +133,8 @@ impl Endpoint {
                 OWN,
                 &OwnCustodian {
                     certificate,
+                    statement_key,
+                    earlier: Vec::new(),
                     conformance,
                 },
             )

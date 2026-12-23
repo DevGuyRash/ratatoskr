@@ -267,7 +267,7 @@ fn secret(
     let Payload::Secret(payload) = &validated.body().payload else {
         return Err(Outcome::PolicyDenied.into());
     };
-    check_secret_constraints(ctx, &record, payload)?;
+    check_secret_constraints(ctx, &record, &crate::secret_consent::uses(payload))?;
     let limits = constraints(ctx, &record)?;
     let mut payload = payload.clone();
     payload
@@ -332,7 +332,7 @@ fn constraints(
 pub(crate) fn check_secret_constraints(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
-    payload: &rtk_proto::SecretPayload,
+    uses: &[(String, rtk_types::UseClass)],
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
     if let Some(minimum) = limits.minimum_enforcement {
@@ -345,14 +345,9 @@ pub(crate) fn check_secret_constraints(
         }
     }
     if let Some(named) = limits.contained_uses
-        && payload.handle.uses().iter().any(|u| {
-            matches!(
-                u.class,
-                rtk_types::UseClass::Mediated(
-                    rtk_types::MraClass::Mra4 | rtk_types::MraClass::Mra5
-                )
-            ) && !named.contains(&u.name)
-        })
+        && uses
+            .iter()
+            .any(|(name, class)| crate::secret_consent::contained(*class) && !named.contains(name))
     {
         return Err(Outcome::PolicyDenied.into());
     }
