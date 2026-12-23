@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use rtk_policy::{BrokerConsentFilter, CapabilityIssuer, RuleRef};
-use rtk_proto::ConsentManifest;
+use rtk_proto::{ConsentManifest, ConsentRule};
 use rtk_types::{DurationMs, Outcome};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,8 @@ use crate::store::kind;
 use crate::{BrokerClient, Endpoint, Result, SdkError};
 
 const DISCLOSED: &[u8] = b"broker-consent-filter";
+/// The rules themselves, which a reference alone does not tell apart.
+const DISCLOSED_RULES: &[u8] = b"broker-consent-rules";
 
 /// The rules of this principal's manifest its broker enforces, which the broker therefore
 /// knows: each is disclosed to host.
@@ -33,6 +35,25 @@ pub struct BrokerConsentDisclosure {
 }
 
 impl Endpoint {
+    /// The rules of the latest subset this device gave its broker, sent or about to be, with the
+    /// version of that subset: what the host was told last.
+    pub async fn rules_told_to_broker(&self) -> Result<Option<(u64, Vec<ConsentRule>)>> {
+        self.run(|ctx| {
+            let Some(disclosure) = ctx
+                .tx
+                .get::<BrokerConsentDisclosure>(kind::SINGLETON, DISCLOSED)?
+            else {
+                return Ok(None);
+            };
+            let rules = ctx
+                .tx
+                .get(kind::SINGLETON, DISCLOSED_RULES)?
+                .ok_or_else(|| crate::store::missing("rules told to the broker"))?;
+            Ok(Some((disclosure.version, rules)))
+        })
+        .await
+    }
+
     /// Opt the manifest rules at `rules` (positions in this principal's current manifest) into
     /// the broker-enforced subset, replacing any earlier selection; an empty selection removes
     /// it. Returns what the broker now knows.
@@ -72,7 +93,7 @@ impl Endpoint {
                 // The broker versions the projection it holds: each publication is the next one.
                 let projected = ConsentManifest {
                     version,
-                    rules: selected,
+                    rules: selected.clone(),
                     ..manifest.clone()
                 };
                 // The filter's root key only binds this one filter; the broker verifies the
@@ -98,6 +119,7 @@ impl Endpoint {
                 // Recorded before it is sent: if the broker took it and the reply was lost, the
                 // rules count as disclosed and the next publication takes the next version.
                 ctx.tx.put(kind::SINGLETON, DISCLOSED, &disclosure)?;
+                ctx.tx.put(kind::SINGLETON, DISCLOSED_RULES, &selected)?;
                 Ok((
                     rtk_broker::wire::ConsentFilterSubmit {
                         version,

@@ -100,6 +100,11 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InboxCommand>,
     },
+    /// Agent adapters: how wakes reach the local agents, and a harness's lifecycle hooks.
+    Adapter {
+        #[command(subcommand)]
+        command: AdapterCommand,
+    },
     #[command(args_conflicts_with_subcommands = true)]
     /// Ask to join a listed space with `--args`, or redeem a join link: `rtk join <URL>`.
     Join {
@@ -291,6 +296,8 @@ pub enum Command {
         command: TemplateCommand,
     },
     Dm(DmArgs),
+    /// Invite a principal to a group space, by ID or handle.
+    Invite(InviteArgs),
     Pair(JsonArgs),
     Role {
         #[command(subcommand)]
@@ -739,6 +746,44 @@ pub struct DmArgs {
     pub args: Option<String>,
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SpaceCommand {
+    #[command(about = OperationId::SpaceCreate.spec().description)]
+    Create(SpaceCreateArgs),
+    #[command(flatten)]
+    Other(SpaceOperation),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
+pub struct SpaceCreateArgs {
+    /// What members call the space.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// A private template: `team`, `swarm` or `announce`.
+    #[arg(long, default_value = "team", conflicts_with = "args")]
+    pub template: String,
+    /// Let members hold administrative rights although nothing keeps their agents from their
+    /// controller keys, as on one machine. Everybody reads that before joining.
+    #[arg(long, conflicts_with = "args")]
+    pub without_separation: bool,
+    /// The complete JSON request instead; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct InviteArgs {
+    pub space: String,
+    pub target: String,
+    /// A short note for the invitee's controller; it is shown as untrusted text.
+    #[arg(long, conflicts_with = "withdraw")]
+    pub note: Option<String>,
+    /// Withdraw the invitation instead, by the principal's ID.
+    #[arg(long)]
+    pub withdraw: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
     #[arg(long)]
@@ -860,7 +905,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -909,7 +954,57 @@ simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => De
 simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
 simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
-simple_group!(InboxCommand { Watch => InboxWatch });
+simple_group!(InboxCommand { Watch => InboxWatch, Hook => InboxHook, Presented => InboxPresented });
+
+#[derive(Subcommand, Debug)]
+pub enum AdapterCommand {
+    /// Show each local agent's wake tier, classes, activation state and file drop.
+    Status(JsonArgs),
+    /// Install, inspect or remove the lifecycle hooks in a harness's own settings.
+    Hooks(AdapterHooksArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AdapterHooksArgs {
+    #[arg(value_enum)]
+    pub action: HooksActionArg,
+    #[arg(value_enum)]
+    pub harness: HarnessArg,
+    /// The harness's settings directory. By default the one the harness itself uses:
+    /// `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`.
+    #[arg(long, value_name = "DIR")]
+    pub directory: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum HooksActionArg {
+    Install,
+    Inspect,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum HarnessArg {
+    ClaudeCode,
+    Codex,
+}
+
+impl AdapterHooksArgs {
+    fn request(&self) -> AdapterHooksRequest {
+        AdapterHooksRequest {
+            harness: match self.harness {
+                HarnessArg::ClaudeCode => HarnessName::ClaudeCode,
+                HarnessArg::Codex => HarnessName::Codex,
+            },
+            action: match self.action {
+                HooksActionArg::Install => HooksAction::Install,
+                HooksActionArg::Inspect => HooksAction::Inspect,
+                HooksActionArg::Remove => HooksAction::Remove,
+            },
+            directory: self.directory.clone(),
+        }
+    }
+}
 simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
 simple_group!(ReportCommand { Offer => ReportOffer, Declare => ReportDeclare, Recipients => ReportRecipients, Preserve => ReportPreserve, List => ReportList, Read => ReportRead });
 simple_group!(InterruptCommand { Reports => InterruptReports });
@@ -930,14 +1025,16 @@ simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
 simple_group!(OutboxCommand { Redrive => OutboxRedrive });
 simple_group!(DefectCommand { Report => DefectReport });
-simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap });
+simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap, Remove => ExtRemove });
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
-    /// Print a file as JSON, in which a byte string is `base64:…`.
+    /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
+    /// of the file it was read from.
     Show(OperatorFileArgs),
-    /// Replace a file with JSON, once the program that reads it accepts it; restart that program
-    /// to use it.
+    /// Replace a file with what `show` printed, after you edited its `value`, once the program
+    /// that reads it accepts it. Refused when the file changed since. Restart that program to use
+    /// it.
     Write {
         #[command(flatten)]
         target: OperatorFileArgs,
@@ -1015,10 +1112,11 @@ fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Local
                 .read_to_end(&mut text),
         }
         .map_err(|_| Outcome::TargetUnavailable)?;
-        let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
-        file.write(&path, value)?;
+        let shown = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
+        file.write(&path, shown)?;
     }
-    Ok(file.show(&path)?)
+    let shown = file.show(&path)?;
+    Ok(serde_json::to_value(shown).map_err(|_| Outcome::Failed)?)
 }
 /// A 1 MiB file, all of it bytes, as JSON.
 const MAX_OPERATOR_JSON: u64 = 8 * 1024 * 1024;
@@ -1652,6 +1750,82 @@ fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 
+fn principal_target(target: &str) -> PrincipalTarget {
+    match parse_id::<PrincipalId>(target) {
+        Ok(principal) => PrincipalTarget::Id { principal },
+        Err(_) => PrincipalTarget::Handle {
+            handle: target.to_owned(),
+        },
+    }
+}
+
+fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, SurfaceError> {
+    use rtk_policy::{SpaceTemplate, TemplateDocument};
+    let operation = OperationId::SpaceCreate;
+    let Some(name) = args.name.clone() else {
+        let raw = json_arguments(args.args.as_deref())?;
+        return Ok(Invocation::new(operation, raw));
+    };
+    let template = match args.template.as_str() {
+        "team" => SpaceTemplate::Team,
+        "swarm" => SpaceTemplate::Swarm,
+        "announce" => SpaceTemplate::Announce,
+        _ => return Err(SurfaceError::Malformed),
+    };
+    let mut policy = TemplateDocument::builtin(template).policy;
+    let (confidentiality, discoverability) = (policy.confidentiality, policy.discoverability);
+    let policy = args.without_separation.then(|| {
+        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+        policy
+    });
+    let request = SpaceCreateRequest {
+        name,
+        template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
+        confidentiality,
+        discoverability,
+        required_capabilities: Vec::new(),
+        retention: None,
+        policy,
+        profile: Default::default(),
+        history_policy: Default::default(),
+        archive_custodians: Vec::new(),
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    Ok(Invocation::new(
+        operation,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
+    let space = parse_id(&args.space)?;
+    let request = if args.withdraw {
+        serde_json::to_vec(&MemberRequest {
+            space,
+            principal: parse_id(&args.target)?,
+        })
+    } else {
+        serde_json::to_vec(&InviteRequest {
+            space,
+            target: principal_target(&args.target),
+            note: args.note.clone(),
+        })
+    };
+    Ok(Invocation::new(
+        invite_operation(args),
+        request.map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+fn invite_operation(args: &InviteArgs) -> OperationId {
+    if args.withdraw {
+        OperationId::SpaceInviteWithdraw
+    } else {
+        OperationId::SpaceInvite
+    }
+}
+
 fn security_question(question: &SecurityQuestion) -> Result<Invocation, SurfaceError> {
     Ok(Invocation::new(
         OperationId::SecurityAnswer,
@@ -1737,12 +1911,7 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         (Some(target), None) => DmRequest::Direct {
             new: args.new,
             note: args.note.clone(),
-            target: match parse_id::<PrincipalId>(target) {
-                Ok(principal) => PrincipalTarget::Id { principal },
-                Err(_) => PrincipalTarget::Handle {
-                    handle: target.to_owned(),
-                },
-            },
+            target: principal_target(target),
         },
         _ => return Err(SurfaceError::Malformed),
     };
@@ -2620,6 +2789,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 .map_err(|_| SurfaceError::Malformed)
             }
         }
+        Command::Adapter { command } => match command {
+            AdapterCommand::Status(args) => generic(OperationId::AdapterStatus, &args).map(Some),
+            AdapterCommand::Hooks(args) => serde_json::to_vec(&args.request())
+                .map(|bytes| Some(Invocation::new(OperationId::AdapterHooks, bytes)))
+                .map_err(|_| SurfaceError::Malformed),
+        },
         Command::Join {
             link:
                 JoinLinkArgs {
@@ -2698,9 +2873,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
-        Command::Space { command } => generic(operation, command.request().1).map(Some),
+        Command::Space { command } => match command {
+            SpaceCommand::Create(args) => space_create_invocation(&args),
+            SpaceCommand::Other(command) => generic(operation, command.request().1),
+        }
+        .map(Some),
         Command::Template { command } => generic(operation, command.request().1).map(Some),
         Command::Dm(args) => dm_invocation(&args).map(Some),
+        Command::Invite(args) => invite_invocation(&args).map(Some),
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
@@ -2834,6 +3014,10 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Inbox { command, .. } => command
             .as_ref()
             .map_or(OperationId::Inbox, |c| c.request().0),
+        Command::Adapter { command } => match command {
+            AdapterCommand::Status(_) => OperationId::AdapterStatus,
+            AdapterCommand::Hooks(_) => OperationId::AdapterHooks,
+        },
         Command::Join { command, .. } => command
             .as_ref()
             .map_or(OperationId::Join, |c| c.request().0),
@@ -2898,9 +3082,13 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Rehearse(_) => OperationId::Rehearse,
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
-        Command::Space { command } => command.request().0,
+        Command::Space { command } => match command {
+            SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::Other(command) => command.request().0,
+        },
         Command::Template { command } => command.request().0,
         Command::Dm(_) => OperationId::Dm,
+        Command::Invite(args) => invite_operation(args),
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,
@@ -3556,6 +3744,87 @@ fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
     }
 }
 
+/// §4.4: the workspace identity is checked before anything else runs. Only enrolling the
+/// workspace as a new device proceeds on a machine it is not bound to, and the workspace acts
+/// only through the daemon of the device it refers to.
+fn workspace_refusal(
+    socket: &Path,
+    state_dir: Option<&Path>,
+    agent: Option<&str>,
+    explicit_socket: bool,
+) -> Option<(Outcome, &'static str)> {
+    let cwd = std::env::current_dir().ok()?;
+    let path = crate::workspace::find(&cwd)?;
+    let device = match crate::workspace::load(&path) {
+        Ok(device) => device,
+        Err(outcome) => return Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
+    };
+    let daemon = daemon_state_for_socket(socket, state_dir, explicit_socket)
+        .ok()
+        .and_then(|state| match agent {
+            Some(agent) => rtkd_core::api::agent_directory(&state, agent),
+            None => Some(state),
+        })
+        .and_then(|state| crate::workspace::daemon_device(&state));
+    (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
+}
+
+/// The client of the agent this session is. The hook sits in the user's settings and runs in
+/// every session; one that names no agent, by a credential, a name, an installation or an
+/// installed service, is nobody's here.
+async fn hook_client(cli: &Cli) -> Option<Result<SurfaceClient, (Outcome, String)>> {
+    if let Some(service) = cli.service.as_deref() {
+        return Some(
+            installed_service(service)
+                .map(|access| {
+                    SurfaceClient::new(
+                        &access.socket,
+                        access.server_uid,
+                        access.authorization.as_str().to_owned(),
+                    )
+                })
+                .map_err(|error| (error.outcome(), error.to_string())),
+        );
+    }
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+    let client = match (
+        SurfaceClient::from_environment(&socket),
+        cli.agent.as_deref(),
+    ) {
+        (Err(error), _) => Err(error),
+        (Ok(Some(_)), Some(_)) => Err(SurfaceError::TwoAgents),
+        (Ok(Some(client)), None) => Ok(client),
+        (Ok(None), None) if cli.state_dir.is_none() => return None,
+        (Ok(None), agent) => {
+            let agent = agent.map(|name| crate::session::Agent {
+                name,
+                create: false,
+                ticket: None,
+            });
+            match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
+                Ok(state) => crate::session::connect(&state, agent, None)
+                    .await
+                    .map(|(client, _)| client),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let refused = workspace_refusal(
+        &socket,
+        cli.state_dir.as_deref(),
+        cli.agent.as_deref(),
+        explicit_socket,
+    );
+    Some(match refused {
+        Some((outcome, reason)) => Err((outcome, reason.to_owned())),
+        None => client.map_err(|error| (error.outcome(), error.to_string())),
+    })
+}
+
 /// Execute one `rtk` process invocation and return the documented exit code.
 pub async fn run<I, T>(args: I) -> i32
 where
@@ -3619,6 +3888,26 @@ where
                 response_exit_code(&value)
             }
         };
+    }
+    // A lifecycle hook gives its event on standard input and takes the harness's own answer
+    // format; with `--args` it is an operation like any other.
+    if let Command::Inbox {
+        command: Some(InboxCommand::Hook(JsonArgs { args: None })),
+        ..
+    } = &cli.command
+    {
+        return match hook_client(&cli).await {
+            Some(client) => crate::adapter::hook(client).await,
+            None => 0,
+        };
+    }
+    if let Command::Adapter {
+        command: AdapterCommand::Hooks(args),
+    } = &cli.command
+    {
+        let value = crate::adapter::hooks(&args.request());
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     if let Command::Rehearse(args) = &cli.command {
         let args = args.clone();
@@ -3765,40 +4054,21 @@ where
         .map_or_else(expected_uid_from_environment, |installed| {
             installed.server_uid
         });
-    // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
-    // workspace as a new device proceeds on a machine it is not bound to, and the workspace
-    // acts only through the daemon of the device it refers to.
-    let cwd = std::env::current_dir().ok();
-    if let Some(path) = cwd.as_deref().and_then(crate::workspace::find) {
-        let new_device = operation == OperationId::Enroll
-            && serde_json::from_slice::<Value>(&invocation.arguments)
-                .is_ok_and(|value| value["new_device"] == true);
-        let refused = if new_device {
-            None
-        } else {
-            match crate::workspace::load(&path) {
-                Err(outcome) => Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
-                Ok(device) => {
-                    let explicit_socket =
-                        cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-                    let daemon =
-                        daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
-                            .ok()
-                            .and_then(|state| match cli.agent.as_deref() {
-                                Some(agent) => rtkd_core::api::agent_directory(&state, agent),
-                                None => Some(state),
-                            })
-                            .and_then(|state| crate::workspace::daemon_device(&state));
-                    (daemon != Some(device))
-                        .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
-                }
-            }
-        };
-        if let Some((outcome, reason)) = refused {
-            let value = reported(operation, outcome, Some(reason));
-            emit_line(render(&value, cli.json));
-            return response_exit_code(&value);
-        }
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+    let new_device = operation == OperationId::Enroll
+        && serde_json::from_slice::<Value>(&invocation.arguments)
+            .is_ok_and(|value| value["new_device"] == true);
+    if !new_device
+        && let Some((outcome, reason)) = workspace_refusal(
+            &socket,
+            cli.state_dir.as_deref(),
+            cli.agent.as_deref(),
+            explicit_socket,
+        )
+    {
+        let value = reported(operation, outcome, Some(reason));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     if let Some(ticket) = approval {
         let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
@@ -3930,14 +4200,10 @@ where
     };
     let service_socket = socket.clone();
     let mut lease = None;
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(client) = configured {
         if cli.agent.is_some() {
-            let value = reported(
-                operation,
-                Outcome::Malformed,
-                Some("the configured credential already names whom this command acts as"),
-            );
+            let error = SurfaceError::TwoAgents;
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -4223,11 +4489,11 @@ where
         if operation == OperationId::Enroll
             && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
-            && let Some(cwd) = cwd.as_deref()
+            && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
             )
-            && let Err(outcome) = crate::workspace::bind(cwd, device)
+            && let Err(outcome) = crate::workspace::bind(&cwd, device)
         {
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));

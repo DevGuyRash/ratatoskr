@@ -1155,8 +1155,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.invite": {
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": {
+      "kind": "handle",
+      "handle": "bob@example.org"
+    },
+    "note": "join us"
   },
   "space.labels.set": {
     "if_generation": 1,
@@ -1326,7 +1330,8 @@
       "until": "07:00",
       "utc_offset_minutes": -420,
       "ceiling": "none"
-    }
+    },
+    "principal": null
   },
   "webhook.get": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1412,5 +1417,32 @@
     "alerts": [
       "00000000000000000000000000000000"
     ]
+  },
+  "space.invite-withdraw": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "adapter.status": {},
+  "adapter.hooks": {
+    "harness": "claude-code",
+    "action": "inspect",
+    "directory": null
+  },
+  "inbox.hook": {
+    "event": "SessionStart",
+    "stop_hook_active": false
+  },
+  "inbox.presented": {
+    "messages": [
+      {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 7,
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "ext.remove": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "namespace": "example"
   }
 }

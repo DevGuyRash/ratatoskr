@@ -13,8 +13,8 @@ use common::*;
 use rtk_broker::config::{Limits, Rate, RateLimits};
 use rtk_broker::quorum::{QuorumState, QuorumTarget, QuorumWatch};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, ConsentFilterSubmit, PushPlatform, PushRegister, QuietHoursSubmit,
-    SpaceCreate, SpaceCreated, WelcomeDeliver,
+    Accepted, AuthorityAck, BurnSubmit, ConsentFilterSubmit, PushPlatform, PushRegister,
+    QuietHoursCurrent, QuietHoursRead, QuietHoursSubmit, SpaceCreate, SpaceCreated, WelcomeDeliver,
 };
 use rtk_broker::{RecordingPush, SpacePolicy};
 use rtk_identity::MembershipLock;
@@ -1066,7 +1066,9 @@ async fn quiet_hours(env: Env) {
     let member_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
-    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let other_id = env.org.identity();
+    let mut other = Client::connect(broker.addr, &env.ca, &other_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member, &mut other]).await;
     let chosen = now();
     let minute = u16::try_from(chosen.as_millis() / 60_000 % 1440).unwrap();
     // Two hours around now, on a clock at UTC.
@@ -1090,10 +1092,16 @@ async fn quiet_hours(env: Env) {
 
     let mut malformed = hours(WakeLevel::None);
     malformed.until_minute = 1440;
-    assert_eq!(
-        refused(&member.call(&submit(0, Some(malformed))).await),
-        Outcome::Malformed
-    );
+    // One dated far ahead would shut out every later choice.
+    for wrong in [submit(0, Some(malformed)), submit(600_000, None)] {
+        assert_eq!(refused(&member.call(&wrong).await), Outcome::Malformed);
+    }
+    let current = async |member: &mut Client| {
+        open_or_refusal::<QuietHoursCurrent>(&member.call(&QuietHoursRead {}).await)
+            .unwrap()
+            .choice
+    };
+    assert_eq!(current(&mut member).await, None);
     for (after, hours, expected) in [
         (
             1,
@@ -1120,8 +1128,22 @@ async fn quiet_hours(env: Env) {
         refused(&member.call(&submit(3, None)).await),
         Outcome::PolicyInputStale
     );
-    owner.close().await;
-    member.close().await;
+    assert_eq!(
+        current(&mut member).await,
+        Some(submit(4, Some(hours(WakeLevel::None))))
+    );
+    // One recipient woken and one held back: the sender's level is the lowest of the two.
+    let several = Spec::text().wake(WakeLevel::Normal, [member_id.principal, other_id.principal]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &several, b"both").await).unwrap();
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+    assert_eq!(
+        accepted.wake.map(|outcome| outcome.to_string()).as_deref(),
+        Some("wake-denied: recipient-policy")
+    );
+    for client in [owner, member, other] {
+        client.close().await;
+    }
     broker.stop().await;
 
     let broker = env.start(start()).await;
@@ -1244,6 +1266,43 @@ async fn quorums(env: Env) {
     assert_eq!(
         state(&mut owner, &both).await.unwrap().decision,
         QuorumDecision::Fired
+    );
+
+    // One member's conditions leave room for the others', and decided ones make room in time.
+    let later = rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1));
+    let more = |id| QuorumWatch {
+        deadline: later,
+        ..watch(id, QuorumTarget::Request(request.request), 2)
+    };
+    for id in 10..16 {
+        state(&mut second, &more(id)).await.unwrap();
+    }
+    assert_eq!(
+        state(&mut second, &more(16)).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    state(&mut owner, &more(17)).await.unwrap();
+    clock.advance(DurationMs::from_days(2));
+    let after = QuorumWatch {
+        deadline: rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1)),
+        ..more(18)
+    };
+    state(&mut second, &after).await.unwrap();
+
+    // A burn takes the count with it: nobody can ask who acknowledged the message.
+    let burn = rtk_proto::Signed::sign(
+        rtk_proto::BurnRequest {
+            target: message,
+            requester: ids[0].device,
+            requested_at: rtk_env::Clock::now(&*clock),
+        },
+        &ids[0].key,
+    )
+    .unwrap();
+    open_or_refusal::<AuthorityAck>(&owner.call(&BurnSubmit { request: burn }).await).unwrap();
+    assert_eq!(
+        state(&mut owner, &both).await.unwrap_err(),
+        Outcome::NotFound
     );
     owner.close().await;
     second.close().await;

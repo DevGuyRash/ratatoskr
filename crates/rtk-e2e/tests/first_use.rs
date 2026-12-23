@@ -368,6 +368,113 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     machine.stop_daemon();
 }
 
+/// §6.7 rule 6 and §11.2, §12.9: two agents that answer each other stop by themselves; an agent
+/// can ask for more quiet and not for less, which is for whoever owns the installation; and the
+/// sender of a wake that quiet hours held back is told so.
+#[test]
+fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal").to_owned();
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", &bob]);
+    let space = text(&space, "space").to_owned();
+
+    let first = ["send", "--space", &space, "--text", "turn 0"];
+    machine.done(None, &first);
+    let mut turns = 0;
+    loop {
+        let (from, to) = if turns % 2 == 0 {
+            (Some("bob"), None)
+        } else {
+            (None, Some("bob"))
+        };
+        let target = machine.receives(from, &format!("turn {turns}"))["message"].to_string();
+        let answer = format!("turn {}", turns + 1);
+        let args = [
+            "send",
+            "--space",
+            &space,
+            "--text",
+            &answer,
+            "--reply-to",
+            &target,
+        ];
+        let reply = machine.rtk(from, &args);
+        if reply["status"] != "completed" {
+            assert_eq!(reply["outcome"], "policy-denied", "{reply}");
+            assert!(text(&reply, "reason").contains("Ask your controller"));
+            // What a person asked for still goes out.
+            machine.done(from, &[&args[..], &["--directed"]].concat());
+            machine.receives(to, &answer);
+            break;
+        }
+        turns += 1;
+        assert!(turns <= 8, "the agents never stop");
+    }
+    assert_eq!(turns, 8);
+
+    let minute = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 60_000;
+    let clock = |minute: u64| format!("{:02}:{:02}", minute % 1440 / 60, minute % 60);
+    let hours = |before: u64, after: u64| {
+        json!({"from": clock(minute + 1440 - before), "until": clock(minute + after),
+            "utc_offset_minutes": 0, "ceiling": "none"})
+    };
+    let set = |agent: Option<&str>, args: Value| {
+        machine.rtk(
+            agent,
+            &["wake", "set-quiet-hours", "--args", &args.to_string()],
+        )
+    };
+    let applied = |reply: Value, hours: &Value| {
+        assert_eq!(reply["result"]["hours"], *hours, "{reply}");
+        assert_eq!(
+            reply["result"]["broker"],
+            json!({"state": "applied", "hours": hours}),
+            "{reply}"
+        );
+    };
+    let (short, long) = (hours(60, 120), hours(120, 180));
+    applied(set(Some("bob"), json!({"hours": short})), &short);
+    applied(set(Some("bob"), json!({"hours": long})), &long);
+    for less in [short, Value::Null] {
+        let refused = set(Some("bob"), json!({"hours": less}));
+        assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    }
+    let wake = |id: u8, words: &str| {
+        let args = json!({"space": space, "thread": null, "text": words,
+            "idempotency_key": rtk_types::RequestId::from_bytes([id; 16]), "reply_to": null,
+            "quote": null, "wake": "normal", "wake_targets": [bob], "retention": null,
+            "burn": null, "derivative_policy": null});
+        machine.done(None, &["send", "--args", &args.to_string()])
+    };
+    let held = wake(1, "are you awake?");
+    assert_eq!(held["granted"], "none", "{held}");
+    assert_eq!(held["wake_outcome"], "wake-denied: recipient-policy");
+    let message = json!({"kind": "wake", "value": held["message"]});
+    let explain = json!({"target": message, "diagram": false}).to_string();
+    let explained = machine.done(None, &["explain", "--args", &explain]);
+    assert_eq!(
+        explained["wake"]["outcome"],
+        "wake-denied: recipient-policy"
+    );
+
+    // The owner clears them for the agent, and Bob can say that he acted on what he read.
+    applied(
+        set(None, json!({"principal": bob, "hours": null})),
+        &Value::Null,
+    );
+    let woken = wake(2, "good morning");
+    assert_eq!(woken["granted"], "normal", "{woken}");
+    assert_eq!(woken["wake_outcome"], Value::Null);
+    let read = machine.receives(Some("bob"), "good morning");
+    let acted = json!({"message": read["message"], "acted_upon": true}).to_string();
+    let sent = machine.refused(Some("bob"), &["ack", "--args", &acted]);
+    assert_eq!(sent, "durably-queued");
+    machine.stop_daemon();
+}
+
 #[test]
 fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     let mut machine = Installation::new();
@@ -518,6 +625,98 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     machine.stop_daemon();
     let again = machine.done(None, &["up", "--person"]);
     assert_eq!(again["embedded_broker"], true);
+}
+
+/// PRD §11.7, §17.1 tier D: a wake starts the command an operator set for a dormant agent, once,
+/// and the run answers as that agent. The command stands in for `claude -p` or `codex exec`.
+#[cfg(unix)]
+#[test]
+fn a_wake_starts_a_dormant_agent_that_answers_and_the_sender_sees_what_was_proved() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal");
+
+    let workspace = rtk_testkit::private_tempdir().unwrap();
+    let script = workspace.path().join("agent.sh");
+    let rtk = rtk_testkit::bin_path("rtk-cli", "rtk");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo run >> runs
+cat > briefing
+ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
+space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
+{rtk} --json ack --args "{{\"message\": $ref}}" > ack
+{rtk} --json ack --args "{{\"message\": $ref, \"acted_upon\": true}}" >> ack
+{rtk} --json send --space "$space" --text 'done, says bob' > sent
+"#,
+            rtk = rtk.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    operator_edits(
+        machine.state.path(),
+        &format!(
+            "[agents.bob]\nwake_tier = \"D\"\nwake = \"normal\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\n",
+            workspace.path()
+        ),
+    );
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", bob]);
+    let id = text(&space, "space");
+    let wake = json!({
+        "space": id,
+        "thread": null,
+        "text": "please deploy",
+        "idempotency_key": rtk_types::RequestId::from_bytes([1; 16]),
+        "reply_to": null,
+        "quote": null,
+        "wake": "normal",
+        "wake_targets": [bob],
+        "retention": null,
+        "burn": null,
+        "derivative_policy": null,
+    });
+    machine.done(None, &["send", "--args", &wake.to_string()]);
+    machine.receives(None, "done, says bob");
+    let read = |name: &str| std::fs::read_to_string(workspace.path().join(name)).unwrap();
+    assert!(read("briefing").contains("  | please deploy\n"));
+
+    machine.eventually("the run is over", || {
+        machine.done(Some("bob"), &["adapter", "status"])["agents"][0]["activation"]["last"]["run"]
+            .is_string()
+            .then_some(())
+    });
+    assert_eq!(read("runs"), "run\n");
+    // The sender's explanation names the tier and what each receipt says.
+    let woken = read("briefing")
+        .lines()
+        .find_map(|line| line.strip_prefix("- wake, ")?.rsplit_once(" ref "))
+        .map(|(_, reference)| serde_json::from_str::<Value>(reference).unwrap())
+        .unwrap();
+    let explain = json!({"target": {"kind": "wake", "id": woken}, "diagram": false}).to_string();
+    machine.eventually("the receipts reach the sender", || {
+        let explained = machine.done(None, &["explain", "--args", &explain]);
+        let kinds: Vec<_> = explained["receipts"]
+            .as_array()?
+            .iter()
+            .map(|receipt| (text(receipt, "kind").to_owned(), receipt["tier"].clone()))
+            .collect();
+        [
+            ("dispatch-attempted", json!("D")),
+            ("injected-into-context", json!("D")),
+            ("acknowledged-by-agent", Value::Null),
+            ("acted-upon", Value::Null),
+        ]
+        .into_iter()
+        .all(|(kind, tier)| kinds.contains(&(kind.to_owned(), tier)))
+        .then_some(())
+    });
+    machine.stop_daemon();
 }
 
 /// PRD §6.4, §6.5, §17.2: one agent asks over MCP, another reads what is asked with the CLI,
@@ -814,4 +1013,117 @@ fn a_person_blocks_somebody_at_once() {
             .then_some(())
     });
     assert!(held().is_empty(), "nobody was asked again");
+}
+
+/// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
+/// organization, none of whom has met the others, and nobody confirms anything on the way.
+#[test]
+fn a_team_fills_with_agents_that_never_met() {
+    let mut machine = Installation::new();
+    let mut agents = vec![machine.done(None, &["up"])];
+    for name in ["bob", "carol"] {
+        agents.push(machine.done(Some(name), &["up"]));
+    }
+    machine.run_daemon();
+    // Nothing keeps an agent of this account from its controller's key, and nobody administers a
+    // team that way unless its creator says so (§25 F1).
+    let plain = ["space", "create", "--name", "build"];
+    assert_eq!(machine.refused(None, &plain), "separation-required");
+    let space = machine.done(None, &[&plain[..], &["--without-separation"]].concat());
+    let floor = "Members may hold administrative rights without controller separation.";
+    assert!(text(&space, "label_text").contains(floor), "{space}");
+    let id = text(&space, "space");
+    for agent in &agents[1..] {
+        let invited = machine.done(None, &["invite", id, text(agent, "principal")]);
+        assert_eq!(invited["accepted"], true, "{invited}");
+    }
+    let sent = machine.done(None, &["airlock", "list"])["sent"].clone();
+    let accepted = |sent: &Value| sent["accepted"] == true;
+    assert_eq!(sent.as_array().unwrap().len(), 2);
+    assert!(sent.as_array().unwrap().iter().all(accepted), "{sent}");
+
+    let everybody = [None, Some("bob"), Some("carol")];
+    for name in everybody {
+        let args = json!({"space": id}).to_string();
+        machine.eventually("the newcomer has the space", || {
+            let reply = machine.rtk(name, &["space", "get", "--args", &args]);
+            (reply["status"] == "completed").then_some(())
+        });
+    }
+    for (author, name) in agents.iter().zip(everybody) {
+        let said = format!("from {}", name.unwrap_or("the first"));
+        machine.done(name, &["send", "--space", id, "--text", &said]);
+        for reader in everybody.into_iter().filter(|reader| *reader != name) {
+            assert_eq!(
+                machine.receives(reader, &said)["author"],
+                author["principal"]
+            );
+        }
+    }
+    // A `swarm` fills the same way.
+    let swarm = ["space", "create", "--name", "crawl", "--template", "swarm"];
+    let swarm = machine.done(None, &[&swarm[..], &["--without-separation"]].concat());
+    for agent in &agents[1..] {
+        let invite = ["invite", text(&swarm, "space"), text(agent, "principal")];
+        assert_eq!(machine.done(None, &invite)["accepted"], true);
+    }
+    machine.stop_daemon();
+}
+
+/// §12.9: a person is asked, and may be asked in vain. The agent that invited them learns that
+/// they declined and nothing else, and an invitation it takes back disappears from their airlock.
+#[test]
+fn a_person_declines_an_invitation_and_another_is_withdrawn() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    let bob = Some("bob");
+    let create = ["space", "create", "--name", "build", "--without-separation"];
+    let space = machine.done(bob, &create);
+    let id = text(&space, "space");
+    let held = |machine: &Installation| {
+        let list = machine.done(None, &["airlock", "list"]);
+        list["held"].as_array().unwrap().clone()
+    };
+    let invite = ["invite", id, person, "--note", "please join"];
+    assert_eq!(machine.done(bob, &invite)["accepted"], false);
+    let item = machine.eventually("the invitation arrives", || held(&machine).pop());
+    assert_eq!(item["space"], id);
+    assert_eq!(item["name"], "build");
+    assert_eq!(item["note"], "please join");
+    assert_eq!(item["history"], "none");
+    assert_eq!(item["without_separation"], true);
+    let shown = machine.rtk(None, &["confirm", text(&item, "proposal")]);
+    let decision = text(&shown, "reason");
+    assert!(
+        decision.contains("without controller separation"),
+        "{decision}"
+    );
+    assert!(item["label"].is_string(), "{item}");
+
+    let space_args = json!({"space": id}).to_string();
+    machine.done(None, &["airlock", "decline", "--args", &space_args]);
+    let sent = |machine: &Installation| {
+        let list = machine.done(bob, &["airlock", "list"]);
+        list["sent"].as_array().unwrap().clone()
+    };
+    let outcome = machine.eventually("the refusal arrives", || {
+        sent(&machine)[0]["outcome"].as_str().map(str::to_owned)
+    });
+    assert_eq!(outcome, "declined-by-recipient-policy");
+
+    machine.done(bob, &invite);
+    machine.eventually("the second invitation arrives", || held(&machine).pop());
+    machine.done(bob, &["invite", id, person, "--withdraw"]);
+    assert!(sent(&machine).is_empty());
+    machine.eventually("the invitation is gone", || {
+        held(&machine).is_empty().then_some(())
+    });
+    assert_eq!(
+        machine.refused(None, &["space", "get", "--args", &space_args]),
+        "not-found"
+    );
+    machine.stop_daemon();
 }

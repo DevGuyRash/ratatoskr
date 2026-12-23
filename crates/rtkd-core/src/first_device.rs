@@ -106,14 +106,15 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     };
     let shown = endpoint.proposal(proposal).await.map_err(domain)?;
     let deadline = crate::secret_confirmation::decision_deadline(&runtime, &shown.proposal);
+    // The page shows the same code, so that the person sees it belongs to this decision.
     let mut code = String::new();
     DeviceInput::stdin()
-        .confirmed_by_human(deadline, |made| {
+        .confirmed_by_human(deadline, |fresh| {
             println!(
-                "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {made}",
+                "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {fresh}",
                 shown.text
             );
-            code = made.to_owned();
+            fresh.clone_into(&mut code);
             Ok(())
         })
         .await?;

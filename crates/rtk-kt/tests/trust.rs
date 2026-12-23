@@ -1560,14 +1560,11 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
         })
     );
     other.generation = Generation(4);
-    let different_generation = Signed::sign(other, &broker).unwrap();
+    let reassigned = Signed::sign(other, &broker).unwrap();
     assert!(
-        ContradictionEvidence::broker_sequences(
-            &left,
-            &different_generation,
-            &broker.verifying_key()
-        )
-        .is_err()
+        ContradictionEvidence::broker_sequences(&left, &reassigned, &broker.verifying_key())
+            .is_ok(),
+        "a restored broker that gives a position out again conflicts as well"
     );
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);

@@ -82,6 +82,10 @@ pub mod services {
 }
 
 mod acceptance;
+mod activation;
+pub use activation::{
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+};
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
@@ -155,7 +159,7 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::GatewayInventory;
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -205,7 +209,7 @@ mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
-pub use security_answers::HeldVisibility;
+pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
 mod posts;
@@ -268,8 +272,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
-    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
-    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
+    IntroductionDecision, RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
     complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
     render as render_proposal,
 };
@@ -327,7 +331,7 @@ pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
-pub use quiet_hours::QuietHoursView;
+pub use quiet_hours::{BrokerQuietHours, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
@@ -341,8 +345,8 @@ pub use reinitialize::{
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
-    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
-    VerifiedMessage,
+    ReportDraft, ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting,
+    ReportingPolicy, VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,

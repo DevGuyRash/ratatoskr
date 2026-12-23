@@ -23,6 +23,8 @@ pub struct ExplainResult {
     pub detail: Option<serde_json::Value>,
     pub lifecycle: Vec<TraceStep>,
     pub wake: Option<WakeTrace>,
+    /// What each device reported about the message (PRD §9.2). No receipt implies another.
+    pub receipts: Vec<ReceiptTrace>,
     pub denials: Vec<DenialTrace>,
     pub budgets: Vec<BudgetTrace>,
     #[serde(deserialize_with = "attempt_traces")]
@@ -63,6 +65,21 @@ pub struct TraceStep {
     pub outcome: Option<Outcome>,
 }
 
+/// One device's receipt: what it observed, through which wake tier, and no more than that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReceiptTrace {
+    /// The receipt kind as PRD §9.2 names it.
+    pub kind: String,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub tier: Option<WakeTier>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    /// What the receipt establishes.
+    pub meaning: String,
+}
+
 /// Requested and granted wake are never conflated.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WakeTrace {
@@ -70,6 +87,11 @@ pub struct WakeTrace {
     pub requested: WakeLevel,
     #[schemars(with = "Via<WakeLevel>")]
     pub granted: WakeLevel,
+    /// For the caller's own message, why less was granted than it asked for (PRD §11.2). With
+    /// several targets this and `granted` are the lowest of them.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
     #[schemars(with = "Option<Via<WakeTier>>")]
     pub tier: Option<WakeTier>,
 }

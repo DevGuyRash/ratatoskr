@@ -1720,7 +1720,6 @@ impl Calls {
     }
 }
 
-/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 /// When this build's statement was first made here: KT carries its digest, so a restart of the
 /// same build states the same thing.
 fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
@@ -1743,6 +1742,7 @@ fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
     now
 }
 
+/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
     ConformanceInput {
         issued_at,

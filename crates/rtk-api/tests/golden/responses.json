@@ -7557,7 +7557,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/5"
+    "schema": "cli.json.explain/6"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -8498,7 +8498,8 @@
           "seq": 9,
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "host_readable": true, "provenance": "verified by the host, not by a member; forgeable by the host"
+        "host_readable": true,
+        "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
@@ -9867,11 +9868,15 @@
     "operation": "space.invite",
     "reply": {
       "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "until": 5000,
+        "accepted": true,
+        "outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.invite/2"
+    "schema": "cli.json.space.invite/3"
   },
   "space.labels.set": {
     "operation": "space.labels.set",
@@ -9975,6 +9980,7 @@
           {
             "acknowledged_at": null,
             "broker": 4,
+            "guidance": "Nothing goes out through the broker.",
             "held": 7,
             "scope": "space"
           }
@@ -10345,7 +10351,9 @@
     "reply": {
       "result": {
         "hours": null,
-        "at_broker": false
+        "broker": {
+          "state": "unknown"
+        }
       },
       "status": "completed"
     },
@@ -10361,7 +10369,15 @@
           "utc_offset_minutes": -420,
           "ceiling": "none"
         },
-        "at_broker": true
+        "broker": {
+          "state": "applied",
+          "hours": {
+            "from": "22:00",
+            "until": "07:00",
+            "utc_offset_minutes": -420,
+            "ceiling": "none"
+          }
+        }
       },
       "status": "completed"
     },
@@ -10522,10 +10538,15 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true, "confidentiality": "sealed",
+            "direct": false,
             "note": "hello",
             "until": 5000,
-            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "label": "sealed",
+            "history": "none",
+            "without_separation": true,
+            "confidentiality": "sealed"
           }
         ],
         "sent": [
@@ -10540,7 +10561,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.airlock.list/1"
+    "schema": "cli.json.airlock.list/2"
   },
   "airlock.decline": {
     "operation": "airlock.decline",
@@ -10786,7 +10807,8 @@
                 "call_started": null,
                 "may_reconcile": true
               }
-            ]
+            ],
+            "unplaced": 0
           }
         },
         "text": "1 effect may or may not have happened.",
@@ -10865,5 +10887,104 @@
       "status": "completed"
     },
     "schema": "cli.json.device.accept-alerts/1"
+  },
+  "space.invite-withdraw": {
+    "operation": "space.invite-withdraw",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.space.invite-withdraw/1"
+  },
+  "adapter.status": {
+    "operation": "adapter.status",
+    "reply": {
+      "result": {
+        "agents": [
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "wake_tier": "D",
+            "enforcement": "X1",
+            "custodian": "SC-3",
+            "reach": "R3",
+            "wake": "normal",
+            "unavailable": null,
+            "activation": {
+              "state": "dormant",
+              "last": {
+                "run": "activation:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "wakes": 1,
+                "ended_at": 1000,
+                "outcome": null,
+                "detail": "completed"
+              },
+              "needs_controller": null
+            },
+            "file_drop": {
+              "directory": "/var/lib/agent/inbox",
+              "messages": 0,
+              "outcome": null,
+              "protection": "only this account writes here"
+            }
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.status/1"
+  },
+  "adapter.hooks": {
+    "operation": "adapter.hooks",
+    "reply": {
+      "result": {
+        "path": "/home/me/.claude/settings.json",
+        "changed": false,
+        "installed": [
+          "SessionStart",
+          "UserPromptSubmit",
+          "Stop"
+        ],
+        "conflicting": [],
+        "disabled_by": null,
+        "next_step": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.hooks/1"
+  },
+  "inbox.hook": {
+    "operation": "inbox.hook",
+    "reply": {
+      "result": {
+        "briefing": "One new message.",
+        "shown": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.hook/1"
+  },
+  "inbox.presented": {
+    "operation": "inbox.presented",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.presented/1"
+  },
+  "ext.remove": {
+    "operation": "ext.remove",
+    "reply": {
+      "result": {
+        "instance": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.ext.remove/1"
   }
 }

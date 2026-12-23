@@ -314,6 +314,48 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+/// The register's current value under the retention decision in force now: a write whose
+/// trigger elapsed burns here, and the register falls back to the write before it.
+pub(crate) fn current_register(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    register: &str,
+) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    let key = register_key(space, register);
+    loop {
+        let log = register_log(ctx.tx, &key)?;
+        let Some(current) = register_state(&log, register).current().cloned() else {
+            return Ok(Ok(None));
+        };
+        let decision = match receive::message(ctx.tx, space, current.seq)? {
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            None => Ok(()),
+        };
+        match decision {
+            Ok(()) => {
+                return Ok(Ok(Some(RegisterValue {
+                    seq: current.seq,
+                    value: current.value,
+                })));
+            }
+            Err(Outcome::TargetBurned) => continue,
+            Err(outcome) => return Ok(Err(outcome)),
+        }
+    }
+}
+
+/// The names of the registers ever written in `space`.
+pub(crate) fn register_names(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeSet<String>> {
+    Ok(tx
+        .scan::<String>(kind::REGISTER_INDEX, space.as_bytes())?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
 /// A register write's message burned: the write is marked burned and its value cleared, so the
 /// register falls back to its previous valid write, or unset (§6.13).
 pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
@@ -1195,6 +1237,18 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
 /// its target is a message of the same space that this endpoint holds, its depth is one more
 /// than the chain it answers, and an automatic reply stops where rule 6 stops it.
 pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32> {
+    // An edit stands where the message it replaces does. It is not another turn, and it does not
+    // start the chain again.
+    if let Payload::Text(TextPayload {
+        supersedes: Some(original),
+        ..
+    }) = &compose.payload
+    {
+        let body = receive::message_body(ctx.tx, original.space, original.seq)?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        let body = crate::store::stored_body(&body)?;
+        return Ok(derived_depth(ctx.tx, body.reply_depth, body.reply_to)?.depth);
+    }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
             Err(Outcome::Malformed.into())
@@ -1235,8 +1289,12 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
 /// automatic unless it answers a human: two agents that answer each other then stop, whatever
 /// started them, and a person can talk with an agent for as long as they like.
 fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool> {
-    use rtk_proto::PrincipalKind::{Agent, Human};
-    let agent = ctx.delegate.is_some() || ctx.identity()?.credential.statement.kind == Agent;
+    use rtk_proto::PrincipalKind::{Agent, ExtensionHost, Human};
+    let agent = ctx.delegate.is_some()
+        || matches!(
+            ctx.identity()?.credential.statement.kind,
+            Agent | ExtensionHost
+        );
     Ok(agent
         && crate::facts::load(ctx.tx, author)?
             .is_none_or(|facts| facts.credential.statement.kind != Human))
@@ -1436,7 +1494,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            let compose = Compose::new(
+            let mut compose = Compose::new(
                 target.space,
                 thread,
                 Payload::Text(TextPayload {
@@ -1444,6 +1502,7 @@ impl Endpoint {
                     supersedes: Some(target),
                 }),
             );
+            compose.reply_to = receive::held_body(ctx.tx, &held)?.reply_to;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
@@ -1855,35 +1914,9 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run_changed(move |ctx| {
-            let key = register_key(space, &register);
-            // The current write's retention decision now: a write whose trigger elapsed burns
-            // here, and the register falls back to the write before it.
-            loop {
-                let log = register_log(ctx.tx, &key)?;
-                let Some(current) = register_state(&log, &register).current().cloned() else {
-                    return Ok(Ok(None));
-                };
-                let Some(held) = receive::message(ctx.tx, space, current.seq)? else {
-                    return Ok(Ok(Some(RegisterValue {
-                        seq: current.seq,
-                        value: current.value,
-                    })));
-                };
-                match crate::dispatch::retention_gate(ctx, held.reference())? {
-                    Ok(()) => {
-                        return Ok(Ok(Some(RegisterValue {
-                            seq: current.seq,
-                            value: current.value,
-                        })));
-                    }
-                    Err(Outcome::TargetBurned) => continue,
-                    Err(outcome) => return Ok(Err(outcome)),
-                }
-            }
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| current_register(ctx, space, &register))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Read a register's sequenced write references without decrypting unrelated history.
@@ -2719,7 +2752,9 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
         .filter(|held| held.reference() == message)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let me = ctx.principal()?;
-    if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
+    let header = &held.header.statement;
+    if held.sender != me && !crate::reporting::burns_as_reader(&record.policy, header, me, ctx.now)
+    {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let mut envelope = record.policy.envelope()?;

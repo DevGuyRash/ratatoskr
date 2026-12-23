@@ -4,10 +4,11 @@
 //! separately. Nothing a request, a guest or an API caller supplies can add a module, change a
 //! signer, or widen a budget.
 use super::read_provision;
+use crate::operator_files::{OperatorFile, Writer};
 use crate::{Error, Result};
 use rtk_crypto::{KeyClass, SigningKey, VerifyingKey};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
-use rtk_types::{HasOutcome, defaults};
+use rtk_types::HasOutcome;
 use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Placement, Runtime, Side};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::IpAddr, path::Path, sync::Arc};
@@ -76,21 +77,17 @@ impl Catalog {
             {
                 return Err(Error::malformed("extension catalog package"));
             }
-            // An external system that answers for no key, or forgets one before the last retry
-            // or redrive could use it, is E3 whatever its manifest says (§10.2, §3.9).
-            for op in &manifest.operations {
-                if op.effective_class() == rtk_types::EffectClass::E2 {
-                    if op.lookup.is_none() {
-                        return Err(Error::malformed("extension E2 operation without a lookup"));
-                    }
-                    let horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
-                    defaults::check_dedup_retention(
-                        op.external_retention.unwrap_or(rtk_types::DurationMs::ZERO),
-                        horizon,
-                        defaults::SIGNATURE_FRESHNESS,
-                    )
-                    .map_err(|outcome| Error::refused(outcome, "extension E2 key retention"))?;
-                }
+            // An extension's effect reaches an origin the guest names, which offers no durable
+            // key or lookup (§10.2), so this build performs extension effects only as E3.
+            if manifest
+                .operations
+                .iter()
+                .any(|op| op.effective_class() == rtk_types::EffectClass::E2)
+            {
+                return Err(Error::refused(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "extension E2 operation",
+                ));
             }
             // A swap keeps the endpoint's operation registry, which is fixed at start.
             let first = provision.first(&manifest.namespace);
@@ -213,7 +210,11 @@ impl Catalog {
 /// made for this write and kept nowhere, so nothing signed with it can be added later. A running
 /// daemon keeps the catalog it started with.
 pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<[u8; 32]> {
+    rtk_ipc::ensure_secure_socket_dir(state_dir)
+        .map_err(|_| Error::denied("extension state directory"))?;
     let path = state_dir.join(FILE);
+    let writer = Writer::open(&path)?;
+    let before = writer.read()?;
     let held = read_provision::<EndpointProvision>(&path)?
         .map(Catalog::check)
         .transpose()?
@@ -258,43 +259,36 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
         packages,
         network,
     })?;
-    // A module its runtime cannot load is refused here, not when somebody installs it in a space.
-    if let Some(added) = catalog
-        .provision()
-        .packages
-        .iter()
-        .find(|held| held.pin == pin)
-    {
-        runtime
-            .host()
-            .and_then(|host| {
-                host.compile(
-                    &added.package,
-                    &signer.verifying_key(),
-                    pin,
-                    Placement::Endpoint,
-                )
-            })
-            .map_err(|error| {
-                Error::refused(
-                    error.outcome(),
-                    "this build cannot load the extension module",
-                )
-            })?;
-    }
     let bytes = rtk_codec::to_vec(catalog.provision())
         .map_err(|_| Error::malformed("extension provision"))?;
-    rtk_ipc::ensure_secure_socket_dir(state_dir)
-        .map_err(|_| Error::denied("extension state directory"))?;
-    crate::operator_files::OperatorFile::Extensions.replace(&path, &bytes)?;
+    let before = before.as_ref().map(|before| before.as_slice());
+    OperatorFile::Extensions.replace(&writer, before, &bytes)?;
     Ok(pin)
 }
 
-/// Whether the catalog in `state_dir` is one a daemon starts with.
+/// Whether the catalog in `state_dir` is one a daemon starts with, and whether its runtime can
+/// load every module: a module it cannot is refused here, not when somebody installs it in a
+/// space.
 pub(crate) fn check(state_dir: &Path) -> Result<()> {
-    Catalog::load(state_dir)?
-        .map(drop)
-        .ok_or_else(|| Error::malformed("extension provision"))
+    let catalog =
+        Catalog::load(state_dir)?.ok_or_else(|| Error::malformed("extension provision"))?;
+    let provision = catalog.provision();
+    let host = provision.runtime.host().map_err(refused)?;
+    for held in &provision.packages {
+        host.compile(
+            &held.package,
+            &provision.signer,
+            held.pin,
+            Placement::Endpoint,
+        )
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "this build cannot load the extension module",
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl EndpointProvision {

@@ -567,6 +567,7 @@ async fn an_agents_delegates_are_its_own_and_end_with_it() {
         &parent.daemon.authorization,
         "helper",
         true,
+        None,
     )
     .await
     .unwrap();

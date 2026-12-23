@@ -1,0 +1,537 @@
+//! Wakes handed to an agent run (§10.1, §11.5, §11.7, §17.1): one run takes every wake that is
+//! due, a run that failed is a failed handling attempt, a run that never started costs nothing,
+//! and neither a crash nor a second launcher loses a wake or runs one twice. The sender learns
+//! which tier delivered.
+
+mod common;
+#[path = "common/retry.rs"]
+mod retry;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, ReceiptKind, TextPayload};
+use rtk_sdk::{ActivationEnd, BrokerClient, Compose, InboxState, RequestSpec, SpaceKind};
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, ThreadId,
+    WakeLevel, WakeTier,
+};
+
+struct Pair {
+    pki: Pki,
+    clock: ManualClock,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    space: SpaceId,
+    thread: ThreadId,
+}
+
+impl Pair {
+    async fn new(seed: u64) -> Self {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &bob, space).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        Pair {
+            pki,
+            clock,
+            broker,
+            alice,
+            bob,
+            a,
+            b,
+            space,
+            thread,
+        }
+    }
+
+    fn text(&self, text: &str, wake: WakeLevel) -> Compose {
+        let mut compose = Compose::new(
+            self.space,
+            self.thread,
+            Payload::Text(TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.wake = wake;
+        if wake != WakeLevel::None {
+            compose.wake_targets = BTreeSet::from([self.bob.principal]);
+        }
+        compose
+    }
+
+    async fn sends(&self, compose: Compose) -> MessageRef {
+        let id = self.alice.endpoint.send(compose).await.unwrap();
+        self.a.wait_accepted(id, WAIT).await.unwrap();
+        let message = self.alice.endpoint.sent_ref(id).await.unwrap();
+        self.held(message).await;
+        message
+    }
+
+    async fn held(&self, message: MessageRef) {
+        eventually(&self.bob.endpoint, || async {
+            self.bob
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+    }
+
+    async fn wakes(&self, text: &str) -> MessageRef {
+        self.sends(self.text(text, WakeLevel::Normal)).await
+    }
+
+    /// Bob's process stops and starts again on the same store.
+    async fn restart(mut self) -> Self {
+        self.b.close().await;
+        self.bob.reopen(&self.pki).await;
+        self.b = BrokerClient::start(self.bob.endpoint.clone(), self.broker.connector());
+        self.b.connected(WAIT).await.unwrap();
+        self
+    }
+
+    async fn state(&self, message: MessageRef) -> InboxState {
+        self.bob
+            .endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    /// The dispatches of `message` Alice has been told about, with the tier each names.
+    async fn told(&self, message: MessageRef) -> Vec<(ReceiptKind, WakeTier)> {
+        self.b.flush();
+        self.alice
+            .endpoint
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|receipt| Some((receipt.kind(), receipt.tier()?)))
+            .collect()
+    }
+
+    async fn close(self) {
+        self.a.close().await;
+        self.b.close().await;
+    }
+}
+
+fn messages(wakes: &[rtk_sdk::Dispatched]) -> Vec<MessageRef> {
+    wakes.iter().map(|wake| wake.message).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_run_takes_every_due_wake_and_the_sender_learns_the_tier() {
+    let t = Pair::new(9100).await;
+    let mut sent = Vec::new();
+    for index in 0..3 {
+        sent.push(t.wakes(&format!("wake {index}")).await);
+    }
+    let quiet = t.sends(t.text("no wake", WakeLevel::None)).await;
+
+    let bob = &t.bob.endpoint;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), sent, "N wakes make one run");
+    assert_eq!(t.state(quiet).await, InboxState::InboxOnly);
+    // One agent has one run: a second launcher takes nothing.
+    let late = t.wakes("while it runs").await;
+    assert_eq!(
+        bob.prepare_activation(16).await.unwrap_err().outcome(),
+        Outcome::CasConflict
+    );
+
+    // Nothing is reported before the launch is authorized.
+    assert!(t.told(sent[0]).await.is_empty());
+    // The briefing had no room for the third wake.
+    let unread = bob.unread(16).await.unwrap();
+    assert_eq!(unread.messages.len(), 2, "the run's own wakes are its own");
+    bob.start_activation(run, vec![sent[0], sent[1], quiet])
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.start_activation(run, Vec::new())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict,
+        "one authorization launches once"
+    );
+    // A hook that fires inside the run is not given what the run already has.
+    let unread = bob.unread(16).await.unwrap();
+    assert_eq!(unread.messages.len(), 1);
+    assert_eq!(unread.messages[0].entry.message, late);
+    bob.finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.finish_activation(run, ActivationEnd::NotStarted)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound,
+        "a run ends once"
+    );
+    eventually(&t.alice.endpoint, || async {
+        t.told(sent[0]).await
+            == [
+                (ReceiptKind::DispatchAttempted, WakeTier::D),
+                (ReceiptKind::InjectedIntoContext, WakeTier::D),
+            ]
+    })
+    .await;
+    // What the briefing showed besides the wakes was injected, not dispatched.
+    eventually(&t.alice.endpoint, || async {
+        t.told(quiet).await == [(ReceiptKind::InjectedIntoContext, WakeTier::D)]
+    })
+    .await;
+
+    // The wake the briefing could not show was dispatched and not injected.
+    eventually(&t.alice.endpoint, || async {
+        t.told(sent[2]).await == [(ReceiptKind::DispatchAttempted, WakeTier::D)]
+    })
+    .await;
+
+    // Shown once: what was not shown is still new. Acknowledging removes a message for good.
+    let unread = bob.unread(16).await.unwrap();
+    assert_eq!(
+        unread
+            .messages
+            .iter()
+            .map(|unread| unread.entry.message)
+            .collect::<Vec<_>>(),
+        [sent[2], late]
+    );
+    assert_eq!(unread.presented, 3);
+    bob.acknowledge(sent[0]).await.unwrap();
+    assert_eq!(bob.unread(16).await.unwrap().presented, 2);
+
+    // The late wake was not lost to the run that was open when it arrived.
+    let (_, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [late]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
+    let t = Pair::new(9110).await;
+    const POISON_AFTER: u32 = 3;
+    retry::set_retry_policy(
+        &t.bob,
+        rtk_delivery::RetryPolicy::webhook(4, POISON_AFTER).unwrap(),
+    );
+    let message = t.wakes("work").await;
+    let bob = &t.bob.endpoint;
+    for failed in 1..=POISON_AFTER {
+        let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+        assert_eq!(messages(&wakes), [message], "attempt {failed}");
+        bob.start_activation(run, Vec::new()).await.unwrap();
+        bob.finish_activation(run, ActivationEnd::Failed(Outcome::Failed))
+            .await
+            .unwrap();
+        if failed < POISON_AFTER {
+            assert_eq!(t.state(message).await, InboxState::Pending);
+            t.clock.advance(DurationMs::from_secs(5 << (failed - 1)));
+        }
+    }
+    assert_eq!(t.state(message).await, InboxState::Held(Outcome::Failed));
+    t.clock.advance(DurationMs::from_hours(2));
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    // The sender is told; the message is still there to read.
+    t.b.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::Failed)
+    })
+    .await;
+    assert_eq!(bob.unread(16).await.unwrap().messages.len(), 1);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_never_started_costs_its_wake_nothing() {
+    let mut t = Pair::new(9120).await;
+    // One failure would quarantine: a counted attempt could not hide.
+    retry::set_retry_policy(&t.bob, rtk_delivery::RetryPolicy::webhook(1, 1).unwrap());
+    let message = t.wakes("work").await;
+    // The same process gives the wake back and takes it again; it is not a replay to itself.
+    let (run, _) = t
+        .bob
+        .endpoint
+        .prepare_activation(16)
+        .await
+        .unwrap()
+        .unwrap();
+    t.bob
+        .endpoint
+        .finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    let (run, wakes) = t
+        .bob
+        .endpoint
+        .prepare_activation(16)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages(&wakes), [message]);
+
+    // A crash between taking the wake and launching: the run is found again and given back.
+    t = t.restart().await;
+    let open = t.bob.endpoint.open_activation().await.unwrap().unwrap();
+    assert_eq!((open.id, open.started), (run, false));
+    assert_eq!(open.messages, [message]);
+    t.bob
+        .endpoint
+        .finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    let (_, wakes) = t
+        .bob
+        .endpoint
+        .prepare_activation(16)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_handled_by_a_run_is_settled_by_that_run_alone_after_a_restart() {
+    let mut t = Pair::new(9130).await;
+    let capability = t
+        .alice
+        .endpoint
+        .grant_capability(
+            t.space,
+            t.alice.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = t
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: t.pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [t.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(outbox, WAIT).await.unwrap();
+    let message = t
+        .alice
+        .endpoint
+        .request_trace_message(request)
+        .await
+        .unwrap();
+    t.held(message).await;
+    let open = t.bob.endpoint.open_requests(16).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].request, open[0].op.as_str()), (request, "send"));
+
+    let (run, wakes) = t
+        .bob
+        .endpoint
+        .prepare_activation(16)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    t.bob
+        .endpoint
+        .start_activation(run, Vec::new())
+        .await
+        .unwrap();
+    // The daemon dies while the agent runs. Startup leaves the request to the run's end, so
+    // the interruption is one failed attempt and not two.
+    t = t.restart().await;
+    let row = async |t: &Pair| {
+        t.bob
+            .endpoint
+            .request_delivery(t.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(row(&t).await.failed_attempts(), 0);
+    t.bob
+        .endpoint
+        .finish_activation(run, ActivationEnd::Failed(Outcome::Failed))
+        .await
+        .unwrap();
+    let failed = row(&t).await;
+    assert_eq!(failed.failed_attempts(), 1);
+    assert_eq!(failed.state(), rtk_delivery::DeliveryState::RetryPending);
+    assert_eq!(t.state(message).await, InboxState::Pending);
+
+    t.clock.advance(DurationMs::from_secs(5));
+    let (run, wakes) = t
+        .bob
+        .endpoint
+        .prepare_activation(16)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    t.bob
+        .endpoint
+        .start_activation(run, Vec::new())
+        .await
+        .unwrap();
+    t.bob
+        .endpoint
+        .finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    assert_eq!(row(&t).await.state(), rtk_delivery::DeliveryState::Handled);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_once_wake_is_never_shown_to_a_second_run() {
+    let t = Pair::new(9140).await;
+    let mut compose = t.text("once", WakeLevel::Normal);
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let message = t.sends(compose).await;
+    let bob = &t.bob.endpoint;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    bob.start_activation(run, Vec::new()).await.unwrap();
+    bob.finish_activation(run, ActivationEnd::Failed(Outcome::Failed))
+        .await
+        .unwrap();
+    assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
+    t.clock.advance(DurationMs::from_hours(1));
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    assert!(bob.unread(16).await.unwrap().messages.is_empty());
+    t.b.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_ceiling_turns_a_wake_into_an_inbox_entry() {
+    let t = Pair::new(9150).await;
+    let bob = &t.bob.endpoint;
+    bob.set_wake_ceiling(WakeLevel::None);
+    let refused = t.wakes("not now").await;
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    assert_eq!(t.state(refused).await, InboxState::InboxOnly);
+
+    // It lowers a wake and never raises one.
+    bob.set_wake_ceiling(WakeLevel::Interrupt);
+    let quiet = t.sends(t.text("quiet", WakeLevel::None)).await;
+    let wake = t.wakes("now").await;
+    let wakes = bob.take_wakes(16).await.unwrap();
+    assert_eq!(messages(&wakes), [wake]);
+    assert_eq!(wakes[0].level, WakeLevel::Normal);
+    assert_eq!(t.state(quiet).await, InboxState::InboxOnly);
+    bob.presented(vec![wake], WakeTier::B).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.told(wake).await
+            == [
+                (ReceiptKind::DispatchAttempted, WakeTier::B),
+                (ReceiptKind::InjectedIntoContext, WakeTier::B),
+            ]
+    })
+    .await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_a_hook_took_and_never_delivered_is_due_again() {
+    let t = Pair::new(9170).await;
+    let bob = &t.bob.endpoint;
+    let (lost, shown) = (t.wakes("lost").await, t.wakes("shown").await);
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [lost, shown]);
+    bob.presented(vec![shown], WakeTier::B).await.unwrap();
+    // The hook may still be on its way to the harness.
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    t.clock.advance(DurationMs::from_secs(61));
+    assert!(bob.dispatch_waiting().await.unwrap());
+    let (_, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [lost]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followed_registers_follow_the_threads_the_agent_follows() {
+    let t = Pair::new(9160).await;
+    let other = t
+        .alice
+        .endpoint
+        .create_thread(t.space, "side".into())
+        .await
+        .unwrap();
+    for (thread, name, value) in [
+        (t.thread, "plan", b"one".to_vec()),
+        (t.thread, "plan", b"two".to_vec()),
+        (other, "side-plan", b"elsewhere".to_vec()),
+    ] {
+        let id = t
+            .alice
+            .endpoint
+            .write_register(t.space, thread, name.into(), value, None)
+            .await
+            .unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let bob = &t.bob.endpoint;
+    let values = async || {
+        bob.followed_registers(16)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|register| (register.register, register.value))
+            .collect::<Vec<_>>()
+    };
+    let both = [
+        ("plan".to_owned(), b"two".to_vec()),
+        ("side-plan".to_owned(), b"elsewhere".to_vec()),
+    ];
+    eventually(bob, || async { values().await == both }).await;
+    bob.set_subscription(t.space, other, false).await.unwrap();
+    assert_eq!(values().await, both[..1]);
+    t.close().await;
+}

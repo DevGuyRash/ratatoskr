@@ -859,6 +859,13 @@ pub(super) async fn dispatch(
                 .reconcile(&client, space, input.request, input.resolution)
                 .await
                 .map_err(domain)?;
+            if !input.note.trim().is_empty() {
+                endpoint
+                    .endpoint()
+                    .note_reconciliation(space, input.request, input.note)
+                    .await
+                    .map_err(domain)?;
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         _ => unavailable(operation, "request operation is not assembled"),
