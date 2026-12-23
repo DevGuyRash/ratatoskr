@@ -184,7 +184,6 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
             rights(),
             expiry,
             None,
-            None,
         )
     };
     grant().await.unwrap();
@@ -266,7 +265,6 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
                 rights(),
                 expiry,
                 None,
-                None
             )
             .await
             .unwrap_err()

@@ -310,17 +310,25 @@ fn validate_steps(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, Rejection> {
+    // A control of the space's own state is judged where it is applied, by the control and the
+    // sequence alone. What the steps below read of this endpoint's own history, identity facts,
+    // delegations or consents differs between members, and must not decide it.
+    if crate::state_control::of(&opened.body().payload).is_some() {
+        let admission = AdmissionChecked::attest(&opened);
+        let honesty = HeaderHonest::check(&opened, None, false).map_err(|e| (3, e.outcome()))?;
+        let request = RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?;
+        let consent = ConsentApplied::attest(&opened);
+        return ValidatedMessage::new(opened, admission, honesty, request, consent)
+            .map_err(|e| Rejection::Step(5, e.outcome()));
+    }
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
     // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
     // cannot revoke an acceptance already observed by another member.
-    // Likewise a control of the space's state counts or not at its place in the sequence, whoever
-    // reads it and whenever.
     let certificate_at = if matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::request_lifecycle::CONTROL
-                || name == crate::acceptance::CONTROL
-                || crate::newcomer::is_state_control(name))
+                || name == crate::acceptance::CONTROL)
     {
         opened.annotation().statement.delivered_at
     } else {
@@ -797,12 +805,7 @@ pub(crate) fn operation_authority_constraints(
     })?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
-    let defaults = crate::authority::AuthorityRules::default();
-    let rules = record
-        .policy
-        .authority
-        .get(&sender.principal)
-        .map_or(&defaults, |s| &s.statement.rules);
+    let rules = record.policy.rules(sender.principal).unwrap_or_default();
     let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
         .filter(|p| p.principal == sender.principal)
         .map(|p| p.declaration);
@@ -1436,6 +1439,15 @@ fn header_only(
         }
         crate::safety::record_header(ctx, header, annotation, sender)?;
     }
+    if header.statement.kind == rtk_types::Kind::Control
+        && match &header.statement.audience {
+            rtk_proto::Audience::ThreadSubscribers => true,
+            rtk_proto::Audience::Principals(named) => named.contains(&me),
+        }
+    {
+        // Its name is sealed: it may have been one of the space's own state.
+        crate::newcomer::missed(ctx, message.space, message.seq)?;
+    }
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts: Vec::new(),
@@ -1711,10 +1723,7 @@ fn at_sequenced_time<T>(
     body: &SealedBody,
     apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
 ) -> Result<T> {
-    if !matches!(&body.payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if crate::newcomer::is_state_control(name))
-    {
+    if crate::state_control::of(&body.payload).is_none() {
         return apply(ctx);
     }
     let local_now = std::mem::replace(&mut ctx.now, annotation.statement.delivered_at);

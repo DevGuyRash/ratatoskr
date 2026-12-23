@@ -181,7 +181,6 @@ impl Team {
                     .now()
                     .saturating_add(DurationMs::from_mins(30)),
                 thread,
-                None,
             )
             .await
     }
@@ -821,7 +820,6 @@ async fn a_member_issues_under_its_own_key_what_it_may_do_itself() {
                     .endpoint
                     .now()
                     .saturating_add(DurationMs::from_mins(30)),
-                None,
                 None,
             )
             .await

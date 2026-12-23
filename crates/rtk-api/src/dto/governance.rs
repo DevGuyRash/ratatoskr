@@ -883,8 +883,6 @@ pub struct GrantRequest {
     pub delegable: bool,
     #[schemars(with = "Option<Via<ThreadId>>")]
     pub thread: Option<ThreadId>,
-    #[schemars(with = "Option<Via<RequestId>>")]
-    pub request: Option<RequestId>,
 }
 
 /// Revoke an identified grant reference, not an exposed bearer value.

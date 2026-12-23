@@ -480,7 +480,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
 fn finite_values_rights_and_recipient_aliases_are_checked() {
     let space = SpaceId::from_bytes([1; 16]);
     let principal = PrincipalId::from_bytes([2; 16]);
-    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null,"request":null})).unwrap()).is_err());
+    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null})).unwrap()).is_err());
     assert!(
         serde_json::from_value::<rtk_api::dto::NotifySpace>(
             json!({"space":space,"space_alias":"a".repeat(33)})

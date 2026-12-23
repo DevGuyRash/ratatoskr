@@ -59,7 +59,6 @@ async fn an_own_request_capability_cannot_add_rights_the_requester_does_not_hold
                     .now()
                     .saturating_add(DurationMs::from_mins(5)),
                 None,
-                None
             )
             .await
             .unwrap_err()

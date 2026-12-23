@@ -306,7 +306,6 @@
     "delegable": false,
     "expiry": 0,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "request": null,
     "rights": [],
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null

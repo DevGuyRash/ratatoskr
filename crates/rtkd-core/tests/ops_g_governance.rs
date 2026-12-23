@@ -197,7 +197,6 @@ async fn grant_issue_list_and_revoke_refuse_unauthorized_members() {
             .saturating_add(DurationMs::from_mins(10)),
         delegable: false,
         thread: None,
-        request: None,
     };
     reported(
         b.call::<ops::GrantIssue>(&grant).await,
@@ -1545,7 +1544,6 @@ async fn call_rights_are_conferred_scoped_and_revoked_through_the_api() {
             .saturating_add(DurationMs::from_mins(30)),
         delegable: false,
         thread: Some(thread),
-        request: None,
     };
     let granted = loop {
         match a.call::<ops::GrantIssue>(&grant).await.reply {

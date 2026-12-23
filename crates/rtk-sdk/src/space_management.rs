@@ -1,6 +1,7 @@
 //! Sequenced space administration and thread retention (§6.1, §6.11, §8.2–§8.4).
 use crate::endpoint::{Ctx, with_mls};
 use crate::space::{self, SpaceRecord};
+use crate::state_control::Author;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, SpaceKind, SpacePolicy};
 use rtk_mls::{Group, GroupPolicy};
 use rtk_policy::{TemplateDocument, TemplatePolicy};
@@ -528,6 +529,8 @@ impl Endpoint {
                     .map(|c| c.principal)
                     .collect(),
             )?;
+            // Members keep their own record of who may do what (`keep_governance`).
+            next.clear_governance();
             let statement = Signed::sign(
                 space::PolicyStatement {
                     generation: next.generation,
@@ -847,14 +850,10 @@ pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Resul
     Ok(())
 }
 
-pub(crate) fn apply(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    sender: PrincipalId,
-    body: &[u8],
-) -> Result<()> {
+pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[u8]) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
+    let sender = author.principal;
     if !record.policy.holds_at(sender, "space:admin", ctx.now)
         && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == sender)
     {
@@ -863,12 +862,9 @@ pub(crate) fn apply(
     if change.base != record.policy.generation {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
-        != Some(sender)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    verify_change(ctx, space, &change)?;
+    let device = change.statement.statement.creator_device;
+    author.made(&change.statement, sender, device)?;
+    check_change(ctx, space, &change)?;
     if change.group == record.group {
         record.policy = keep_governance(&record.policy, change.policy);
         record.policy_statement = change.statement;
@@ -881,10 +877,13 @@ pub(crate) fn apply(
         )
     }
 }
-/// Everything about a policy change that does not depend on when it is read: it continues its base
-/// for this very space, keeps its shape, and carries its author's signature over exactly the
-/// policy it names.
-pub(crate) fn verify_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
+/// The most a policy change encodes to.
+const MAX_CHANGE: usize = 32 * 1024;
+
+/// Everything about a policy change that does not depend on when it is read, but whose it is: it
+/// continues its base for this very space, keeps its shape, says nothing about who is a member or
+/// what they may do, and is exactly what its statement names.
+fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
     if Some(change.policy.generation) != change.base.next() {
         return Err(Outcome::PolicyInputStale.into());
@@ -895,8 +894,43 @@ pub(crate) fn verify_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> R
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    let mut own = change.policy.clone();
+    own.clear_governance();
+    if own != change.policy || rtk_codec::to_vec(change)?.len() > MAX_CHANGE {
+        return Err(Outcome::Malformed.into());
+    }
     policy_shape(&change.policy, &change.group)?;
+    space::check_policy(ctx, space, &change.policy, &change.statement.statement)
+}
+
+/// A change by `device` in a handed state that still waits for its commit.
+pub(crate) fn verify_pending(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    change: &Change,
+) -> Result<()> {
+    if change.statement.statement.creator_device != device {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    check_change(ctx, space, change)?;
     space::verify_policy(ctx, space, &change.policy, &change.statement)
+}
+
+/// Drop the changes in `space` whose commit can no longer follow: their device left, or another
+/// revision took the generation they continue.
+pub(crate) fn drop_abandoned(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let generation = space::load(ctx.tx, space)?.policy.generation;
+    for (device, change) in pending_changes(ctx.tx, space)? {
+        if change.base != generation || roster.iter().all(|member| member.device != device) {
+            ctx.tx.delete(PENDING, &pending_key(space, device))?;
+        }
+    }
+    Ok(())
 }
 
 /// The policy changes sequenced in `space` whose group commit has not followed yet, by the device
@@ -944,6 +978,8 @@ fn keep_governance(
     next.grants = current.grants.clone();
     next.replacement = current.replacement.clone();
     next.revoked = current.revoked.clone();
+    next.unsequenced = current.unsequenced.clone();
+    next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
     next
 }
@@ -1236,10 +1272,78 @@ impl Endpoint {
 }
 
 pub(crate) const LEAVE_CONTROL: &str = "rtk-sdk.leave-request";
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct LeaveRequest {
+const LEAVING: &str = "incoming-space-leave";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeaveRequest {
     principal: PrincipalId,
     devices: BTreeSet<DeviceId>,
+}
+fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), principal.as_bytes()].concat()
+}
+
+/// The requests to leave `space` that a commit has yet to carry out, by principal.
+pub(crate) fn leaving(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<PrincipalId, LeaveRequest>> {
+    Ok(tx
+        .scan::<LeaveRequest>(LEAVING, space.as_bytes())?
+        .into_iter()
+        .map(|(_, request)| (request.principal, request))
+        .collect())
+}
+
+/// Forget the requests to leave that commits carried out.
+pub(crate) fn drop_left(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    for (principal, request) in leaving(tx, space)? {
+        if roster
+            .iter()
+            .all(|member| !request.devices.contains(&member.device))
+        {
+            tx.delete(LEAVING, &leave_key(space, principal))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether each handed request to leave is one its principal could have made: it carries no
+/// signature of its own, so a second holder's word stands for the rest ([`crate::newcomer`]).
+pub(crate) fn check_leaving(
+    leaving: &BTreeMap<PrincipalId, LeaveRequest>,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let sound = leaving.iter().all(|(principal, request)| {
+        *principal == request.principal
+            && roster
+                .iter()
+                .any(|member| request.devices.contains(&member.device))
+            && roster.iter().all(|member| {
+                member.principal == *principal || !request.devices.contains(&member.device)
+            })
+    });
+    if sound {
+        Ok(())
+    } else {
+        Err(Outcome::HeaderMismatch.into())
+    }
+}
+
+/// Make `leaving` the requests to leave `space`.
+pub(crate) fn replace_leaving(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    leaving: &BTreeMap<PrincipalId, LeaveRequest>,
+) -> Result<()> {
+    tx.delete_prefix(LEAVING, space.as_bytes())?;
+    for (principal, request) in leaving {
+        tx.put(LEAVING, &leave_key(space, *principal), request)?;
+    }
+    Ok(())
 }
 impl Endpoint {
     /// Request removal by another committer. MLS cannot create a commit that removes its own
@@ -1277,7 +1381,8 @@ impl Endpoint {
             ctx.tx.put("outgoing-space-leave", &key, &id)?;
             // The leaver must authorize the peer's Remove too, including before its own
             // leave control is echoed back (§12.9).
-            ctx.tx.put("incoming-space-leave", &key, &request)?;
+            ctx.tx
+                .put(LEAVING, &leave_key(space, principal), &request)?;
             crate::outbox::prepare_space(ctx, space)?;
             record = space::load(ctx.tx, space)?;
             record.state = crate::SpaceState::Leaving;
@@ -1289,15 +1394,16 @@ impl Endpoint {
 }
 pub(crate) fn apply_leave(
     ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
+    space: SpaceId,
+    members: &[rtk_proto::DeviceCertificate],
+    author: &Author,
     body: &[u8],
 ) -> Result<()> {
+    let sender = author.principal;
     let request: LeaveRequest = rtk_codec::from_slice(body)?;
     if request.principal != sender || request.devices.is_empty() || request.devices.len() > 256 {
         return Err(Outcome::PolicyDenied.into());
     }
-    let members = space::roster(ctx, record.space)?;
     let expected: BTreeSet<_> = members
         .iter()
         .filter(|member| member.principal == sender)
@@ -1306,11 +1412,10 @@ pub(crate) fn apply_leave(
     if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = rtk_codec::to_vec(&(record.space, sender))?;
-    ctx.tx.put("incoming-space-leave", &key, &request)?;
+    ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
     if sender == ctx.principal()? {
-        crate::outbox::cancel_space_sends(ctx, record.space)?;
-        let mut record = space::load(ctx.tx, record.space)?;
+        crate::outbox::cancel_space_sends(ctx, space)?;
+        let mut record = space::load(ctx.tx, space)?;
         record.state = crate::SpaceState::Leaving;
         return space::store(ctx.tx, &record);
     }
@@ -1324,10 +1429,7 @@ pub(crate) fn self_remove_requested(
     device: DeviceId,
 ) -> Result<bool> {
     Ok(tx
-        .get::<LeaveRequest>(
-            "incoming-space-leave",
-            &rtk_codec::to_vec(&(space, principal))?,
-        )?
+        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
         .is_some_and(|request| request.devices.contains(&device)))
 }
 
@@ -1338,11 +1440,8 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
-    for (key, request) in ctx.tx.scan::<LeaveRequest>("incoming-space-leave", &[])? {
-        if key != rtk_codec::to_vec(&(space, request.principal))? {
-            continue;
-        }
-        let members = space::roster(ctx, space)?;
+    let members = space::roster(ctx, space)?;
+    for request in leaving(ctx.tx, space)?.into_values() {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
@@ -1352,7 +1451,6 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
             ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
             return Ok(());
         }
-        ctx.tx.delete("incoming-space-leave", &key)?;
     }
     Ok(())
 }

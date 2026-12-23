@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, Right};
 use rtk_proto::{ControlPayload, Payload, Signed};
-use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -51,48 +51,66 @@ struct Own {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Issuer {
     pub root: CapabilityRoot,
-    /// The member whose key signed it, or `None` for the space's root.
-    pub member: Option<PrincipalId>,
+    /// The member device whose key signed it, or `None` for the space's root.
+    pub member: Option<(PrincipalId, DeviceId)>,
+}
+impl Issuer {
+    fn of(certificate: &IssuerKey) -> Self {
+        Self {
+            root: certificate.root,
+            member: Some((certificate.principal, certificate.device)),
+        }
+    }
 }
 
 fn own(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Own>> {
     ctx.tx.get(OWN, space.as_bytes())
 }
 
-/// Which key `token` verifies under in this space: the space's root or a member device's
-/// certified one. A token no known issuer signed is refused.
+/// Which key the space's members know `token` verifies under: the space's root or a key a member
+/// device certified in the sequence. A token no known issuer signed is refused.
+pub(crate) fn certified(record: &SpaceRecord, token: &CapabilityToken) -> Result<Issuer> {
+    let space = Issuer {
+        root: record.policy.capability_root,
+        member: None,
+    };
+    let members = record.policy.issuers.values();
+    std::iter::once(space)
+        .chain(members.map(|signed| Issuer::of(&signed.statement)))
+        .find(|issuer| issued(token, *issuer))
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
+}
+
+/// [`certified`], or this device's own key while its certificate is on its way: for what this
+/// device does itself, never for what the members have to agree on.
 pub(crate) fn issuer(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     token: &CapabilityToken,
 ) -> Result<Issuer> {
-    let hint = token.root_hint();
-    let own = own(ctx, record.space)?;
-    let certified = record
-        .policy
-        .issuers
-        .values()
-        .chain(own.iter().map(|own| &own.certificate))
-        .map(|signed| Issuer {
-            root: signed.statement.root,
-            member: Some(signed.statement.principal),
-        });
-    let space = Issuer {
-        root: record.policy.capability_root,
-        member: None,
-    };
-    std::iter::once(space)
-        .chain(certified)
-        .filter(|issuer| hint.is_none_or(|hint| issuer.root.hint() == hint))
-        .find(|issuer| token.revocation_ids(issuer.root).is_ok())
-        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
+    match certified(record, token) {
+        Err(SdkError::Outcome(_)) => own(ctx, record.space)?
+            .map(|own| Issuer::of(&own.certificate.statement))
+            .filter(|issuer| issued(token, *issuer))
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied)),
+        known => known,
+    }
+}
+
+fn issued(token: &CapabilityToken, issuer: Issuer) -> bool {
+    token
+        .root_hint()
+        .is_none_or(|hint| issuer.root.hint() == hint)
+        && token.revocation_ids(issuer.root).is_ok()
 }
 
 /// Whether whoever issued `token` stands behind `operation` of `holder` at `boundary` now (§12.1):
 /// a token is worth no more than its issuer. A sequenced grant needs its issuer's current right to
 /// have granted it and is bounded by the issuer's own restrictions, whichever key signed it. Any
 /// other token a member issued needs the same of that member, except that nobody needs
-/// `grant:issue` to authorize itself.
+/// `grant:issue` to authorize itself. The device that issued it must be an active device of its
+/// principal as far as this endpoint knows (§4.7), which it may know before a commit removes the
+/// device from the space.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_issuer(
     ctx: &Ctx<'_>,
@@ -105,7 +123,10 @@ pub(crate) fn check_issuer(
     boundary: rtk_policy::Boundary,
 ) -> Result<()> {
     let granted = crate::governance::issuance(record, &token.revocation_ids(issuer.root)?);
-    let Some(member) = granted.map(|grant| grant.issuer).or(issuer.member) else {
+    let Some((member, device)) = granted
+        .map(|grant| (grant.issuer, grant.device))
+        .or(issuer.member)
+    else {
         return Ok(());
     };
     let exercises = |right: &str| record.policy.exercises(member, right, ctx.now);
@@ -114,6 +135,7 @@ pub(crate) fn check_issuer(
         .unwrap_or_default();
     if ((granted.is_some() || member != holder) && !exercises("grant:issue"))
         || !rights.iter().all(|right| exercises(right.as_str()))
+        || !crate::facts::is_active(ctx, member, device)?
         || !crate::authority::issuer_permits(
             ctx, record, member, &kept, operation, boundary, declared,
         )?
@@ -129,7 +151,6 @@ pub(crate) struct Mint {
     pub rights: BTreeSet<Right>,
     pub expires: Timestamp,
     pub thread: Option<ThreadId>,
-    pub request: Option<RequestId>,
     pub constraints: BTreeSet<rtk_policy::Constraint>,
 }
 
@@ -146,8 +167,13 @@ pub(crate) fn mint(
         Some(sealed) => (open(ctx, space, sealed)?, audience.clone()),
         None => {
             let me = ctx.principal()?;
+            // Its own rights: a token this device signs is worth what its principal itself holds,
+            // so one that carries a right it has only through a grant would be refused by every
+            // checker ([`check_issuer`]). That grant's own capability serves instead.
             for right in &what.rights {
-                if !crate::authority::may(ctx, record, me, right)? {
+                if !crate::authority::may(ctx, record, me, right)?
+                    || !record.policy.exercises(me, right.as_str(), ctx.now)
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
             }
@@ -164,22 +190,17 @@ pub(crate) fn mint(
     );
     // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy matches it
     // against the operation's space.
-    claims.scopes = scopes(space, what.thread, what.request);
+    claims.scopes = scopes(space, what.thread);
     claims.constraints = what.constraints;
     claims.authority_generation = record.policy.authority_generation();
     let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
     Ok((token, issuer.root()?))
 }
 
-/// The scopes of a token for `space`, narrowed to a thread or a request where one is named.
-pub(crate) fn scopes(
-    space: SpaceId,
-    thread: Option<ThreadId>,
-    request: Option<RequestId>,
-) -> BTreeSet<String> {
+/// The scopes of a token for `space`, narrowed to a thread where one is named.
+pub(crate) fn scopes(space: SpaceId, thread: Option<ThreadId>) -> BTreeSet<String> {
     std::iter::once(format!("space:{space}"))
         .chain(thread.map(|thread| format!("thread:{thread}")))
-        .chain(request.map(|request| format!("request:{request}")))
         .collect()
 }
 
@@ -205,10 +226,26 @@ fn own_issuer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<CapabilityIssue
     let held = own(ctx, space)?;
     let sequenced = record.policy.issuers.get(&ctx.inner.device);
     if let Some(held) = held {
-        // A stay in the space that ended took the certificate with it.
-        let current = sequenced.is_none_or(|signed| *signed == held.certificate);
+        // A stay in the space that ended took the certificate with it, and somebody may have
+        // certified the key as its own since: a certificate the members refused, or would refuse,
+        // is given up for a new key.
+        let root = held.certificate.statement.root;
+        let taken = record.policy.issuers.values().any(|other| {
+            other.statement.device != ctx.inner.device && other.statement.root == root
+        });
+        let certifying = certifying(ctx, space)?;
+        let current = match sequenced {
+            Some(signed) => *signed == held.certificate,
+            None => !taken && !matches!(certifying, Some(crate::outbox::EntryState::Failed(_))),
+        };
         if current {
-            if sequenced.is_none() && !certifying(ctx, space)? {
+            let on_its_way = matches!(
+                certifying,
+                Some(
+                    crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. }
+                )
+            );
+            if sequenced.is_none() && !on_its_way {
                 certify(ctx, record, &held.certificate)?;
             }
             return open(ctx, space, &held.seed);
@@ -247,19 +284,14 @@ fn own_issuer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<CapabilityIssue
 /// The certificate's entry in the outbox, by space.
 const CERTIFYING: &str = "capability-issuer-entry";
 
-fn certifying(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    let Some(id) = ctx
+fn certifying(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<crate::outbox::EntryState>> {
+    let id = ctx
         .tx
-        .get::<crate::OutboxId>(CERTIFYING, space.as_bytes())?
-    else {
-        return Ok(false);
-    };
-    Ok(crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| {
-        matches!(
-            entry.state,
-            crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. }
-        )
-    }))
+        .get::<crate::OutboxId>(CERTIFYING, space.as_bytes())?;
+    Ok(match id {
+        Some(id) => crate::outbox::load(ctx.tx, id)?.map(|entry| entry.state),
+        None => None,
+    })
 }
 
 fn certify(ctx: &mut Ctx<'_>, record: &SpaceRecord, certificate: &Signed<IssuerKey>) -> Result<()> {
@@ -277,37 +309,18 @@ fn certify(ctx: &mut Ctx<'_>, record: &SpaceRecord, certificate: &Signed<IssuerK
     ctx.tx.put(CERTIFYING, record.space.as_bytes(), &id)
 }
 
-/// Check a certificate as every member does, on the live path and in a handed state: signed by the
-/// device it names, for this space.
-pub(crate) fn verify(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    signed: &Signed<IssuerKey>,
-    key: &VerifyingKey,
-) -> Result<()> {
-    signed.verify(key)?;
-    if signed.statement.space != space
-        || crate::facts::principal_of(ctx.tx, signed.statement.device)?
-            != Some(signed.statement.principal)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    Ok(())
-}
-
-/// Apply a sequenced certificate from `device` of `sender`. A device certifies one key for its
-/// stay in the space.
+/// Apply a sequenced certificate from `author`. A device certifies one key for its stay in the
+/// space.
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    sender: PrincipalId,
-    device: DeviceId,
+    author: &crate::state_control::Author,
     bytes: &[u8],
 ) -> Result<()> {
     let signed: Signed<IssuerKey> = rtk_codec::from_slice(bytes)?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
-    verify(ctx, space, &signed, &key)?;
-    if signed.statement.device != device || signed.statement.principal != sender {
+    let (principal, device) = (signed.statement.principal, signed.statement.device);
+    author.made(&signed, principal, device)?;
+    if signed.statement.space != space {
         return Err(Outcome::PolicyDenied.into());
     }
     let mut record = crate::space::load(ctx.tx, space)?;

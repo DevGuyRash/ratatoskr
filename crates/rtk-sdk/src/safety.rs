@@ -230,9 +230,8 @@ pub(crate) fn record_header(
     let record = crate::space::load(ctx.tx, h.space)?;
     let own = record
         .policy
-        .authority
-        .get(&requester)
-        .map(|s| s.statement.rules.inherited.clone())
+        .rules(requester)
+        .map(|rules| rules.inherited.clone())
         .unwrap_or_default();
     let parent = match h.parent_request {
         Some(parent) => constraints(ctx, h.space, parent)?,

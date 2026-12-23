@@ -727,12 +727,7 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     {
         return Ok(Some(Cause::CreatorAuthorityLost));
     }
-    let neutral = crate::authority::AuthorityRules::default();
-    let rules = record
-        .policy
-        .authority
-        .get(&d.creator)
-        .map_or(&neutral, |s| &s.statement.rules);
+    let rules = record.policy.rules(d.creator).unwrap_or_default();
     let rights = record.policy.rights_at(d.creator, ctx.now);
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked

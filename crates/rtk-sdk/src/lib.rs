@@ -154,6 +154,7 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;
 pub use newcomer::StateConfirmation;

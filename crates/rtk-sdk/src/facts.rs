@@ -497,7 +497,7 @@ pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
     // A local grant revoke is an authority input immediately. It is also retained in the signed
     // revocation feed when one is available, so every endpoint-side boundary observes the revoke
     // without waiting for a feed round trip.
-    for (id, ()) in tx.scan::<()>(kind::GRANT_REVOKED, &[])? {
+    for (id, _) in tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
         marks.revoked.insert(id);
     }
     Ok(marks)
@@ -697,6 +697,17 @@ pub(crate) fn device_key(
         .filter(|device| device.is_active())
         .map(|device| device.current_key())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+}
+
+/// Whether `device` is an active device of `principal` now, as far as this endpoint knows (§4.7): a
+/// question about what an action may rely on here, never about the state members agree on.
+pub(crate) fn is_active(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    let key = device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device);
+    Ok(crate::receive::verdict(key)?.is_ok())
 }
 
 /// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no

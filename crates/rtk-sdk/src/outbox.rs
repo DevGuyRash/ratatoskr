@@ -482,12 +482,10 @@ fn carries_content(payload: &Payload) -> Result<bool> {
             )
         }
         ControlPayload::Domain { name, .. } => {
-            !(crate::newcomer::is_state_control(name)
+            !(crate::state_control::of(payload).is_some()
                 || [
                     crate::verification::CONTROL,
                     space::ADMISSION_CONTROL,
-                    crate::rejoin::READMISSION_CONTROL,
-                    crate::space_management::LEAVE_CONTROL,
                     crate::device_rotation::DEVICE_ROTATION_CONTROL,
                     crate::identity_link::DEVICE_SET_CONTROL,
                     crate::identity_journal::IDENTITY_CONTROL,
@@ -528,10 +526,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
-    let mut burn_class = compose
-        .burn
-        .clone()
-        .unwrap_or_else(|| record.policy.default_burn.clone());
+    let mut burn_class = match &compose.burn {
+        Some(burn) => burn.clone(),
+        // The space's own state is not content: a member that reads it late needs it all the same.
+        None if crate::state_control::of(&compose.payload).is_some() => HeaderBurnClass::default(),
+        None => record.policy.default_burn.clone(),
+    };
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     crate::space_management::check_send(&record, &burn_class)?;
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
@@ -749,20 +749,14 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// Whether `payload` is an authenticated admission protocol fact. A carrier that fails its check
 /// is an ordinary message; a check that could not be made (this endpoint's own storage failing)
 /// is no such verdict and comes back as the error.
-fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
     Ok(if name == crate::space_management::LEAVE_CONTROL {
         true
     } else if name == crate::rejoin::READMISSION_CONTROL {
-        verdict(crate::rejoin::check_readmission(
-            ctx,
-            space,
-            ctx.inner.device,
-            body,
-        ))?
-        .is_ok()
+        verdict(crate::rejoin::check_own_readmission(ctx, space, body))?.is_ok()
     } else if name == space::ADMISSION_CONTROL {
         verdict(space::check_admission_data(
             ctx,
@@ -780,7 +774,7 @@ fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
 /// content-free MLS maintenance may precede confirmation of a larger content audience.
-fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }
@@ -1591,8 +1585,9 @@ impl Endpoint {
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let record = space::load(ctx.tx, entry.space)?;
-            if let Some(outcome) = crate::verification::hold(ctx, &record)?
+            // The entry stands whatever became of the space's record.
+            if let Ok(record) = space::load(ctx.tx, entry.space)
+                && let Some(outcome) = crate::verification::hold(ctx, &record)?
                 && unsealed_content(ctx.tx, &entry)?
             {
                 return Ok(OutboxStatus::Held(outcome));
@@ -1702,6 +1697,43 @@ impl Endpoint {
                 return Err(Outcome::TargetMismatch.into());
             }
             redrive_entry(ctx, submission.outbox)
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl crate::Endpoint {
+    /// Test support: queue `compose` and change its body before it is sealed, as a modified client
+    /// would.
+    pub async fn send_altered(
+        &self,
+        compose: Compose,
+        alter: impl FnOnce(&mut SealedBody) + Send + 'static,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let id = queue(ctx, compose)?;
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut body = crate::store::stored_body(&pending_body(ctx.tx, &entry)?)?;
+            alter(&mut body);
+            replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Test support: give up this device's commit in `space` before it is sent, as a client that
+    /// stops then does.
+    pub async fn abandon_commit(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let id = space::load(ctx.tx, space)?
+                .pending_commit
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            unlink_refused(ctx, &entry)?;
+            space::commit_refused(ctx, &entry)?;
+            entry.state = EntryState::Failed(Outcome::EpochStale);
+            store(ctx.tx, &entry)
         })
         .await
     }

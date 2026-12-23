@@ -274,12 +274,7 @@ impl Endpoint {
             let roster = crate::space::roster(ctx, space)?;
             let (labels, declarations) =
                 crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
-            let rules = record
-                .policy
-                .authority
-                .get(&me)
-                .map(|snapshot| snapshot.statement.rules.clone())
-                .unwrap_or_default();
+            let rules = record.policy.rules(me).unwrap_or_default().into_owned();
             let wake = ctx
                 .inner
                 .wake

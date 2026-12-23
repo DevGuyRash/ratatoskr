@@ -1988,10 +1988,10 @@ struct PlantedRecord {
     key: Vec<u8>,
 }
 impl PlantedRecord {
-    fn undecodable(member: &Member, kind: &'static str) -> Self {
+    fn undecodable(member: &Member, kind: &'static str, space: SpaceId) -> Self {
         let database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
-        let key = vec![0xff; 4];
+        let key = [space.as_bytes().as_slice(), &[0xff; 4]].concat();
         database
             .execute(
                 "INSERT INTO sdk_records(kind, key, value) VALUES (?1, ?2, x'ffff')",
@@ -2038,7 +2038,7 @@ async fn a_leave_request_that_cannot_be_read_holds_the_client() {
         .await
         .unwrap();
 
-    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave");
+    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave", space);
     let sessions = Arc::new(AtomicUsize::new(0));
     let a = BrokerClient::start(
         alice.endpoint.clone(),

@@ -333,7 +333,6 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             BTreeSet::from([rtk_policy::Right::new("send").unwrap()]),
             pki.now().saturating_add(DurationMs::from_mins(5)),
             None,
-            None,
         )
         .await
         .unwrap();

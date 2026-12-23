@@ -134,6 +134,12 @@ pub(crate) fn apply(
         (scope, andon)
     };
     let key = key(record.space, scope);
+    // Only a member's work can be stopped: one for anybody else would stay in the state for good.
+    if let AndonScope::Principal(principal) = scope
+        && !record.policy.rights.contains_key(&principal)
+    {
+        return tx.delete(kind::ANDON, &key);
+    }
     if andon.engaged() {
         tx.put(kind::ANDON, &key, &andon)
     } else {

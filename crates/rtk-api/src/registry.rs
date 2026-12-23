@@ -716,7 +716,7 @@ catalogue! {
     RoleCreate: "role.create", 5, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document naming its rights, holders and reason.";
     RoleEdit: "role.edit", 5, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.";
     RoleReplaceAuthority: "role.replace-authority", 5, RoleWriteRequest => RoleView, Identity, false, "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.";
-    GrantIssue: "grant.issue", 2, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
+    GrantIssue: "grant.issue", 3, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
     AuthorityGet: "authority.get", 1, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";

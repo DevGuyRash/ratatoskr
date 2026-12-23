@@ -317,9 +317,8 @@ fn constraints(
     let me = ctx.principal()?;
     let named = record
         .policy
-        .authority
-        .get(&me)
-        .map(|s| s.statement.rules.contained_secret_uses.clone())
+        .rules(me)
+        .map(|rules| rules.contained_secret_uses.clone())
         .unwrap_or_default();
     Ok(SecretDeliveryConstraints {
         policy_generation: record.policy.generation,

@@ -373,62 +373,6 @@ fn void(error: SdkError) -> Result<Outcome> {
     }
 }
 
-/// Apply a control of the space's own state, judged at its sequenced time (`ctx.now`, set by the
-/// caller) by inputs every member holds, so that all of them end with the same state.
-fn state_control(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    annotation: &SignedAnnotation,
-    header: &SignedHeader,
-    sender: PrincipalId,
-    name: &str,
-    bytes: &[u8],
-) -> Result<()> {
-    let device = header.statement.sender_device;
-    match name {
-        crate::newcomer::ANCHOR_CONTROL => {
-            return crate::newcomer::receive_anchor(ctx, space, device, sender, bytes);
-        }
-        crate::newcomer::REQUEST_CONTROL => {
-            return crate::newcomer::receive_request(ctx, space, device);
-        }
-        #[cfg(feature = "calls")]
-        crate::calls::CONTROL => {
-            return crate::calls::receive(ctx, annotation, header, sender, bytes);
-        }
-        crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
-            return crate::andon::apply(ctx, space, sender, name, bytes);
-        }
-        crate::capability::CONTROL => {
-            return crate::capability::receive(ctx, space, sender, device, bytes);
-        }
-        crate::authority::CONTROL => crate::authority::apply(ctx, space, bytes)?,
-        crate::governance::ROLE_CONTROL => {
-            crate::governance::apply_role_edit(
-                ctx,
-                space,
-                sender,
-                annotation.statement.seq,
-                bytes,
-            )?;
-        }
-        crate::governance::GRANT_CONTROL => {
-            crate::governance::apply_grant_issuance(ctx, space, sender, bytes)?;
-        }
-        crate::governance::GRANT_REVOKE_CONTROL => {
-            crate::governance::apply_grant_revocation(ctx, space, sender, bytes)?;
-        }
-        crate::space_management::CONTROL => {
-            crate::space_management::apply(ctx, space, sender, bytes)?;
-        }
-        _ => return Err(Outcome::Malformed.into()),
-    }
-    // What a member may do changed: a participant that lost `call:join` leaves the call here.
-    #[cfg(feature = "calls")]
-    crate::calls::authority_changed(ctx, space)?;
-    Ok(())
-}
-
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
@@ -470,10 +414,9 @@ pub(crate) fn apply_sequenced(
             // A control of the space's own state applies whatever way it arrived: it is the next
             // step of the state this device holds, so taking it can only bring that state
             // forward (§5.1), and leaving it out would part it from every other member's.
-            name if crate::newcomer::is_state_control(name) => {
+            _ if crate::state_control::of(&body.payload).is_some() => {
                 ctx.tx.raw().execute_batch("SAVEPOINT state_control")?;
-                let applied =
-                    state_control(ctx, record.space, annotation, header, sender, name, bytes);
+                let applied = crate::state_control::apply(ctx, annotation, header, body);
                 if applied.is_err() {
                     ctx.tx.raw().execute_batch("ROLLBACK TO state_control")?;
                 }
@@ -492,9 +435,6 @@ pub(crate) fn apply_sequenced(
                 ) {
                     return Ok(Some(void(error)?));
                 }
-            }
-            crate::space_management::LEAVE_CONTROL if !own && !history_only => {
-                crate::space_management::apply_leave(ctx, record, sender, bytes)?;
             }
             crate::consent::PUBLISHED_CONTROL if !history_only => {
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
@@ -541,14 +481,6 @@ pub(crate) fn apply_sequenced(
             }
             crate::delegate::CONTROL => {
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
-            }
-            crate::rejoin::READMISSION_CONTROL if !history_only => {
-                crate::rejoin::record_readmission(
-                    ctx,
-                    record.space,
-                    header.statement.sender_device,
-                    bytes,
-                )?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 // A projection that is not newer than the one held is refused alike at every
@@ -637,7 +569,9 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
             }
-            crate::device_rotation::DEVICE_ROTATION_CONTROL if !history_only && !own => {
+            // Also from a stale bundle: the statement authenticates itself and only adds to the
+            // device's history, and the commit that installs the new key waits for it.
+            crate::device_rotation::DEVICE_ROTATION_CONTROL if !own => {
                 if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
                 }

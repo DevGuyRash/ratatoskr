@@ -7051,7 +7051,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.grant.issue/2"
+    "schema": "cli.json.grant.issue/3"
   },
   "grant.list": {
     "operation": "grant.list",

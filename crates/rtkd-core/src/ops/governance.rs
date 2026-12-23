@@ -306,7 +306,6 @@ pub(super) async fn dispatch(
                     input.rights.iter().cloned().collect(),
                     input.expiry,
                     input.thread,
-                    input.request,
                 )
                 .await
                 .map_err(domain)?;
