@@ -9,7 +9,7 @@ mod common;
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
-use rtk_api::{dto::*, ops};
+use rtk_api::ops;
 use rtk_testkit::canary::Canary;
 use rtk_types::SecretHandleId;
 use serde_json::{Value, json};
@@ -82,7 +82,7 @@ async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     let origin = desk.api.origin();
 
     // ---- The laptop joins the principal ----

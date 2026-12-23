@@ -3880,9 +3880,8 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let proposal = serde_json::from_value(waiting["proposal"].clone()).unwrap();
     let request = rtk_api::dto::ProposalRequest { proposal };
     let limit = std::time::Duration::from_secs(15);
-    let shown = host
-        .client()
-        .call::<rtk_api::ops::ProposalGet>(&request, limit);
+    let client = host.client();
+    let shown = client.call::<rtk_api::ops::ProposalGet>(&request, limit);
     let rtk_api::dto::Reply::Completed { result } = shown.await.unwrap().reply else {
         panic!("the creator's proposal")
     };

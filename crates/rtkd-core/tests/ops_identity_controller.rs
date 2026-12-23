@@ -5794,7 +5794,10 @@ async fn two_daemons_of_one_principal_share_one_view() {
             wake: rtk_types::WakeLevel::None,
             wake_targets: Vec::new(),
             retention: None,
-            burn: Some(vec![rtk_types::BurnTrigger::ViewOnce]),
+            burn: Some(BurnChoice {
+                triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+                hide_until_floor: false,
+            }),
             derivative_policy: None,
         })
         .await;
