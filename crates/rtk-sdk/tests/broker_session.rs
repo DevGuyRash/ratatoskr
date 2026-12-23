@@ -22,7 +22,6 @@ use rtk_proto::{Frame, FrameTransport, PrincipalKind, TransportError};
 use rtk_sdk::{BrokerClient, Connector, OutboxStatus, SpaceKind, WssConnector};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -119,7 +118,10 @@ async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
     let space = solo(&world, &alice, &a).await;
     let handle = rtk_types::SecretHandleId::from_bytes([73; 16]);
     a.refresh_use_authority().await.unwrap();
-    let state = alice.endpoint.secret_use_state(space, handle).await;
+    let state = alice
+        .endpoint
+        .secret_use_state(space, handle, alice.principal)
+        .await;
     assert!(state.unwrap().authority_allowed);
 
     // Revoked elsewhere: only the broker knows, and it tells nobody unasked.
@@ -130,9 +132,16 @@ async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
         requested_at: alice.endpoint.now(),
     };
     let _: rtk_broker::wire::AuthorityAck = a.request(&revoke, WAIT).await.unwrap();
-    assert!(!alice.endpoint.secret_is_revoked(handle).await.unwrap());
+    let unaware = alice
+        .endpoint
+        .secret_use_state(space, handle, alice.principal)
+        .await;
+    assert!(unaware.unwrap().authority_allowed);
     a.refresh_use_authority().await.unwrap();
-    let refused = alice.endpoint.secret_use_state(space, handle).await;
+    let refused = alice
+        .endpoint
+        .secret_use_state(space, handle, alice.principal)
+        .await;
     let Err(refused) = refused else {
         panic!("a revoked secret is not used");
     };

@@ -39,7 +39,7 @@ pub struct LinkFile {
     pub assistant: Option<crate::classification::Assistant>,
     /// Services besides the gateway that see what the link's readers fetch (§13.6).
     #[serde(default)]
-    pub services: Vec<String>,
+    pub services: Vec<crate::DelegateService>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -359,11 +359,7 @@ async fn serve(
         .await?,
     );
     // The members are told of a configured delegate before it can read, like of any other.
-    for delegate in config
-        .delegates
-        .iter()
-        .chain(config.links.iter().map(|link| &link.delegate))
-    {
+    for delegate in &config.delegates {
         // One that expired or was revoked since is out of service; the others are not.
         let admitted = match token(&delegate.token_file) {
             Ok(token) => {

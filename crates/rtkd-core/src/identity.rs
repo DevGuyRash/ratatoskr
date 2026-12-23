@@ -1806,7 +1806,9 @@ pub(crate) async fn enroll_link(
                 )
                 .await
                 .map_err(domain)?;
-            if let Err(error) = publish_principal(endpoint, &client, &authority, principal).await {
+            if let Err(error) =
+                publish_principal(endpoint, &client, &authority, principal, None).await
+            {
                 tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
             }
             completed(
