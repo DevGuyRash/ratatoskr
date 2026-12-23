@@ -1323,11 +1323,16 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
-        // A command is its signer's own proposal, where that signature addresses it to this bridge:
-        // anyone who received the mail could have sent it here. One nobody signed is anybody's words.
-        let command = mail.operation.clone().and_then(|operation| {
+        // A command is its signer's own proposal; one nobody signed is anybody's words. One whose
+        // signature does not say for whom is neither: anyone who received the mail could have sent
+        // it here in its author's name, so nothing acts on it.
+        let signed = matches!(mail.trust, Trust::MemberVerified { .. });
+        let command = mail
+            .operation
+            .clone()
+            .filter(|_| !(signed && mail.recipients_unsigned));
+        let command = command.map(|operation| {
             let signer = match &mail.trust {
-                Trust::MemberVerified { .. } if mail.recipients_unsigned => return None,
                 Trust::MemberVerified { principal } => Some(*principal),
                 _ => None,
             };
@@ -1336,7 +1341,7 @@ impl Ingest {
                 workspace: event.namespace.clone(),
                 user: mail.from.clone(),
             };
-            Some((signer, account, operation))
+            (signer, account, operation)
         });
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event_id.clone())

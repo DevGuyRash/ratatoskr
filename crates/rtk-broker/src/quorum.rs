@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_types::{DurationMs, MessageRef, PrincipalId, RequestId, Seq, SpaceId, Timestamp};
-use rtk_wake::{QuorumDecision, QuorumWake};
+pub use rtk_wake::QuorumDecision;
+use rtk_wake::QuorumWake;
 use serde::{Deserialize, Serialize};
 
 /// The most conditions on one message or request, of all members and of one.

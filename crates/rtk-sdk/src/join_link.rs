@@ -256,6 +256,17 @@ pub(crate) fn uses(link: &Declaration) -> u32 {
     link.uses.unwrap_or(1)
 }
 
+/// Whether a space like this has join links like `link`. The membership of any other kind of space is
+/// locked (§6.11), a template that keeps `send` from its members has nothing to give a guest, and
+/// who joins where the host must stay out is compared first.
+fn allowed(policy: &SpacePolicy, link: &Declaration) -> bool {
+    policy.kind == SpaceKind::Group
+        && policy.recovery.is_none()
+        && !policy.policy.publishers_only
+        && (policy.policy.min_label != ConfidentialityLabel::HostConfidential
+            || link.approve_on_redeem)
+}
+
 /// Every check a join link passes, at its creator and at every member at its sequenced time. The
 /// right to create it is the caller's to check. `manifest` is the digest of the manifest shown
 /// with it.
@@ -296,14 +307,7 @@ pub(crate) fn check_declaration(
         return Err(Outcome::Malformed.into());
     }
     rtk_types::Param::TicketLifetime.check(rtk_types::defaults::Value::Duration(lifetime))?;
-    // The membership of any other kind of space is locked (§6.11), and a template that keeps
-    // `send` from its members has nothing to give a guest.
-    if policy.kind != SpaceKind::Group
-        || policy.recovery.is_some()
-        || policy.policy.publishers_only
-        || (policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            && !link.approve_on_redeem)
-    {
+    if !allowed(policy, link) {
         return Err(Outcome::PolicyDenied.into());
     }
     let links = &policy.join_links;
@@ -449,6 +453,29 @@ pub(crate) fn departed(policy: &mut SpacePolicy, principal: PrincipalId) {
     for link in own {
         links.close(link);
     }
+}
+
+/// A sequenced change of what members may do, applied at `at`, left some links without what
+/// [`SpacePolicy::stands`] asks, or the space without what lets a link be. They end for good:
+/// what gives the right back later gives back no link (§13.6, §13.8).
+pub(crate) fn close_fallen(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    let policy = &record.policy;
+    let fallen: Vec<_> = policy
+        .join_links
+        .open
+        .iter()
+        .map(|(id, held)| (*id, &held.declaration.statement))
+        .filter(|(_, link)| !policy.stands(link, at) || !allowed(policy, link))
+        .map(|(id, _)| id)
+        .collect();
+    if fallen.is_empty() {
+        return Ok(());
+    }
+    for link in &fallen {
+        record.policy.join_links.close(*link);
+    }
+    changed(ctx, &record)
 }
 
 /// The links and guests in a handed policy. Every open link is checked against its creator's

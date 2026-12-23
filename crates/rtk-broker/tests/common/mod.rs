@@ -92,6 +92,7 @@ macro_rules! on_both {
 /// A pinned org with its identity authority.
 pub struct Org {
     pub id: OrgId,
+    pub root: SigningKey,
     authority: SigningKey,
     pub anchor: TrustAnchor,
 }
@@ -177,28 +178,30 @@ impl Org {
             &root,
         )
         .unwrap();
+        let anchor = TrustAnchor {
+            org: id,
+            root: root.verifying_key(),
+            authorities: vec![certificate],
+            namespace: Some(
+                Signed::sign(
+                    rtk_identity::OrgNamespace {
+                        org: id,
+                        domain: "example.test".into(),
+                        root_generation: 0,
+                    },
+                    &root,
+                )
+                .unwrap(),
+            ),
+            probationary,
+            generation: 0,
+            signers: None,
+        };
         Self {
             id,
+            root,
             authority,
-            anchor: TrustAnchor {
-                org: id,
-                root: root.verifying_key(),
-                authorities: vec![certificate],
-                namespace: Some(
-                    Signed::sign(
-                        rtk_identity::OrgNamespace {
-                            org: id,
-                            domain: "example.test".into(),
-                            root_generation: 0,
-                        },
-                        &root,
-                    )
-                    .unwrap(),
-                ),
-                probationary,
-                generation: 0,
-                signers: None,
-            },
+            anchor,
         }
     }
 
@@ -589,7 +592,11 @@ pub trait Running: Send + Sync {
         org: OrgId,
         checkpoint: rtk_kt::CheckpointNote,
     ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -660,8 +667,16 @@ where
         ))
     }
 
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
-        Broker::kt_append(self, identifier, entry, now()).unwrap();
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            Broker::kt_append(self, identifier, entry, now())
+                .await
+                .unwrap();
+        })
     }
 
     fn attach_sink(
@@ -1420,6 +1435,8 @@ pub struct Client {
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
     pub session: SessionId,
+    /// When the session has to be established again.
+    pub expires: Timestamp,
     session_key: SigningKey,
     batch: u64,
     corr: u64,
@@ -1547,6 +1564,7 @@ impl Client {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;
@@ -1573,6 +1591,7 @@ impl Client {
             reader,
             id: id.clone(),
             session: ready.session,
+            expires: ready.expires,
             session_key,
             batch: 0,
             corr: 100,
@@ -2630,6 +2649,7 @@ impl Https {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         let reply = send(
             &mut sender,

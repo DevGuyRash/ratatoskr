@@ -88,6 +88,9 @@ pub(crate) mod kind {
     pub const IMPORT_PROGRESS: &str = "import-progress";
     pub const DENIAL_OUT: &str = "denial-out";
     pub const NOTICE: &str = "notice";
+    /// Messages whose alarm or cancellation this endpoint applied when they were sequenced, by
+    /// `space ‖ seq`: rights that change later do not change what one did.
+    pub const TOOK_EFFECT: &str = "took-effect";
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
@@ -163,6 +166,8 @@ pub(crate) mod kind {
     pub const DENIAL_SENT: &str = "denial-sent";
     pub const THREAD_SUBSCRIPTION: &str = "thread-subscription";
     pub const REPLIED_TO: &str = "replied-to";
+    /// The latest reply by another member to each message of this principal.
+    pub const ANSWERED: &str = "answered";
     pub const CO_DEVICES: &str = "co-devices";
     pub const MENTION_RESULT: &str = "mention-result";
     pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";

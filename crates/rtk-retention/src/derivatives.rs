@@ -555,8 +555,21 @@ pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> Str
             }
         })
         .collect();
+    let time = utc(at);
+    format!("attested by {authority} at {time}; content no longer available.")
+}
+
+/// What a view says of a message whose sender chose `hide-until-floor` (§8.3).
+pub fn hide_until_floor_label(floor: Timestamp) -> String {
+    format!(
+        "A burn trigger hides this message from every view at once. It is deleted at the retention floor, {}.",
+        utc(floor)
+    )
+}
+
+fn utc(at: Timestamp) -> String {
     let millis = at.as_millis();
-    let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
         .ok()
         .and_then(|at| {
             at.format(&time::format_description::well_known::Rfc3339)
@@ -571,8 +584,7 @@ pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> Str
                 (millis / 1_000) % 60,
                 millis % 1_000,
             )
-        });
-    format!("attested by {authority} at {time}; content no longer available.")
+        })
 }
 
 // Compare with the payload's actual text/data fields, never metadata, opening keys or an

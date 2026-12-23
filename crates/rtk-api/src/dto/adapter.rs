@@ -90,6 +90,9 @@ pub struct FileDropView {
     pub directory: String,
     /// Messages in the directory now.
     pub messages: u32,
+    /// Unread messages that are not there: held, burned, or readable only a limited number of
+    /// times.
+    pub withheld: u32,
     /// Why nothing is written, for example `policy-denied` where another account could write
     /// to the directory or one above it.
     #[schemars(with = "Option<Via<Outcome>>")]

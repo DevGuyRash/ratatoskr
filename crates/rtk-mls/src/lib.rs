@@ -27,7 +27,9 @@ mod storage;
 pub use error::Error;
 pub use group::*;
 pub use history::*;
-pub use identity::{DeviceSigner, KeyPackage, Validation, VerifiedJoinConsent};
+pub use identity::{
+    DeviceSigner, KEY_PACKAGE_LIFETIME, KeyPackage, Validation, VerifiedJoinConsent,
+};
 pub use openmls_rust_crypto::RustCrypto;
 pub use policy::{GroupPolicy, MembershipLock, REQUIREMENTS_EXTENSION};
 pub use profile::{ApprovedProfiles, Profile, ProfileRegistry, SuiteApproval};

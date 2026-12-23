@@ -203,3 +203,34 @@ pub fn rights(names: &[&str]) -> BTreeSet<Right> {
 pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
 }
+
+/// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
+pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
+    let alice = &world.alice.endpoint;
+    let given = alice
+        .extend_authority(&world.client, space, who.principal, rights(names))
+        .await
+        .unwrap();
+    applied(world, space, who, given).await;
+}
+
+/// The space's owner states `who`'s rights anew: exactly `names`.
+pub async fn restate(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights(names)),
+        ..Default::default()
+    };
+    let alice = &world.alice.endpoint;
+    let stated = alice.publish_authority(space, who.principal, rules).await;
+    applied(world, space, who, stated.unwrap()).await;
+}
+
+async fn applied(world: &World, space: SpaceId, who: &Member, sent: rtk_sdk::OutboxId) {
+    let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
+    for at in [&who.endpoint, &world.alice.endpoint] {
+        eventually(at, || async {
+            at.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+}

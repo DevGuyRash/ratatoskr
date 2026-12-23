@@ -21,12 +21,14 @@ pub struct ReleaseConfiguration {
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    /// As in [`ReleaseRecord`]: installations that skipped releases need another proof each.
+    pub consistency: BTreeMap<u64, Vec<u8>>,
     #[serde(with = "serde_bytes")]
     pub artifact: Vec<u8>,
 }
 
 /// The largest package, and so the largest executable, the channel delivers.
-const MAX_PACKAGE: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 /// What the release's signers, log and witnesses say about an artifact delivered beside it, for an
 /// installer that is given both as files.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,12 +232,13 @@ pub async fn refresh(
         let ReleasePackage {
             update,
             rotations,
+            consistency,
             artifact,
         } = package;
         let record = ReleaseRecord {
             update,
             rotations,
-            consistency: BTreeMap::new(),
+            consistency,
         };
         accept(&mut channel, &record, &artifact, now)?;
         let parent = destination

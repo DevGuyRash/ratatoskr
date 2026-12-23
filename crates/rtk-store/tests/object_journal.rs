@@ -377,47 +377,49 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 #[path = "common/qualified_journal.rs"]
 mod qualified;
 
+/// A lost answer does not leave the caller guessing: the store is asked, and a write that has not
+/// landed by then can never land.
 #[tokio::test]
-async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
+    use std::sync::atomic::Ordering::SeqCst;
     let _serial = SERIAL.lock().await;
-    use rtk_types::HasOutcome;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(&endpoint, client).await.unwrap();
+    let scope = Scope::Deployment;
     let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
     journal
-        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .advance_generation(scope, lease.generation, lease.holder)
         .await
         .unwrap();
-    state
-        .lose_head_ack
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let error = journal
-        .append_cas(
-            Scope::Deployment,
-            1,
-            lease,
-            EntryHash::GENESIS,
-            DedupKey([1; 32]),
-            vec![1],
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.outcome().to_string(), "outcome-unknown");
-    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    // The write landed and only its answer was lost.
+    state.lose_head_ack.store(true, SeqCst);
+    let append = |position, prev, key: u8| {
+        journal.append_cas(scope, position, lease, prev, DedupKey([key; 32]), vec![key])
+    };
+    let AppendOutcome::Committed(head) = append(1, EntryHash::GENESIS, 1).await.unwrap() else {
+        panic!("a landed write is committed");
+    };
+    assert_eq!(journal.head(scope).await.unwrap(), head);
     assert!(matches!(
-        journal
-            .append_cas(
-                Scope::Deployment,
-                1,
-                lease,
-                EntryHash::GENESIS,
-                DedupKey([1; 32]),
-                vec![1]
-            )
-            .await
-            .unwrap(),
+        append(1, EntryHash::GENESIS, 1).await.unwrap(),
         AppendOutcome::Deduplicated(_)
     ));
+    // The write is still on its way when its connection is lost.
+    state.delay_head_write.store(true, SeqCst);
+    assert!(matches!(
+        append(2, head.hash, 2).await,
+        Err(StoreError::Unavailable)
+    ));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        journal.head(scope).await.unwrap(),
+        head,
+        "what was reported as not committed stays so"
+    );
+    let AppendOutcome::Committed(head) = append(2, head.hash, 2).await.unwrap() else {
+        panic!("the retry commits");
+    };
+    assert_eq!(head.position, 2);
     task.abort();
     let _ = task.await;
 }

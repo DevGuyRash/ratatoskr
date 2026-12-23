@@ -35,7 +35,9 @@ const REVIEWED: [&str; 8] = [
 async fn open(env: &Env) -> Custodian {
     let mut config = env.config();
     config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
-    Custodian::open(config).await.unwrap()
+    let custodian = Custodian::open(config).await.unwrap();
+    custodian.vouch_for_recipients();
+    custodian
 }
 
 fn enumeration(value: &str) -> ParameterRule {

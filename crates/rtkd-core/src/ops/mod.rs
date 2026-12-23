@@ -480,12 +480,14 @@ pub async fn dispatch_with_caller(
         | SpaceUpdate
         | SpaceAutoAdmit
         | SpaceLeave
+        | SpaceClose
         | SpaceInvite
         | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
         | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
         | TemplateList
@@ -494,10 +496,12 @@ pub async fn dispatch_with_caller(
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
             thread::dispatch(operation, request, context).await
         }
-        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
-        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
-        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
+        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
+        | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
+        | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
+        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
+            Box::pin(message::dispatch(operation, request, context)).await
+        }
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
         BackupCreate | BackupRestore | BackupRead => {
@@ -694,5 +698,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         verification: verification_view(info),
+        size_buckets: info.size_buckets.clone(),
+        closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
+            by: closed.closer,
+            at: closed.at,
+        }),
     }
 }

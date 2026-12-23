@@ -685,6 +685,20 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
     }
     let (_, now) = run(&["show", "monitoring"], None).await;
     assert_eq!(now["value"]["broker"], "https://one.example");
+    // A link would be replaced by a file and its target left as it was.
+    #[cfg(unix)]
+    {
+        let target = state.join("elsewhere.rce");
+        std::fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        let held = std::fs::read(&target).unwrap();
+        let (written, reply) = run(&["write", "monitoring"], Some(&now)).await;
+        assert!(!written, "{reply}");
+        assert_eq!(std::fs::read(&target).unwrap(), held);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&target, &file).unwrap();
+    }
 
     let network = serde_json::json!({
         "ca": format!("base64:{}", data_encoding::BASE64.encode(

@@ -100,17 +100,19 @@ pub(super) async fn dispatch(
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
             compose.derivative_policy = input.derivative_policy.unwrap_or_default();
-            compose.burn = input.burn.map(|triggers| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(triggers),
-                hide_until_floor: false,
+            compose.burn = input.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(burn.triggers),
+                hide_until_floor: burn.hide_until_floor,
             });
             let queued_send = endpoint
                 .endpoint()
                 .send_idempotent(compose, input.idempotency_key, intent)
                 .await;
             // A one-command client shuts its daemon down as soon as we reply. Let the
-            // resumed local sequencer acknowledge the message while it is still running.
-            if context.embedded_broker
+            // resumed local sequencer acknowledge the message while it is still running. Whoever
+            // asks to wake somebody waits for a remote one too: only its answer says whether it
+            // did (§11.2).
+            if (context.embedded_broker || input.wake != rtk_types::WakeLevel::None)
                 && let Ok(id) = &queued_send
                 && let Ok(client) = endpoint.sequencer().await
             {
@@ -137,7 +139,11 @@ pub(super) async fn dispatch(
                         );
                     }
                     Err(error) if error.outcome() != Outcome::DurablyQueued => {
-                        return Err(domain(error));
+                        let status = endpoint.endpoint().outbox_status(*id).await;
+                        // What a held message waits for is told below, as for any queued one.
+                        if !matches!(status, Ok(rtk_sdk::OutboxStatus::Held(_))) {
+                            return Err(domain(error));
+                        }
                     }
                     _ => {}
                 }
@@ -202,6 +208,21 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
+        }
+        (OperationId::MessageReshare, Request::MessageReshare(input)) => {
+            reshare(operation, input, &endpoint, &context).await
+        }
+        (OperationId::BurnOwnCopy, Request::BurnOwnCopy(input)) => {
+            entry(&endpoint, input.message).await?;
+            endpoint
+                .endpoint()
+                .burn_own_copy(input.message)
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::completed(operation, input)
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
             let blobs = endpoint.sequencer().await?;
@@ -464,6 +485,59 @@ async fn require_attachment_read(
         return Err(Error::refused(Outcome::NotVisible, "attachment read right"));
     }
     Ok(())
+}
+
+/// Queue the copies for the newcomers and wait for the broker to sequence them.
+async fn reshare(
+    operation: OperationId,
+    input: rtk_api::dto::ReshareRequest,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let intent = intent_digest(operation, &input)?;
+    let queued = endpoint
+        .endpoint()
+        .reshare(
+            input.messages,
+            input.to.into_iter().collect(),
+            input.idempotency_key,
+            intent,
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    let pending = || {
+        crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some("the copies are queued; they are sent when the broker is reachable"),
+        )
+    };
+    let Ok(client) = endpoint.sequencer().await else {
+        return pending();
+    };
+    client.flush();
+    let mut results = Vec::new();
+    for id in queued {
+        match client
+            .wait_accepted(id, std::time::Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::DurablyQueued => return pending(),
+            Err(error) => return Err(domain(error)),
+        }
+        results.push(rtk_api::dto::SendResult {
+            message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
+            requested: rtk_types::WakeLevel::None,
+            granted: rtk_types::WakeLevel::None,
+            wake_outcome: None,
+        });
+    }
+    crate::api::completed(operation, results)
 }
 
 async fn cross_post(

@@ -195,6 +195,7 @@ impl AgentWorker {
             self.tasks.spawn(file_drop::run(
                 context.clone(),
                 agent.clone(),
+                activates,
                 self.stop.clone(),
             ));
         }
@@ -494,15 +495,14 @@ struct Ended {
     class: Option<RunClass>,
 }
 
-async fn launch_and_wait(
+/// The briefing and the settings of a run, and the messages its briefing shows.
+async fn prepare(
     context: &Arc<DispatchContext>,
     agent: &Agent,
-    stop: &CancellationToken,
     run: ActivationId,
     wakes: &[Dispatched],
-    token: rtk_ipc::ClientToken,
-) -> Result<Ended> {
-    let endpoint = agent.runtime.endpoint();
+    token: &rtk_ipc::ClientToken,
+) -> Result<(Activation, Vec<rtk_types::MessageRef>)> {
     let briefing = briefing::assemble(
         context,
         &agent.runtime,
@@ -512,20 +512,44 @@ async fn launch_and_wait(
         RUN_LIMIT,
     )
     .await?;
-    let id = token.id();
-    let directory = directory(&agent.state_dir, run);
     let activation = Activation::authorize(
         agent.runtime.principal(),
         wakes.iter().map(|wake| &wake.message_value),
-        settings(context, agent, &token).await?,
+        settings(context, agent, token).await?,
         &briefing,
-        directory.clone(),
+        directory(&agent.state_dir, run),
     )
     .map_err(domain)?;
+    Ok((activation, briefing.shown))
+}
+
+async fn launch_and_wait(
+    context: &Arc<DispatchContext>,
+    agent: &Agent,
+    stop: &CancellationToken,
+    run: ActivationId,
+    wakes: &[Dispatched],
+    token: rtk_ipc::ClientToken,
+) -> Result<Ended> {
+    let endpoint = agent.runtime.endpoint();
+    let id = token.id();
+    let (activation, shown) = match prepare(context, agent, run, wakes, &token).await {
+        Ok(prepared) => prepared,
+        // An attempt like any other: counted, retried with growing delays, and shown.
+        Err(error) => {
+            return Ok(Ended {
+                settlement: ActivationEnd::Failed(error.outcome()),
+                run: Some(RunEnd::StartFailed(format!(
+                    "it could not be prepared: {error}"
+                ))),
+                class: None,
+            });
+        }
+    };
     drop(token);
     rtk_env::failpoint!("agent.prepared").map_err(domain)?;
     endpoint
-        .start_activation(run, briefing.shown)
+        .start_activation(run, shown)
         .await
         .map_err(domain)?;
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;

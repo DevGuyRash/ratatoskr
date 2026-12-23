@@ -220,10 +220,18 @@ pub(crate) fn apply(
         _ => true,
     };
     let seq = annotation.statement.seq;
+    if changes_rights {
+        // A right can have run out by itself since the last change, and come back with this one.
+        crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+    }
     let before = crate::newcomer::state_size(ctx, space)?;
+    if changes_rights {
+        crate::contradiction::administrators(ctx, space, false)?;
+    }
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
-            crate::andon::apply(ctx, space, author.principal, name, bytes)?;
+            let message = annotation.statement.message_ref();
+            crate::andon::apply(ctx, message, author.principal, name, bytes)?;
             Effect::Bounded
         }
         crate::capability::CONTROL => {
@@ -270,9 +278,10 @@ pub(crate) fn apply(
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
-        let at = annotation.statement.delivered_at;
-        crate::contradiction::administrators(ctx, space, at, false)?;
+        crate::contradiction::administrators(ctx, space, false)?;
+        crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
         // A bridge stays attached only while its attacher may attach one.
+        let at = annotation.statement.delivered_at;
         crate::bridge_approval::follow(ctx, space, &roster, (seq, at))?;
         // What a member may do changed: a participant that lost `call:join` leaves the call here.
         #[cfg(feature = "calls")]

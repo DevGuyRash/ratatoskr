@@ -246,7 +246,9 @@ pub const MEMBERS_WORD: &str = "asserted by the member that brought it in, not b
 /// Wait until `reader` is told `expected` of who vouches for the external message that says `text`.
 #[allow(dead_code)]
 pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expected: &str) {
-    sdk::eventually(&reader.endpoint, || async {
+    let mut told = None;
+    // A daemon's worker says it again in one of its rounds.
+    for _ in 0..600 {
         for row in reader.endpoint.history(space).await.unwrap() {
             let Ok(view) = reader.endpoint.bridge_message(row.message).await else {
                 continue;
@@ -260,12 +262,15 @@ pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expect
                 .await
                 .unwrap();
             if String::from_utf8_lossy(&read.body).contains(text) {
-                return read.statement() == expected;
+                told = Some(read.statement());
             }
         }
-        false
-    })
-    .await;
+        if told.as_deref() == Some(expected) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("{text:?} is told as {told:?}, not {expected:?}");
 }
 /// What the space approves for an attachment: how many of its humans must approve, how many
 /// messages the attachment may carry and for how many hours.

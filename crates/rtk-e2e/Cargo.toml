@@ -27,7 +27,7 @@ rtk-ipc.workspace = true
 rtkd-core = { workspace = true, features = ["notify", "test-support"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
-rtk-custodian.workspace = true
+rtk-custodian = { workspace = true, features = ["test-support"] }
 rtk-webhooks.workspace = true
 rtk-bridges = { workspace = true, features = ["slack"] }
 hmac.workspace = true

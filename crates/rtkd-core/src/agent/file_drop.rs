@@ -7,7 +7,8 @@
 use super::{Agent, TICK, briefing, domain};
 use crate::ops::DispatchContext;
 use crate::{Error, Result};
-use rtk_adapters::file_drop::FileDrop;
+use rtk_adapters::AdapterError;
+use rtk_adapters::file_drop::{FileDrop, Shown};
 use rtk_sdk::InboxState;
 use rtk_types::{HasOutcome, Outcome, WakeTier};
 use rtk_wake::NotificationFlags;
@@ -18,8 +19,17 @@ use tokio_util::sync::CancellationToken;
 
 /// The most messages the directory holds; more wait in the inbox.
 const MAX_FILES: usize = 256;
+/// The unread messages one pass looks at. More than the directory holds, because some cannot be
+/// written and must not keep out the ones after them.
+const MAX_CONSIDERED: usize = 16 * MAX_FILES;
 
-pub(super) async fn run(context: Arc<DispatchContext>, agent: Agent, stop: CancellationToken) {
+/// `activates` says that wakes start the agent's command, which then takes them first.
+pub(super) async fn run(
+    context: Arc<DispatchContext>,
+    agent: Agent,
+    activates: bool,
+    stop: CancellationToken,
+) {
     let Some(directory) = agent.config.file_drop.clone() else {
         return;
     };
@@ -27,18 +37,20 @@ pub(super) async fn run(context: Arc<DispatchContext>, agent: Agent, stop: Cance
     let principal = agent.runtime.principal();
     loop {
         changes.mark_unchanged();
-        let (messages, outcome) = match pass(&agent, &directory).await {
-            Ok(messages) => (messages, None),
+        let (written, outcome) = match pass(&agent, &directory, activates).await {
+            Ok(written) => (written, None),
             Err(error) => {
                 tracing::warn!(outcome = %error.outcome(), "file drop is behind its inbox");
-                (0, Some(error.outcome()))
+                (Written::default(), Some(error.outcome()))
             }
         };
+        let count = |count| u32::try_from(count).unwrap_or(u32::MAX);
         let view = rtk_api::dto::FileDropView {
             directory: directory.display().to_string(),
-            messages: u32::try_from(messages).unwrap_or(u32::MAX),
+            messages: count(written.messages),
+            withheld: count(written.withheld),
             outcome,
-            protection: protection(&directory, &agent),
+            protection: protection(&directory, activates && !agent.config.confined),
         };
         context
             .lifecycle
@@ -52,71 +64,92 @@ pub(super) async fn run(context: Arc<DispatchContext>, agent: Agent, stop: Cance
     }
 }
 
-/// Bring the directory in step. The number of messages it holds.
-async fn pass(agent: &Agent, directory: &Path) -> Result<usize> {
+/// What a pass left in the directory.
+#[derive(Default)]
+struct Written {
+    messages: usize,
+    /// Unread messages that are not there: held, burned, or readable only so often.
+    withheld: usize,
+}
+
+/// Bring the directory in step. It ends early only for the directory or the store; what concerns
+/// one message leaves out that message alone.
+async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Written> {
     let endpoint = agent.runtime.endpoint();
     let path = directory.to_owned();
     let drop = blocking(move || FileDrop::open(&path)).await?;
-    let unread = endpoint.unacknowledged(MAX_FILES).await.map_err(domain)?;
+    let unread = endpoint
+        .unacknowledged(MAX_CONSIDERED)
+        .await
+        .map_err(domain)?;
     let wanted: BTreeSet<_> = unread.iter().map(|unread| unread.entry.message).collect();
-    let (drop, held) = blocking(move || {
+    let (mut drop, held) = blocking(move || {
         let mut held = BTreeSet::new();
         for path in drop.records()? {
-            let record = FileDrop::read(&path)?;
-            if wanted.contains(&record.message) {
-                held.insert(record.message);
-            } else {
-                drop.remove(&record.message)?;
+            match FileDrop::read(&path) {
+                Ok(record) if wanted.contains(&record.message) => {
+                    held.insert(record.message);
+                }
+                Ok(record) => {
+                    drop.remove(&record.message)?;
+                }
+                Err(AdapterError::InvalidInput(_) | AdapterError::RecordTooLarge) => {
+                    drop.discard(&path)?;
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok((drop, held))
     })
     .await?;
-    let mut drop = drop;
-    let mut messages = held.len();
-    let activates = agent.config.command.is_some();
+    let mut written = Written {
+        messages: held.len(),
+        withheld: 0,
+    };
     for unread in unread {
         let entry = unread.entry;
         // An activated agent's wakes are taken by its next run; its file follows.
-        if held.contains(&entry.message)
-            || unread.limited_views
-            || (activates && entry.state == InboxState::Pending)
-        {
+        if held.contains(&entry.message) || (activates && entry.state == InboxState::Pending) {
             continue;
         }
-        let dispatched = match endpoint.dispatch(entry.message).await {
-            Ok(dispatched) => dispatched,
-            // Held, burned or paused: it is not this agent's to read now.
-            Err(error)
-                if matches!(
-                    error.outcome(),
-                    Outcome::PolicyDenied
-                        | Outcome::BurnedBeforeDelivery
-                        | Outcome::ViewConsumedUnconfirmed
-                        | Outcome::NotVisible
-                        | Outcome::BundleStale
-                        | Outcome::OfflineStale
-                        | Outcome::Failed
-                ) =>
-            {
+        if written.messages >= MAX_FILES {
+            break;
+        }
+        if unread.limited_views {
+            written.withheld += 1;
+            continue;
+        }
+        let shown = async {
+            let dispatched = endpoint.dispatch(entry.message).await.map_err(domain)?;
+            Ok::<_, Error>(
+                briefing::content(&agent.runtime, entry.message)
+                    .await?
+                    .map(|content| (dispatched, content)),
+            )
+        };
+        let (dispatched, content) = match shown.await {
+            Ok(Some(shown)) => shown,
+            Ok(None) => {
+                written.withheld += 1;
                 continue;
             }
-            Err(error) => return Err(domain(error)),
-        };
-        let Some(content) = briefing::content(&agent.runtime, entry.message).await? else {
-            continue;
+            Err(error) => {
+                tracing::debug!(outcome = %error.outcome(), "a message is not in the file drop");
+                written.withheld += 1;
+                continue;
+            }
         };
         let flags = NotificationFlags {
             mentioned: entry.mentioned,
             replied_to: entry.replied_to,
         };
+        let shown = Shown {
+            text: content.text,
+            origin: content.origin,
+            host_readable: content.host_readable,
+        };
         drop = blocking(move || {
-            drop.write_as(
-                &dispatched.message_value,
-                dispatched.sender,
-                content.text,
-                flags,
-            )?;
+            drop.write_as(&dispatched.message_value, dispatched.sender, shown, flags)?;
             Ok(drop)
         })
         .await?;
@@ -124,9 +157,9 @@ async fn pass(agent: &Agent, directory: &Path) -> Result<usize> {
             .dispatch_attempted(entry.message, WakeTier::F)
             .await
             .map_err(domain)?;
-        messages += 1;
+        written.messages += 1;
     }
-    Ok(messages)
+    Ok(written)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -139,8 +172,8 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// What the directory's permissions exclude, and whom they cannot (§11.6: the limit is stated).
-fn protection(directory: &Path, agent: &Agent) -> String {
-    let own_account = agent.config.command.is_some() && !agent.config.confined;
+/// `own_account` says that the agent is started as the daemon's own user.
+fn protection(directory: &Path, own_account: bool) -> String {
     #[cfg(unix)]
     let shared = {
         use std::os::unix::fs::MetadataExt;
