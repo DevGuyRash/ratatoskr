@@ -177,10 +177,6 @@ pub enum EnrollAs {
 }
 
 impl EndpointRuntime {
-    /// The directory this endpoint keeps its state in.
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
     pub async fn open(state_dir: &Path) -> Result<Self> {
         Self::open_as(state_dir, &EnrollAs::Agent).await
