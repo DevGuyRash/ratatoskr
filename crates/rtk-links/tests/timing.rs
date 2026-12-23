@@ -21,7 +21,6 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     let clock = rtk_env::ManualClock::new(NOW);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
     let store = LinkStore {
-        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),
@@ -105,16 +104,22 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     let (live, _) = activate(spec(90, LinkLevel::L1, LinkVerb::Post));
     let d = live.declaration();
     let deposit = dropbox::Deposit::seal_external(d, b"data").unwrap();
-    let (screen, receiver) = screened_deposit(d, &deposit);
     let start = tokio::time::Instant::now();
+    let claim = rtk_links::gateway::PostRequest {
+        request: RequestId::from_bytes([90; 16]),
+        link: d.link,
+        space: d.space,
+        deposit_digest: deposit.digest().unwrap(),
+        expiry: d.expiry,
+        ip: IpClass::Unknown,
+    };
     assert!(
         store
-            .deposit(
-                request(Method::Post),
-                &deposit,
-                |_, _| async { Ok((screen, receiver)) },
-                Some(&credential),
-                hidden_facts(),
+            .post_through_gateway(
+                Signed::sign(claim, &signer()).unwrap(),
+                certificate(),
+                deposit,
+                &facts(),
                 &broker
             )
             .await

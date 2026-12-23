@@ -56,6 +56,14 @@ pub struct Custody {
 impl Custody {
     /// A custodian that may reach exactly `origins`, all on this host, under `ca`.
     pub async fn start(ca: &rtk_testkit::TestCa, origins: &[String]) -> Self {
+        Self::claiming(CustodianClass::Sc2, ca, origins).await
+    }
+    /// The same, declaring `class`.
+    pub async fn claiming(
+        class: CustodianClass,
+        ca: &rtk_testkit::TestCa,
+        origins: &[String],
+    ) -> Self {
         let dir = rtk_testkit::private_tempdir().unwrap();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -90,7 +98,7 @@ impl Custody {
             conformance: ConformanceInput {
                 issued_at: clock.now(),
                 facts: Conformance {
-                    claimed: CustodianClass::Sc2,
+                    claimed: class,
                     signed_build_statement: true,
                     kt_digest_bound: true,
                     every_construction_listed: true,
@@ -105,9 +113,10 @@ impl Custody {
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-            // Listed as reviewed so that the credential's class is MRA-3. A shipped custodian lists
-            // no such review, and its creator accepts the use as reveal-equivalent instead.
-            reviewed_adapters: ["bridge-platform", "webhook-v1", "webhook-verify"]
+            // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
+            // shipped custodian lists no review: its creator accepts each use as
+            // reveal-equivalent instead, as the webhook secrets here do.
+            reviewed_adapters: ["bridge-platform"]
                 .map(rtk_custodian::adapter::review_identity)
                 .into(),
         })
@@ -145,6 +154,53 @@ impl Custody {
             task,
             _dir: dir,
         }
+    }
+    /// The custodian as a daemon on another machine reaches it (PRD §17.5, SC-1).
+    #[allow(dead_code)]
+    pub async fn remote(&self, files: &Path) -> rtkd_core::custody::CustodianPeer {
+        use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
+        let ca = rtk_testkit::TestCa::new();
+        let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // It serves until the test's runtime ends.
+        tokio::spawn(rtk_custodian::remote::serve_remote(
+            self.custodian.clone(),
+            listener,
+            TlsIdentity::from_pkcs8(
+                server.chain(),
+                Zeroizing::new(server.key_der().secret_der().to_vec()),
+            )
+            .unwrap(),
+            TrustRoots::Private(vec![ca.cert_der()]),
+            vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+            std::future::pending::<()>(),
+        ));
+        let file = |name: &str, bytes: &[u8]| {
+            let path = files.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+        let identity = self.custodian.identity();
+        let config = rtkd_core::config::RemoteCustodian {
+            endpoint: format!("https://127.0.0.1:{port}"),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            ca: file("custodian-ca.der", ca.cert_der().as_ref()),
+            spki: vec![
+                hex(&SpkiPin::from_certificate(&server.chain()[0]).unwrap().0),
+                "17".repeat(32),
+            ],
+            custodian_key: hex(&identity.custodian_key.to_bytes()),
+            statement_key: hex(&identity.statement_key.to_bytes()),
+            client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
+            client_key: file("custodian-client.key", client.key_der().secret_der()),
+        };
+        rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+            rtkd_core::custody::RemoteCustodian::connect(&config)
+                .await
+                .unwrap(),
+        ))
     }
     /// What the bridge process holds of it: an authenticated socket.
     pub fn gate(&self) -> SocketGate {
@@ -199,7 +255,15 @@ impl Custody {
             },
             recipients: vec![Recipient {
                 principal: owner.principal,
-                agent: false,
+                agent: owner
+                    .endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .kind
+                    == rtk_proto::PrincipalKind::Agent,
                 custodian: identity.custodian_key.into(),
             }],
             uses: clauses,
@@ -215,6 +279,7 @@ impl Custody {
             reveal: Reveal::Never,
             acknowledgments: Acknowledgments {
                 reviewed_not_tested: true,
+                reveal_equivalent: true,
                 ..Default::default()
             },
             high_value: false,
@@ -260,6 +325,9 @@ impl Custody {
                         relays: vec![],
                         token,
                         grant: None,
+                        authority: None,
+                        activation: None,
+                        grants: Vec::new(),
                     }
                     .encode()
                     .unwrap(),
@@ -278,17 +346,14 @@ impl Custody {
             "{answer:?}"
         );
         let device = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Device);
-        let version = rtk_custodian::ingest::version_id(policy.handle, policy.generation);
+        let grants = pass_through(&policy);
+        let signed: Vec<_> = grants.iter().map(|facts| facts.grant.clone()).collect();
         let confirmation = Signed::sign(
             CeremonyConfirmation {
                 proposal: rtk_types::ProposalId::from_bytes(random()),
                 class: CeremonyClass::HumanApproval,
                 decision: CeremonyDecision::Confirm,
-                rendered: rtk_custodian::ingest::activation_digest(
-                    policy.handle,
-                    version,
-                    owner.principal,
-                ),
+                rendered: rtk_custodian::ingest::activation_grant_digest(&policy, &signed),
                 channel: CeremonyChannel::SeparateDevice,
                 device: rtk_types::DeviceId::from_bytes([3; 16]),
                 confirmed_at: now,
@@ -303,14 +368,23 @@ impl Custody {
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
-                &[],
+                &signed,
             )
             .await
         {
             IngestAnswer::Sealed { payload, .. } => payload,
             other => panic!("activation: {other:?}"),
         };
-        record(state, space, creator, &policy, &seed, payload, confirmation);
+        record(
+            state,
+            space,
+            creator,
+            &policy,
+            &seed,
+            payload,
+            confirmation,
+            grants,
+        );
         policy.handle
     }
     pub async fn close(mut self) {
@@ -362,8 +436,42 @@ fn clause(wanted: &Use) -> UseClause {
     }
 }
 
+/// The grant a confirming device's controller signs for each use its policy calls
+/// reveal-equivalent (PRD §7.11 D4), as the daemon records it with the activation.
+fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
+    let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
+    policy
+        .uses
+        .iter()
+        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        .map(|clause| GrantFacts {
+            grant: Signed::sign(
+                rtk_secrets::policy::ControllerGrant {
+                    kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                    creator: policy.creator,
+                    handle: policy.handle,
+                    generation: policy.generation,
+                    recipient: policy.creator,
+                    destination: clause.destination.clone(),
+                    use_name: clause.name.clone(),
+                    expires: policy.expires,
+                    acknowledgment: "acknowledged: reveal-equivalent".into(),
+                },
+                &controller,
+            )
+            .unwrap(),
+            key: controller.verifying_key(),
+            human: true,
+            separation: rtk_types::ControllerSeparation::Cc1,
+            user_verified: true,
+            ceremony_completed: true,
+        })
+        .collect()
+}
+
 /// The creator authority `secret.put` leaves in the endpoint's state (`secret_state`): the policy,
 /// its issuer's seed wrapped to a key of the endpoint's, and the sealed payload.
+#[allow(clippy::too_many_arguments)]
 fn record(
     state: &Path,
     space: SpaceId,
@@ -372,6 +480,7 @@ fn record(
     seed: &[u8; 32],
     payload: SecretPayload,
     confirmation: Signed<CeremonyConfirmation>,
+    grants: Vec<GrantFacts>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -431,7 +540,7 @@ fn record(
         policy,
         payload: Some(payload),
         activation: Some(confirmation),
-        grants: Vec::new(),
+        grants,
         reveal: None,
         revealed: None,
         pending_ledger: None,

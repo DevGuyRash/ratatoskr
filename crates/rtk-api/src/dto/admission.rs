@@ -31,6 +31,9 @@ pub struct JoinRequestView {
     pub untrusted_note: String,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
+    /// The caller's endpoint approved it, and nobody came in by it yet: `join.approve` with
+    /// `approve` false still takes that back.
+    pub approved: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -85,7 +88,8 @@ pub struct AutoAdmitRule {
     #[serde(default)]
     #[schemars(with = "Option<Via<OperatingParty>>")]
     pub agent_operator: Option<OperatingParty>,
-    /// The orgs whose principals are admitted; empty admits anyone.
+    /// The orgs whose principals are admitted; empty admits anyone. A member that was removed
+    /// comes under it like everybody else.
     pub orgs: Vec<AcceptedOrg>,
 }
 

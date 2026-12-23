@@ -92,7 +92,7 @@ impl IdentityCard {
     fn in_log(&self, ctx: &Ctx<'_>) -> Result<()> {
         let set = self
             .facts
-            .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         let shown = set
             .active_devices()
             .filter_map(|device| set.device(device))

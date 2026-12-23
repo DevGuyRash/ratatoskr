@@ -18,15 +18,16 @@
 //! tightening by an included author, loss of the creator's capability token — reaches the
 //! broker as the creator endpoint's signed `link.invalidate`, which is journaled before it is
 //! acknowledged.
-mod deposits;
+pub(crate) mod deposits;
 mod tickets;
 
 use crate::context::{Caller, Shared};
+use crate::router::LinkAnswer;
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
 use rtk_links::{
     endpoint::{self, LinkInfo, LinkListQuery, LinkQuery, LinkRevoked},
     machine::{ActionFacts, IpClass, State},
-    serving::{BrokerSigner, LinkStore, Method, PendingDeposits, ServeRequest},
+    serving::{BrokerSigner, LinkStore, Method, ServeRequest},
 };
 use rtk_policy::Right;
 use rtk_proto::{DedupKey, Frame, Refused, Scope, Signed};
@@ -38,17 +39,12 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 14] = [
+const OPS: [&str; 9] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
     endpoint::REVOKE,
     endpoint::INVALIDATE,
-    rtk_links::deposits::POLL,
-    rtk_links::deposits::SCREEN,
-    rtk_links::deposits::STATUS,
-    rtk_links::deposits::LANDED,
-    rtk_links::deposits::REJECT,
     rtk_links::tickets::REDEEM,
     rtk_links::tickets::POLL,
     rtk_links::tickets::CONSUME,
@@ -59,33 +55,34 @@ const MAX_PAGE: u16 = 256;
 
 pub(crate) struct Handler<P, J> {
     shared: OnceLock<Weak<Shared<P, J>>>,
-    pending: PendingDeposits,
-    slots: deposits::Slots,
+    posters: Arc<deposits::Posters>,
 }
 
-pub(crate) fn register<P, J>(router: &mut crate::router::Router) -> BrokerResult<Arc<Handler<P, J>>>
+pub(crate) fn register<P, J>(
+    router: &mut crate::router::Router,
+    posters: Arc<deposits::Posters>,
+) -> BrokerResult<Arc<Handler<P, J>>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let handler = Arc::new(Handler {
         shared: OnceLock::new(),
-        pending: PendingDeposits::default(),
-        slots: deposits::Slots::default(),
+        posters,
     });
     for capability in CAPABILITIES {
         let capability: rtk_types::CapabilityId = capability
             .parse()
             .map_err(|_| BrokerError::Failed("link capability"))?;
-        for op in OPS {
+        for op in OPS.into_iter().chain(rtk_links::deposits::OPS) {
             // A service the assembler registered for the same pair replaces this one.
             if router.route(&capability, op).is_none() {
                 router.register(capability.clone(), op, handler.clone())?;
             }
         }
     }
-    // An L3 link is created and served through [`crate::gateway`], but inspected, listed and
-    // ended like any other link (§13.8).
+    // An L3 link is created and served through [`crate::gateway`], but inspected, listed, ended
+    // and received from like any other link (§13.8).
     let l3: rtk_types::CapabilityId = "link.l3"
         .parse()
         .map_err(|_| BrokerError::Failed("link capability"))?;
@@ -94,7 +91,10 @@ where
         endpoint::LIST,
         endpoint::REVOKE,
         endpoint::INVALIDATE,
-    ] {
+    ]
+    .into_iter()
+    .chain(rtk_links::deposits::OPS)
+    {
         if router.route(&l3, op).is_none() {
             router.register(l3.clone(), op, handler.clone())?;
         }
@@ -152,7 +152,16 @@ where
     pub(crate) fn attach(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
         self.shared
             .set(Arc::downgrade(shared))
-            .map_err(|_| BrokerError::Failed("link handler already attached"))
+            .map_err(|_| BrokerError::Failed("link handler already attached"))?;
+        let sweep = self.posters.clone().sweep(Arc::downgrade(shared));
+        let cancel = shared.cancel.clone();
+        shared.tracker.spawn(async move {
+            tokio::select! {
+                () = sweep => {}
+                () = cancel.cancelled() => {}
+            }
+        });
+        Ok(())
     }
 
     fn shared(&self) -> BrokerResult<Arc<Shared<P, J>>> {
@@ -233,31 +242,6 @@ where
         Ok(())
     }
 
-    fn store<'a>(
-        &'a self,
-        shared: &'a Shared<P, J>,
-        space: SpaceId,
-        restore: &'a rtk_store::RestoreDecision,
-    ) -> BrokerResult<LinkStore<'a, P, J>> {
-        if shared.journals.mode() != crate::ServingMode::Serving {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
-        }
-        let lease = shared
-            .leases
-            .held(Scope::Space(space))
-            .ok_or(BrokerError::refused(Outcome::Fenced))?;
-        Ok(LinkStore {
-            primary: &shared.journals.primary,
-            authority: &shared.journals.authority,
-            space,
-            lease,
-            restore,
-            clock: shared.clock.as_ref(),
-            pending_deposits: &self.pending,
-            apply: crate::journal::apply_authority::<P::ApplyTxn>,
-        })
-    }
-
     async fn process(&self, request: &ServiceRequest) -> BrokerResult<Frame> {
         let shared = self.shared()?;
         shared.journals.require_not_fail_closed()?;
@@ -300,7 +284,7 @@ where
                 let ledger =
                     crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
                         .await?;
-                let store = self.store(&shared, space, &restore)?;
+                let store = store(&shared, space, &restore)?;
                 store
                     .create_request(
                         signed,
@@ -349,7 +333,7 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let store = self.store(&shared, space, &restore)?;
+                let store = store(&shared, space, &restore)?;
                 store
                     .create_handle(
                         signed,
@@ -396,7 +380,7 @@ where
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
-                let store = self.store(&shared, query.space, &restore)?;
+                let store = store(&shared, query.space, &restore)?;
                 let row = store
                     .inspect(query.link)
                     .await
@@ -457,16 +441,12 @@ where
                 )
                 .await?
             }
-            rtk_links::deposits::POLL
-            | rtk_links::deposits::SCREEN
-            | rtk_links::deposits::STATUS
-            | rtk_links::deposits::LANDED
-            | rtk_links::deposits::REJECT => {
-                // Drop boxes are sealed boxes (L1, L2); an L0 handle takes no deposit.
+            op if rtk_links::deposits::OPS.contains(&op) => {
+                // An L0 handle takes no deposit.
                 if level == LinkLevel::L0 {
                     return Err(BrokerError::refused(Outcome::CapabilityAbsent));
                 }
-                self.deposit_op(&shared, request, &restore).await?
+                self.deposit_op(&shared, request, &signer).await?
             }
             rtk_links::tickets::REDEEM => {
                 self.redeem_in_session(&shared, request, &restore, &signer)
@@ -498,6 +478,7 @@ where
         let ack = crate::context::authority(shared)
             .end_link(space, link, end)
             .await?;
+        self.posters.wake_link(link);
         let head = shared.journals.authority.head(Scope::Space(space)).await?;
         Ok(rtk_codec::to_vec(&LinkRevoked {
             generation: head.generation,
@@ -517,15 +498,11 @@ where
         if !crate::policy::holds(&rights, "read") {
             return Err(BrokerError::not_found());
         }
-        self.store(shared, space, restore)
+        store(shared, space, restore)
     }
 
-    /// `GET` or `POST` on `/l/<id>` from anyone (§13.4): the store's answer, or `None` for the
-    /// uniform not-found.
-    async fn public_fetch(
-        &self,
-        request: crate::router::LinkRequest,
-    ) -> BrokerResult<Option<crate::router::LinkResponse>> {
+    /// `GET` or `POST` on `/l/<id>` from anyone (§13.4).
+    async fn public_fetch(&self, request: crate::router::LinkRequest) -> BrokerResult<LinkAnswer> {
         let shared = self.shared()?;
         let bytes = data_encoding::BASE32_NOPAD
             .decode(request.id.as_bytes())
@@ -538,7 +515,7 @@ where
         let space = self.space_of(&shared, link).await?;
         self.warm(&shared, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
-        let store = self.store(&shared, space, &restore)?;
+        let store = store(&shared, space, &restore)?;
         let row = store
             .inspect(link)
             .await
@@ -552,33 +529,28 @@ where
             key: shared.keys.signing(),
             compute: shared.journals.compute().clone(),
         };
-        let ip = match request.client {
-            crate::router::AddressClass::Public => IpClass::Public,
-            crate::router::AddressClass::Private => IpClass::Private,
-            crate::router::AddressClass::Oblivious => IpClass::Oblivious,
-        };
-        // A `POST` with a body to a drop box is a deposit (§13.5): the receiving endpoint
-        // screens it while this request waits. To a ticket it is a redemption. The empty `POST`
-        // redeems a box, and fetches a ticket's without consuming it.
+        let ip = ip_class(request.client);
+        // A `POST` with a body to a drop box is a deposit (§13.5), and to a ticket a redemption.
+        // The empty `POST` redeems a box, and fetches a ticket's without consuming it.
         if request.post && !request.body.is_empty() {
             return match row.declaration().verb {
                 rtk_links::LinkVerb::Post => {
-                    self.public_deposit(&shared, &store, &signer, row, request)
-                        .await
+                    self.public_deposit(&shared, &signer, row, request).await
                 }
                 rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll => {
                     let submission = rtk_links::tickets::TicketSubmission::decode(&request.body)
                         .map_err(|e| BrokerError::from_outcome(&e))?;
                     self.redeem_ticket(&shared, &store, &signer, &row, submission, ip)
                         .await
-                        .map(|body| crate::router::LinkResponse {
-                            content_type: rtk_links::tickets::ANSWER_CONTENT.to_owned(),
-                            body: body.into(),
+                        .map(|body| {
+                            LinkAnswer::Served(crate::router::LinkResponse {
+                                content_type: rtk_links::tickets::ANSWER_CONTENT.to_owned(),
+                                body: body.into(),
+                            })
                         })
                 }
-                rtk_links::LinkVerb::View => return Ok(None),
-            }
-            .map(Some);
+                rtk_links::LinkVerb::View => Ok(LinkAnswer::NotFound),
+            };
         }
         let facts = facts(&shared, row.declaration()).await?;
         let response = store
@@ -600,7 +572,7 @@ where
             .await
             .map_err(|e| BrokerError::from_outcome(&e))?;
         if response.status() != http::StatusCode::OK {
-            return Ok(None);
+            return Ok(LinkAnswer::NotFound);
         }
         let content_type = response
             .headers()
@@ -608,10 +580,46 @@ where
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        Ok(Some(crate::router::LinkResponse {
+        Ok(LinkAnswer::Served(crate::router::LinkResponse {
             content_type,
             body: bytes::Bytes::copy_from_slice(response.body()),
         }))
+    }
+}
+
+/// The link store of `space`, under the lease this broker holds for it.
+pub(crate) fn store<'a, P, J>(
+    shared: &'a Shared<P, J>,
+    space: SpaceId,
+    restore: &'a rtk_store::RestoreDecision,
+) -> BrokerResult<LinkStore<'a, P, J>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    let lease = shared
+        .leases
+        .held(Scope::Space(space))
+        .ok_or(BrokerError::refused(Outcome::Fenced))?;
+    Ok(LinkStore {
+        primary: &shared.journals.primary,
+        authority: &shared.journals.authority,
+        space,
+        lease,
+        restore,
+        clock: shared.clock.as_ref(),
+        apply: crate::journal::apply_authority::<P::ApplyTxn>,
+    })
+}
+
+fn ip_class(client: crate::router::AddressClass) -> IpClass {
+    match client {
+        crate::router::AddressClass::Public => IpClass::Public,
+        crate::router::AddressClass::Private => IpClass::Private,
+        crate::router::AddressClass::Oblivious => IpClass::Oblivious,
     }
 }
 
@@ -752,15 +760,15 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    fn serve(
-        &self,
-        request: crate::router::LinkRequest,
-    ) -> crate::Pending<'_, Option<crate::router::LinkResponse>> {
+    fn serve(&self, request: crate::router::LinkRequest) -> crate::Pending<'_, LinkAnswer> {
         Box::pin(async move {
             // Every outcome waits for the same floor, so an unknown identifier, a hidden one
             // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
             let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let answer = self.public_fetch(request).await.ok().flatten();
+            let answer = self
+                .public_fetch(request)
+                .await
+                .unwrap_or(LinkAnswer::NotFound);
             tokio::time::sleep_until(release).await;
             answer
         })

@@ -53,7 +53,7 @@ async fn approve(
         || identity.credential.statement.expiry <= now
         || !provision.anchor.authorities.contains(&identity.authority)
         || selection.device == runtime.device()
-        || selection.plan.kind != PrincipalKind::Agent
+        || !selection.plan.is_headless()
     {
         return Err(denied());
     }

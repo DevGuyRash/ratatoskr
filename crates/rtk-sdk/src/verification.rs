@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
 const PEER: &str = "peer-checkpoint";
 const VIEW: &str = "verification-view";
-const OWN: &str = "own-checkpoint";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
 /// KT checkpoints this device accepted, or proved a prefix of one it accepted, by tree size.
 const KT_NOTES: &str = "known-kt-checkpoints";
@@ -316,10 +315,45 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
-    let checkpoint = sign_checkpoint(ctx, space, position, (epoch, authenticator))?
-        .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))?;
-    ctx.tx.put(OWN, &seq_key(space, position), &checkpoint)?;
-    Ok(checkpoint)
+    sign_checkpoint(ctx, space, position, (epoch, authenticator))?
+        .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
+}
+/// What this device held after everything up to `position`, whatever it applied since: the state
+/// members who go on without another compare (§7.7). `None` when it no longer knows, or was not
+/// there.
+pub(crate) fn held_at(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    position: Seq,
+) -> Result<Option<Signed<Checkpoint>>> {
+    // The broker sequences an item only in the epoch it is framed in, so the next one names the
+    // epoch this position ended in. After the last one it is the epoch this device is in.
+    let cursor = crate::space::load(ctx.tx, space)?.cursor;
+    let mut epoch = None;
+    for next in position.0.saturating_add(1)..=cursor.0 {
+        if let Some(item) = crate::receive::message(ctx.tx, space, Seq(next))? {
+            epoch = Some(item.annotation.statement.epoch);
+            break;
+        }
+    }
+    let known = match epoch {
+        Some(epoch) => ctx
+            .tx
+            .get::<[u8; 32]>(AUTHENTICATORS, &seq_key(space, Seq(epoch)))?
+            .map(|authenticator| (epoch, authenticator)),
+        None => ctx
+            .tx
+            .last::<[u8; 32]>(AUTHENTICATORS, space.as_bytes())?
+            .map(|(key, authenticator)| {
+                let epoch = crate::store::exact(&key[16..], "epoch authenticator key")?;
+                Ok::<_, SdkError>((u64::from_be_bytes(epoch), authenticator))
+            })
+            .transpose()?,
+    };
+    match known {
+        Some(state) => sign_checkpoint(ctx, space, position, state),
+        None => Ok(None),
+    }
 }
 /// What this device held at `position`, as every device that applied the same log would sign it.
 /// `None` when it no longer knows, or was not there.

@@ -6,18 +6,17 @@
 //!
 //! An I-2 registration is the labeled downgrade: the broker ends TLS and judges the signature, and
 //! this endpoint seals what the broker hands it as the broker's word and nothing more.
-use super::{Hook, exclusive, load, registration_removed};
+use super::{Hook, authorized, directory, exclusive, load, registration_status, write};
 use crate::{
     Error, Result,
     bridge_callback::Secrets,
     endpoint::EndpointRuntime,
-    inbound_https::serve,
+    inbound_https::{Caller, Callers, serve},
     notify_worker::{SecretUse, profile},
     ops::{DispatchContext, domain},
-    secret_state,
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
@@ -38,14 +37,15 @@ use rtk_webhooks::{
         Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
         VerifiedIngest,
     },
+    registration::Kind,
     signing::{NoMac, TrustedKey},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
-/// The largest event that still fits one sealed message.
-const MAX_EVENT: usize = rtk_proto::MAX_FRAME_LEN / 2;
+/// The largest event that still fits one sealed message, with who vouches for it beside the words.
+const MAX_EVENT: usize = rtk_proto::MAX_FRAME_LEN / 2 - 1024;
 /// How often the listener's certificate is read again.
 const RENEWAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -151,6 +151,7 @@ struct Serving<G> {
     gate: Arc<G>,
     uses: Arc<SecretUse<G>>,
     pool: Arc<rtk_crypto::ComputePool>,
+    callers: Callers,
 }
 
 impl Listener {
@@ -158,6 +159,7 @@ impl Listener {
         &mut self,
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
+        uses: &Arc<SecretUse<G>>,
     ) {
         if self
             .running
@@ -175,7 +177,7 @@ impl Listener {
                 })
             }
             Some(_) => Ok(()),
-            None => match Self::start(context, gate).await {
+            None => match Self::start(context, gate, uses).await {
                 Ok(running) => {
                     self.running = running;
                     Ok(())
@@ -190,6 +192,7 @@ impl Listener {
     async fn start<G: Gate + 'static>(
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
+        uses: &Arc<SecretUse<G>>,
     ) -> Result<Option<Running>> {
         let Some(ingest) = context.config.webhooks()?.ingest else {
             return Ok(None);
@@ -200,7 +203,7 @@ impl Listener {
         let serving = Arc::new(Serving {
             context: context.clone(),
             gate: gate.clone(),
-            uses: Arc::new(SecretUse::new(context.clone(), gate.clone())),
+            uses: uses.clone(),
             pool: Arc::new(
                 rtk_crypto::ComputePool::new(
                     1.try_into()
@@ -210,6 +213,7 @@ impl Listener {
                 )
                 .map_err(domain)?,
             ),
+            callers: Callers::default(),
         });
         let router = Router::new()
             .route("/ratatoskr-ingest/{registration}", post(receive::<G>))
@@ -246,6 +250,7 @@ impl Listener {
 
 async fn receive<G: Gate + 'static>(
     State(serving): State<Arc<Serving<G>>>,
+    Extension(caller): Extension<Caller>,
     Path(registration): Path<String>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
@@ -256,9 +261,18 @@ async fn receive<G: Gate + 'static>(
     let Ok(id) = registration.parse::<RegistrationId>() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !serving.callers.judged(caller) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     match accept(&serving, id, &headers, body).await {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(()) => {
+            serving.callers.found(caller, true);
+            StatusCode::OK.into_response()
+        }
         Err(outcome) => {
+            if outcome == Outcome::SignatureInvalid {
+                serving.callers.found(caller, false);
+            }
             tracing::info!(registration = %id, %outcome, "webhook ingest not accepted");
             match outcome {
                 Outcome::NotFound => StatusCode::NOT_FOUND,
@@ -296,19 +310,19 @@ async fn accept<G: Gate + 'static>(
     if ingest.host || ingest.removed || now >= ingest.expires {
         return Err(Outcome::NotFound);
     }
-    let client = runtime.sequencer().await.map_err(failed)?;
-    if registration_removed(&client, ingest.space, id)
-        .await
-        .map_err(failed)?
-    {
-        return Err(Outcome::NotFound);
+    // Decided by what this endpoint knows, so that no provider waits for a broker: many do not send
+    // again. What is known to be withdrawn is refused here, and the rest is judged again by what
+    // the space says before it is sealed.
+    match authorized(&runtime, ingest.space, [Kind::Ingest.right()]).await {
+        Ok(()) | Err(Outcome::PolicyInputStale) => {}
+        Err(outcome) => return Err(outcome),
     }
     let mac = match ingest.keys.first().map(|key| &key.key) {
         Some(ProviderKeyKind::Secret(_)) if ingest.provider == Sender::StandardSymmetric => {
             Secrets::Standard(serving.uses.clone())
         }
         Some(ProviderKeyKind::Secret(handle)) => {
-            let record = secret_state::load(&context.state_dir, *handle).map_err(failed)?;
+            let record = crate::bound_use::usable(context, *handle).map_err(failed)?;
             let (profile, origin) = profile(&record, "verify").map_err(failed)?;
             Secrets::Github(GithubSecret(CustodianPlatform::with_gate(
                 serving.gate.clone(),
@@ -325,8 +339,8 @@ async fn accept<G: Gate + 'static>(
         zeroize::Zeroizing::new(body.to_vec()),
         now,
         &mac,
-        &Sealing {
-            context,
+        &Inbox {
+            state: &context.state_dir,
             runtime: &runtime,
             ingest: &ingest,
         },
@@ -335,6 +349,188 @@ async fn accept<G: Gate + 'static>(
     .await
     .map(drop)
     .map_err(|error| error.outcome())
+}
+
+/// An authentic event on its way into the space, as the listener left it (§25 C1: durable accept
+/// first, then processing).
+#[derive(Serialize, Deserialize)]
+struct Waiting {
+    event_id: String,
+    received_at: Timestamp,
+    /// The words with who vouches for them, as they are sealed.
+    #[serde(with = "serde_bytes")]
+    content: Vec<u8>,
+}
+/// Events one registration may have waiting, which is only ever while its broker is away.
+const WAITING: usize = 1024;
+
+/// Keeps what the listener accepted until it can be sealed: one private file for each event.
+struct Inbox<'a> {
+    state: &'a std::path::Path,
+    runtime: &'a EndpointRuntime,
+    ingest: &'a Ingest,
+}
+/// The files that wait for `registration`, in the order they came.
+fn waiting(
+    state: &std::path::Path,
+    registration: RegistrationId,
+) -> Result<Vec<std::path::PathBuf>> {
+    let prefix = format!("{registration}-");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory(state)?)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".inbound"))
+        {
+            found.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    found.sort();
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+impl DurableAccept for Inbox<'_> {
+    async fn accept(&self, event: VerifiedIngest) -> rtk_webhooks::Result<Acceptance> {
+        let refused =
+            |outcome: Outcome| rtk_webhooks::Error::new(outcome, "ingest durable acceptance");
+        let failed = |error: Error| refused(error.outcome());
+        let key = event.dedup_key();
+        let event_id = data_encoding::HEXLOWER.encode(&key.0);
+        let _guard = exclusive(self.state, self.ingest.id).await;
+        let path = directory(self.state)
+            .map_err(failed)?
+            .join(format!("{}-{event_id}.inbound", self.ingest.id));
+        let sealed = self
+            .runtime
+            .endpoint()
+            .ingest_receipt(self.ingest.id, event_id.clone())
+            .await
+            .map_err(|error| refused(error.outcome()))?;
+        if sealed.is_some() || path.exists() {
+            return Ok(Acceptance {
+                key,
+                duplicate: true,
+            });
+        }
+        if waiting(self.state, self.ingest.id).map_err(failed)?.len() >= WAITING {
+            return Err(refused(Outcome::Overloaded));
+        }
+        let received_at = event.payload().received_at;
+        let rtk_proto::Payload::External(payload) = event.into_payload()? else {
+            return Err(refused(Outcome::Malformed));
+        };
+        let bytes = rtk_codec::to_vec(&Waiting {
+            event_id,
+            received_at,
+            content: payload.content,
+        })
+        .map_err(|_| refused(Outcome::Malformed))?;
+        write(&path, &bytes).map_err(failed)?;
+        Ok(Acceptance {
+            key,
+            duplicate: false,
+        })
+    }
+}
+
+/// Seal what the listener accepted into the space, if its registrant may still bring it in by all
+/// the space has said until now. What came in after the right was withdrawn is dropped, as is what
+/// waits for a registration that ended.
+pub(super) async fn seal(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    client: &rtk_sdk::BrokerClient,
+    ingest: &Ingest,
+) -> Result<()> {
+    if waiting(&context.state_dir, ingest.id)?.is_empty() {
+        return Ok(());
+    }
+    let status = registration_status(runtime, client, ingest.space, ingest.id).await?;
+    let ended = ingest.removed || status.removed;
+    if !ended {
+        let read = runtime
+            .endpoint()
+            .space_position(ingest.space)
+            .await
+            .map_err(domain)?;
+        if read.cursor < status.through {
+            // Something was said that may take the right away. The next round knows.
+            return Ok(());
+        }
+    }
+    let allowed = if ended {
+        Err(Outcome::NotFound)
+    } else {
+        authorized(runtime, ingest.space, [Kind::Ingest.right()]).await
+    };
+    let _guard = exclusive(&context.state_dir, ingest.id).await;
+    for path in waiting(&context.state_dir, ingest.id)? {
+        match &allowed {
+            Ok(()) => {
+                let event: Waiting = rtk_codec::from_slice_with_limits(
+                    &std::fs::read(&path)?,
+                    rtk_codec::Limits {
+                        max_size: rtk_proto::MAX_FRAME_LEN,
+                        max_depth: 8,
+                        max_seq_len: rtk_proto::MAX_FRAME_LEN,
+                    },
+                )
+                .map_err(|_| Error::malformed("waiting ingest event"))?;
+                match seal_event(
+                    runtime,
+                    ingest.id,
+                    event.event_id,
+                    event.received_at,
+                    event.content,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    // It can never be sealed, and holds up nothing behind it.
+                    Err(outcome @ (Outcome::Malformed | Outcome::TargetMismatch)) => {
+                        tracing::error!(registration = %ingest.id, %outcome, "webhook ingest event dropped");
+                    }
+                    Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
+                }
+            }
+            Err(outcome @ (Outcome::PolicyDenied | Outcome::NotFound)) => {
+                tracing::warn!(registration = %ingest.id, %outcome, "webhook ingest dropped: its registrant may no longer bring it in");
+            }
+            Err(outcome) => {
+                return Err(Error::refused(outcome.clone(), "webhook ingest authority"));
+            }
+        }
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+/// Seal one event into the space. The deduplication record and the sealed message are one commit
+/// of the endpoint's store, so an event is sealed once however often this is asked.
+async fn seal_event(
+    runtime: &EndpointRuntime,
+    registration: RegistrationId,
+    event_id: String,
+    received_at: Timestamp,
+    content: Vec<u8>,
+) -> std::result::Result<(), Outcome> {
+    let signer = runtime.bridge_signer().map_err(|error| error.outcome())?;
+    let signed = rtk_proto::Signed::sign(
+        rtk_sdk::IngestEvent {
+            registration,
+            event_id,
+            received_at,
+            content,
+        },
+        signer.as_ref(),
+    )
+    .map_err(|_| Outcome::Failed)?;
+    runtime
+        .endpoint()
+        .ingest_event(signed)
+        .await
+        .map(drop)
+        .map_err(|error| error.outcome())
 }
 
 /// Seal what the broker verified and holds for an I-2 registration, oldest first, and tell it which
@@ -389,8 +585,7 @@ pub(super) async fn collect(
     Ok(())
 }
 
-/// Seals an authenticated event into the space, once. The deduplication record and the sealed
-/// message are one commit of the endpoint's store.
+/// Seals an event the host vouches for into the space, once.
 struct Sealing<'a> {
     context: &'a DispatchContext,
     runtime: &'a EndpointRuntime,
@@ -419,24 +614,15 @@ impl DurableAccept for Sealing<'_> {
         let rtk_proto::Payload::External(payload) = event.into_payload()? else {
             return Err(refused(Outcome::Malformed));
         };
-        let signer = self
-            .runtime
-            .bridge_signer()
-            .map_err(|error| refused(error.outcome()))?;
-        let signed = rtk_proto::Signed::sign(
-            rtk_sdk::IngestEvent {
-                registration: self.ingest.id,
-                event_id,
-                received_at,
-                content: payload.content,
-            },
-            signer.as_ref(),
+        seal_event(
+            self.runtime,
+            self.ingest.id,
+            event_id,
+            received_at,
+            payload.content,
         )
-        .map_err(|_| refused(Outcome::Failed))?;
-        endpoint
-            .ingest_event(signed)
-            .await
-            .map_err(|error| refused(error.outcome()))?;
+        .await
+        .map_err(refused)?;
         Ok(Acceptance {
             key,
             duplicate: false,

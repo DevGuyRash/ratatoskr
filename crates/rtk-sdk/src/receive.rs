@@ -433,18 +433,8 @@ fn validate_steps(
             }
         }
         Payload::Secret(secret) => {
-            crate::handoff::check_secret_constraints(ctx, record, secret).map_err(at_step(5))?;
-            let result = crate::consent::decide(
-                ctx,
-                rtk_proto::ConsentAction::Secrets,
-                record,
-                sender.principal,
-                Some(header.thread),
-            )
-            .map_err(at_step(5))?;
-            if !result.is_allow() {
-                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
-            }
+            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
+                .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -552,13 +542,20 @@ pub(crate) fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating, shortening and unshortening a link are the creator's own acts on its own
-    // endpoint, which is also the executor: the operator's allow-list for dispatch (§12.9)
-    // includes them, while a published rule of the principal's own that denies them still does.
-    if sender == ctx.principal()?
-        && (crate::links::is_creation(op)
-            || matches!(op, crate::links::SHORTEN | crate::links::UNSHORTEN))
-    {
+    // Creating, shortening and unshortening a link, creating or using a secret and backing up
+    // custody are the principal's own acts on its own endpoint, which is also the executor: the
+    // operator's allow-list for dispatch (§12.9) includes them, while a published rule of the
+    // principal's own that denies one still does.
+    let own_act = crate::links::is_creation(op)
+        || [
+            crate::links::SHORTEN,
+            crate::links::UNSHORTEN,
+            "secret.create",
+            "secret.use",
+            crate::BACKUP_OPERATION,
+        ]
+        .contains(&op);
+    if sender == ctx.principal()? && own_act {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
@@ -782,7 +779,8 @@ pub(crate) fn operation_authority_constraints(
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set = principal_facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        let device_set =
+            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -1891,7 +1889,13 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                space::contradict_with(ctx, space_id, "invalid-commit")?;
+                crate::contradiction::reject_commit(
+                    ctx,
+                    space_id,
+                    (&annotation, &header),
+                    is_commit == Some(true),
+                    &error,
+                )?;
             }
             if !commit {
                 unread(ctx, &header)?;

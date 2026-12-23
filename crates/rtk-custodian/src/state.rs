@@ -42,6 +42,10 @@ pub(crate) struct HandleRecord {
     pub space: SpaceId,
     /// The creator's capability root, pinned when the secret was accepted.
     pub creator_root: CapabilityRoot,
+    /// For a secret received from its creator or a relayer: the root of the tokens this
+    /// recipient mints itself, pinned when it was accepted. `None` for the creator's own.
+    #[serde(default)]
+    pub recipient_root: Option<CapabilityRoot>,
     /// The policy in force and its token.
     pub bundle: PolicyBundle,
     /// The envelope sealed to this custodian; `None` once burned.

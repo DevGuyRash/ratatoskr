@@ -69,6 +69,8 @@ pub enum AuthorityRequest {
         certificate: Option<Signed<DeviceCertificate>>,
     },
     PollDeviceCode(Signed<DeviceCodePoll>),
+    /// A principal's first device names the recovery signer it made (§4.6).
+    BindRecoverySigner(Signed<rtk_identity::RecoveryBinding>),
     Revoke(Signed<OperatorCommand<Revoke>>),
     /// A configured broker reads authority events and public notifications from a cursor.
     Feed(Signed<AuthorityFeedRequest>),
@@ -130,6 +132,8 @@ pub enum AuthorityRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum AuthorityResponse {
+    /// The identity a recovered device takes on (§4.6).
+    Recovered(Box<rtk_identity::LinkApproval>),
     Status {
         configuration: Box<Signed<OrgConfiguration>>,
         head: rtk_store::JournalHead,
@@ -152,6 +156,11 @@ pub enum AuthorityResponse {
         result: Box<EnrollmentResult>,
         authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
         proof: Box<rtk_sdk::KtProof>,
+    },
+    /// The org's declaration of an enrolled device, and its principal's KT entry.
+    MemberDeclared {
+        posture: Box<Signed<rtk_sdk::MemberPosture>>,
+        entry: Box<rtk_kt::KtEntry>,
     },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),

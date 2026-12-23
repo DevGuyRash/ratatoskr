@@ -90,6 +90,8 @@ pub(super) async fn dispatch(
                     presentation: None,
                     recovery_code: None,
                     admission: None,
+                    handover: None,
+                    note: None,
                 },
             )
         }

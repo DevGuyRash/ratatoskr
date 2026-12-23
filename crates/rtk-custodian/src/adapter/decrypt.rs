@@ -1,8 +1,9 @@
 //! Decryption adapters (§7.11): `age`, HPKE and OpenPGP with integrity protection required.
 //! Only CCA-secure formats are accepted, and every failure (malformed input, a wrong key, a
 //! mauled ciphertext, a passphrase-encrypted age file, OpenPGP without integrity protection, an
-//! RSA key) is the one `decrypt-failed` outcome. The plaintext returns to the caller: the use is
-//! a read right over everything encrypted to that key, and the handle says so.
+//! OpenPGP key that is not X25519 with Ed25519) is the one `decrypt-failed` outcome. The
+//! plaintext returns to the caller: the use is a read right over everything encrypted to that
+//! key, and the handle says so.
 use super::schema::{
     AdapterManifest, FieldType, age_decrypt, hpke_decrypt, openpgp_decrypt, outside,
 };
@@ -123,22 +124,12 @@ fn hpke(value: &SecretValue, ciphertext: &[u8], domain: &str) -> Result<Zeroizin
 
 fn openpgp(value: &SecretValue, ciphertext: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     use pgp::composed::{Deserializable, Message, SignedSecretKey};
-    use pgp::types::{KeyDetails, Password};
+    use pgp::types::Password;
     let text = std::str::from_utf8(value.expose()).map_err(|_| failed())?;
-    let (key, _) = SignedSecretKey::from_string(text).map_err(|_| failed())?;
-    // RSA private-key operations are never performed (RUSTSEC-2023-0071, Marvin).
-    let rsa = |a: pgp::crypto::public_key::PublicKeyAlgorithm| {
-        matches!(
-            a,
-            pgp::crypto::public_key::PublicKeyAlgorithm::RSA
-                | pgp::crypto::public_key::PublicKeyAlgorithm::RSAEncrypt
-                | pgp::crypto::public_key::PublicKeyAlgorithm::RSASign
-        )
-    };
-    if rsa(key.primary_key.algorithm()) || key.secret_subkeys.iter().any(|s| rsa(s.key.algorithm()))
-    {
+    if !curve25519_only(text)? {
         return Err(failed());
     }
+    let (key, _) = SignedSecretKey::from_string(text).map_err(|_| failed())?;
     let message = if ciphertext.starts_with(b"-----BEGIN PGP MESSAGE-----") {
         Message::from_armor(ciphertext).map_err(|_| failed())?.0
     } else {
@@ -152,6 +143,43 @@ fn openpgp(value: &SecretValue, ciphertext: &[u8], limit: usize) -> Result<Zeroi
         message = message.decompress().map_err(|_| failed())?;
     }
     bounded_plain(message, limit)
+}
+
+/// Whether every secret key in the armored block is an X25519 or Ed25519 key.
+///
+/// Private-key operations of the other algorithms leak through timing in the implementations
+/// `pgp` uses, to whoever may submit ciphertexts and measure: RSA (RUSTSEC-2023-0071, Marvin),
+/// and ECDH and ECDSA on the NIST curves, X448 and Ed448 (RUSTSEC-2026-0387, `crypto-bigint`
+/// 0.5). Parsing such a secret already computes with it, so this reads only the public key that
+/// each secret-key packet starts with (RFC 9580 §5.5.3) and skips the rest unparsed.
+fn curve25519_only(armored: &str) -> Result<bool> {
+    use pgp::packet::{PacketHeader, PacketParser, PublicKey};
+    use pgp::types::{EcdhPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag};
+    let armor = pgp::armor::Dearmor::new(armored.as_bytes());
+    let mut packets = PacketParser::new(std::io::BufReader::new(armor));
+    while let Some(packet) = packets.next_ref() {
+        let mut body = packet.map_err(|_| failed())?;
+        if matches!(
+            body.packet_header().tag(),
+            Tag::SecretKey | Tag::SecretSubkey
+        ) {
+            // The header only names the packet type here; the fields are read from the body.
+            let key =
+                PublicKey::try_from_reader(PacketHeader::new_fixed(Tag::PublicKey, 0), &mut body)
+                    .map_err(|_| failed())?;
+            if !matches!(
+                key.public_params(),
+                PublicParams::X25519(_)
+                    | PublicParams::Ed25519(_)
+                    | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. })
+                    | PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed25519 { .. })
+            ) {
+                return Ok(false);
+            }
+        }
+        std::io::copy(&mut body, &mut std::io::sink()).map_err(|_| failed())?;
+    }
+    Ok(true)
 }
 
 struct Decryptor {
