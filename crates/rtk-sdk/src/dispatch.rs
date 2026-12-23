@@ -535,12 +535,19 @@ fn revalidate_at(
     // Every validated or own message is stored with its sender's certificate.
     let sender = held.sender_certificate.clone().ok_or_else(damaged)?;
     let aad = held.header.aad().map_err(|_| damaged())?;
-    let opened = UnvalidatedMessage::new(
+    let unopened = UnvalidatedMessage::new(
         held.annotation.clone(),
         held.header.clone(),
         held.mls.clone(),
-    )
-    .open(
+    );
+    // Where the message it quotes burned, this endpoint took the excerpt out of its own copy.
+    let open = if crate::burn::redacted(ctx.tx, message)? {
+        UnvalidatedMessage::open_redacted
+    } else {
+        UnvalidatedMessage::open
+    };
+    let opened = open(
+        unopened,
         &ctx.inner.trust.broker,
         &sender.device_key,
         &aad,

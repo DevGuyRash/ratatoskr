@@ -153,12 +153,16 @@ pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody>
 
 /// [`held_body`], checked again against the commitment of the header that was verified when the
 /// message was stored. A body that no longer opens its commitment was damaged in storage: a fault
-/// of this endpoint, not a signature that is wrong.
+/// of this endpoint, not a signature that is wrong. A reply whose quoted message burned lost its
+/// excerpt here, so nobody else could check this copy: `target-burned`.
 pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     let bytes = held_plaintext(tx, held)?;
+    if crate::burn::redacted(tx, held.reference())? {
+        return Err(Outcome::TargetBurned.into());
+    }
     let body = crate::store::stored_body(&bytes)?;
     let header = &held.header.statement;
     fn damaged<E>(_: E) -> SdkError {
