@@ -77,7 +77,11 @@ pub struct Finding {
 }
 
 fn day(at: Timestamp) -> String {
-    at.rfc3339().chars().take(10).collect()
+    i64::try_from(at.as_millis() / 1000)
+        .ok()
+        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .map(|at| at.date().to_string())
+        .unwrap_or_default()
 }
 
 /// What is right and wrong with the server, ending with whether its broker answers as members

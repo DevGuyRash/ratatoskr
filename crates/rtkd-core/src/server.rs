@@ -130,7 +130,8 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     let broker = layout.broker();
     // The daemon founds the organization: its root, its identity authority and the operator's own
     // identity. The broker then learns of them before it serves anybody.
-    let runtime = EndpointRuntime::open(&layout.operator()).await?;
+    let runtime =
+        EndpointRuntime::open_as(&layout.operator(), &crate::endpoint::EnrollAs::Person).await?;
     let mut anchor = runtime.broker_anchor().await?;
     anchor.namespace = Some(namespace(&runtime, &anchor, &setup.domain)?);
     let (tls, authority) = certificate(&broker, destination.host(), &setup.certificate)?;
