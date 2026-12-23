@@ -100,6 +100,10 @@ struct Inner<P, J> {
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
+    /// Whether endpoints may replay the journal in their session, and the requests a restore
+    /// marked `evidence-gap`.
+    serve_evidence: AtomicBool,
+    gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
     after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
@@ -182,6 +186,8 @@ where
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
+                serve_evidence: AtomicBool::new(false),
+                gaps: StdMutex::new(BTreeSet::new()),
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
@@ -197,6 +203,42 @@ where
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 peers: StdMutex::new(Vec::new()),
             }),
+        }
+    }
+
+    /// Let endpoints replay the evidence journal in their own session, as the shipped broker does.
+    pub fn serve_evidence(&self) {
+        self.inner.serve_evidence.store(true, Ordering::SeqCst);
+    }
+
+    /// Mark a request as a restore without a complete evidence journal does (§19 step 4).
+    pub fn mark_evidence_gap(&self, request: rtk_types::RequestId) {
+        self.inner.gaps.lock().unwrap().insert(request);
+    }
+
+    async fn evidence_page(
+        &self,
+        query: &rtk_broker::endpoint_evidence::SyncRequest,
+    ) -> rtk_broker::endpoint_evidence::EvidencePage {
+        let scope = Scope::Space(query.space);
+        let journal = &self.inner.journal;
+        let head = journal.head(scope).await.unwrap();
+        rtk_broker::endpoint_evidence::EvidencePage {
+            entries: journal
+                .read_from(scope, query.after + 1, 128)
+                .await
+                .unwrap(),
+            head: Signed::sign(
+                rtk_broker::endpoint_evidence::EvidenceHead {
+                    space: query.space,
+                    nonce: query.nonce,
+                    head,
+                    at: self.inner.clock.now(),
+                    claims: BTreeMap::new(),
+                },
+                &self.inner.key,
+            )
+            .unwrap(),
         }
     }
 
@@ -687,6 +729,31 @@ where
                         ..frame
                     }
                 }
+            }]);
+        }
+        if frame.op == "endpoint.evidence"
+            || frame.op == rtk_broker::endpoint_evidence::EVIDENCE_GAP
+        {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            if !self.inner.serve_evidence.load(Ordering::SeqCst) {
+                let refused = Refused {
+                    outcome: Outcome::JournalUnavailable,
+                };
+                return Some(vec![Frame::wrap(frame.corr, &refused).ok()?]);
+            }
+            let body = if frame.op == "endpoint.evidence" {
+                let query: Signed<rtk_broker::endpoint_evidence::SyncRequest> =
+                    rtk_codec::from_slice(&frame.body).ok()?;
+                rtk_codec::to_vec(&self.evidence_page(query.verify(&key).ok()?).await)
+            } else {
+                let query: Signed<rtk_broker::endpoint_evidence::GapRequest> =
+                    rtk_codec::from_slice(&frame.body).ok()?;
+                let request = query.verify(&key).ok()?.request;
+                rtk_codec::to_vec(&self.inner.gaps.lock().unwrap().contains(&request))
+            };
+            return Some(vec![Frame {
+                body: body.ok()?,
+                ..frame
             }]);
         }
         if frame.is::<SessionResume>() {

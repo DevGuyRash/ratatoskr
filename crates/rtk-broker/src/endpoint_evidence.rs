@@ -32,6 +32,19 @@ impl Statement for EvidenceHead {
         StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
     }
 }
+/// Asks whether a restore left a request `outcome-unknown: evidence-gap` (§19 step 4). The replay
+/// of the journal cannot say so: what it is about is missing from the journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GapRequest {
+    pub space: SpaceId,
+    pub request: rtk_types::RequestId,
+}
+impl Statement for GapRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.endpoint.evidence-gap/1", KeyClass::Device)
+    }
+}
+pub const EVIDENCE_GAP: &str = "endpoint.evidence-gap";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvidencePage {
     pub entries: Vec<rtk_proto::JournalEntry>,
@@ -93,6 +106,38 @@ fn relevant_claims(
         }
     }
     relevant
+}
+
+/// Whether the request is marked, or this broker cannot show its evidence journal complete at all.
+pub(crate) async fn gap<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &crate::Caller,
+    frame: &Frame,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let signed: Signed<GapRequest> = crate::wire::decode(&frame.body)?;
+    let query = signed.verify(&caller.key)?;
+    sync_rights(shared, caller.clone(), query.space).await?;
+    let marked = shared.journals.mode() != crate::ServingMode::Serving
+        || shared
+            .journals
+            .primary
+            .state(
+                JournalKind::Evidence,
+                Scope::Space(query.space),
+                rtk_store::evidence_gap_id(query.request),
+            )
+            .await?
+            .is_some();
+    Ok(Frame {
+        cap: frame.cap.clone(),
+        op: frame.op.clone(),
+        corr: frame.corr,
+        body: rtk_codec::to_vec(&marked)?,
+    })
 }
 
 /// The existing evidence-journal replay, also used by native endpoint resynchronization.

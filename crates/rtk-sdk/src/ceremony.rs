@@ -304,6 +304,8 @@ pub struct GapResolution {
     pub space: SpaceId,
     /// The request.
     pub request: RequestId,
+    /// The latest attempt on record, which the decision is about; `None` when there is none.
+    pub attempt: Option<rtk_types::AttemptId>,
     /// What is recorded about it.
     pub resolution: rtk_proto::Resolution,
 }
@@ -565,10 +567,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::ReconcileEvidenceGap(gap) => {
             text.push_str(&format!(
                 "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
-                 attempted for it is incomplete, so nobody can tell from it whether its effect \
-                 happened.\n{}\n",
+                 attempted for it is incomplete or was already decided about, so nobody can tell \
+                 from it whether its effect happened.\n{}\n{}\n",
                 gap.request,
                 gap.space,
+                gap.attempt.map_or_else(
+                    || "No attempt is on record here.".to_owned(),
+                    |attempt| format!("The latest attempt on record here is {attempt}."),
+                ),
                 match gap.resolution {
                     rtk_proto::Resolution::ConfirmedDone =>
                         "Record that it happened? It will not be run again.",
@@ -686,6 +692,20 @@ pub(crate) fn require(
     )?;
     keep(ctx.tx, &proposal)?;
     Ok(SdkError::CeremonyRequired(proposal.id))
+}
+
+/// As [`require`], unless this decision waits already: asking again must not void a confirmation
+/// that is under way.
+pub(crate) fn require_once(
+    ctx: &Ctx<'_>,
+    decision: TypedDecision,
+    lifetime: rtk_types::DurationMs,
+) -> Result<SdkError> {
+    let asked = proposal(ctx.principal()?, &decision, ctx.now, ctx.now)?.id;
+    match pending(ctx.tx, asked)? {
+        Some(waiting) if ctx.now < waiting.expiry => Ok(SdkError::CeremonyRequired(asked)),
+        _ => require(ctx, decision, lifetime),
+    }
 }
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
