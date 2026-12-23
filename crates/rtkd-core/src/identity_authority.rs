@@ -171,6 +171,26 @@ async fn open_local(
             .identity_facts(runtime.principal())
             .await
             .map_err(domain)?;
+        // Each device a code admitted, with the rotation that spent the code.
+        let recoveries = facts
+            .chain
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.certificate.statement.admitted_by,
+                    rtk_proto::Admitter::RecoverySigner(_)
+                )
+            })
+            .zip(&facts.recovery_changes)
+            .map(|(entry, change)| rtk_authority::Recovery {
+                signer: entry.signer,
+                admission: rtk_identity::RecoveryAdmission {
+                    certificate: entry.certificate.clone(),
+                    rotation: change.rotation.clone(),
+                    device_signature: change.device_signature,
+                },
+            })
+            .collect::<Vec<_>>();
         authority
             .adopt_principal(command(
                 &authority,
@@ -182,7 +202,12 @@ async fn open_local(
                         certificate: identity.certificate,
                         admitted_by_label: None,
                     },
-                    recovery_key: facts.recovery_key,
+                    recovery_key: recoveries
+                        .last()
+                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .or(facts.recovery_key),
+                    recovery_binding: facts.recovery_binding,
+                    recoveries,
                     revoked: false,
                     revoked_devices: Default::default(),
                     reissued_from: None,

@@ -581,6 +581,10 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
                 .approve_device_code(ticket, confirmation, certificate)
                 .await?,
         )),
+        Request::BindRecoverySigner(binding) => {
+            service.bind_recovery_signer(binding).await?;
+            Response::Done
+        }
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
         }

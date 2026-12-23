@@ -181,6 +181,29 @@ pub struct PrincipalRecord {
     pub high_risk_withheld_until: Option<Timestamp>,
     /// Signed device admissions, including subsequently revoked devices.
     pub devices: Vec<Signed<DeviceCertificate>>,
+    /// The first device's word for the first recovery signer, once it sent it (§4.6).
+    #[serde(default)]
+    pub recovery_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
+    /// Every recovery done here, in order. `recovery_key` is the signer the last one left.
+    #[serde(default)]
+    pub recoveries: Vec<Recovery>,
+}
+/// One use of a recovery code: it is spent by it (§4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    /// The recovery signer that admitted the device.
+    pub signer: VerifyingKey,
+    /// What was admitted, and the rotation that spent the code.
+    pub admission: rtk_identity::RecoveryAdmission,
+}
+impl PrincipalRecord {
+    /// The recovery signer the device set began with.
+    pub fn first_recovery_key(&self) -> Option<VerifyingKey> {
+        self.recoveries
+            .first()
+            .map(|recovery| recovery.signer)
+            .or(self.recovery_key)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorityNotification {
@@ -993,6 +1016,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             reissued_from: None,
             high_risk_withheld_until: None,
             devices: vec![result.certificate.clone()],
+            recovery_binding: None,
+            recoveries: Vec::new(),
         };
         if let Some(notice) = self
             .db
@@ -1139,7 +1164,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_identity::DeviceSet::from_initial(
                     first.clone(),
                     &first.statement.device_key,
-                    record.recovery_key,
+                    record.first_recovery_key(),
                 )?
             }
             Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
@@ -1148,7 +1173,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 &self.root,
                 first.statement.issued_at,
                 record.enrollment.credential.statement.kind,
-                record.recovery_key,
+                record.first_recovery_key(),
             )?,
             Admitter::Device(_) => {
                 let entry = self.kt_entry(record).await?;
@@ -1164,11 +1189,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     &self.root,
                     record.enrollment.credential.statement.issued_at,
                     record.enrollment.credential.statement.kind,
-                    record.recovery_key,
+                    record.first_recovery_key(),
                 )?
             }
             Admitter::RecoverySigner(_) => return Err(denied()),
         };
+        let mut recoveries = record.recoveries.iter();
         for certificate in record.devices.iter().skip(1) {
             let signer = match certificate.statement.admitted_by {
                 Admitter::Device(id) => record
@@ -1177,7 +1203,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     .find(|d| d.statement.device == id)
                     .map(|d| d.statement.device_key)
                     .ok_or_else(missing)?,
-                Admitter::RecoverySigner(_) => record.recovery_key.ok_or_else(missing)?,
+                Admitter::RecoverySigner(_) => set.recovery_key().ok_or_else(missing)?,
                 _ => return Err(denied()),
             };
             set.admit_certificate(
@@ -1185,6 +1211,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 &signer,
                 certificate.statement.issued_at,
             )?;
+            if matches!(
+                certificate.statement.admitted_by,
+                Admitter::RecoverySigner(_)
+            ) {
+                let recovery = recoveries.next().ok_or_else(missing)?;
+                set.rotate_recovery_key(
+                    recovery.admission.rotation.clone(),
+                    recovery.admission.device_signature,
+                    &certificate.statement.device_key,
+                )?;
+            }
         }
         Ok(Some(set))
     }
@@ -1457,12 +1494,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 }
                 self.active_device(device).await?
             }
-            Admitter::RecoverySigner(principal) if principal == c.principal => self
-                .db
-                .read::<PrincipalRecord>(key("principal", &principal)?)
-                .await?
-                .and_then(|record| record.recovery_key)
-                .ok_or_else(missing)?,
+            // A recovery signer admits one device and is replaced: `recover_device`.
             _ => return Err(denied()),
         };
         certificate.verify(&signer)?;
@@ -1484,13 +1516,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.rate_limit(
             RateTable::DeviceKt,
-            key(
-                "device-admissions",
-                &(
-                    c.principal,
-                    matches!(c.admitted_by, Admitter::RecoverySigner(_)),
-                ),
-            )?,
+            key("device-admissions", &(c.principal, false))?,
             5,
         )
         .await?;
@@ -1507,9 +1533,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let signer = match c.admitted_by {
             Admitter::Device(d) if record.devices.iter().any(|c| c.statement.device == d) => {
                 self.active_device(d).await?
-            }
-            Admitter::RecoverySigner(p) if p == c.principal => {
-                record.recovery_key.ok_or_else(missing)?
             }
             _ => return Err(denied()),
         };
@@ -1548,6 +1571,119 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         )
         .await?;
         self.commit_kt(tx).await
+    }
+
+    /// Record the recovery signer a principal's first device made (§4.6), so that a recovery can
+    /// be told from a claim later. One already recorded is never replaced this way.
+    pub async fn bind_recovery_signer(
+        &self,
+        binding: Signed<rtk_identity::RecoveryBinding>,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        let bound = &binding.statement;
+        let pk = key("principal", &bound.principal)?;
+        let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
+        if record.recovery_binding.as_ref() == Some(&binding) {
+            return Ok(());
+        }
+        let first = &record.enrollment.certificate.statement;
+        binding.verify(&first.device_key)?;
+        if record.revoked
+            || record.revoked_devices.contains(&first.device)
+            || record.recovery_binding.is_some()
+            || record.recovery_key.is_some_and(|key| key != bound.key)
+            || bound.key == first.device_key
+            || bound.bound_at < first.issued_at
+            || bound.bound_at > self.clock.now()
+        {
+            return Err(denied());
+        }
+        record.recovery_key = Some(bound.key);
+        record.recovery_binding = Some(binding);
+        tx.changes.push(self.db.change(pk, &record).await?);
+        self.db.commit(tx).await
+    }
+
+    /// A principal that lost every device comes back with its recovery signer (§4.6): admit the
+    /// new device and replace the signer in one commit, so a code admits one device once. The same
+    /// admission sent again, after its answer was lost, gives the same record.
+    pub async fn recover_device(
+        &self,
+        admission: rtk_identity::RecoveryAdmission,
+    ) -> Result<PrincipalRecord> {
+        let c = &admission.certificate.statement;
+        let pk = key("principal", &c.principal)?;
+        let mut tx = self.begin_kt().await?;
+        let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
+        let now = self.clock.now();
+        if record.revoked || now >= record.enrollment.credential.statement.expiry {
+            return Err(missing());
+        }
+        if record
+            .recoveries
+            .iter()
+            .any(|recovery| recovery.admission == admission)
+        {
+            if record.revoked_devices.contains(&c.device) {
+                return Err(missing());
+            }
+            return Ok(record);
+        }
+        let signer = record.recovery_key.ok_or_else(missing)?;
+        // A spent code signs for nobody any more.
+        admission
+            .certificate
+            .verify(&signer)
+            .map_err(|_| missing())?;
+        let rotation = &admission.rotation.statement;
+        if c.admitted_by != Admitter::RecoverySigner(c.principal)
+            || c.client_class != ClientClass::Native
+            || c.key_custody != KeyCustody::PrincipalHeld
+            || c.issued_at > now
+            || rotation.principal != c.principal
+            || rotation.rotated_at > now
+            || rotation.new_key == c.device_key
+        {
+            return Err(denied());
+        }
+        let dk = key("device", &c.device)?;
+        let kk = key("device-public-key", &c.device_key)?;
+        if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
+            return Err(Error::Refused(Outcome::DeviceDuplicate));
+        }
+        // Counted once it is known to come from the principal, so nobody else can use it up.
+        self.rate_limit(
+            RateTable::DeviceKt,
+            key("device-admissions", &(c.principal, true))?,
+            5,
+        )
+        .await?;
+        let mut entry = self.kt_entry(&record).await?;
+        entry.devices.push(c.clone());
+        record.devices.push(admission.certificate.clone());
+        record.recovery_key = Some(rotation.new_key);
+        record.recoveries.push(Recovery {
+            signer,
+            admission: admission.clone(),
+        });
+        // The chain checks both signatures of the rotation, and that no earlier code comes back.
+        if self.device_set(&record).await?.is_none() {
+            return Err(denied());
+        }
+        tx.changes.push(self.db.change(pk, &record).await?);
+        tx.changes.push(self.db.change(dk, &c.principal).await?);
+        tx.changes.push(self.db.change(kk, &c.principal).await?);
+        tx.notifications
+            .push(AuthorityNotification::DeviceAdded(Box::new(
+                admission.certificate.clone(),
+            )));
+        self.stage_kt(
+            &mut tx,
+            vec![(rtk_kt::LookupIdentifier::Principal(c.principal), entry)],
+        )
+        .await?;
+        self.commit_kt(tx).await?;
+        Ok(record)
     }
 }
 pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(

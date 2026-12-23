@@ -71,6 +71,24 @@ impl Statement for DeviceSetRecoveryRemoval {
     }
 }
 
+/// A principal's first recovery signer, bound by its first device (§4.6). Later ones need the
+/// signer they replace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBinding {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The recovery signer's public key.
+    pub key: VerifyingKey,
+    /// When it was bound.
+    pub bound_at: Timestamp,
+}
+
+impl Statement for RecoveryBinding {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
+    }
+}
+
 /// Authenticated replacement of the recovery verifier in the device-set chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyRotation {

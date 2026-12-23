@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
     CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
 };
@@ -85,21 +86,6 @@ pub struct KeyRotationRecord {
     pub after_certificates: usize,
     /// The rotation, signed by the device's previous key.
     pub rotation: rtk_identity::DeviceKeyRotation,
-}
-
-/// Initial recovery verifier, bound by the first device before replaying the device-set chain.
-/// Later replacements require both the previous recovery key and an active device.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryBinding {
-    pub principal: PrincipalId,
-    pub key: VerifyingKey,
-    pub bound_at: Timestamp,
-}
-
-impl Statement for RecoveryBinding {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
-    }
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its

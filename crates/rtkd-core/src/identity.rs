@@ -154,7 +154,21 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
+    if !own_authority {
+        register_recovery(runtime).await;
+    }
     published
+}
+
+/// Name this device's recovery signer to an authority that is not this daemon, if it has one to
+/// name; the next round tries again.
+pub(crate) async fn register_recovery(runtime: &EndpointRuntime) {
+    if runtime.enrollment().is_ok()
+        && let Err(error) = crate::roles::enrollment::register_recovery(runtime).await
+        && error.outcome() != Outcome::NotFound
+    {
+        tracing::warn!(target: "rtk_service", %error, "the organization does not know this principal's recovery signer yet");
+    }
 }
 
 /// Journal where this device stands (§12.9): the machine it runs on, that it serves agents, the
@@ -895,6 +909,11 @@ pub(crate) async fn enroll_link(
                 .prepare_recovery_admission(certificate, rotation)
                 .await
                 .map_err(domain)?;
+            if let Some(approval) =
+                crate::roles::enrollment::recover_here(runtime, &admission).await?
+            {
+                return install(runtime, shutdown, approval).await;
+            }
             completed(
                 operation,
                 EnrollmentResult {
@@ -1104,19 +1123,32 @@ pub(crate) async fn enroll_link(
             let approval = approval
                 .decode()
                 .map_err(|_| Error::malformed("link approval"))?;
-            let identity = endpoint.install_link(approval).await.map_err(domain)?;
-            // The running daemon was assembled around its first identity; it stops so that its
-            // next start serves the linked one.
-            shutdown.cancel();
-            completed(
-                operation,
-                EnrollmentResult {
-                    credential: Some(artifact(&identity.credential, "credential")?),
-                    ..result(runtime)
-                },
-            )
+            install(runtime, shutdown, approval).await
         }
     }
+}
+
+/// Take on the identity `approval` returns.
+async fn install(
+    runtime: &EndpointRuntime,
+    shutdown: &CancellationToken,
+    approval: rtk_identity::LinkApproval,
+) -> Result<Value> {
+    let identity = runtime
+        .endpoint()
+        .install_link(approval)
+        .await
+        .map_err(domain)?;
+    // The running daemon was assembled around its first identity; it stops so that its next start
+    // serves the linked one.
+    shutdown.cancel();
+    completed(
+        OperationId::Enroll,
+        EnrollmentResult {
+            credential: Some(artifact(&identity.credential, "credential")?),
+            ..result(runtime)
+        },
+    )
 }
 
 /// Veto a pending controller change or open recovery event: as this device, or with the
