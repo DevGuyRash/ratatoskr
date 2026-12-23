@@ -1223,22 +1223,15 @@ impl crate::ops::DispatchContext {
         let operation = rtk_api::OperationId::Confirm;
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            // What is signed about an admission is what every member checks, and names an ID only.
-            let who =
-                match rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)? {
-                    rtk_sdk::TypedDecision::Admission(
-                        rtk_links::admission::AdmissionContext::Request { requester: who, .. }
-                        | rtk_links::admission::AdmissionContext::Ticket {
-                            verb: rtk_links::LinkVerb::JoinGuest,
-                            principal: who,
-                            ..
-                        },
-                    ) => {
-                        let who = runtime.endpoint().who(who).await;
-                        format!("Who asks: {}.\n", who.map_err(crate::ops::domain)?)
-                    }
-                    _ => String::new(),
-                };
+            // What is signed names these people by their IDs. The person reads beside it who they are.
+            let decision =
+                rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
+            let mut who = String::new();
+            for principal in crate::ceremony::people(&decision) {
+                let is = runtime.endpoint().who(principal).await;
+                let is = is.map_err(crate::ops::domain)?;
+                who.push_str(&format!("Who this is about: {is}.\n"));
+            }
             let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
                 operation,

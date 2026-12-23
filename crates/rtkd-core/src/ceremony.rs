@@ -31,6 +31,40 @@ pub(crate) async fn shown(
     Ok((rendered, code))
 }
 
+/// The people a decision is about whom its text names by nothing but their IDs. What an invitation in
+/// the airlock says of its sender is part of its text.
+#[cfg(any(unix, windows))]
+pub(crate) fn people(
+    decision: &rtk_sdk::TypedDecision,
+) -> std::collections::BTreeSet<rtk_types::PrincipalId> {
+    use rtk_links::admission::AdmissionContext;
+    use rtk_sdk::TypedDecision;
+    match decision {
+        TypedDecision::Admission(
+            AdmissionContext::Request { requester: who, .. }
+            | AdmissionContext::Ticket {
+                verb: rtk_links::LinkVerb::JoinGuest,
+                principal: who,
+                ..
+            },
+        )
+        | TypedDecision::MentionPull { sender: who, .. } => [*who].into(),
+        TypedDecision::OutgoingInvitation { invitation } => [invitation.statement.invitee].into(),
+        TypedDecision::DestinationGrowth(growth) => {
+            growth.added.iter().map(|added| added.principal).collect()
+        }
+        TypedDecision::Reinitialize(recovery) => recovery
+            .plan
+            .survivors
+            .iter()
+            .copied()
+            .chain(recovery.plan.excluded)
+            .chain(recovery.named)
+            .collect(),
+        _ => Default::default(),
+    }
+}
+
 /// The code a person copies to name what they read: eight characters of its digest.
 #[cfg(any(unix, windows))]
 pub(crate) fn short_code(digest: &[u8; 32]) -> String {
