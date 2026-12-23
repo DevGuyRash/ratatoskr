@@ -245,7 +245,7 @@ pub async fn update(
     state: &Path,
     channel: &Path,
     destination: &Path,
-) -> Result<rtk_kt::ReleaseArtifact> {
+) -> Result<crate::release::Verified> {
     let service = if state.is_dir() {
         let service = UserService::new(state)?;
         let runs = destination.canonicalize().is_ok_and(|path| {

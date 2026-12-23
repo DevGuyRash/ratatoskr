@@ -318,7 +318,7 @@ impl SystemInstaller {
         match &self.release {
             Some(path) => {
                 let bytes = source(path, MAX_FILE)?;
-                crate::release::accept(
+                crate::release::accept_file(
                     channel,
                     &decoded(&bytes)?,
                     &binary,

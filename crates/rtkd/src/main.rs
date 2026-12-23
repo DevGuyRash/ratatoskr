@@ -400,12 +400,13 @@ enum Command {
         /// JSON: name, operator, infrastructure, endpoint and independence.
         #[arg(long)]
         declaration: PathBuf,
-        /// The first log to witness; others register themselves.
-        #[arg(long)]
-        log_origin: String,
-        /// That log's public key, as `release log-key` prints it.
-        #[arg(long)]
-        log_key: PathBuf,
+        /// A log to witness from the start, once for each. Name every log whose operator you know:
+        /// others register themselves, and the first key for a name stays.
+        #[arg(long = "log-origin", required = true)]
+        log_origins: Vec<String>,
+        /// The public key of each, in the same order, as `release log-key` prints it.
+        #[arg(long = "log-key", required = true)]
+        log_keys: Vec<PathBuf>,
         #[arg(long)]
         listen: std::net::SocketAddr,
         /// The TLS certificate chain in DER, the server's own first.
@@ -826,6 +827,8 @@ fn entry() -> Result<()> {
             let accepted = runtime()?.block_on(rtkd_core::user_service::update(
                 &state_dir, &channel, &install,
             ))?;
+            let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+            eprintln!("{}", accepted.describe(now));
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
         }
@@ -868,20 +871,35 @@ fn entry() -> Result<()> {
         Command::WitnessConfigure {
             state_dir,
             declaration,
-            log_origin,
-            log_key,
+            log_origins,
+            log_keys,
             listen,
             certificates,
-        } => release::print(&rtkd_core::roles::configure_witness(
-            &state_dir,
-            release::read(&declaration)?,
-            rtkd_core::roles::WitnessLogRegistration {
-                origin: log_origin,
-                key: release::read(&log_key)?,
-            },
-            listen,
-            release::files(&certificates)?,
-        )?),
+        } => {
+            if log_origins.len() != log_keys.len() {
+                return Err(Error::refused(
+                    Outcome::Malformed,
+                    "each --log-origin needs its --log-key",
+                ));
+            }
+            let logs = log_origins
+                .into_iter()
+                .zip(&log_keys)
+                .map(|(origin, key)| {
+                    Ok(rtkd_core::roles::WitnessLogRegistration {
+                        origin,
+                        key: release::read(key)?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            release::print(&rtkd_core::roles::configure_witness(
+                &state_dir,
+                release::read(&declaration)?,
+                logs,
+                listen,
+                release::files(&certificates)?,
+            )?)
+        }
         #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
