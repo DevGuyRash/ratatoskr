@@ -1800,14 +1800,19 @@ impl Endpoint {
 
     /// The typed denial a recipient returned for one of this endpoint's messages.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| {
-            ctx.tx.get(
-                kind::DENIAL,
-                &crate::store::seq_key(message.space, message.seq),
-            )
-        })
-        .await
+        self.run(move |ctx| denial(ctx.tx, message)).await
     }
+}
+
+/// The typed denial a recipient returned for this endpoint's `message`.
+pub(crate) fn denial(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<Option<Outcome>> {
+    tx.get(
+        kind::DENIAL,
+        &crate::store::seq_key(message.space, message.seq),
+    )
 }
 
 #[cfg(test)]

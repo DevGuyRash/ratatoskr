@@ -824,6 +824,59 @@ impl crate::ops::DispatchContext {
     pub async fn mint_agent(&self, caller: ApiCaller) -> Result<MintedAgent> {
         self.agents.mint(self, caller, None).await
     }
+    async fn shell_principal(
+        &self,
+        caller: ApiCaller,
+    ) -> Result<Arc<crate::endpoint::EndpointRuntime>> {
+        match self.agents.endpoint(caller.token).await {
+            Some((endpoint, _)) => Ok(endpoint),
+            None if self.agents.is_owner(caller.token).await => self.endpoint(),
+            None => Err(Error::denied("local API token has no agent binding")),
+        }
+    }
+    /// Show the operator the consent in force at the caller's agent, or approve it again
+    /// (`rtk consent review`).
+    pub async fn review_consent(&self, caller: ApiCaller, code: Option<String>) -> Result<Value> {
+        let runtime = self.shell_principal(caller).await?;
+        let operation = rtk_api::OperationId::ConsentReplace;
+        match crate::consent::review(&runtime, code.as_deref()).await? {
+            Some(text) => reported(operation, Outcome::CeremonyRequired, None, Some(&text)),
+            None => reported(operation, Outcome::DurablyQueued, None, None),
+        }
+    }
+    /// Show the caller's person a pending decision, or carry out the one they made in a shell of
+    /// this machine (§20.1). It is no operation of the catalogue, so no MCP client or other
+    /// program an agent drives is ever offered it.
+    pub async fn decide_in_shell(
+        self: Arc<Self>,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+        decision: crate::ceremony::ShellDecision,
+    ) -> Result<Value> {
+        let runtime = self.shell_principal(caller).await?;
+        let operation = rtk_api::OperationId::Confirm;
+        let Some(code) = decision.code else {
+            let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
+            let text = format!("{}Code: {code}", rendered.text);
+            return reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some(&text),
+            );
+        };
+        let confirmation =
+            crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
+        let request = rtk_api::Request::Confirm(rtk_api::dto::ConfirmRequest {
+            proposal,
+            confirmation: Some(
+                rtk_api::dto::Rce::new(&confirmation)
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?,
+            ),
+            secret_grants: Vec::new(),
+        });
+        crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await
+    }
     pub async fn named_agent(
         &self,
         caller: ApiCaller,
@@ -900,6 +953,21 @@ pub trait ApiExecutor: Send + Sync + 'static {
     }
     fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
         async { Err(Error::denied("agent token administration")) }
+    }
+    fn review_consent(
+        &self,
+        _caller: ApiCaller,
+        _code: Option<String>,
+    ) -> impl Future<Output = Result<Value>> + Send {
+        async { Err(Error::denied("shell decisions")) }
+    }
+    fn decide_in_shell(
+        &self,
+        _caller: ApiCaller,
+        _proposal: rtk_types::ProposalId,
+        _decision: crate::ceremony::ShellDecision,
+    ) -> impl Future<Output = Result<Value>> + Send {
+        async { Err(Error::denied("shell decisions")) }
     }
     fn named_agent(
         &self,
@@ -1206,6 +1274,8 @@ fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connec
         )
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
+        .route("/v1/consent-review", post(review_consent::<E>))
+        .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
         .route("/v1/agents/named/{name}", post(named_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
@@ -1276,19 +1346,9 @@ async fn named_agent<E: ApiExecutor>(
         #[serde(default)]
         create: bool,
     }
-    let (caller, _) = match authorize(&state, request.headers()) {
-        Ok(caller) => caller,
+    let (caller, Named { create }) = match from_shell(&state, request).await {
+        Ok(input) => input,
         Err(status) => return status.into_response(),
-    };
-    if state.guard.is_some() || caller.frontend.is_some() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 64)).await;
-    let Ok(Ok(bytes)) = body else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Ok(Named { create }) = serde_json::from_slice(&bytes) else {
-        return StatusCode::BAD_REQUEST.into_response();
     };
     credential_response(
         state
@@ -1297,6 +1357,120 @@ async fn named_agent<E: ApiExecutor>(
             .named_agent(caller, name, create)
             .await,
     )
+}
+/// Authenticate a request that only a shell of this account makes, and read its small body. No
+/// browser and no loopback client reaches these routes, and the catalogue does not list them.
+async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
+    state: &Connection<E>,
+    request: Request,
+) -> std::result::Result<(ApiCaller, T), StatusCode> {
+    let (caller, _) = authorize(state, request.headers())?;
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 256)).await;
+    let Ok(Ok(bytes)) = body else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    serde_json::from_slice(&bytes)
+        .map(|input| (caller, input))
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+/// A shell route answers with the envelope of the operation it stands for, refusals included.
+fn shell_response(
+    operation: rtk_api::OperationId,
+    proposal: Option<rtk_types::ProposalId>,
+    decided: Result<Value>,
+) -> Response {
+    let decided =
+        decided.or_else(|error| reported(operation, error.outcome(), proposal, error.context()));
+    match decided {
+        Ok(value) => json_response(value),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn decide_in_shell<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    Path(proposal): Path<String>,
+    request: Request,
+) -> Response {
+    let Ok(proposal) = proposal.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (caller, decision) = match from_shell(&state, request).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
+    };
+    let executor = &state.shared.executor;
+    let decided = executor.decide_in_shell(caller, proposal, decision).await;
+    shell_response(rtk_api::OperationId::Confirm, Some(proposal), decided)
+}
+/// What `rtk consent review` sends: the code of the version its operator approves, or nothing.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewInput {
+    code: Option<String>,
+}
+async fn review_consent<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, ReviewInput { code }) = match from_shell(&state, request).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
+    };
+    let reviewed = state.shared.executor.review_consent(caller, code).await;
+    shell_response(rtk_api::OperationId::ConsentReplace, None, reviewed)
+}
+/// Show or approve the consent of the caller's agent over the private local socket.
+pub async fn review_consent_locally(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    code: Option<String>,
+) -> Result<Value> {
+    shell_post(
+        socket,
+        uid,
+        token,
+        "/v1/consent-review",
+        &ReviewInput { code },
+    )
+    .await
+}
+async fn shell_post(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    input: &impl serde::Serialize,
+) -> Result<Value> {
+    let payload = serde_json::to_vec(input).map_err(|_| Error::malformed("shell decision"))?;
+    let (status, _, body) = local_post(
+        socket,
+        uid,
+        token,
+        path,
+        "application/json",
+        zeroize::Zeroizing::new(payload),
+        64 * 1024,
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(Error::denied("shell decision"));
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::malformed("decision response"))
+}
+/// Show or carry out a person's decision over the private local socket.
+pub async fn decide_locally(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    proposal: rtk_types::ProposalId,
+    decision: &crate::ceremony::ShellDecision,
+) -> Result<Value> {
+    let path = format!("/v1/decisions/{proposal}");
+    shell_post(socket, uid, token, &path, decision).await
 }
 fn credential_response(issued: Result<AgentCredential>) -> Response {
     match issued {

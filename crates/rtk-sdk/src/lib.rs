@@ -130,7 +130,7 @@ mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
-pub use consent_review::ConsentReview;
+pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
