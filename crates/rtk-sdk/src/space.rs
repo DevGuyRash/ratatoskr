@@ -254,6 +254,10 @@ pub struct SpacePolicy {
     pub departed: crate::governance::Departed,
     /// The keys member devices certified to issue capabilities under (§4.10), by device.
     pub issuers: BTreeMap<DeviceId, Signed<crate::capability::IssuerKey>>,
+    /// What the space's directory card says beside what follows from its state (§13.1).
+    pub card: crate::directory::SpaceCard,
+    /// Who admits by rule, and whom (§13.2), in the auto-admit mode only.
+    pub auto_admit: Option<crate::AutoAdmitRule>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -319,6 +323,10 @@ struct SpacePolicyFieldsV2 {
     unsequenced: BTreeMap<PrincipalId, BTreeMap<Vec<u8>, Timestamp>>,
     #[serde(default, skip_serializing_if = "crate::governance::Departed::is_empty")]
     departed: crate::governance::Departed,
+    #[serde(default, skip_serializing_if = "crate::directory::SpaceCard::is_empty")]
+    card: crate::directory::SpaceCard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_admit: Option<crate::AutoAdmitRule>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -411,6 +419,14 @@ impl SpacePolicy {
         requested: bool,
         now: Timestamp,
     ) -> Result<AdmissionRight> {
+        // What the space's admission agent approves, it approves by the space's rule (§13.2).
+        if requested && crate::auto_admit::is_agent(self, principal) {
+            return if self.holds_at(principal, "admit", now) {
+                Ok(AdmissionRight::AutoAdmit)
+            } else {
+                Err(Outcome::PolicyDenied.into())
+            };
+        }
         if (!requested || self.template != SpaceTemplate::Community)
             && self.holds_at(principal, "invite", now)
         {
@@ -566,6 +582,7 @@ pub(crate) const OWNER_RIGHTS: &[&str] = &[
     "invite",
     "admit",
     "space:admin",
+    "list",
     "grant:issue",
     "declassify",
     "role:create",
@@ -2202,7 +2219,8 @@ pub(crate) fn plan_space(
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
     }
     if template.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
+        // Never a default: it names a member of the space, so it is chosen once there are some.
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // A content audit is declared before anyone joins (§8.9); only a general space has one.
     if (template.policy.incident_auditor && auditor.is_none())
@@ -2243,6 +2261,8 @@ pub(crate) fn plan_space(
         rights: BTreeMap::new(),
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         verified_within: crate::VerifiedWithin::default(),
+        card: Default::default(),
+        auto_admit: None,
         witness_k: rtk_types::defaults::KT_WITNESS_K,
         creator: me,
         approval_threshold: 1,
@@ -2512,6 +2532,19 @@ pub(crate) fn invite_requested(
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
+    // Whoever approves a request into a host-confidential space first compares a short code with
+    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
+    // approves none there. A host-independent admission rule needs no person to compare (§13.2).
+    let policy = load(ctx.tx, space)?.policy;
+    let org = facts::load(ctx.tx, invitee)?.map(|facts| facts.credential.statement.org);
+    let me = ctx.principal()?;
+    let by_rule = org.is_some_and(|org| crate::auto_admit::permits(&policy, me, org));
+    if !by_rule
+        && (policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            || view(ctx, space)?.label == ConfidentialityLabel::HostConfidential)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     invite_with_intent(ctx, space, invitee, Some(intent), false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
@@ -2683,7 +2716,7 @@ fn verify_invitation_signature(
         .policy
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
-    if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
+    if !crate::join::publisher_may_list(ctx, statement.space, &statement.policy)? {
         return Err(Outcome::PolicyDenied.into());
     }
     if let Some(intent) = &statement.join_intent {
@@ -2699,6 +2732,12 @@ fn verify_invitation_signature(
     // The invitee takes no state from an invitation; it only asks whether the documents in it
     // that it can authenticate let the inviter invite. What the space is comes with the Welcome.
     let authentic = crate::governance::authentic(ctx, statement.policy.clone())?;
+    let returning = match find(ctx.tx, statement.space)? {
+        Some(record) if record.state == SpaceState::Rejoining => {
+            knew_member(ctx, &record, statement.inviter)?
+        }
+        _ => false,
+    };
     let right = match authentic.invitation_right(
         statement.inviter,
         statement.join_intent.is_some(),
@@ -2707,8 +2746,7 @@ fn verify_invitation_signature(
         Err(_)
             if statement.invitee == ctx.principal()?
                 && authentic.holds_at(statement.invitee, "invite", ctx.now)
-                && find(ctx.tx, statement.space)?
-                    .is_some_and(|record| record.state == SpaceState::Rejoining) =>
+                && returning =>
         {
             AdmissionRight::StandIn
         }
@@ -2761,6 +2799,18 @@ fn admission_world(
     Ok((action, world))
 }
 
+/// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
+/// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
+/// broker, or from somebody the broker chose. So it returns only through a member of its own
+/// record: anybody else could lead it into a false copy of the space, and read what it sends.
+pub(crate) fn knew_member(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(principal == ctx.principal()? || record.policy.rights.contains_key(&principal))
+}
+
 /// Whether this principal's controller withdrew, since the join, what let this device into
 /// `record`'s space: a live deny that covers it with `readmitter` as the inviter. Otherwise
 /// the consent given at the join continues, and readmitting the same device to the same space
@@ -2791,6 +2841,7 @@ fn admission_consent(
     if let Some(record) = find(ctx.tx, invitation.space)?
         && record.state == SpaceState::Rejoining
         && record.group.membership == invitation.group.membership
+        && knew_member(ctx, &record, invitation.inviter)?
         && !consent_withdrawn(ctx, &record, invitation.inviter)?
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
@@ -2954,10 +3005,17 @@ fn join_offer(
     let keys = ctx.inner.keys();
     let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
-    let key_package = with_mls(ctx, |p, v| {
-        let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
-        Ok((kp.encode()?, kp.reference()))
-    })?;
+    let requested = match &invitation.statement.join_intent {
+        Some(intent) => crate::join::requested_package(ctx, intent.statement.request)?,
+        None => None,
+    };
+    let key_package = match requested {
+        Some(package) => package,
+        None => with_mls(ctx, |p, v| {
+            let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+            Ok((kp.encode()?, kp.reference()))
+        })?,
+    };
     let consent = JoinConsent {
         space: invitation.statement.space,
         key_package_ref: key_package.1,
@@ -3263,7 +3321,7 @@ pub(crate) fn check_admission(
         AdmissionRight::Admit => Some(&policy.admit_holders),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
-        AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
+        AdmissionRight::AutoAdmit => Some(&policy.admit_holders),
     };
     if holders.is_some_and(|holders| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
@@ -3341,9 +3399,22 @@ pub(crate) fn check_admission(
         crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
         if intent.statement.device != candidate.device
             || (record.policy.template == SpaceTemplate::Community
-                && request.committer.statement.right != AdmissionRight::Admit)
+                && request.committer.statement.right == AdmissionRight::Invite)
+            // The admission agent answers requests by the rule, and in no other way.
+            || (crate::auto_admit::is_agent(&record.policy, committer.principal)
+                && request.committer.statement.right != AdmissionRight::AutoAdmit)
         {
             return Err(Outcome::PolicyDenied.into());
+        }
+        // The rule answers requests only, so it is applied where there is one.
+        if crate::auto_admit::permits(
+            &record.policy,
+            committer.principal,
+            candidate_facts.credential.statement.org,
+        ) {
+            policy
+                .auto_admit
+                .insert((committer.device, candidate.principal, key_package_ref.0));
         }
         policy
             .approved_joins
@@ -3378,11 +3449,12 @@ fn admission_policy(
     }
 }
 
-/// The right an admission is made under. Whoever stands in for a missing holder uses none.
+/// The right an admission is made under. The space's admission agent uses `admit` (§13.2), and
+/// whoever stands in for a missing holder uses none.
 fn right_name(right: AdmissionRight) -> Option<&'static str> {
     match right {
-        AdmissionRight::Admit => Some("admit"),
-        AdmissionRight::Invite | AdmissionRight::AutoAdmit => Some("invite"),
+        AdmissionRight::Admit | AdmissionRight::AutoAdmit => Some("admit"),
+        AdmissionRight::Invite => Some("invite"),
         AdmissionRight::StandIn => None,
     }
 }
@@ -3764,11 +3836,22 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;
+    // A space this restored device is to return to takes a stranger to it only on its controller's
+    // word. One that removed it invites it like anybody else.
+    let stranger = match &previous {
+        Some(record) if record.state == SpaceState::Rejoining => {
+            !knew_member(ctx, record, statement.inviter)?
+        }
+        _ => false,
+    };
+    // The consent had to stand when the commit was sequenced. A device that was away since reads
+    // the Welcome later, and is a member all the same.
     let authorized = |pending: &PendingJoin| {
         pending.consent.statement.space == statement.space
             && pending.consent.statement.inviter_principal == statement.inviter
-            && pending.consent.statement.expiry > ctx.now
-            && (decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony)
+            && pending.consent.statement.expiry > commit.delivered_at
+            && (pending.accepted_in_ceremony
+                || (decision == rtk_proto::ConsentDecision::Allow && !stranger))
     };
     // On Ask the ceremony must cover this exact signed invitation before even
     // the public routing hint is read. Recheck the selected package below.
@@ -3796,6 +3879,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
+        let v = &rtk_mls::Validation {
+            now: commit.delivered_at,
+            ..*v
+        };
         let kp = KeyPackage::decode(&pending.key_package, p, v)?;
         let consent = rtk_mls::VerifiedJoinConsent::verify(
             pending.consent.clone(),
@@ -3932,6 +4019,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::label_state::advance(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
+    crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
@@ -4106,6 +4194,7 @@ pub(crate) fn commit_accepted(
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
+        crate::availability::pass_on(ctx, space)?;
     }
     Ok(())
 }
