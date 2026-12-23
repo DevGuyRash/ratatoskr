@@ -67,12 +67,7 @@ impl Parent {
         operation: OperationId,
         result: Result<serde_json::Value>,
     ) -> Result<()> {
-        let value = crate::server::operation_response(operation, result);
-        let bytes = serde_json::to_vec(&value).map_err(|_| Error::from(Outcome::Malformed))?;
-        operation
-            .spec()
-            .validate_response(&bytes)
-            .map_err(|e| Error::from(e.outcome()))?;
+        let bytes = answer(operation, result)?;
         ipc::write_frame(&mut self.output, &bytes, LIMIT)
             .await
             .map_err(|e| Error::from(e.outcome()))?;
@@ -103,6 +98,17 @@ impl Parent {
             self.send(operation, result).await?;
         }
     }
+}
+
+/// The answer to `operation`, held to the operation's published contract.
+pub(crate) fn answer(operation: OperationId, result: Result<serde_json::Value>) -> Result<Vec<u8>> {
+    let value = crate::server::operation_response(operation, result);
+    let bytes = serde_json::to_vec(&value).map_err(|_| Error::from(Outcome::Malformed))?;
+    operation
+        .spec()
+        .validate_response(&bytes)
+        .map_err(|e| Error::from(e.outcome()))?;
+    Ok(bytes)
 }
 
 /// One request of the operator to the running gateway.
@@ -154,7 +160,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
         .prepare_join_request_with_key(input.space, request, key, input.note)
         .await?;
     let progress = gateway.endpoint.queue_join_submission(sealed).await?;
-    join_view(progress)
+    serde_json::to_value(join_view(progress)).map_err(|_| Error::from(Outcome::Malformed))
 }
 
 async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json::Value> {
@@ -164,12 +170,17 @@ async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json
         .await?
         .filter(|progress| progress.space == input.space)
         .ok_or(Outcome::NotFound)?;
-    join_view(progress)
+    serde_json::to_value(dto::RequestDetail {
+        status: join_view(progress),
+        request: None,
+        result: None,
+    })
+    .map_err(|_| Error::from(Outcome::Malformed))
 }
 
-fn join_view(progress: rtk_sdk::JoinProgress) -> Result<serde_json::Value> {
+fn join_view(progress: rtk_sdk::JoinProgress) -> dto::RequestView {
     use rtk_sdk::JoinStatus;
-    serde_json::to_value(dto::RequestView {
+    dto::RequestView {
         space: progress.space,
         request: progress.request,
         deadline: progress.expires,
@@ -184,8 +195,7 @@ fn join_view(progress: rtk_sdk::JoinProgress) -> Result<serde_json::Value> {
             JoinStatus::Failed(outcome) => Some(outcome),
         },
         result: None,
-    })
-    .map_err(|_| Error::from(Outcome::Malformed))
+    }
 }
 
 /// End a delegate: nothing it sends or has queued is taken from here on, and the members' list

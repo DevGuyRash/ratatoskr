@@ -70,7 +70,9 @@ async fn join(organization: &Organization, gateway: &GatewayService, space: Spac
     .await;
     organization.decide_join(&request);
     until("the gateway is a member", || {
-        let progress = gateway.call("request.get", &json!({"space": space, "request": request}));
+        let progress =
+            gateway.call("request.get", &json!({"space": space, "request": request}))["status"]
+                .take();
         assert_eq!(progress["outcome"], Value::Null, "{progress}");
         progress["accepted"] == true
     })
@@ -309,7 +311,8 @@ async fn exercise(
     );
     assert_eq!(result["status"], "completed", "{result}");
     until("the requester has the result", || {
-        organization.request_state(space, &request)["result"] != Value::Null
+        let read = organization.request_state(space, &request);
+        read["result"]["message"]["content"]["output"]["value"] == json!({"summary": "All good"})
     })
     .await;
     let beyond = curl.operation(
@@ -330,7 +333,9 @@ async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
     let request = asked["reply"]["result"]["request"].clone();
     let mut progress = Value::Null;
     until("the join ends", || {
-        progress = gateway.call("request.get", &json!({"space": space, "request": request}));
+        progress =
+            gateway.call("request.get", &json!({"space": space, "request": request}))["status"]
+                .take();
         progress["accepted"] == true || progress["outcome"] != Value::Null
     })
     .await;

@@ -49,8 +49,11 @@ pub(crate) async fn serve(
                 Err(error) => (OperationId::GatewayStatus, Err(error.outcome().into())),
             };
             let stopping = operation == OperationId::GatewayStop;
-            let reply = crate::server::operation_response(operation, result).to_string();
-            ipc::write_frame(&mut stream, reply.as_bytes(), LIMIT).await?;
+            // An answer outside the contract is this gateway's fault, and is said to be one.
+            let reply = management::answer(operation, result)
+                .or_else(|error| management::answer(operation, Err(error)))
+                .unwrap_or_default();
+            ipc::write_frame(&mut stream, &reply, LIMIT).await?;
             Ok::<_, ipc::IpcError>(stopping)
         };
         if let Ok(Ok(true)) = tokio::time::timeout(DEADLINE, exchange).await {
