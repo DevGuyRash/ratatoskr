@@ -247,13 +247,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     }
     // The log key exists only together with its copy, whose passphrase is shown once.
     let log_state = path("log");
-    let key_of_log = [
-        "release",
-        "log-key",
-        "--state-dir",
-        &log_state,
-        "--origin",
-    ];
+    let key_of_log = ["release", "log-key", "--state-dir", &log_state, "--origin"];
     assert!(run(&[&key_of_log[..], &[origin]].concat()).is_err());
     let made = std::process::Command::new(&binary)
         .args([&key_of_log[..], &[origin, "--copy", &path("log.copy")]].concat())
@@ -308,6 +302,10 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             origin,
             "--log-key",
             &log_key,
+            "--log-origin",
+            "release.example/rtk-gateway/test",
+            "--log-key",
+            &log_key,
             "--listen",
             &address,
         ];
@@ -339,6 +337,20 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--signer",
             &path("s3.key"),
         ],
+    );
+    assert!(
+        run(&[
+            "release",
+            "signers",
+            "--threshold",
+            "1",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s2.key"),
+        ])
+        .is_err(),
+        "no single person releases"
     );
     let channel = |origin: &str, package: &str, output: &str| {
         run(&[
@@ -399,8 +411,14 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     assert_ne!(words, shown("gateway.rce"));
 
     let sign_in = |party: &str, version: &str, channel: &str, signers: &str| {
-        let artifact = path(&format!("package{version}"));
-        std::fs::write(&artifact, format!("package bytes {version}")).unwrap();
+        let bytes = format!("package bytes {version}");
+        let list = serde_json::json!({"packages": [{
+            "name": "ratatoskr", "file": format!("package{version}"),
+            "version": version.parse::<u64>().unwrap(),
+            "sha256": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes.as_bytes())),
+        }]});
+        std::fs::write(path(&format!("package{version}")), bytes).unwrap();
+        std::fs::write(path("packages.json"), list.to_string()).unwrap();
         run(&[
             "release",
             "sign",
@@ -410,10 +428,10 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &path(channel),
             "--signers",
             signers,
-            "--artifact",
-            &artifact,
-            "--version",
-            version,
+            "--packages",
+            &path("packages.json"),
+            "--name",
+            "ratatoskr",
         ])
         .map(|printed| {
             let file = path(&format!("{party}.sig{version}"));
@@ -681,7 +699,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--proof",
             &proof,
         ];
-        arguments.extend(issued_at.into_iter().flat_map(|time| ["--issued-at", time]));
+        if let Some(time) = issued_at {
+            arguments.extend(["--issued-at", time, "--own-proof", &proof]);
+        }
         run(&arguments).map(|printed| {
             std::fs::write(path(&format!("{party}.conformance")), &printed).unwrap();
             serde_json::from_slice::<serde_json::Value>(&printed).unwrap()

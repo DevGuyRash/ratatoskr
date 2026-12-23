@@ -26,7 +26,7 @@ Each `--state-dir` is private to its party. The keys in it are encrypted for tha
 | `ratatoskr-gateway` | `rtk-gateway` |
 | `ratatoskr-calls` | `rtk-calls-media`, `rtk-forwarder` |
 
-Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library and the file of the channel it is updated from. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
+Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library, `PROVENANCE.txt` with the commit and compiler and the file of the channel it is updated from. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
 
 **Every file in `packages.json` is a line of its own, with its own log.** A release signature names the log, the generation of the signers, the version and the digest. The log's name keeps the lines apart: nobody, the log's operator included, can offer the gateway as an update of the daemon. The generation keeps a change of signers from being hidden. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with `rtkd` and `rtk-gateway` for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
 
@@ -63,7 +63,7 @@ So the log key has exactly one copy. The command that makes the key writes the c
 
 1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
 2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN --copy FILE` for the first line, and the same without `--copy` for every other. One key serves all lines.
-3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
+3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They give `--log-origin` and `--log-key` once for **every** line of the release, before the witness can be reached. A witness keeps the first key it sees for a name, and anybody can register one, so a stranger could otherwise block a line whose name follows from the scheme above. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
 
    ```json
    {
@@ -99,10 +99,11 @@ So the log key has exactly one copy. The command that makes the key writes the c
    cargo xtask package target/xtask-auditable/release packages release/channels/PLATFORM
    ```
 
-   They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, they sign their own copy, with the version that file lists: `rtkd release sign --state-dir DIR --channel release/channels/PLATFORM/NAME.rce --artifact FILE --version N > NAME.sig`.
-7. For SC-2 on Linux, one signer runs the `system_install` proof on the exact `rtkd` ([how](../crates/rtk-e2e/tests/system_install.rs)) and shares its result. Each signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF`, the later ones with the first one's `--issued-at`. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
+   They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, including the commit, each signs their own copy. The version comes from that list: `rtkd release sign --state-dir DIR --channel release/channels/PLATFORM/NAME.rce --packages packages/packages.json --name NAME > NAME.sig`.
+7. For SC-2 on Linux, **each signer runs the `system_install` proof** on the exact `rtkd` they built ([how](../crates/rtk-e2e/tests/system_install.rs)). The record names the first signer's proof. That signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF` and shares the proof and the output. The others add `--own-proof` with their own result and the first one's `--issued-at`. A result copied from somebody else proves nothing to you. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
 8. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
-9. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
+9. The log operator publishes `packages.json`, `inventory.json`, the evidence manifest of each program and the source archive beside the packages. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
+10. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
 
 **Run `rtkd release publish` again without a package at least every twelve hours for each line.** Installations refuse a witnessed head older than the channel allows, at most 24 hours. The same command also finishes a release that was interrupted or found too few witnesses.
 
@@ -136,7 +137,7 @@ Keep the first `signers.json` in the channel files. Every published package carr
 
 ## Reproducibility
 
-`cargo xtask reproduce DIR` rebuilds `HEAD` from a fresh copy in `TMPDIR` and compares every program with the one in `DIR`. The build maps every local path away, so the checkout, target directory and Cargo home do not matter. The pinned compiler, the C compiler, the linker and the C library do. Signers therefore use the same distribution release as the workflow's runner.
+`cargo xtask reproduce DIR` rebuilds `HEAD` from a fresh copy in `TMPDIR` and compares every program with the one in `DIR`. The build maps every local path away, so the checkout, target directory and Cargo home should not matter. The pinned compiler, the C compiler, the linker and the C library do. **The full comparison has not passed yet.** A test shows it for a small program, and nothing has shown it for the shipped ones. Signers therefore use the same distribution release as the workflow's runner.
 
 ## What the owner has to supply
 

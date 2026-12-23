@@ -27,11 +27,12 @@ pub enum Step {
         /// The signers in force, once they are no longer the ones the channel names.
         #[arg(long)]
         signers: Option<PathBuf>,
+        /// The `packages.json` beside the packages you built.
         #[arg(long)]
-        artifact: PathBuf,
-        /// The number `cargo xtask package` lists for it.
+        packages: PathBuf,
+        /// The name it lists.
         #[arg(long)]
-        version: u64,
+        name: String,
         /// Also allow installations of this later version to go back to it.
         #[arg(long, value_name = "VERSION")]
         downgrade_from: Option<u64>,
@@ -63,13 +64,17 @@ pub enum Step {
         /// The `rtkd` you rebuilt.
         #[arg(long)]
         program: PathBuf,
+        /// The proof the record will name: the first signer's.
         #[arg(long)]
         proof: PathBuf,
+        /// The proof you ran yourself on the same program. The first signer leaves it out.
+        #[arg(long, requires = "issued_at")]
+        own_proof: Option<PathBuf>,
         /// The `rtk-cell-init` the proof ran, for veiled uses.
         #[arg(long)]
         cell_init: Option<PathBuf>,
         /// The `issued_at` the first signer's output has. The first signer leaves it out.
-        #[arg(long)]
+        #[arg(long, requires = "own_proof")]
         issued_at: Option<u64>,
     },
     /// Join what `sign-conformance` printed into the record `rtk install --conformance` takes.
@@ -179,15 +184,15 @@ pub fn run(step: Step) -> Result<()> {
             state_dir,
             channel,
             signers,
-            artifact,
-            version,
+            packages,
+            name,
             downgrade_from,
         } => print(&desk::sign(
             &state_dir,
             &channel,
             signers.as_deref().map(read).transpose()?,
-            &artifact,
-            version,
+            &packages,
+            &name,
             downgrade_from,
         )?),
         Step::Signers {
@@ -195,8 +200,7 @@ pub fn run(step: Step) -> Result<()> {
             threshold,
             replaces,
         } => {
-            let mut set = rtk_kt::ReleaseSignerSet::new(read_all(&signers)?, threshold)
-                .map_err(|_| malformed("release signer set"))?;
+            let mut set = desk::signers(read_all(&signers)?, threshold)?;
             if let Some(replaced) = replaces {
                 let replaced: rtk_kt::ReleaseSignerSet = read(&replaced)?;
                 set.generation = replaced
@@ -219,6 +223,7 @@ pub fn run(step: Step) -> Result<()> {
             state_dir,
             program,
             proof,
+            own_proof,
             cell_init,
             issued_at,
         } => {
@@ -228,6 +233,13 @@ pub fn run(step: Step) -> Result<()> {
             );
             let statement =
                 desk::proven_conformance(&program, &proof, cell_init.as_deref(), issued_at)?;
+            if let Some(own) = own_proof {
+                let own =
+                    desk::proven_conformance(&program, &own, cell_init.as_deref(), issued_at)?;
+                if own.constructions != statement.constructions {
+                    return Err(malformed("your own proof of the same construction"));
+                }
+            }
             print(&desk::sign_conformance(&state_dir, statement)?)
         }
         Step::Conformance { signatures, output } => {

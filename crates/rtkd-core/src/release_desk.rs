@@ -97,17 +97,39 @@ fn signer(state: &Path) -> Result<SigningKey> {
         .ok_or_else(|| Error::refused(Outcome::NotFound, "release signer key"))
 }
 
-/// Sign the package at `artifact` as release `version` of the line that `channel` pins, and with
-/// `downgrade_from` also that an installation of that later version may go back to it. After a
+/// The part of `packages.json` (`cargo xtask package`) that a signer needs.
+#[derive(Deserialize)]
+struct PackageList {
+    packages: Vec<ListedPackage>,
+}
+#[derive(Deserialize)]
+struct ListedPackage {
+    name: String,
+    file: PathBuf,
+    version: u64,
+    sha256: String,
+}
+
+/// Sign the package `name` of the list at `packages`, whose files lie beside it, as a release of
+/// the line that `channel` pins. The version is the list's: a number typed by hand and one too
+/// high would make installations refuse every release up to it. With `downgrade_from`, sign also that an installation of that later version may go back to it. After a
 /// change of signers, `signers` is the set in force; the channel keeps naming the first.
 pub fn sign(
     state: &Path,
     channel: &Path,
     signers: Option<ReleaseSignerSet>,
-    artifact: &Path,
-    version: u64,
+    packages: &Path,
+    name: &str,
     downgrade_from: Option<u64>,
 ) -> Result<SignedRelease> {
+    let list: PackageList = serde_json::from_slice(&std::fs::read(packages)?)
+        .map_err(|_| Error::malformed("package list"))?;
+    let package = list
+        .packages
+        .into_iter()
+        .find(|package| package.name == name)
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "a package of that name in the list"))?;
+    let version = package.version;
     if downgrade_from.is_some_and(|from| from <= version) {
         return Err(Error::malformed(
             "a downgrade goes back from a later version",
@@ -122,8 +144,11 @@ pub fn sign(
     let (origin, generation) = (trust.origin.as_str(), signers.generation);
     let artifact = ReleaseArtifact {
         version,
-        digest: rtk_crypto::sha256(&std::fs::read(artifact)?),
+        digest: rtk_crypto::sha256(&std::fs::read(packages.with_file_name(&package.file))?),
     };
+    if data_encoding::HEXLOWER.encode(&artifact.digest) != package.sha256 {
+        return Err(Error::denied("the file is not the one in the list"));
+    }
     Ok(SignedRelease {
         signature: rtk_kt::sign_release(&key, origin, generation, &artifact).map_err(domain)?,
         downgrade: downgrade_from
@@ -143,6 +168,7 @@ pub fn sign_rotation(
     current: &ReleaseSignerSet,
     next: ReleaseSignerSet,
 ) -> Result<SignedRotation> {
+    signers(next.keys.clone(), next.threshold)?;
     let signature =
         rtk_kt::sign_release_signer_rotation(&signer(state)?, current, &next).map_err(domain)?;
     Ok(SignedRotation { next, signature })
@@ -302,8 +328,18 @@ fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
     .map(|(_, key)| key)
 }
 
+/// A set of signers of whom no single one can release anything (§7.8).
+pub fn signers(keys: Vec<VerifyingKey>, threshold: u8) -> Result<ReleaseSignerSet> {
+    if threshold < 2 {
+        return Err(Error::denied("a release needs at least two signers"));
+    }
+    ReleaseSignerSet::new(keys, threshold).map_err(domain)
+}
+
 /// Encode a channel an installation can pin, after checking it as the installation will.
 pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
+    let set = &configuration.trust.signers;
+    signers(set.keys.clone(), set.threshold)?;
     let scratch = tempfile::tempdir()?;
     ReleaseChannel::open(scratch.path().join("check.db"), configuration.trust.clone())
         .map_err(domain)?;

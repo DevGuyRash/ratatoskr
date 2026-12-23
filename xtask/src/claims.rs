@@ -9,27 +9,6 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// What `rtk explain` can account for (§21.1).
-const EXPLAINED: &[&str] = &[
-    "request",
-    "message",
-    "wake",
-    "revocation",
-    "device",
-    "controller",
-    "key",
-    "link",
-    "webhook",
-    "bridge",
-    "notify",
-    "secret",
-    "locator",
-    "join-request",
-    "consent",
-    "disclosure",
-    "bound",
-];
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
@@ -83,6 +62,13 @@ pub fn check(
     let api = std::fs::read_to_string(root.join("crates/rtk-api/tests/golden/openapi.json"))
         .map_err(|e| format!("local API contract: {e}"))?;
     let api: serde_json::Value = serde_json::from_str(&api).map_err(|e| e.to_string())?;
+    // The subjects of `rtk explain` (§21.1) are the kinds its request takes.
+    let explained: BTreeSet<_> = api["components"]["schemas"]["ExplainTarget"]["oneOf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|subject| subject["properties"]["kind"]["const"].as_str())
+        .collect();
     let register = std::fs::read_to_string(root.join("xtask/security-components.toml"))
         .map_err(|e| format!("security components: {e}"))?;
     let register: toml::Value = toml::from_str(&register).map_err(|e| e.to_string())?;
@@ -141,7 +127,7 @@ pub fn check(
                 format!("{uncovered} of its combinations are not covered"),
             );
         }
-        if !EXPLAINED.contains(&claim.explain.as_str()) {
+        if !explained.contains(claim.explain.as_str()) {
             missing(5, format!("`rtk explain {}` does not exist", claim.explain));
         }
         if claim.operations.is_empty() {
