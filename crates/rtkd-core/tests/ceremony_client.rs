@@ -107,15 +107,28 @@ fn every_kind_of_decision_is_shown_in_the_words_its_owner_checks() {
     // What a bridge asks on a platform user's behalf.
     #[cfg(feature = "notify")]
     {
-        let operation = rtk_bridges::identity::Operation {
-            name: "message.send".into(),
-            args: serde_json::json!({"text": "hello"}),
-        };
+        // Its words are a platform user's, and none of them moves the text around them.
+        let operation = serde_json::json!({
+            "name": "message.send",
+            "args": {"text": "hello\n\u{202e}olleh"},
+            "typed_by": {"Unlinked": {"platform": "slack", "workspace": "team", "user": "U\u{202e}1"}},
+        });
         let asked = proposal(
             CeremonyClass::BridgeProposedOperation,
             serde_json::to_vec(&operation).unwrap(),
         );
         shown(&asked, &rtk_bridges::identity::render(&asked).unwrap());
+        let (text, _) = render(&asked).unwrap();
+        for part in [
+            "message.send",
+            &PERSON.to_string(),
+            "you answer for it",
+            r#"Slack account "U\u{202e}1" in "team""#,
+            r#"{"text":"hello\n\u{202e}olleh"}"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains('\u{202e}'));
         let account = rtk_bridges::identity::Account {
             platform: rtk_bridges::Platform::Slack,
             workspace: "team".into(),

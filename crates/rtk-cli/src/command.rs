@@ -934,7 +934,60 @@ simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChan
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
-simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Proposals => BridgeProposals, Confirm => BridgeConfirm });
+#[derive(Subcommand, Debug)]
+pub enum BridgeCommand {
+    /// Link a platform account to yourself. `--args` alone asks for the code; repeat it with the
+    /// code the account received and what your second device printed.
+    Link(BridgeLinkArgs),
+    #[command(flatten)]
+    Operation(BridgeOperation),
+}
+#[derive(Args, Debug)]
+pub struct BridgeLinkArgs {
+    #[command(flatten)]
+    pub json: JsonArgs,
+    /// The code the platform account received.
+    #[arg(long, requires = "confirmation")]
+    pub code: Option<String>,
+    /// The line `rtkd device confirm` printed on your second device; `@FILE` reads it.
+    #[arg(long, requires = "code")]
+    pub confirmation: Option<String>,
+}
+impl BridgeCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::Link(_) => OperationId::BridgeLink,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+    fn invocation(&self) -> Result<Invocation, SurfaceError> {
+        let args = match self {
+            Self::Link(args) => args,
+            Self::Operation(command) => {
+                let (operation, args) = command.request();
+                return generic(operation, args);
+            }
+        };
+        let (Some(code), Some(confirmation)) = (&args.code, &args.confirmation) else {
+            return generic(OperationId::BridgeLink, &args.json);
+        };
+        let object = |text: Option<&str>| -> Result<serde_json::Map<String, Value>, SurfaceError> {
+            serde_json::from_slice(&json_arguments(text)?).map_err(|_| SurfaceError::Malformed)
+        };
+        let mut request = object(args.json.args.as_deref())?;
+        let mut confirmed = object(Some(confirmation.trim()))?;
+        for field in ["proposal", "confirmation"] {
+            let value = confirmed.remove(field).ok_or(SurfaceError::Malformed)?;
+            request.insert(field.into(), value);
+        }
+        request.insert("code".into(), code.trim().into());
+        Ok(Invocation::new(
+            OperationId::BridgeLink,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ))
+    }
+}
+simple_group!(BridgeOperation { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Proposals => BridgeProposals, Confirm => BridgeConfirm });
 simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
@@ -2939,7 +2992,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Webhook { command } => generic(operation, command.request().1).map(Some),
-        Command::Bridge { command } => generic(operation, command.request().1).map(Some),
+        Command::Bridge { command } => command.invocation().map(Some),
         Command::Contact { command } => generic(operation, command.request().1).map(Some),
         Command::Notify { command } => generic(operation, command.request().1).map(Some),
         Command::Gateway { command } => generic(operation, command.request().1).map(Some),
@@ -3125,7 +3178,7 @@ fn operation_hint(command: &Command) -> OperationId {
             SecretCommand::Restore(_) => OperationId::SecretRestore,
         },
         Command::Webhook { command } => command.request().0,
-        Command::Bridge { command } => command.request().0,
+        Command::Bridge { command } => command.operation(),
         Command::Contact { command } => command.request().0,
         Command::Notify { command } => command.request().0,
         Command::Gateway { command } => command.request().0,

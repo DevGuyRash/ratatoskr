@@ -16,6 +16,9 @@ mod platform;
 mod platform_custody;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-e2e/tests/support/second_device.rs"]
+mod second_device;
 #[path = "../../rtk-bridges/tests/support/world.rs"]
 mod world;
 
@@ -23,8 +26,8 @@ use member_daemon::Daemon;
 use platform_custody::{Custody, Use};
 use rtk_api::{
     dto::{
-        BridgeAttachRequest, BridgeLinkRequest, BridgeView, Committed, ConfirmRequest, Rce,
-        RegistrationRequest, Reply,
+        BridgeAttachRequest, BridgeLinkRequest, BridgeView, BurnCopyState, Committed,
+        ConfirmRequest, Rce, RegistrationRequest, Reply,
     },
     ops,
 };
@@ -170,6 +173,9 @@ struct Running {
     bob: Daemon,
     bob_worker: BridgeWorker,
     view: BridgeView,
+    /// Bob as a person who has only the shipped programs, where the test gives him nothing else.
+    #[cfg(target_os = "linux")]
+    person: Option<person::Person>,
     _state: tempfile::TempDir,
 }
 
@@ -250,6 +256,11 @@ fn remote_broker(base: &Base, member: &sdk::Member, state: &std::path::Path) {
 
 impl Running {
     async fn start(terms: &Terms) -> Self {
+        Self::start_for(terms, false).await
+    }
+    /// With `shipped`, Bob decides everything through `rtk` and `rtkd device`, and has no second
+    /// device before he needs one.
+    async fn start_for(terms: &Terms, shipped: bool) -> Self {
         let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
@@ -303,8 +314,30 @@ impl Running {
         .unwrap();
         let alice = Daemon::start(&base).await;
         let alice_worker = BridgeWorker::start(alice.context.clone());
-        let bob = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+        #[cfg(target_os = "linux")]
+        let (bob, person) = if shipped {
+            let (daemon, person) = person::Person::start(&base, &base.bob, &base.b).await;
+            (daemon, Some(person))
+        } else {
+            let daemon = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+            (daemon, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bob = {
+            assert!(!shipped);
+            Daemon::start_for(&base, &base.bob, base.b.clone()).await
+        };
         let bob_worker = BridgeWorker::start(bob.context.clone());
+        #[cfg(target_os = "linux")]
+        let view = match &person {
+            Some(person) => {
+                person
+                    .approves_the_bridge(&base, &alice, &bob, terms.platform)
+                    .await
+            }
+            None => attach(&base, &alice, &bob, terms.platform).await,
+        };
+        #[cfg(not(target_os = "linux"))]
         let view = attach(&base, &alice, &bob, terms.platform).await;
         let bridge = base.member.principal;
         awaited("the bridge to join the space", || async {
@@ -315,9 +348,14 @@ impl Running {
                 .is_ok_and(|info| info.members.contains(&bridge))
         })
         .await;
-        for human in [&base.bob, &base.carol] {
-            world::acknowledge_growth(human, base.space, bridge).await;
+        world::acknowledge_growth(&base.carol, base.space, bridge).await;
+        #[cfg(target_os = "linux")]
+        match &person {
+            Some(person) => person.acknowledges_growth(&base, &bob).await,
+            None => world::acknowledge_growth(&base.bob, base.space, bridge).await,
         }
+        #[cfg(not(target_os = "linux"))]
+        world::acknowledge_growth(&base.bob, base.space, bridge).await;
         awaited("the bridge to be a declared recipient", || async {
             completed(
                 alice
@@ -363,6 +401,8 @@ impl Running {
             bob,
             bob_worker,
             view,
+            #[cfg(target_os = "linux")]
+            person,
             _state: state,
         }
     }
@@ -523,10 +563,18 @@ impl Running {
                 "Bob's message was never accepted"
             );
             if let Ok(proposal) = bob.propose_egress_acknowledgment(self.base.space).await {
-                confirm(&self.bob, &self.base.bob, proposal).await;
+                self.bob_confirms(proposal).await;
             }
         }
         bob.sent_ref(sent).await.unwrap()
+    }
+
+    async fn bob_confirms(&self, proposal: ProposalId) {
+        #[cfg(target_os = "linux")]
+        if let Some(person) = &self.person {
+            return person.confirms(&self.bob, proposal).await;
+        }
+        confirm(&self.bob, &self.base.bob, proposal).await;
     }
 
     /// What the space holds of what platform users said, in order.
@@ -620,9 +668,10 @@ impl Running {
         }
         panic!("nobody said {text:?}")
     }
-    /// A burn takes back the file as well as the words about it.
-    async fn burned_with_its_file(&self, message: MessageRef, text: &str, file: &str) {
-        self.burn(message).await;
+    /// A burn takes back the file as well as the words about it, and `told` is what the one who
+    /// burned it reads of the file.
+    async fn burned_with_its_file(&self, message: MessageRef, text: &str, file: &str, told: &str) {
+        self.burns(message).await;
         awaited("the words and their file to be deleted", || async {
             let posts = self.fake.posts();
             [text, file].iter().all(|wanted| {
@@ -632,6 +681,8 @@ impl Running {
             })
         })
         .await;
+        let statement = self.copy_becomes(message, BurnCopyState::Requested).await;
+        assert!(statement.contains(told), "{statement}");
     }
     /// What is burned while the platform holds the bridge off is never posted there, and what is
     /// said next is.
@@ -653,6 +704,36 @@ impl Running {
             "{:?}",
             self.posted()
         );
+    }
+    /// Alice burns `message` through her daemon, and reads what is known of the bridge's copy.
+    async fn burns(&self, message: MessageRef) -> rtk_api::dto::BurnCopyView {
+        self.base
+            .grant(&self.base.alice, |rights| {
+                rights.insert(rtk_policy::Right::new("burn").unwrap());
+            })
+            .await;
+        self.copy_of(message).await
+    }
+    async fn copy_of(&self, message: MessageRef) -> rtk_api::dto::BurnCopyView {
+        let burned = completed(
+            self.alice
+                .call::<ops::Burn>(&rtk_api::dto::BurnRequest {
+                    message,
+                    preserve_for_report: Some(false),
+                })
+                .await
+                .reply,
+        );
+        assert_eq!(burned.copies.len(), 1, "one bridge mirrors the space");
+        burned.copies.into_iter().next().unwrap()
+    }
+    /// Repeating the burn says what became of the copy.
+    async fn copy_becomes(&self, message: MessageRef, state: BurnCopyState) -> String {
+        awaited("the bridge's word on its copy", || async {
+            self.copy_of(message).await.state == state
+        })
+        .await;
+        self.copy_of(message).await.statement
     }
 
     /// Bob asks to link `user` on the platform to himself. The bridge says the code to that
@@ -860,10 +941,9 @@ async fn confirm(daemon: &Daemon, member: &sdk::Member, proposal: ProposalId) {
         })
         .await;
 }
-/// Alice asks her daemon to attach the bridge. Her own approval does not count (PRD §17.6); Bob
-/// approves what his device shows him, and her daemon attaches.
-async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -> BridgeView {
-    let request = BridgeAttachRequest {
+/// What Alice asks for when she attaches the bridge.
+fn attachment(base: &Base, platform: Platform) -> BridgeAttachRequest {
+    BridgeAttachRequest {
         space: base.space,
         principal: base.member.principal,
         platform: serde_json::from_value(platform.name().into()).unwrap(),
@@ -873,7 +953,12 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
         stance: platform.outbound_kind().default_stance(),
         approval: None,
         relay_certificate: None,
-    };
+    }
+}
+/// Alice asks her daemon to attach the bridge. Her own approval does not count (PRD §17.6); Bob
+/// approves what his device shows him, and her daemon attaches.
+async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -> BridgeView {
+    let request = attachment(base, platform);
     let proposal = match alice.call::<ops::BridgeAttach>(&request).await.reply {
         Reply::Reported {
             outcome: Outcome::CeremonyRequired,
@@ -1174,6 +1259,26 @@ async fn github() {
         ),
         "{linked:?}"
     );
+
+    // A picture goes into the repository, and an answer lost on the way does not leave a second one.
+    let pictured = r
+        .bob_sends("the graph", &[("graph.png", "image/png", b"a picture")])
+        .await;
+    r.shows("the graph").await;
+    assert_eq!(r.fake.repository_files().len(), 1);
+    // The person who burns it is told at once what a burn does to files there, and afterwards what
+    // it did: the file is gone from the repository as it is now, and not from its history.
+    let history = "the file stays in the repository's history";
+    let first = r.burns(pictured).await;
+    assert_eq!(first.state, BurnCopyState::Unknown);
+    assert!(first.statement.contains(history), "{}", first.statement);
+    awaited("the picture to leave the repository", || async {
+        r.fake.repository_files().is_empty()
+    })
+    .await;
+    let told = r.copy_becomes(pictured, BurnCopyState::Requested).await;
+    assert!(told.contains("copied to GitHub at"), "{told}");
+    assert!(told.contains(history), "{told}");
 
     // A burn asks GitHub to delete the comment; one already gone does not hold up the thread.
     r.burn(message).await;
@@ -1612,6 +1717,15 @@ async fn teams() {
         r.fake.posts()[0].deleted
     })
     .await;
+    // Teams has no request that removes a file, and whoever burns one is told so.
+    let filed = r
+        .bob_sends("the minutes", &[("m.txt", "text/plain", b"minutes")])
+        .await;
+    r.shows("the minutes").await;
+    let first = r.burns(filed).await;
+    assert!(first.statement.contains("does not remove files"));
+    let told = r.copy_becomes(filed, BurnCopyState::Requested).await;
+    assert!(told.contains("so they stay there"), "{told}");
     r.detach().await;
     r.close().await;
 }
@@ -1743,7 +1857,13 @@ async fn telegram() {
         r.fake.received_files(),
         [("pl_an.pdf".to_owned(), b"%PDF".to_vec())]
     );
-    r.burned_with_its_file(plan, "the plan", "pl_an.pdf").await;
+    r.burned_with_its_file(
+        plan,
+        "the plan",
+        "pl_an.pdf",
+        "The request covers its files",
+    )
+    .await;
 
     // The group becomes a supergroup and has another number from then on. Telegram refuses a post
     // to the old one and says where the group is; what is said there is still this conversation.
@@ -1910,7 +2030,8 @@ async fn matrix() {
         r.fake.received_files(),
         [("plan.pdf".to_owned(), b"%PDF".to_vec())]
     );
-    r.burned_with_its_file(plan, "the plan", "plan.pdf").await;
+    r.burned_with_its_file(plan, "the plan", "plan.pdf", "homeserver may keep")
+        .await;
 
     // Restored from a backup, the homeserver knows none of the positions it gave out. The bridge
     // starts anew, and what it already took in is not taken in again.
@@ -2154,42 +2275,468 @@ async fn notices(terms: &'static Terms) {
     })
     .await;
     assert!(notices().last().unwrap().get("sender_alias").is_none());
-    // An operation someone on a platform typed, that waits for Bob, is a decision pending.
-    let operation = rtk_bridges::identity::Operation {
-        name: "deploy".into(),
-        args: serde_json::json!({"text": "secret words"}),
+    // An operation someone on a platform typed, that waits for Bob, is a decision pending: when the
+    // bridge attached to the space says so, and not when any member writes the same.
+    let alice = Daemon::start(&base).await;
+    let alice_worker = BridgeWorker::start(alice.context.clone());
+    let view = attach(&base, &alice, &bob, terms.platform).await;
+    let attached = || async {
+        let _ = base.bridge.serve_handoffs(base.space).await;
+        rtk_bridges::principal::attachments(&base.bob.endpoint, &base.b, base.space)
+            .await
+            .is_ok_and(|held| held.iter().any(|(_, live)| *live))
     };
+    awaited("the bridge to be announced", attached).await;
     let now = base.alice.endpoint.now();
-    rtk_bridges::dialogue::send(
-        &base.alice.endpoint,
-        &base.a,
-        base.space,
-        &rtk_bridges::dialogue::Dialogue::OperationProposal {
-            registration: rtk_types::RegistrationId::from_bytes([9; 16]),
+    let asks = async |who: &sdk::Member, client: &rtk_sdk::BrokerClient| {
+        let decision = serde_json::json!({
+            "name": "deploy",
+            "args": {"text": "secret words"},
+            "typed_by": {"Unlinked": {"platform": "discord", "workspace": "g", "user": "u"}},
+        });
+        let ask = rtk_bridges::dialogue::Dialogue::OperationProposal {
+            registration: view.registration,
             proposal: rtk_proto::Proposal {
                 id: ProposalId::from_bytes([8; 16]),
                 class: rtk_proto::CeremonyClass::BridgeProposedOperation,
                 principal: base.carol.principal,
-                decision: serde_json::to_vec(&operation).unwrap(),
+                decision: serde_json::to_vec(&decision).unwrap(),
                 created_at: now,
                 expiry: now.saturating_add(rtk_types::DurationMs::from_mins(5)),
             },
             approvers: [base.bob.principal, base.carol.principal].into(),
-        },
-    )
-    .await
-    .unwrap();
-    awaited("a notice of the decision", || async {
+        };
+        rtk_bridges::dialogue::send(&who.endpoint, client, base.space, &ask)
+            .await
+            .unwrap();
+    };
+    let pending = || {
         notices()
             .iter()
-            .any(|notice| notice["event"] == "decision-pending")
+            .filter(|notice| notice["event"] == "decision-pending")
+            .count()
+    };
+    // The ask to approve the bridge was itself one.
+    awaited("a notice of the bridge's approval", || async {
+        pending() > 0
     })
     .await;
+    let before = pending();
+    world::acknowledge_pending(&base.alice, base.space).await;
+    asks(&base.alice, &base.a).await;
+    let seen = notices().len();
+    tells(&base.alice, &base.a, "after the words of no bridge").await;
+    awaited("a later notice", || async { notices().len() > seen }).await;
+    assert_eq!(pending(), before, "Alice is no bridge");
+    asks(&base.member, &base.m).await;
+    awaited("a notice of the decision", || async { pending() > before }).await;
     for post in fake.posts() {
         assert!(!post.text.contains("words"), "{}", post.text);
         assert!(post.text.len() <= 512);
     }
     worker.shutdown().await;
+    alice_worker.shutdown().await;
+    alice.close().await;
     bob.close().await;
     custody.close().await;
+}
+
+/// A person with nothing but the shipped programs: `rtk` against their daemon, and `rtkd device` on
+/// a machine of their own.
+#[cfg(target_os = "linux")]
+mod person {
+    use super::*;
+    use second_device::SecondDevice;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+
+    pub struct Person {
+        directory: tempfile::TempDir,
+        /// Not yet linked until [`Self::links_a_second_device`].
+        second: SecondDevice,
+        rtk: PathBuf,
+        rtkd: PathBuf,
+    }
+
+    /// The person's daemon holds their controller keys, as enrollment on one machine leaves them.
+    fn keys(member: &sdk::Member, state: &std::path::Path) -> Arc<rtk_crypto::FileKeyStore> {
+        let keys = key_store(state);
+        let device = member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        keys.put_signing_key(rtk_sdk::DEVICE_KEY, &device).unwrap();
+        // The keys of `sdk::controllers`, in its order.
+        let mut rng =
+            rtk_crypto::SeededRng::from_seed(rtk_crypto::sha256(member.principal.as_bytes()));
+        for name in ["daemon-working-controller", "daemon-recovery-controller"] {
+            let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
+            keys.put_signing_key(name, &key).unwrap();
+        }
+        keys
+    }
+
+    /// The rounds every daemon makes on its own, once: the person's devices state where they are,
+    /// the organization's authority declares them, and the other members read it.
+    async fn rounds(base: &Base, member: &sdk::Member, daemon: &Daemon) {
+        let runtime = daemon.context.endpoint().unwrap();
+        let client = base.client_of(member);
+        let _ = rtkd_core::identity::maintain(&runtime).await;
+        let authority = Some(&base.world.pki.authority);
+        let _ = rtkd_core::identity::maintain_with(&member.endpoint, client, authority).await;
+        for (other, client) in [
+            (&base.alice, &base.a),
+            (&base.bob, &base.b),
+            (&base.carol, &base.c),
+            (&base.member, &base.m),
+        ] {
+            let _ = rtkd_core::identity::maintain_with(&other.endpoint, client, None).await;
+        }
+    }
+    /// Until `reader` knows whether `member` has a device to decide on.
+    async fn declared(
+        base: &Base,
+        member: &sdk::Member,
+        daemon: &Daemon,
+        reader: &sdk::Member,
+        has: bool,
+    ) {
+        awaited("the authority's word on the person's devices", || async {
+            rounds(base, member, daemon).await;
+            reader
+                .endpoint
+                .has_confirming_device(member.principal)
+                .await
+                .unwrap()
+                == has
+        })
+        .await;
+    }
+
+    impl Person {
+        pub async fn start(
+            base: &Base,
+            member: &sdk::Member,
+            client: &Arc<rtk_sdk::BrokerClient>,
+        ) -> (Daemon, Self) {
+            let directory = rtk_testkit::private_tempdir().unwrap();
+            let state = directory.path().join("daemon");
+            rtk_ipc::ensure_secure_socket_dir(&state).unwrap();
+            remote_broker(base, member, &state);
+            let keys = keys(member, &state);
+            let daemon =
+                Daemon::start_in(base, member, client.clone(), state, false, Some(keys)).await;
+            let (rtk, rtkd) = tokio::task::spawn_blocking(|| {
+                (
+                    rtk_testkit::bin_path("rtk-cli", "rtk"),
+                    rtk_testkit::bin_path("rtkd", "rtkd"),
+                )
+            })
+            .await
+            .unwrap();
+            let person = Self {
+                second: SecondDevice::new(&directory.path().join("second"), None),
+                directory,
+                rtk,
+                rtkd,
+            };
+            declared(base, member, &daemon, member, false).await;
+            (daemon, person)
+        }
+
+        /// The reply `rtk ARGUMENTS` prints, and the whole line as a person would carry it over.
+        pub async fn rtk(&self, daemon: &Daemon, arguments: &[&str]) -> (Value, String) {
+            let output = tokio::process::Command::new(&self.rtk)
+                .arg("--json")
+                .args(arguments)
+                .env_clear()
+                .env("RTK_API_SOCKET", &daemon.socket)
+                .env("RTK_API_TOKEN", daemon.authorization.as_str())
+                .current_dir(self.directory.path())
+                .output()
+                .await
+                .unwrap();
+            let line = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+            let value: Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+                panic!(
+                    "{arguments:?}: {line} {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            (value["reply"].clone(), line)
+        }
+        pub async fn done(&self, daemon: &Daemon, arguments: &[&str]) -> (Value, String) {
+            let (reply, line) = self.rtk(daemon, arguments).await;
+            assert_eq!(reply["status"], "completed", "{arguments:?}: {reply}");
+            (reply["result"].clone(), line)
+        }
+        /// `rtk ARGUMENTS` says what the person needs, and gives them no ID they could not use.
+        pub async fn needs_a_device(&self, daemon: &Daemon, arguments: &[&str]) {
+            let (reply, _) = self.rtk(daemon, arguments).await;
+            assert_eq!(reply["outcome"], "separation-required", "{reply}");
+            let reason = reply["reason"].as_str().unwrap();
+            assert!(reason.contains("rtk enroll --add-device"), "{reason}");
+            assert!(reason.contains("rtkd device join"), "{reason}");
+            assert!(reply["proposal_id"].is_null(), "{reply}");
+        }
+
+        /// The person reads what `line` proposes on their second device and types its code. What
+        /// they read, and a file with what the device printed.
+        fn decides(&self, line: &str) -> (String, String) {
+            let (shown, answer) = self.second.confirm(&self.rtkd, "confirm", line);
+            let file = self.directory.path().join("confirmation.json");
+            std::fs::write(&file, answer).unwrap();
+            (
+                shown["rendered"].as_str().unwrap().to_owned(),
+                format!("@{}", file.display()),
+            )
+        }
+
+        async fn links_a_second_device(&self, base: &Base, member: &sdk::Member, daemon: &Daemon) {
+            let (invitation, _) = self.done(daemon, &["enroll", "--add-device"]).await;
+            let admit = self.second.join(&self.rtkd, &invitation);
+            let admit = admit.each_ref().map(String::as_str);
+            let (admitted, _) = self.done(daemon, &admit).await;
+            self.second.finish(&self.rtkd, &admitted);
+            for reader in [member, &base.alice, &base.member] {
+                declared(base, member, daemon, reader, true).await;
+            }
+        }
+
+        /// Alice asks for the bridge, and Bob, who has no second device yet, is told that he needs
+        /// one. With it he approves what it shows, and Alice's daemon attaches the bridge.
+        pub async fn approves_the_bridge(
+            &self,
+            base: &Base,
+            alice: &Daemon,
+            bob: &Daemon,
+            platform: Platform,
+        ) -> BridgeView {
+            let request = attachment(base, platform);
+            let ask = serde_json::to_string(&request).unwrap();
+            let (asked, _) = self.rtk(alice, &["bridge", "attach", "--args", &ask]).await;
+            assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+            assert!(
+                asked["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("rtk approval list"),
+                "{asked}"
+            );
+            let again = BridgeAttachRequest {
+                approval: Some(serde_json::from_value(asked["proposal_id"].clone()).unwrap()),
+                ..request
+            };
+            let again = serde_json::to_string(&again).unwrap();
+            let (early, _) = self
+                .rtk(alice, &["bridge", "attach", "--args", &again])
+                .await;
+            assert_eq!(early["outcome"], "ceremony-required", "{early}");
+
+            let waiting = world::until(&base.bob.endpoint, || async {
+                let (page, _) = self.done(bob, &["approval", "list"]).await;
+                page["items"].as_array().unwrap().first().cloned()
+            })
+            .await;
+            let message = json!({"message": waiting["message"]}).to_string();
+            let propose = ["approval", "propose", "--args", &message];
+            self.needs_a_device(bob, &propose).await;
+            self.links_a_second_device(base, &base.bob, bob).await;
+
+            let (_, line) = self.done(bob, &propose).await;
+            let (shown, signed) = self.decides(&line);
+            for part in [
+                platform.display_name(),
+                OPERATOR,
+                "this platform keeps what it receives",
+                &base.member.principal.to_string(),
+                &base.alice.principal.to_string(),
+                &base.space.to_string(),
+            ] {
+                assert!(shown.contains(part), "{part}: {shown}");
+            }
+            self.taken(bob, &signed).await;
+            let view = world::until(&base.alice.endpoint, || async {
+                let (reply, _) = self
+                    .rtk(alice, &["bridge", "attach", "--args", &again])
+                    .await;
+                (reply["status"] == "completed").then(|| reply["result"].clone())
+            })
+            .await;
+            serde_json::from_value(view).unwrap()
+        }
+
+        /// The bridge joined the space: the person confirms that growth before they send there.
+        pub async fn acknowledges_growth(&self, base: &Base, bob: &Daemon) {
+            let endpoint = &base.bob.endpoint;
+            let proposal = world::until(endpoint, || async {
+                endpoint
+                    .membership_changes(base.space)
+                    .await
+                    .unwrap()
+                    .proposal
+                    .map(|proposal| proposal.id)
+            })
+            .await;
+            self.confirms(bob, proposal).await;
+        }
+        /// The person confirms one of their endpoint's own decisions.
+        pub async fn confirms(&self, bob: &Daemon, proposal: ProposalId) {
+            let get = json!({"proposal": proposal}).to_string();
+            let (_, line) = self.done(bob, &["proposal", "get", "--args", &get]).await;
+            let (_, signed) = self.decides(&line);
+            self.taken(bob, &signed).await;
+        }
+        /// `rtk confirm` takes in what the second device signed.
+        async fn taken(&self, daemon: &Daemon, signed: &str) {
+            let (reply, _) = self.rtk(daemon, &["confirm", "--args", signed]).await;
+            assert!(
+                reply["status"] == "completed" || reply["outcome"] == "durably-queued",
+                "{reply}"
+            );
+        }
+
+        /// The person links `user` to themselves, with the code the platform's `private`
+        /// conversation showed.
+        async fn links_the_account(&self, r: &Running, user: &str, private: &str) {
+            let before = r.fake.posts().len();
+            let link = json!({
+                "registration": r.view.registration,
+                "principal": r.base.bob.principal,
+                "platform_account": format!("{}/{user}", known::GUILD),
+            })
+            .to_string();
+            let link = ["bridge", "link", "--args", &link];
+            let (_, line) = self.done(&r.bob, &link).await;
+            let said = r.fake.posts().split_off(before);
+            let said = said.iter().find(|post| post.to == private).unwrap();
+            let code = said.text.split("link code is ").nth(1).unwrap();
+            let code = code.split('.').next().unwrap();
+            let (shown, signed) = self.decides(&line);
+            for part in [
+                "Discord",
+                user,
+                known::GUILD,
+                &r.base.bob.principal.to_string(),
+            ] {
+                assert!(shown.contains(part), "{part}: {shown}");
+            }
+            let mut confirm = link.to_vec();
+            confirm.extend(["--code", code, "--confirmation", &signed]);
+            self.done(&r.bob, &confirm).await;
+        }
+    }
+
+    /// A bridge asks a person three things, and they decide each on a device of their own, with the
+    /// shipped `rtk` and `rtkd` alone (PRD §17.6, §20.1): whether it is attached, whose account
+    /// somebody's is, and whether what a stranger typed is run. Without such a device each is
+    /// refused with what they need.
+    #[test]
+    fn a_person_decides_what_a_bridge_asks_on_their_second_device() {
+        world::on_large_stack(decides_on_a_second_device);
+    }
+    async fn decides_on_a_second_device() {
+        let _serial = SERIAL.lock().await;
+        // Bob approves the bridge while the space is set up.
+        let r = Running::start_for(&DISCORD, true).await;
+        let bob = r.person.as_ref().unwrap();
+        awaited("the bridge to identify at the gateway", || async {
+            r.fake.sessions().0 == 1
+        })
+        .await;
+        r.bob_says("the bridge is open").await;
+        r.shows("the bridge is open").await;
+
+        // Carol has no second device: no code goes to an account she could not link.
+        let (carols, carol) = Person::start(&r.base, &r.base.carol, &r.base.c).await;
+        let before = r.fake.posts().len();
+        let link = json!({
+            "registration": r.view.registration,
+            "principal": r.base.carol.principal,
+            "platform_account": format!("{}/human-4", known::GUILD),
+        })
+        .to_string();
+        // Nor does the bridge that Bob approved still wait for her.
+        let (page, _) = carol.done(&carols, &["approval", "list"]).await;
+        assert_eq!(page["items"], json!([]));
+        carol
+            .needs_a_device(&carols, &["bridge", "link", "--args", &link])
+            .await;
+        assert_eq!(r.fake.posts().len(), before);
+
+        bob.links_the_account(&r, "human-3", "dm-human-3").await;
+        r.fake.says("human-3", "this is Bob", false);
+        assert_eq!(
+            r.hears("this is Bob").await["trust"]["Linked"]["principal"],
+            serde_json::to_value(r.base.bob.principal).unwrap()
+        );
+
+        // Somebody nobody knows types a command, which the space's approvers are asked for.
+        r.base
+            .grant(&r.base.bob, |rights| {
+                rights.insert(rtk_policy::Right::new("deploy").unwrap());
+            })
+            .await;
+        let options = json!([{"name": "service", "type": 3, "value": "web"}]);
+        r.fake.command("human-9", "deploy", options);
+        let mut asked = Vec::new();
+        for (person, daemon) in [(bob, &r.bob), (&carol, &carols)] {
+            let found = std::sync::Mutex::new(None);
+            awaited("the approver to be asked", || async {
+                let (page, _) = person.done(daemon, &["bridge", "proposals"]).await;
+                let item = page["items"].as_array().unwrap().first().cloned();
+                let there = item.is_some();
+                *found.lock().unwrap() = item;
+                there
+            })
+            .await;
+            let item = found.into_inner().unwrap().unwrap();
+            asked.push(json!({"proposal": item["id"]}).to_string());
+        }
+        let confirm = ["bridge", "confirm", "--args", &asked[1]];
+        carol.needs_a_device(&carols, &confirm).await;
+        let (told, _) = bob
+            .rtk(&r.bob, &["bridge", "confirm", "--args", &asked[0]])
+            .await;
+        assert_eq!(told["outcome"], "ceremony-required", "{told}");
+        assert!(
+            told["reason"]
+                .as_str()
+                .unwrap()
+                .contains("rtkd device confirm"),
+            "{told}"
+        );
+        let (_, line) = bob
+            .done(&r.bob, &["proposal", "get", "--args", &asked[0]])
+            .await;
+        let (shown, signed) = bob.decides(&line);
+        for part in [
+            "deploy",
+            r#""web""#,
+            "Discord",
+            "human-9",
+            known::GUILD,
+            "you answer for it",
+            &r.base.bob.principal.to_string(),
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(r.requests().await.is_empty(), "read, and not run");
+        let confirm = ["bridge", "confirm", "--args", &signed];
+        bob.done(&r.bob, &confirm).await;
+        let ran = [(r.base.bob.principal, "deploy".to_owned())];
+        awaited("the operation to be asked for", || async {
+            r.requests().await == ran
+        })
+        .await;
+        // The same confirmation again runs nothing.
+        let (again, _) = bob.rtk(&r.bob, &confirm).await;
+        assert_eq!(again["outcome"], "not-found", "{again}");
+        r.bob_says("deployed").await;
+        r.shows("deployed").await;
+        assert_eq!(r.requests().await, ran);
+        carols.close().await;
+        r.close().await;
+    }
 }

@@ -45,15 +45,21 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::ProposalGet, Request::ProposalGet(input)) => {
-            let rendered = endpoint
-                .endpoint()
-                .proposal(input.proposal)
-                .await
-                .map_err(domain)?;
+            let held = endpoint.endpoint().proposal(input.proposal).await;
+            let proposal = match held.map(|rendered| rendered.proposal).map_err(domain) {
+                // What a bridge proposed waits in the space, not in this endpoint's own store.
+                #[cfg(feature = "notify")]
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    super::bridge::enabled::proposal(&context, &endpoint, input.proposal)
+                        .await?
+                        .ok_or(error)?
+                }
+                held => held?,
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::ProposalView {
-                    proposal: rtk_api::dto::Rce::new(&rendered.proposal)
+                    proposal: rtk_api::dto::Rce::new(&proposal)
                         .map_err(|_| Error::malformed("proposal"))?,
                 },
             )

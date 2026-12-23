@@ -418,6 +418,22 @@ pub(crate) mod enabled {
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
         let Some(proposal) = input.approval else {
+            // One's own approval of what one attaches never counts (PRD §17.6).
+            if endpoint
+                .approvers(input.space, vec![me, input.principal])
+                .await
+                .map_err(domain)?
+                .is_empty()
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(
+                        "another member has to approve this, and nobody else here holds `approval:sign`: grant it to one first",
+                    ),
+                );
+            }
             // The approval is the space's (PRD §6.9): a standing-scope approval that names the
             // platform and states what it keeps, decided in a ceremony on an enrolled device
             // before anything is attached. This asks for it.
@@ -473,7 +489,9 @@ pub(crate) mod enabled {
                 operation,
                 Outcome::CeremonyRequired,
                 Some(proposal),
-                Some("this platform keeps what it receives."),
+                Some(
+                    "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal.",
+                ),
             );
         };
         let Some(held) = plan_for(context, proposal).await? else {
@@ -517,7 +535,9 @@ pub(crate) mod enabled {
                     operation,
                     error.0,
                     Some(proposal),
-                    Some("confirm on an enrolled device"),
+                    Some(
+                        "the space's approvers have not all decided yet: each finds it in `rtk approval list`. Repeat this then.",
+                    ),
                 );
             }
             Err(error) => return Err(domain(error)),
@@ -651,6 +671,10 @@ pub(crate) mod enabled {
         let (space, bridge) = (attachment.space, attachment.principal);
         match (input.proposal, input.code, input.confirmation) {
             (None, None, None) => {
+                // No code goes to the account for a link nobody could confirm.
+                if let Some(refusal) = needs_device(operation, runtime).await? {
+                    return Ok(refusal);
+                }
                 let request = principal::request_link(
                     endpoint,
                     &client,
@@ -707,9 +731,12 @@ pub(crate) mod enabled {
                     }
                     Some(Some(outcome)) => crate::api::reported(
                         operation,
-                        outcome,
+                        outcome.clone(),
                         Some(proposal),
-                        Some("the bridge refused the confirmation"),
+                        Some(match outcome {
+                            Outcome::SeparationRequired => NEEDS_DEVICE,
+                            _ => "the bridge refused the confirmation",
+                        }),
                     ),
                     None => crate::api::reported(
                         operation,
@@ -746,6 +773,89 @@ pub(crate) mod enabled {
             }
             tokio::time::sleep(POLL).await;
         }
+    }
+
+    /// What is known of the copies that bridges made of `message`, which burned. The burn stands
+    /// whatever is known, so a fault here only leaves it out.
+    pub(crate) async fn copies(
+        runtime: &EndpointRuntime,
+        message: rtk_types::MessageRef,
+    ) -> Vec<rtk_api::dto::BurnCopyView> {
+        use rtk_api::dto::{BurnCopyState, BurnCopyView};
+        use rtk_bridges::outbound::{CopyState, Delivery};
+        let views = visible(runtime, Some(message.space))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "rtk_service", %error, "the bridges of a burned message are not known");
+                Vec::new()
+            });
+        let mut copies = Vec::new();
+        for view in views {
+            let platform = super::super::notify::enabled::platform(view.platform);
+            let said = principal::burned_copy(
+                runtime.endpoint(),
+                view.principal,
+                view.registration,
+                message,
+            )
+            .await
+            .ok()
+            .flatten();
+            let (state, statement) = match said {
+                Some((at, state, files)) => (
+                    match state {
+                        CopyState::Requested => BurnCopyState::Requested,
+                        CopyState::Trying => BurnCopyState::Unfinished,
+                        CopyState::Refused => BurnCopyState::Refused,
+                        CopyState::Kept => BurnCopyState::Kept,
+                    },
+                    Delivery::deletion_notice(platform, at, state, files),
+                ),
+                None => {
+                    let mut statement = format!(
+                        "if it was copied to {}, the bridge asks for its deletion there. Repeat the burn to read what became of it.",
+                        platform.display_name()
+                    );
+                    if let Some(files) = rtk_policy::files_after_burn(platform.name()) {
+                        statement.push(' ');
+                        statement.push_str(files);
+                    }
+                    (BurnCopyState::Unknown, statement)
+                }
+            };
+            copies.push(BurnCopyView {
+                registration: view.registration,
+                platform: view.platform,
+                state,
+                statement,
+            });
+        }
+        copies
+    }
+
+    /// A decision a bridge asks of this principal: the link of an account, or an operation.
+    pub(crate) async fn proposal(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        id: rtk_types::ProposalId,
+    ) -> Result<Option<rtk_proto::Proposal>> {
+        if let Some((_, proposal, _)) = proposed(context, runtime, None)
+            .await?
+            .into_iter()
+            .find(|(_, proposal, _)| proposal.id == id)
+        {
+            return Ok(Some(proposal));
+        }
+        for view in visible(runtime, None).await? {
+            let held = principal::proposal(runtime.endpoint(), view.space, view.principal, id)
+                .await
+                .map_err(domain)?
+                .filter(|proposal| proposal.principal == runtime.principal());
+            if held.is_some() {
+                return Ok(held);
+            }
+        }
+        Ok(None)
     }
 
     /// Every operation a visible bridge proposed to this principal that nobody has confirmed.
@@ -793,6 +903,7 @@ pub(crate) mod enabled {
             .filter(|(_, proposal, _)| now < proposal.expiry)
             .map(|(view, proposal, _)| {
                 Ok(BridgeProposalView {
+                    id: proposal.id,
                     registration: view.registration,
                     space: view.space,
                     rendered: rtk_bridges::identity::render(&proposal).map_err(domain)?,
@@ -819,11 +930,16 @@ pub(crate) mod enabled {
             .find(|(_, proposal, _)| proposal.id == input.proposal)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge-proposed operation"))?;
         let Some(confirmation) = input.confirmation else {
+            if let Some(refusal) = needs_device(operation, runtime).await? {
+                return Ok(refusal);
+            }
             return crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,
                 Some(proposal.id),
-                Some("confirm on an enrolled device"),
+                Some(
+                    "give what `rtk --json proposal get` prints for this proposal to `rtkd device confirm` on your second device, and what that prints to `rtk bridge confirm --args`",
+                ),
             );
         };
         let confirmation = confirmation
@@ -841,7 +957,7 @@ pub(crate) mod enabled {
             .await
             .map_err(domain)?;
         let client = runtime.sequencer().await?;
-        let confirmed = principal::confirm_operation(
+        let confirmed = match principal::confirm_operation(
             endpoint,
             &client,
             &store(context)?,
@@ -852,7 +968,12 @@ pub(crate) mod enabled {
             rtk_env::SystemClock.now(),
         )
         .await
-        .map_err(domain)?;
+        {
+            Err(rtk_bridges::Error(outcome @ Outcome::SeparationRequired)) => {
+                return crate::api::reported(operation, outcome, None, Some(NEEDS_DEVICE));
+            }
+            confirmed => confirmed.map_err(domain)?,
+        };
         let now = rtk_env::SystemClock.now();
         let (outbox, _) = confirmed
             .submit(

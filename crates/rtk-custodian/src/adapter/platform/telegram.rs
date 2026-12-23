@@ -239,15 +239,24 @@ impl Custodian {
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         let (chat, message) = post.split_once('/').ok_or_else(outside)?;
         let message: u64 = message.parse().map_err(|_| outside())?;
-        self.telegram(
-            plan,
-            dest,
-            value,
-            received,
-            "/deleteMessage",
-            "application/json",
-            json_bytes(&json!({"chat_id": chat, "message_id": message}))?,
-        )
-        .await
+        let (status, body) = self
+            .telegram(
+                plan,
+                dest,
+                value,
+                received,
+                "/deleteMessage",
+                "application/json",
+                json_bytes(&json!({"chat_id": chat, "message_id": message}))?,
+            )
+            .await?;
+        // Telegram answers 400 for one that is gone and for one it will not delete.
+        let gone = status == 400
+            && serde_json::from_slice::<Value>(&body).is_ok_and(|reply| {
+                reply["description"]
+                    .as_str()
+                    .is_some_and(|told| told.contains("message to delete not found"))
+            });
+        Ok((if gone { 404 } else { status }, body))
     }
 }

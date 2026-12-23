@@ -183,6 +183,42 @@ enum Body {
         text: String,
     },
 }
+/// What became of a bridge's copy of a burned message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyState {
+    /// The platform took the request for every part of the post.
+    Requested,
+    /// A part may still be there. The bridge asks again.
+    Trying,
+    /// The platform refused for good.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
+}
+/// What became of the files of such a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyFiles {
+    /// It had none.
+    None,
+    /// They go with the message.
+    Included,
+    /// They outlive the request, wholly or in the platform's history.
+    Stay,
+    /// Nobody can say: the post is older than the bridge's record of its files.
+    Unnamed,
+}
+impl CopyFiles {
+    /// The files of a post on `platform` that was made with `files` of them, where that is known.
+    pub fn of(platform: Platform, files: Option<u64>) -> Self {
+        match files {
+            Some(0) => Self::None,
+            // A Discord message holds its own files, whenever it was posted.
+            None if platform != Platform::Discord => Self::Unnamed,
+            _ if rtk_policy::files_after_burn(platform.name()).is_some() => Self::Stay,
+            _ => Self::Included,
+        }
+    }
+}
 #[derive(Clone, Serialize)]
 pub struct Delivery {
     registration: rtk_types::RegistrationId,
@@ -707,14 +743,39 @@ impl Delivery {
             .ok_or(Error(Outcome::NotFound))?;
         Ok(Self::new(registration, message, now, Body::Delete { post }))
     }
-    pub fn deletion_notice(platform: Platform, at: Timestamp) -> String {
+    /// What a person who burned a message reads of the copy on `platform`, posted at `at`.
+    pub fn deletion_notice(
+        platform: Platform,
+        at: Timestamp,
+        state: CopyState,
+        files: CopyFiles,
+    ) -> String {
         let minutes = at.as_millis() / 60_000;
-        format!(
-            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed. The request covers the message; attachments may remain.",
+        let state = match state {
+            CopyState::Requested => "deletion requested, not guaranteed.",
+            CopyState::Trying => "not deleted yet; the bridge keeps asking for it.",
+            CopyState::Refused => "the platform refused to delete it, or a file of it.",
+            CopyState::Kept => "it cannot be taken back from there.",
+        };
+        let mut notice = format!(
+            "copied to {} at {:02}:{:02}; {state}",
             platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
-        )
+        );
+        let files = match files {
+            CopyFiles::None => return notice,
+            CopyFiles::Included => "The request covers its files.",
+            CopyFiles::Stay => {
+                rtk_policy::files_after_burn(platform.name()).unwrap_or("Its files stay there.")
+            }
+            CopyFiles::Unnamed => {
+                "It was posted before the bridge kept the names of files: any file it had stays there."
+            }
+        };
+        notice.push(' ');
+        notice.push_str(files);
+        notice
     }
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_sdk::OutboundEvent {
@@ -1074,6 +1135,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                             self.registration.config.platform,
                             self.registration.config.namespace.clone(),
                             id,
+                            self.delivery.files().len(),
                             self.registration.config.id,
                             self.delivery.message,
                             self.clock.now(),
@@ -1102,19 +1164,10 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if platform == Platform::Slack {
         slack_response_outcome(body).map_err(Error::from)?;
     }
-    if matches!(platform, Platform::Matrix | Platform::Telegram) {
-        // A text and each of its files are messages of their own there; the custodian names them
-        // all, so that a burn takes back every one.
-        let parts = json
-            .get("bridge_parts")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|parts| {
-                parts
-                    .iter()
-                    .map(serde_json::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or(Error(Outcome::Malformed))?;
+    if let Some(parts) = json.get("bridge_parts") {
+        // The text and each of its files are apart there; the custodian names them all, so that a
+        // burn takes back every one.
+        let parts: Vec<String> = serde_json::from_value(parts.clone()).map_err(malformed)?;
         let id = parts.join(" ");
         crate::store::check_post(&id)?;
         return Ok(Some(id));

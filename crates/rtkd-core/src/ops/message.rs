@@ -302,6 +302,9 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
+                return Ok(refusal);
+            }
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
@@ -387,9 +390,13 @@ pub(super) async fn dispatch(
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::Committed {
+                rtk_api::dto::BurnResult {
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,
+                    #[cfg(feature = "notify")]
+                    copies: super::bridge::enabled::copies(&endpoint, input.message).await,
+                    #[cfg(not(feature = "notify"))]
+                    copies: Vec::new(),
                 },
             )
         }

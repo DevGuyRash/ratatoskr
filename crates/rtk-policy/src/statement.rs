@@ -37,6 +37,28 @@ fn key(material: &KeyMaterial) -> Result<String, PolicyError> {
     ))
 }
 
+/// What a person has to know before a file of theirs goes to `platform`, where a burn does not take
+/// it back whole (PRD §17.6 "Burn"): `None` where the file goes with the message.
+pub fn files_after_burn(platform: &str) -> Option<&'static str> {
+    Some(match platform {
+        "github" => {
+            "A burn removes a file from the current state of the repository, and the file stays in the repository's history."
+        }
+        "teams" => {
+            "A burn does not remove files: Microsoft Teams gives a bridge no request for that, so they stay there."
+        }
+        "matrix" => {
+            "A burn removes a file from the conversation, and the Matrix homeserver may keep the uploaded file."
+        }
+        _ => return None,
+    })
+}
+fn files_note(target: &BridgeTarget) -> String {
+    let BridgeTarget::Platform { platform, .. } = target else {
+        return " Files it carries to GitHub or Microsoft Teams stay there after a burn, and a Matrix homeserver may keep them.".into();
+    };
+    files_after_burn(platform).map_or_else(String::new, |note| format!(" {note}"))
+}
 fn bridge(target: &BridgeTarget) -> String {
     match target {
         BridgeTarget::Attachment(attachment) => format!("the bridge attachment {attachment}"),
@@ -178,10 +200,11 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             space,
             expiry,
         } => format!(
-            "Let {} carry this principal's messages from {} to its platform, until {}.\n",
+            "Let {} carry this principal's messages from {} to its platform, until {}.{}\n",
             bridge(target),
             space.map_or_else(|| "every space".into(), |space| format!("space {space}")),
-            expiry.rfc3339()
+            expiry.rfc3339(),
+            files_note(target)
         ),
         ControllerStatementBody::AskAnswer { proposal, answer } => format!(
             "{} what proposal {proposal} asks.\n",
