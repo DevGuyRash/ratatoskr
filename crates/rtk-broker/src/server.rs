@@ -376,8 +376,8 @@ fn frame_response(frame: &Frame) -> Response<Body> {
     }
 }
 
-/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
-/// deadline) or the broker is shutting down.
+/// Why a request body was not read: it is too large, or it never arrived whole (nothing came within
+/// the idle deadline, the upload broke off or was no valid body, or the broker is shutting down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyRefused {
     TooLarge,
@@ -442,7 +442,10 @@ async fn read_parts<P, J>(
                     append(data);
                 }
             }
-            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+            Some(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return Err(BodyRefused::TooLarge);
+            }
+            Some(Err(_)) => return Err(BodyRefused::Stalled),
         }
     }
 }

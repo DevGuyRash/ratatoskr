@@ -445,6 +445,8 @@ async fn answered(mut stream: Tls) -> String {
         .join("\n")
 }
 
+const MAX_BODY: usize = 256 * 1024;
+
 async fn uploads(env: Env) {
     let _turn = ONE_AT_A_TIME.lock().await;
     let alice = env.org.identity();
@@ -452,6 +454,7 @@ async fn uploads(env: Env) {
         limits: rtk_broker::config::Limits {
             compute_threads: 2,
             idle_timeout_ms,
+            max_body_bytes: MAX_BODY,
             ..Default::default()
         },
         ..Start::default()
@@ -469,6 +472,21 @@ async fn uploads(env: Env) {
     let mut answers = Vec::new();
     for (link, credential) in targets {
         answers.push(answered(start_post(&env, broker.addr, link, credential, half).await).await);
+    }
+    // It is no valid body, which nobody could read.
+    let broken = "transfer-encoding: chunked\r\n\r\nno length\r\n";
+    for (link, credential) in targets {
+        answers.push(answered(start_post(&env, broker.addr, link, credential, broken).await).await);
+    }
+    // One that is too large is refused for what it is.
+    let large = format!(
+        "content-length: {}\r\n\r\n{}",
+        MAX_BODY + 1,
+        "x".repeat(MAX_BODY + 1)
+    );
+    for (link, credential) in targets {
+        let stream = start_post(&env, broker.addr, link, credential, &large).await;
+        assert!(answered(stream).await.starts_with("HTTP/1.1 404"));
     }
     broker.stop().await;
     // The broker stops under it.
@@ -489,6 +507,7 @@ async fn uploads(env: Env) {
     }
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[2], answers[3]);
+    assert_eq!(answers[4], answers[5]);
 }
 
 async fn revoked_depositor(env: Env) {
@@ -522,6 +541,12 @@ async fn revoked_depositor(env: Env) {
         .unwrap()
     };
     let https = || Https::new(broker.addr, &env.ca);
+    // A log that cannot be read says nothing about the depositor.
+    failpoints::set("kt.lookup", Action::Error);
+    let unread = made.posting(https(), secret(b"unread")).await.unwrap();
+    failpoints::remove("kt.lookup");
+    assert_busy(&unread);
+    assert!(made.waiting(&mut client).await.is_empty());
     let (redeemed, waiting) = (secret(b"redeemed"), secret(b"waiting"));
     let first = made.posting(https(), redeemed.clone());
     let head = made.arrived(&mut client).await;

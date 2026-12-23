@@ -97,6 +97,8 @@ impl KtLog {
 
     /// An exact-match lookup.
     pub fn lookup(&self, identifier: LookupIdentifier) -> BrokerResult<LookupResult> {
+        rtk_env::failpoint!("kt.lookup")
+            .map_err(|_| BrokerError::refused(rtk_types::Outcome::TargetUnavailable))?;
         self.with(|log| Ok(log.lookup(identifier)?))
     }
 

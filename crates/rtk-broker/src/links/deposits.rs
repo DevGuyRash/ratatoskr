@@ -9,6 +9,7 @@ use super::{Handler, facts, store};
 use crate::context::Shared;
 use crate::router::{LinkAnswer, LinkRequest, LinkResponse};
 use crate::{BrokerError, BrokerResult, ServiceRequest};
+use rtk_kt::{LookupIdentifier, LookupResult};
 use rtk_links::{
     deposits::{
         self, DepositAccept, DepositCommitted, DepositFetch, DepositLanded, DepositPoll,
@@ -535,12 +536,13 @@ where
     let kt = shared.kt.clone();
     let authorization = authorization.clone();
     let signed = crate::space::run_compute(shared, move || {
-        Ok(kt.entry(depositor).is_some_and(|entry| {
-            entry
-                .devices
-                .iter()
-                .filter(|certificate| certificate.device == device)
-                .any(|certificate| authorization.verify(&certificate.device_key).is_ok())
+        // Not `entry`: a log that cannot be read says nothing about the depositor.
+        let LookupResult::Found(found) = kt.lookup(LookupIdentifier::Principal(depositor))? else {
+            return Ok(false);
+        };
+        let mut devices = found.entry.devices.iter();
+        Ok(devices.any(|certificate| {
+            certificate.device == device && authorization.verify(&certificate.device_key).is_ok()
         }))
     })
     .await?;
