@@ -3820,6 +3820,42 @@ where
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
+    /// Who can burn a sequenced item on request (§8.4): the author their own message, and holders
+    /// of `burn` the others'. A report is evidence, so of others only the moderators it was made to
+    /// can let go of it (§9.4). A commit or a control is how members got to where they are: one that
+    /// is gone is missing for whoever has yet to read it, so its author needs `burn`, too.
+    fn may_burn(
+        &self,
+        caller: &Caller,
+        record: &LogRecord,
+        header: &rtk_proto::PublicHeader,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let own = self
+            .roster
+            .devices_of(caller.principal)
+            .any(|device| device == header.sender_device);
+        if own && matches!(record, LogRecord::Message(_)) && header.kind != Kind::Control {
+            return Ok(());
+        }
+        if let Some(moderators) = header.reports_to() {
+            return if moderators.contains(&caller.principal) {
+                Ok(())
+            } else {
+                Err(BrokerError::refused(Outcome::PolicyDenied))
+            };
+        }
+        authorize(
+            &self.shared.registry,
+            caller.principal,
+            &self.policy.rights_of(caller.principal),
+            rights::BURN,
+            self.space,
+            None,
+            now,
+        )
+    }
+
     async fn burn(
         &mut self,
         caller: Caller,
@@ -3834,16 +3870,6 @@ where
         if request.statement.requester != caller.device || target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let role_rights = self.policy.rights_of(caller.principal);
-        authorize(
-            &shared.registry,
-            caller.principal,
-            &role_rights,
-            rights::BURN,
-            self.space,
-            None,
-            now,
-        )?;
         let items = shared
             .journals
             .primary
@@ -3863,17 +3889,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
-                // A report is evidence: only who made it and who it was made to can let go of it,
-                // whoever else holds `burn` (§9.4).
-                if header.statement.kind == rtk_types::Kind::Report
-                    && !self
-                        .roster
-                        .devices_of(caller.principal)
-                        .any(|device| device == header.statement.sender_device)
-                    && !header.statement.audience.names(caller.principal)
-                {
-                    return Err(BrokerError::refused(Outcome::PolicyDenied));
-                }
+                self.may_burn(&caller, &record, &header.statement, now)?;
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared

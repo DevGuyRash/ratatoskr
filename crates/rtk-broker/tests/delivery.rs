@@ -27,6 +27,7 @@ on_both! {
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     a_batch_of_reads_cannot_amplify_its_response => response_budget;
     nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
+    authors_burn_their_own_and_only_moderators_burn_a_report => who_burns;
     an_explicit_burn_cannot_bypass_the_signed_retention_floor => burn_retention_floor;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
@@ -425,6 +426,51 @@ fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) ->
         )
         .unwrap(),
     }
+}
+
+/// PRD §8.4, §9.4: an ordinary member burns what it wrote, and nothing else. A report is burned by
+/// its reporter or its moderator, not by whoever else holds `burn`.
+async fn who_burns(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let (bob_id, carol_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob, &mut carol]).await;
+
+    // Alice owns the space and holds `burn`; Bob and Carol are ordinary members.
+    let bobs = send_text(&mut bob, space, 1, b"mine").await;
+    assert_eq!(
+        refused(&carol.call(&burn_of(&carol_id, space, &bobs)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&bob.call(&burn_of(&bob_id, space, &bobs)).await).unwrap();
+    let another = send_text(&mut bob, space, 1, b"mine as well").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &another)).await)
+        .unwrap();
+
+    for by_reporter in [true, false] {
+        let header = altered_header(&bob_id, space, &Spec::text(), b"a report", |h| {
+            h.kind = rtk_types::Kind::Report;
+            h.audience = rtk_proto::Audience::Principals([carol_id.principal].into());
+        });
+        let report: SendAccepted =
+            open_or_refusal(&bob.call(&message_with(header, space, 1, b"a report")).await).unwrap();
+        assert_eq!(
+            refused(&alice.call(&burn_of(&alice_id, space, &report)).await),
+            Outcome::PolicyDenied
+        );
+        let (client, id) = match by_reporter {
+            true => (&mut bob, &bob_id),
+            false => (&mut carol, &carol_id),
+        };
+        open_or_refusal::<AuthorityAck>(&client.call(&burn_of(id, space, &report)).await).unwrap();
+    }
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
 }
 
 /// A modified client cannot turn an early explicit burn into authenticated suppression
