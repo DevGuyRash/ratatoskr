@@ -3396,7 +3396,10 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
     let human = enroll_approver(&mut org, &daemon, trusted.path()).await;
     // A valid local authority request has no remote representation. Even native
     // requests from a browser origin must be refused before reaching the role.
-    let origin = format!("https://127.0.0.1:{port}");
+    let origin = provision
+        .endpoint
+        .replacen("wss://", "https://", 1)
+        .replacen("/v1/ws", "", 1);
     let url = format!("{origin}/v1/enrollment/device-code");
     let network = rtk_net::Network::https(
         std::slice::from_ref(&url),

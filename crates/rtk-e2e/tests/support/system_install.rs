@@ -26,6 +26,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -264,10 +265,11 @@ struct Report {
     build: String,
     cell_init: String,
     steps: Vec<String>,
+    started: Instant,
 }
 impl Report {
     fn step(&mut self, name: &str) {
-        println!("ok: {name}");
+        println!("ok ({} s): {name}", self.started.elapsed().as_secs());
         self.steps.push(name.to_owned());
         self.write(false);
     }
@@ -418,26 +420,36 @@ fn stays_sc3(service: &str, reason: &str) {
 struct Release {
     desk: Desk,
     directory: PathBuf,
-    versions: std::cell::RefCell<Vec<[u8; 32]>>,
+    versions: std::sync::Mutex<Vec<[u8; 32]>>,
     /// The version the installation accepted last, which an older one needs a statement to follow.
-    accepted: std::cell::Cell<u64>,
+    accepted: std::sync::atomic::AtomicU64,
 }
 impl Release {
     fn new(name: &str) -> Self {
         let directory = Path::new("/root").join(name);
         fs::create_dir(&directory).unwrap();
-        let desk = Desk::open(&directory.join("desk")).unwrap();
+        let release = Self::open(name);
         fs::write(
             directory.join("release-trust.rce"),
-            rtk_codec::to_vec(&desk.trust().unwrap()).unwrap(),
+            rtk_codec::to_vec(&release.desk.trust().unwrap()).unwrap(),
         )
         .unwrap();
+        release
+    }
+    /// The one that was there before this guest started.
+    fn open(name: &str) -> Self {
+        let directory = Path::new("/root").join(name);
         Self {
-            desk,
+            desk: Desk::open(&directory.join("desk")).unwrap(),
             directory,
             versions: Default::default(),
             accepted: Default::default(),
         }
+    }
+    /// `executable` is its first version, and the installation runs it.
+    fn installed(&self, executable: &Path) {
+        let (version, _) = self.version(executable);
+        self.accepted.store(version, Ordering::Relaxed);
     }
     /// The option that pins this release's trust.
     fn trust(&self) -> [String; 2] {
@@ -449,7 +461,7 @@ impl Release {
     /// The version `executable` is released as.
     fn version(&self, executable: &Path) -> (u64, [u8; 32]) {
         let digest = rtk_crypto::sha256(&fs::read(executable).unwrap());
-        let mut versions = self.versions.borrow_mut();
+        let mut versions = self.versions.lock().unwrap();
         let index = versions
             .iter()
             .position(|released| *released == digest)
@@ -462,8 +474,8 @@ impl Release {
     /// Installer options for `executable` with its release record, and its conformance record.
     fn options(&self, executable: &Path, conformance: bool) -> Vec<String> {
         let (version, digest) = self.version(executable);
-        let from = (version < self.accepted.get()).then(|| self.accepted.get());
-        self.accepted.set(version);
+        let from = (version < self.accepted.load(Ordering::Relaxed)).then(|| self.accepted.load(Ordering::Relaxed));
+        self.accepted.store(version, Ordering::Relaxed);
         let record = self
             .desk
             .release(version, &fs::read(executable).unwrap(), from, None)
@@ -560,7 +572,9 @@ fn damaged(path: &str, mode: u32, during: impl FnOnce()) {
     fs::set_permissions(path, fs::Permissions::from_mode(before)).unwrap();
 }
 
+/// Run the part of the proof that `/proof/part` names.
 pub fn guest() {
+    let name = fs::read_to_string(Path::new(PROOF).join("part")).unwrap();
     let build = hex(&rtk_crypto::sha256(&fs::read(program("rtkd")).unwrap()));
     let mut report = Report {
         build,
@@ -568,10 +582,15 @@ pub fn guest() {
             &fs::read(program("rtk-cell-init")).unwrap(),
         )),
         steps: Vec::new(),
+        started: Instant::now(),
     };
     report.write(false);
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        large_runtime(Box::pin(proof(&mut report)));
+        if name == "base" {
+            large_runtime(Box::pin(base(&mut report)));
+        } else {
+            large_runtime(Box::pin(part(&name, &mut report)));
+        }
     }))
     .is_ok();
     if !passed {
@@ -592,7 +611,27 @@ pub fn guest() {
     report.write(passed);
 }
 
-async fn proof(report: &mut Report) {
+/// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
+/// left, so that they can run beside one another and one's failure costs no other.
+pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "workers", "removal"];
+
+async fn part(name: &str, report: &mut Report) {
+    let world = World::restore().await;
+    match name {
+        "custody" => Box::pin(custody(&world, report)).await,
+        "upgrades" => Box::pin(upgrades(&world, report)).await,
+        "organization" => {
+            Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;
+            report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
+        }
+        "workers" => workers(&world, report),
+        "removal" => Box::pin(removal(&world, report)).await,
+        _ => panic!("no such part"),
+    }
+}
+
+/// The installation, from nothing to services that earn SC-2.
+async fn base(report: &mut Report) {
     for (name, id) in [("operator", OPERATOR), ("other", OTHER), ("phone", PHONE)] {
         must(Command::new("/usr/bin/useradd").args([
             "--create-home",
@@ -710,20 +749,16 @@ async fn proof(report: &mut Report) {
     let mut broker = Command::new(program("rtk-broker"));
     broker.arg(&config).env_clear();
     let broker = Process::spawn(broker, &env.path("captures"), "broker");
-    let address: std::net::SocketAddr = eventually("the broker", || {
-        String::from_utf8_lossy(&broker.stdout())
-            .lines()
-            .find_map(|line| {
-                Some(
-                    line.strip_prefix("rtk-broker listening on ")?
-                        .split_once(" mode ")?
-                        .0
-                        .to_owned(),
-                )
-            })
-            .ok_or_else(|| String::from_utf8_lossy(&broker.stderr()).into_owned())
-    })
-    .parse()
+    let address = listening(&broker);
+    // A later part finds it at the same address.
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        settings.replace(
+            "listen = \"127.0.0.1:0\"",
+            &format!("listen = \"{address}\""),
+        ),
+    )
     .unwrap();
     let mut brokers = Vec::new();
     for (service, member) in ["endpoint", "bridge-slack"].iter().zip(&members) {
@@ -745,31 +780,8 @@ async fn proof(report: &mut Report) {
             format!("{service}={}", path.display()),
         ]);
     }
-    let value: String = hex(&common::random16()) + &hex(&common::random16());
-    let api = CredentialApi::start(&env.ca, value.as_bytes()).await;
-    let network = env.path("endpoint.network");
-    fs::write(
-        &network,
-        rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
-            ca: env.ca.cert_der().to_vec(),
-            destinations: vec![rtkd_core::custody::PinnedDestination {
-                origin: api.origin(),
-                addresses: vec!["127.0.0.1".parse().unwrap()],
-                spki: api.spki(),
-            }],
-            postgres: None,
-        })
-        .unwrap(),
-    )
-    .unwrap();
     let mut provisioned = release.options(&rtkd, false);
     provisioned.extend(brokers);
-    for service in ["endpoint", "bridge-slack"] {
-        provisioned.extend([
-            "--network".into(),
-            format!("{service}={}", network.display()),
-        ]);
-    }
     installed(&provisioned);
 
     // ---- Each principal's second device takes its controllers over ----
@@ -827,12 +839,136 @@ async fn proof(report: &mut Report) {
     earns_sc2("bridge-slack");
     report.step("SC-2 is reported once the release signers recorded the proof of this build and KT carries the statement, and not before");
 
+    // ---- What the other parts start from ----
+    for service in [slack, Service::Endpoint] {
+        systemctl(&["stop", &service.unit(), &service.custodian_unit()]);
+    }
+    drop(broker);
+    fs::write("/root/broker", config.to_str().unwrap()).unwrap();
+    must(Command::new("/usr/bin/tar").args([
+        "--create",
+        "--numeric-owner",
+        "--exclude=var/log",
+        "--exclude=proof",
+        "--file=/proof/base.tar",
+        "--directory=/",
+        "etc",
+        "opt",
+        "var",
+        "root",
+        "home",
+        "tmp",
+    ]));
+}
+
+fn listening(broker: &Process) -> std::net::SocketAddr {
+    eventually("the broker", || {
+        String::from_utf8_lossy(&broker.stdout())
+            .lines()
+            .find_map(|line| {
+                Some(
+                    line.strip_prefix("rtk-broker listening on ")?
+                        .split_once(" mode ")?
+                        .0
+                        .to_owned(),
+                )
+            })
+            .ok_or_else(|| String::from_utf8_lossy(&broker.stderr()).into_owned())
+    })
+    .parse()
+    .unwrap()
+}
+
+/// What [`base`] left, running again, with a destination the custodians may reach.
+struct World {
+    release: Release,
+    stranger: Release,
+    rtkd: PathBuf,
+    env: common::Env,
+    value: String,
+    api: CredentialApi,
+    _broker: Process,
+}
+impl World {
+    async fn restore() -> Self {
+        must(Command::new("/usr/bin/tar").args([
+            "--extract",
+            "--numeric-owner",
+            "--same-permissions",
+            "--file=/proof/base.tar",
+            "--directory=/",
+        ]));
+        systemctl(&["daemon-reload"]);
+        let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
+        let mut broker = Command::new(program("rtk-broker"));
+        broker
+            .arg(fs::read_to_string("/root/broker").unwrap())
+            .env_clear();
+        let broker = Process::spawn(broker, &env.path("captures"), "broker");
+        listening(&broker);
+        let rtkd = program("rtkd");
+        let release = Release::open("release");
+        release.installed(&rtkd);
+        let value: String = hex(&common::random16()) + &hex(&common::random16());
+        let api = CredentialApi::start(&env.ca, value.as_bytes()).await;
+        let network = env.path("endpoint.network");
+        fs::write(
+            &network,
+            rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
+                ca: env.ca.cert_der().to_vec(),
+                destinations: vec![rtkd_core::custody::PinnedDestination {
+                    origin: api.origin(),
+                    addresses: vec!["127.0.0.1".parse().unwrap()],
+                    spki: api.spki(),
+                }],
+                postgres: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut options = release.options(&rtkd, true);
+        for service in ["endpoint", "bridge-slack"] {
+            options.extend([
+                "--network".into(),
+                format!("{service}={}", network.display()),
+            ]);
+        }
+        installed(&options);
+        earns_sc2("endpoint");
+        earns_sc2("bridge-slack");
+        Self {
+            release,
+            stranger: Release::open("stranger"),
+            rtkd,
+            env,
+            value,
+            api,
+            _broker: broker,
+        }
+    }
+
+    /// The operator creates a credential for `service`, and gets its handle.
+    fn credential(&self, service: &str) -> SecretHandleId {
+        let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
+        assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
+        create(service, &up, &self.api, &self.value)
+    }
+}
+
+/// Who can use a credential, who can reach the custodian, and what each kind of damage takes away.
+async fn custody(world: &World, report: &mut Report) {
+    let World {
+        release,
+        stranger,
+        rtkd,
+        value,
+        api,
+        ..
+    } = world;
     // ---- The operator creates each service's credential, held by that service's custodian ----
     let mut handles = Vec::new();
     for service in ["endpoint", "bridge-slack"] {
-        let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
-        assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
-        let handle = create(service, &up, &api, &value);
+        let handle = world.credential(service);
         let listed = result(rtk(
             OPERATOR,
             &[
@@ -845,16 +981,20 @@ async fn proof(report: &mut Report) {
             ],
             b"",
         ));
-        assert!(!listed.to_string().contains(&value), "{listed}");
+        assert!(!listed.to_string().contains(value), "{listed}");
         handles.push(handle);
     }
-    use_once("endpoint", &api, &handles[0]);
+    use_once("endpoint", api, &handles[0]);
     // One service's custodian holds nothing for another, and a bridge is given no use a tool of
     // its own could read the value back from: it uses its credential through the platform's
     // bound adapter, as the worker journeys below do (§17.5).
-    refused_use("bridge-slack", &api, &handles[0]);
-    refused_use("bridge-slack", &api, &handles[1]);
-    for state in [&endpoint_state, &slack.state(), &custody_root()] {
+    refused_use("bridge-slack", api, &handles[0]);
+    refused_use("bridge-slack", api, &handles[1]);
+    for state in [
+        &Service::Endpoint.state(),
+        &Service::parse("bridge-slack").unwrap().state(),
+        &custody_root(),
+    ] {
         assert!(
             !holds(state, value.as_bytes()),
             "the value is stored in {}",
@@ -862,7 +1002,7 @@ async fn proof(report: &mut Report) {
         );
     }
     let handle = handles[0];
-    let use_once = || use_once("endpoint", &api, &handle);
+    let use_once = || use_once("endpoint", api, &handle);
     report.step("the operator creates a credential straight into each service's custodian, and only that service can use it, by reference");
 
     // ---- The attacks ----
@@ -905,19 +1045,19 @@ async fn proof(report: &mut Report) {
         !root.iter().any(|name| name == "use the custodian"),
         "only the client's user is admitted"
     );
-    api_attacks(&api, &handle, &stranger);
+    api_attacks(api, &handle, stranger);
     use_once();
     let _ = fs::remove_dir("/etc/systemd/system/rtkd-custodian.service.d");
     systemctl(&["daemon-reload"]);
     report.step("no other user, no agent of the operator's own user and no other service reads the custodian's keys, traces it, uses its socket or replaces what it runs; and nothing the operator's own token can ask of the services exports a value or key, or changes what protects them");
-    installed(&release.options(&rtkd, true));
+    installed(&release.options(rtkd, true));
     earns_sc2("endpoint");
 
     // ---- Damage withdraws the class, and a repair restores it ----
     // Under each kind of damage the class is gone and with it the use, not only the report.
     let unusable = |reason: &str| {
         stays_sc3("endpoint", reason);
-        refused_use("endpoint", &api, &handle);
+        refused_use("endpoint", api, &handle);
     };
     let usable = || {
         earns_sc2("endpoint");
@@ -940,13 +1080,13 @@ async fn proof(report: &mut Report) {
     let text = fs::read(unit).unwrap();
     fs::write(unit, [text.as_slice(), b"# edited\n"].concat()).unwrap();
     unusable("not the one installed");
-    refused(&install(&release.options(&rtkd, true)), "policy-denied");
+    refused(&install(&release.options(rtkd, true)), "policy-denied");
     fs::write(unit, &text).unwrap();
     usable();
     // A missing file is put back by the installer, with nothing named again.
     fs::remove_file("/etc/ratatoskr/conformance.rce").unwrap();
     unusable("missing");
-    installed(&release.options(&rtkd, true));
+    installed(&release.options(rtkd, true));
     usable();
     fs::remove_file(unit).unwrap();
     installed(&[]);
@@ -956,7 +1096,7 @@ async fn proof(report: &mut Report) {
     unusable("another account can change it");
     chown("/opt/ratatoskr/rtkd", Some(0), None).unwrap();
     usable();
-    veiled(&api, &value);
+    veiled(api, value);
     report.step(
         "under each kind of damage the installation reports SC-3 with the reason and refuses the credential's use, until it is repaired; a missing file is repaired by the installer",
     );
@@ -1024,10 +1164,24 @@ async fn proof(report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     report.step("a killed or restarted custodian comes back with its secrets, and SC-2 with it");
+}
+
+async fn upgrades(world: &World, report: &mut Report) {
+    let World {
+        release,
+        stranger,
+        rtkd,
+        env,
+        api,
+        ..
+    } = world;
+    let handle = world.credential("endpoint");
+    let use_once = || use_once("endpoint", api, &handle);
+    use_once();
 
     // ---- Upgrades ----
     let next = env.path("rtkd-next");
-    fs::copy(&rtkd, &next).unwrap();
+    fs::copy(rtkd, &next).unwrap();
     fs::OpenOptions::new()
         .append(true)
         .open(&next)
@@ -1085,20 +1239,16 @@ async fn proof(report: &mut Report) {
     // Upgrades cut off, one before and one after its files are in place, are finished by the
     // next run.
     for point in ["install.receipt_written", "install.files_in_place"] {
-        let cut_off = run(Command::new(&rtkd)
+        let cut_off = run(Command::new(rtkd)
             .args(["install", "--system"])
-            .args(release.options(&rtkd, true))
+            .args(release.options(rtkd, true))
             .env("RTK_FAILPOINTS", format!("{point}=crash")));
         assert!(!cut_off.0.success());
     }
-    installed(&release.options(&rtkd, true));
+    installed(&release.options(rtkd, true));
     earns_sc2("endpoint");
     use_once();
     report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
-
-    // ---- A bridge whose identity another organization makes ----
-    organized_bridge(release.options(&rtkd, true)).await;
-    report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
 
     // ---- The operator's agents ----
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
@@ -1113,7 +1263,11 @@ async fn proof(report: &mut Report) {
             .success()
     );
     report.step("the operator mints an agent its own credential, and another user cannot");
+}
 
+/// The worker code run by this test under each service's own user.
+fn workers(world: &World, report: &mut Report) {
+    let World { release, rtkd, .. } = world;
     // ---- The workers, against the installed custodians ----
     fs::create_dir_all(installed_workers::EXCHANGE).unwrap();
     fs::set_permissions(
@@ -1122,16 +1276,26 @@ async fn proof(report: &mut Report) {
     )
     .unwrap();
     systemctl(&["stop", "rtkd-run.service", "rtkd-bridge-slack.service"]);
-    for (journey, service) in [("notice", Service::Endpoint), ("mirror", slack)] {
-        work(journey, service, &release, &rtkd);
+    for (journey, service) in [
+        ("notice", Service::Endpoint),
+        ("mirror", Service::parse("bridge-slack").unwrap()),
+    ] {
+        work(journey, service, release, rtkd);
     }
     report.step("a notify worker and a bridge worker reach the platform only through the installed custodian's credential");
+}
+
+async fn removal(world: &World, report: &mut Report) {
+    let World {
+        release, rtkd, api, ..
+    } = world;
+    let handle = world.credential("endpoint");
+    let use_once = || use_once("endpoint", api, &handle);
+    use_once();
 
     // ---- Time passes ----
     // Every token issued so far has expired (§7.11: one hour). The handle, its value and the
     // second device's one confirmation still stand (PRD §3.9).
-    systemctl(&["start", "rtkd-run.service"]);
-    use_once();
     must(Command::new("/usr/bin/date").args(["--set", "+90 minutes"]));
     use_once();
     report.step("the credential works past the hour of its tokens with no new value and no new confirmation");
@@ -1164,8 +1328,9 @@ async fn proof(report: &mut Report) {
     assert!(!accounts.contains("rtk-"), "{accounts}");
     assert!(extra.exists(), "what the administrator added stays");
     fs::remove_file(extra).unwrap();
+    let [pin, trust] = release.trust();
     installed(&with(
-        release.options(&rtkd, true),
+        release.options(rtkd, true),
         &["--operator", "operator", &pin, &trust],
     ));
     runs_as("rtkd-run.service", "rtk-endpoint");
