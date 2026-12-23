@@ -114,10 +114,13 @@ impl fmt::Display for Skip {
 /// ```
 ///
 /// Dropping a cluster stops every server immediately and removes its directories, also while a
-/// test panics.
+/// test panics. A test process that is killed runs no destructors, so a small watching process
+/// does the same for it.
 pub struct PgCluster {
-    // Field order matters: nodes stop (on drop) before their directories are removed.
+    // Field order matters: nodes stop (on drop) before the watch ends, and their directories are
+    // removed last.
     nodes: Vec<PgNode>,
+    _watch: OrphanWatch,
     primary: usize,
     databases: AtomicU32,
     _dir: TempDir,
@@ -128,9 +131,11 @@ impl PgCluster {
     pub async fn start() -> Result<Self, Skip> {
         let bins = PgBins::locate()?;
         let dir = scratch_dir();
+        let watch = OrphanWatch::start(&bins.pg_ctl, dir.path());
         let primary = PgNode::init_primary(&bins, dir.path(), None).await;
         Ok(Self {
             nodes: vec![primary],
+            _watch: watch,
             primary: 0,
             databases: AtomicU32::new(0),
             _dir: dir,
@@ -142,6 +147,7 @@ impl PgCluster {
     pub async fn start_replicated() -> Result<Self, Skip> {
         let bins = PgBins::locate()?;
         let dir = scratch_dir();
+        let watch = OrphanWatch::start(&bins.pg_ctl, dir.path());
         let names = STANDBYS.join(", ");
         let primary =
             PgNode::init_primary(&bins, dir.path(), Some(&format!("ANY 1 ({names})"))).await;
@@ -152,6 +158,7 @@ impl PgCluster {
         }
         let cluster = Self {
             nodes,
+            _watch: watch,
             primary: 0,
             databases: AtomicU32::new(0),
             _dir: dir,
@@ -370,6 +377,64 @@ impl PgCluster {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// Stops a cluster's servers and removes its directories when this process ends without dropping
+/// the cluster. A server started by `pg_ctl` outlives whoever started it, so a killed test would
+/// otherwise leave it running. The watching process waits on its standard input, whose other end
+/// only this process holds: it reads end-of-file once this process is gone, however it ended.
+struct OrphanWatch(std::process::Child);
+
+impl OrphanWatch {
+    fn start(pg_ctl: &Path, dir: &Path) -> Self {
+        #[cfg(unix)]
+        let mut command = {
+            use std::os::unix::process::CommandExt as _;
+            let mut command = std::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(
+                    "read -r _; for pid in \"$2\"/*/postmaster.pid; do \
+                     \"$1\" stop -s -m immediate -D \"${pid%/postmaster.pid}\"; done; rm -rf \"$2\"",
+                )
+                .arg("sh")
+                .arg(pg_ctl)
+                .arg(dir)
+                // A signal to the test's process group must not end the watch as well.
+                .process_group(0);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+            let mut command = std::process::Command::new("cmd");
+            command
+                .raw_arg(format!(
+                    "/d /s /c \"set /p _= & (for /d %d in (\"{dir}\\*\") do @if exist \"%d\\postmaster.pid\" \
+                     \"{pg_ctl}\" stop -s -m immediate -D \"%d\") & rmdir /s /q \"{dir}\"\"",
+                    dir = dir.display(),
+                    pg_ctl = pg_ctl.display(),
+                ))
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            command
+        };
+        let child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot watch for an orphaned PostgreSQL: {e}"));
+        Self(child)
+    }
+}
+
+impl Drop for OrphanWatch {
+    fn drop(&mut self) {
+        // The nodes have stopped. End the watch before it can act on the directory.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
