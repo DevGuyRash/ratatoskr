@@ -1801,7 +1801,7 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 quote: None,
                 mentions: Vec::new(),
                 role_mentions: Vec::new(),
-                automatic: false,
+                automatic: None,
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: rtk_types::WakeLevel::None,
