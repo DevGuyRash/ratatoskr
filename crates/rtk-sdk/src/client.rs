@@ -1189,6 +1189,11 @@ async fn run_session<T: FrameTransport>(
     let mut changes = endpoint.changes();
     let mut maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
     loop {
+        // Items past a long wait were dropped, and this session never sends them again unasked.
+        for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
+            inflight.read_after.insert(space, after);
+            inflight.read_next.insert(space, after);
+        }
         let mut reads = Vec::new();
         for _ in 0..SEND_WINDOW {
             let Some((space, after)) = inflight.read_next.pop_first() else {

@@ -503,7 +503,7 @@ pub(crate) fn disclose_locally<A: serde::Serialize, T: serde::Serialize>(
             space,
             thread,
             Payload::Control(ControlPayload::Domain {
-                name: "rtk-sdk.disclosure".into(),
+                name: crate::effect::DISCLOSURE_CONTROL.into(),
                 body: rtk_codec::to_vec(&intent)?,
             }),
         ),

@@ -106,7 +106,8 @@ pub(crate) fn signed(
 ) -> Result<Option<Signed<MemberPosture>>> {
     Ok(stored(tx, trust, device)?
         .filter(|(value, by)| {
-            *by == SignedBy::Live && value.statement.at <= now && now < value.statement.expires
+            // One signed later than `now` renewed what was in force then: none is recorded early.
+            *by == SignedBy::Live && now < value.statement.expires
         })
         .map(|(value, _)| value))
 }

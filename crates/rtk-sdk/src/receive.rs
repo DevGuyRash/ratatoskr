@@ -311,6 +311,29 @@ fn validate_steps(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, Rejection> {
+    let judged = judge_item(ctx, record, opened, sender, boundary)?;
+    apply_consent(ctx, record, sender, judged)
+}
+
+/// A message that passed steps 2–4.
+struct Judged {
+    opened: Opened,
+    admission: AdmissionChecked,
+    honesty: HeaderHonest,
+    request: RequestChecked,
+}
+
+/// Steps 2–4: whether the sender could send this. They are asked at `ctx.now`. When an item arrives
+/// that is the time the sequencer gave it, or a member that reads it late, when the sender has
+/// replaced its device, its role has run out or a deadline has passed, would hold another history
+/// than one that was there (§6.13). Before the item is acted on they are asked again, now.
+fn judge_item(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+    boundary: Boundary,
+) -> std::result::Result<Judged, Rejection> {
     // A control of the space's own state is judged where it is applied, by the control and the
     // sequence alone. What the steps below read of this endpoint's own history, identity facts,
     // delegations or consents differs between members, and must not decide it.
@@ -318,24 +341,16 @@ fn validate_steps(
         let admission = AdmissionChecked::attest(&opened);
         let honesty = HeaderHonest::check(&opened, None, false).map_err(|e| (3, e.outcome()))?;
         let request = RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?;
-        let consent = ConsentApplied::attest(&opened);
-        return ValidatedMessage::new(opened, admission, honesty, request, consent)
-            .map_err(|e| Rejection::Step(5, e.outcome()));
+        return Ok(Judged {
+            opened,
+            admission,
+            honesty,
+            request,
+        });
     }
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
-    // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
-    // cannot revoke an acceptance already observed by another member.
-    let certificate_at = if matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::request_lifecycle::CONTROL
-                || name == crate::acceptance::CONTROL)
-    {
-        opened.annotation().statement.delivered_at
-    } else {
-        ctx.now
-    };
-    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender).map_err(
+    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender).map_err(
         |error| match error {
             rtk_mls::Error::Storage(_) => Rejection::Local(error.into()),
             _ => Rejection::Step(2, Outcome::NotAdmitted),
@@ -418,6 +433,28 @@ fn validate_steps(
         }
         _ => RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?,
     };
+    Ok(Judged {
+        opened,
+        admission,
+        honesty,
+        request,
+    })
+}
+
+/// Step 5: what this principal consents to is its own choice, so it is asked now.
+fn apply_consent(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: &DeviceCertificate,
+    judged: Judged,
+) -> std::result::Result<ValidatedMessage, Rejection> {
+    let Judged {
+        opened,
+        admission,
+        honesty,
+        request,
+    } = judged;
+    let header = opened.header().statement.clone();
     // Step 5: the recipient's consent (§12.9). Requests are dispatch actions; secrets need the
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
@@ -778,7 +815,7 @@ pub(crate) fn operation_authority_constraints(
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set = principal_facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        let device_set = principal_facts.device_set_at(ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -954,8 +991,29 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
 }
 
 /// How far past the cursor an item is held while an earlier one is missing. Anything further
-/// ahead is dropped; the broker sends it again when the space is resumed from its cursor.
+/// ahead is dropped, and read again once the cursor gets there ([`short`]).
 const MAX_AHEAD: u64 = 1024;
+/// The spaces of which an item was dropped for being too far ahead.
+const DROPPED: &str = "dropped-ahead";
+/// The spaces whose cursor stands before an item that was dropped, with that cursor. Nobody sends
+/// it again unasked, so whoever drives the session reads on from there; each is returned once.
+pub(crate) fn short(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, Seq)>> {
+    let mut short = Vec::new();
+    for (key, ()) in ctx.tx.scan::<()>(DROPPED, &[])? {
+        let space = SpaceId::from_bytes(crate::store::exact(&key, "dropped item's space")?);
+        let Some(record) = space::find(ctx.tx, space)? else {
+            ctx.tx.delete(DROPPED, &key)?;
+            continue;
+        };
+        let next = seq_key(space, Seq(record.cursor.0.saturating_add(1)));
+        // An item that waits for something holds up those behind it still.
+        if !ctx.tx.exists(kind::AHEAD, &next)? {
+            ctx.tx.delete(DROPPED, &key)?;
+            short.push((space, record.cursor));
+        }
+    }
+    Ok(short)
+}
 
 /// A sequenced item: a delivery (from the broker or a bundle) or the broker's acceptance of
 /// one of this device's own sends.
@@ -1050,6 +1108,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         return Ok(Taken::Already);
     }
     if statement.seq.0 - record.cursor.0 > MAX_AHEAD {
+        ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
         return Ok(Taken::Held);
     }
     buffer(ctx, &statement, &item)?;
@@ -1745,22 +1804,63 @@ pub(crate) fn accept_entry(
     Ok(())
 }
 
-/// Run `apply` for a sequenced message. A control of the space's own state is judged at the time
-/// the sequencer gave it, at every member and whenever it reaches one, so that a clock or a late
-/// arrival never decides what the state is (§12.2).
+/// Whether what `payload` does is the same at every member, so that it is judged at the time the
+/// sequencer gave it wherever and whenever it is applied (§6.13, §12.2). The rest either says
+/// something about its receiver, or asks for no time at all.
+fn applies_in_order(payload: &Payload) -> bool {
+    if crate::state_control::of(payload).is_some() {
+        return true;
+    }
+    match payload {
+        Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) => [
+            crate::acceptance::CONTROL,
+            crate::admission_key::KEY_CONTROL,
+            crate::admission_key::RECEIVER_CONTROL,
+            crate::approval::CEREMONY_CONTROL,
+            crate::approval::REVOKE_CONTROL,
+            crate::bridge_approval::ATTACHMENT,
+            crate::coordination::CONTROL,
+            crate::delegate::CONTROL,
+            crate::derivation::CONSENT_CONTROL,
+            crate::effect::DISCLOSURE_CONTROL,
+            crate::effect::RECONCILIATION_CONTROL,
+            crate::egress::LINK_CREATED,
+            crate::egress::REATTEST,
+            crate::external::INGEST_DECLARED,
+            crate::gateway_inventory::CONTROL,
+            crate::governance::NARROWING_CONTROL,
+            crate::links::REVOKED_CONTROL,
+            crate::request_lifecycle::CONTROL,
+            crate::safety::CONSTRAINT_CONTROL,
+            crate::safety::CONTROL,
+            space::RETAINED_THREAD_CONTROL,
+            space::THREAD_CONTROL,
+        ]
+        .contains(&name.as_str()),
+        _ => false,
+    }
+}
+
+/// Run `ask` with `at` as the time.
+fn at_time<T>(ctx: &mut Ctx<'_>, at: Timestamp, ask: impl FnOnce(&mut Ctx<'_>) -> T) -> T {
+    let local_now = std::mem::replace(&mut ctx.now, at);
+    let result = ask(ctx);
+    ctx.now = local_now;
+    result
+}
+
+/// Run `apply` for a sequenced message, at its own time if that decides what it does.
 fn at_sequenced_time<T>(
     ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     body: &SealedBody,
     apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
 ) -> Result<T> {
-    if crate::state_control::of(&body.payload).is_none() {
+    if !applies_in_order(&body.payload) {
         return apply(ctx);
     }
-    let local_now = std::mem::replace(&mut ctx.now, annotation.statement.delivered_at);
-    let result = apply(ctx);
-    ctx.now = local_now;
-    result
+    at_time(ctx, annotation.statement.delivered_at, apply)
 }
 
 /// Decrypt inside a savepoint; on any MLS failure undo its state writes.
@@ -1954,17 +2054,26 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    let deadline = match &opened.body().payload {
+        Payload::Request(request) => Some(request.deadline),
+        _ => None,
+    };
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
-    let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
+    let at = annotation.statement.delivered_at;
+    let judged = at_time(ctx, at, |ctx| {
+        judge_item(ctx, record, opened, &sender, Boundary::Dispatch)
+    });
+    let validated = match judged.and_then(|judged| apply_consent(ctx, record, &sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
             return Ok(Processed::Wait);
         }
+        // It waits for the sequencer's reservation, and no longer than anybody could run it.
         Err(Rejection::Step(4, Outcome::PolicyInputStale))
-            if header.statement.kind == rtk_types::Kind::Request
+            if deadline.is_some_and(|deadline| ctx.now < deadline)
                 && header.statement.budget_claim.is_some()
                 && header.statement.policy_generation
                     <= space::header_generation(ctx.tx, record)?

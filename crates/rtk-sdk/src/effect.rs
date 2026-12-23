@@ -694,6 +694,8 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
 pub(crate) type EffectLocks =
     std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
 
+/// What tells the members of a space of a disclosure (§7.10).
+pub(crate) const DISCLOSURE_CONTROL: &str = "rtk-sdk.disclosure";
 /// What a reconciler sends into the space with its journaled resolution, so executors learn it.
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
@@ -2172,7 +2174,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     log.space,
                     log.thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: "rtk-sdk.disclosure".into(),
+                        name: DISCLOSURE_CONTROL.into(),
                         body: rtk_codec::to_vec(intent)?,
                     }),
                 ))

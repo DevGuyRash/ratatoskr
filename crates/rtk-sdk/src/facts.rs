@@ -331,7 +331,11 @@ impl PrincipalFacts {
     }
 
     /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5).
-    fn device_set_at(mut self, now: Timestamp, trust: &TrustAnchors) -> Result<DeviceSet> {
+    pub(crate) fn device_set_at(
+        mut self,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<DeviceSet> {
         // A catch-up statement can precede later admissions or removals already recorded here.
         // Replay the prefix through the identity crate, which owns device-set verification.
         self.chain

@@ -679,6 +679,30 @@ where
                 }
             }]);
         }
+        if frame.is::<rtk_proto::CursorRead>() {
+            let read: rtk_proto::CursorRead = frame.open().ok()?;
+            let principal = {
+                let state = self.inner.state.lock().await;
+                state.sessions.get(&session).map(|handle| handle.principal)
+            }?;
+            let after = Seq(read.after.0 + 1);
+            let max = usize::try_from(read.max).ok()?;
+            let primary = &self.inner.primary;
+            let items = primary.read_space_from(read.space, after, max).await.ok()?;
+            let mut through = read.after;
+            let mut out = Vec::new();
+            for item in items {
+                let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
+                through = item.seq;
+                out.push(Frame::wrap(0, &routed(&deliver, principal)).ok()?);
+            }
+            let end = CursorEnd {
+                space: read.space,
+                through,
+            };
+            out.push(Frame::wrap(frame.corr, &end).ok()?);
+            return Some(out);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
             let mut out = Vec::new();

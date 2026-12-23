@@ -8,6 +8,8 @@ use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
+/// The room's notice of a link its creator made (§13.5).
+pub(crate) const LINK_CREATED: &str = "link-created";
 pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressGrowth {
