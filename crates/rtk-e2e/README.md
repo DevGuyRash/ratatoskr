@@ -19,6 +19,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [fork_attachments](tests/fork_attachments.rs) | Fork creation, held attachment uploads and restart on both stores |
 | [labels](tests/labels.rs) | Label history, signed destination policy, retirement and configuration changes across restarts |
 | [kt_retention](tests/kt_retention.rs) and [journal_witness](tests/journal_witness.rs) | Key transparency, retention, independent witnesses, retained heads, mirror regression and outage reporting |
+| [evidence_gap](tests/evidence_gap.rs) | A restored broker's evidence-gap mark, an ordinary restart, and a token that cannot settle the marked effect |
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
 | [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, workers, attacks, damage, restart, upgrade and removal |

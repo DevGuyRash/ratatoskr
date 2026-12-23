@@ -1668,7 +1668,7 @@ impl EffectRunner {
                     if whole && !needs_person(ctx, space, request, effect, attempt)? {
                         return Ok(Ok(()));
                     }
-                    let asked = crate::ceremony::require_once(
+                    let (proposal, new) = crate::ceremony::require_once(
                         ctx,
                         crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                             crate::ceremony::GapResolution {
@@ -1681,10 +1681,8 @@ impl EffectRunner {
                         DurationMs::from_days(1),
                     )?;
                     // Beside the proposal and not in it: what a person confirms never shows the
-                    // words of whoever asked (§20.1).
-                    if let SdkError::CeremonyRequired(proposal) = &asked
-                        && !note.trim().is_empty()
-                    {
+                    // words of whoever asked (§20.1). Whoever asks again changes neither.
+                    if new {
                         ctx.tx.put_with_secret(
                             GAP_NOTE,
                             proposal.as_bytes(),
@@ -1692,7 +1690,7 @@ impl EffectRunner {
                             Some(note.as_bytes()),
                         )?;
                     }
-                    Ok(Err(asked))
+                    Ok(Err(SdkError::CeremonyRequired(proposal)))
                 }
             })
             .await??;
@@ -1991,12 +1989,35 @@ fn needs_person(
     }
     // A resolution that names no attempt covers the effect as a whole, and one that ended the
     // effect covers what was attempted later. Only a re-run that `confirmed-not-done` allowed for
-    // an earlier attempt is a new question.
-    Ok(resolutions(ctx, space, request)?.iter().any(|earlier| {
+    // an earlier attempt is a new question. It counts whether or not its author may still decide.
+    let mut decided = resolutions(ctx, space, request)?;
+    decided.extend(
+        ctx.tx
+            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+            .into_iter()
+            .map(|(_, record)| record),
+    );
+    Ok(decided.iter().any(|earlier| {
         earlier.attempt_id == attempt
             || earlier.attempt_id == NO_ATTEMPT
             || earlier.resolution != Resolution::ConfirmedNotDone
     }))
+}
+
+/// Resolutions the journal holds whose authors may no longer decide here. They settle nothing.
+const FORMER_DECISION: &str = "former-reconciliation";
+
+/// Keep that `record`, whose signature the caller verified, once decided about its effect.
+pub(crate) fn record_former_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    record: &Signed<ReconciliationRecord>,
+) -> Result<()> {
+    let record = &record.statement;
+    let mut key = log_key(space, record.request_id);
+    key.extend_from_slice(record.attempt_id.as_bytes());
+    key.extend_from_slice(&record.time.as_millis().to_be_bytes());
+    ctx.tx.put(FORMER_DECISION, &key, record)
 }
 
 /// What a resolution names when no attempt is known: the effect as a whole.
