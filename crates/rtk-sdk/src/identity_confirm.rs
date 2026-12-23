@@ -251,7 +251,8 @@ impl Endpoint {
                 principal,
                 device: *device,
             };
-            let requested_at = removal.statement.removed_at;
+            // Not the removal's own time: an attempt after an outage would be refused as a replay.
+            let requested_at = self.now();
             let ack: rtk_broker::wire::AuthorityAck = client
                 .request(
                     &rtk_broker::wire::RevokeSubmit {
