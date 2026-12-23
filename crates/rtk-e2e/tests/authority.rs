@@ -275,7 +275,7 @@ async fn enrollment_endpoint(
         origin: format!("rtk.{}/kt/1", pins.namespace),
         log_key: pins.kt_log.clone(),
         vrf: pins.kt_vrf,
-        ..rtkd_core::endpoint::local_kt_trust()
+        ..support::static_kt::trust()
     };
     let keys = Arc::new(MemoryKeyStore::new());
     let release = SigningKey::generate(&mut org.rng, KeyClass::ReleaseSigner);

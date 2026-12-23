@@ -215,6 +215,9 @@ enum Command {
         /// Reopen an existing local sequencer for one CLI-owned session (§17.5).
         #[arg(long)]
         resume_embedded: bool,
+        /// Found the installation as a person instead of an agent, on its first start.
+        #[arg(long)]
+        person: bool,
         /// Let later `rtk` commands of this account use this daemon while it runs.
         #[arg(long)]
         share_token: bool,
@@ -787,6 +790,7 @@ fn entry() -> Result<()> {
             state_dir,
             config,
             resume_embedded,
+            person,
             share_token,
             token_stdin,
             ..
@@ -812,6 +816,7 @@ fn entry() -> Result<()> {
                     config,
                     seed,
                     resume_embedded,
+                    person,
                     share_token,
                     None,
                     None,
@@ -819,7 +824,14 @@ fn entry() -> Result<()> {
             }
             #[cfg(not(any(unix, windows)))]
             {
-                let _ = (state_dir, config, seed, resume_embedded, share_token);
+                let _ = (
+                    state_dir,
+                    config,
+                    seed,
+                    resume_embedded,
+                    person,
+                    share_token,
+                );
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "local IPC construction",
@@ -928,7 +940,16 @@ fn entry() -> Result<()> {
                 let mut seed = zeroize::Zeroizing::new([0; 32]);
                 std::io::stdin().lock().read_exact(&mut *seed)?;
                 let daemon = daemon_config(&state_dir)?;
-                runtime()?.block_on(run(state_dir, daemon, seed, false, false, Some(role), None))
+                runtime()?.block_on(run(
+                    state_dir,
+                    daemon,
+                    seed,
+                    false,
+                    false,
+                    false,
+                    Some(role),
+                    None,
+                ))
             }
             #[cfg(not(all(any(unix, windows), feature = "notify")))]
             {
@@ -1176,6 +1197,24 @@ impl rtkd_core::api::ApiExecutor for Control {
     ) -> Result<rtkd_core::api::MintedAgent> {
         self.context.mint_agent(caller).await
     }
+    async fn review_consent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        code: Option<String>,
+    ) -> Result<serde_json::Value> {
+        self.context.review_consent(caller, code).await
+    }
+    async fn decide_in_shell(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        proposal: rtk_types::ProposalId,
+        decision: rtkd_core::ceremony::ShellDecision,
+    ) -> Result<serde_json::Value> {
+        self.context
+            .clone()
+            .decide_in_shell(caller, proposal, decision)
+            .await
+    }
     async fn named_agent(
         &self,
         caller: rtkd_core::api::ApiCaller,
@@ -1208,6 +1247,7 @@ async fn run(
     config: rtkd_core::config::DaemonConfig,
     seed: zeroize::Zeroizing<[u8; 32]>,
     resume_embedded: bool,
+    person: bool,
     share_token: bool,
     bridge: Option<BridgeRole>,
     installed: Option<InstalledCustodian>,
@@ -1350,12 +1390,16 @@ async fn run(
         #[cfg(feature = "notify")]
         let enroll = match &bridge {
             Some(role) => role.enroll_as()?,
+            None if person => rtkd_core::endpoint::EnrollAs::Person,
             None => rtkd_core::endpoint::EnrollAs::Agent,
         };
         #[cfg(not(feature = "notify"))]
         let enroll = {
             let _ = &bridge;
-            rtkd_core::endpoint::EnrollAs::Agent
+            match person {
+                true => rtkd_core::endpoint::EnrollAs::Person,
+                false => rtkd_core::endpoint::EnrollAs::Agent,
+            }
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;

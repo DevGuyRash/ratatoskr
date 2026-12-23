@@ -315,7 +315,7 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         origin: format!("rtk.{}/kt/1", pins.namespace),
         log_key: pins.kt_log,
         vrf: pins.kt_vrf,
-        ..rtkd_core::endpoint::local_kt_trust()
+        ..support::static_kt::trust()
     };
     let offline = Offline { directory, trust };
     // The fixture signed a configuration for another root; the tool's replaces it whole.

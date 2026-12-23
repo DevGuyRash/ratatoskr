@@ -12,14 +12,11 @@ use rtk_proto::{DeviceCertificate, JoinConsent, Signed};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::endpoint::{
-    Ctx, Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnchors, with_mls,
-};
+use crate::endpoint::{Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnchors, with_mls};
 use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PendingAdmission, SpaceState};
-use crate::state_control::Author;
 use crate::store::{Tx, kind};
 
 /// What the startup check found.

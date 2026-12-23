@@ -125,6 +125,13 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
         }
     }
+
+    fn proposal(&self) -> Option<rtk_types::ProposalId> {
+        match self {
+            SdkError::CeremonyRequired(proposal) => Some(*proposal),
+            _ => None,
+        }
+    }
 }
 
 /// The result alias used across the library.
