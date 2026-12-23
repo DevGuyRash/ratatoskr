@@ -641,6 +641,7 @@ catalogue! {
     ExtGrant: "ext.grant", 1, ExtensionGrantRequest => RequestView, Request, false, "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.";
     ExtInvoke: "ext.invoke", 1, ExtensionInvokeRequest => ExtensionInvocation, Request, false, "Execute a held extension request in the isolated extension process under separately verified grants.";
     ExtSwap: "ext.swap", 1, ExtensionSwapRequest => ExtensionSwap, Registration, false, "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.";
+    ExtRemove: "ext.remove", 1, ExtensionRemoveRequest => ExtensionRemoval, Registration, false, "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.";
     SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
@@ -663,8 +664,8 @@ catalogue! {
     SubscriptionList: "subscription.list", 1, PageRequest => Page<SubscriptionOffer>, Read, false, "List the open offers to follow a thread; following or unfollowing it settles one.";
     QuorumArrange: "quorum.arrange", 1, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; the broker evaluates the condition and learns it.";
     QuorumList: "quorum.list", 1, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
-    QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes of the caller are held back, or clear them; the broker applies them, so they are disclosed to host.";
-    QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the caller's quiet hours and whether the broker applies them.";
+    QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes are held back, or clear them; the broker applies them, so they are disclosed to host. An agent may lengthen its own; shortening or clearing them takes the owner of the installation.";
+    QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the quiet hours this device applies and the ones the broker applies, which any of the caller's devices may have chosen.";
     SubscriptionRequest: "subscription.request", 2, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 3, PageRequest => Page<ReputationInput>, Read, false, "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.";
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
@@ -674,6 +675,8 @@ catalogue! {
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", 4, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    AdapterStatus: "adapter.status", 1, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
+    AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
     DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 6, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
@@ -704,10 +707,10 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 4, JoinRequest => JoinView, Identity, false, "Request admission, or redeem a join link; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    MessageSend: "message.send", 6, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Read one pending join request, as its approver or as its requester.";
     SpaceAutoAdmit: "space.auto_admit", 1, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
-    MessageSend: "message.send", 6, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 4, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
@@ -716,6 +719,8 @@ catalogue! {
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
     Inbox: "inbox", 4, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries with their typed content. A message with limited views is listed without it, as awaiting-view.";
     InboxWatch: "inbox.watch", 4, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
+    InboxHook: "inbox.hook", 1, InboxHookRequest => InboxHookResult, Write, false, "Take the briefing a harness lifecycle hook gives its agent; due wakes are dispatched through tier B.";
+    InboxPresented: "inbox.presented", 1, InboxPresentedRequest => Empty, Write, false, "Report that the messages of a briefing reached the agent's context.";
     Ack: "ack", 3, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
     BudgetApply: "budget.apply", 2, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
@@ -757,7 +762,7 @@ catalogue! {
     DefectReport: "defect.report", 1, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
@@ -838,8 +843,9 @@ catalogue! {
     GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the installed, verified gateway with an explicit operator and infrastructure declaration.";
     GatewayStatus: "gateway.status", 2, Empty => GatewayView, Read, false, "Read the gateway's declared plaintext inventory.";
     GatewayStop: "gateway.stop", 2, Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
-    DelegateCreate: "delegate.create", 2, DelegateCreateRequest => DelegateView, Identity, false, "Create a scoped delegate and separated credential handoff.";
-    DelegateRevoke: "delegate.revoke", 2, PrincipalRequest => Committed, Identity, false, "Revoke a delegate and its future actions.";
+    DelegateCreate: "delegate.create", 3, DelegateCreateRequest => DelegateView, Identity, false, "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.";
+    DelegateList: "delegate.list", 1, Empty => DelegateListing, Read, false, "List your local delegates with their class, scope and state; a delegate sees itself.";
+    DelegateRevoke: "delegate.revoke", 3, DelegateRevokeRequest => DelegateView, Identity, false, "End a delegate: its credential, its connections, its process and what it queued.";
     CallList: "call.list", 1, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
     CallStart: "call.start", 6, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
     CallJoin: "call.join", 6, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";

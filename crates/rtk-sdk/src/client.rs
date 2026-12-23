@@ -1125,6 +1125,8 @@ struct Inflight {
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     domains: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
+    /// The pending quorum wakes this session asked about (§6.6).
+    quorums: BTreeMap<u64, rtk_types::RequestId>,
     /// Release these in-flight IDs at the next maintenance tick. Their actual retry due
     /// times and attempt budgets are persisted by `transmission` (§10.1).
     retry: BTreeSet<OutboxId>,
@@ -1250,7 +1252,10 @@ async fn run_session<T: FrameTransport>(
                 .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
                 .await?;
             steps
-                .take(SessionStep::Reports, read_quorums(endpoint, &mut session))
+                .take(
+                    SessionStep::Reports,
+                    read_quorums(endpoint, &mut session, &mut inflight),
+                )
                 .await?;
         }
         let mut reads = Vec::new();
@@ -1548,13 +1553,18 @@ async fn send_frame(
 async fn read_quorums<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
+    inflight: &mut Inflight,
 ) -> Result<()> {
     if !endpoint.quorums_due() {
         return Ok(());
     }
     let mut frames = Vec::new();
+    // Each is asked about anew, so an answer that never came is not waited for.
+    inflight.quorums.clear();
     for watch in endpoint.run(crate::quorum::due).await? {
-        frames.push(Frame::wrap(session.corr(), &watch)?);
+        let corr = session.corr();
+        inflight.quorums.insert(corr, watch.id);
+        frames.push(Frame::wrap(corr, &watch)?);
     }
     if !frames.is_empty() {
         session.send(frames).await?;
@@ -1718,6 +1728,10 @@ async fn handle_frame(
             }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
             let _ = reply.send(Err(SdkError::Outcome(outcome)));
+        } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
+            endpoint
+                .run_changed(move |ctx| crate::quorum::refused(ctx, id, outcome))
+                .await?;
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;
@@ -1726,50 +1740,56 @@ async fn handle_frame(
         }
     } else if frame.is::<CursorEnd>() {
         let end: CursorEnd = frame.open()?;
-        if let Some(after) = inflight.read_after.get(&end.space).copied() {
-            if end.through < after {
-                // Nothing more of this space can be read, and it holds up no other.
-                inflight.read_after.remove(&end.space);
-                inflight.catching_up.remove(&end.space);
-                report_regression(endpoint, status, end.space, after, end.through).await?;
-                return Ok(None);
-            }
-            if end.through > after {
-                // A page boundary is not the stream's high-water mark. Read until the
-                // broker answers the same cursor before releasing the offline outbox.
-                inflight.read_after.insert(end.space, end.through);
-                inflight.read_next.insert(end.space, end.through);
-            } else {
-                inflight.read_after.remove(&end.space);
-                inflight.catching_up.remove(&end.space);
-            }
+        if let Some(after) = inflight.read_after.get(&end.space).copied()
+            && end.through > after
+        {
+            // A page boundary is not the stream's high-water mark. Read until the
+            // broker answers the same cursor before releasing the offline outbox.
+            inflight.read_after.insert(end.space, end.through);
+            inflight.read_next.insert(end.space, end.through);
             return Ok(None);
         }
-        let held = endpoint
-            .run(move |ctx| Ok(space::find(ctx.tx, end.space)?.map(|r| r.cursor)))
-            .await?;
+        // Nothing more of this space can be read, and it holds up no other.
+        inflight.read_after.remove(&end.space);
         inflight.catching_up.remove(&end.space);
-        if let Some(held) = held
-            && end.through < held
-        {
-            report_regression(endpoint, status, end.space, held, end.through).await?;
-        } else if held.is_some() && endpoint.broker_regressed() {
-            // The operator restored what was missing: this space's record is whole again.
-            let space = end.space;
-            let left = endpoint
-                .run_changed(move |ctx| {
-                    crate::contradiction::caught_up(ctx, Some(space))?;
-                    crate::contradiction::held(ctx.tx)
+        let space = end.space;
+        let held = endpoint
+            .run(move |ctx| {
+                Ok(match space::find(ctx.tx, space)? {
+                    Some(record) => {
+                        Some((record.cursor, crate::contradiction::lost(ctx.tx, space)?))
+                    }
+                    None => None,
                 })
-                .await?;
-            endpoint.set_regressed(left);
-            if !left {
-                // A new session says that it is connected, and sends what was held.
-                return Ok(Some(SessionEnd::Lost(None)));
+            })
+            .await?;
+        match held {
+            Some((held, _)) if end.through < held => {
+                report_regression(endpoint, status, space, held, end.through).await?;
             }
+            Some((_, true)) => {
+                // The operator restored what was missing: this space's record is whole again.
+                let holds = endpoint
+                    .run_changed(move |ctx| {
+                        crate::contradiction::caught_up(ctx, Some(space))?;
+                        crate::contradiction::held(ctx.tx)
+                    })
+                    .await?;
+                let held = endpoint.broker_regressed();
+                endpoint.set_regressed(holds);
+                if held && !holds {
+                    // A new session says that it is connected, and sends what was held.
+                    return Ok(Some(SessionEnd::Lost(None)));
+                }
+            }
+            _ => {}
         }
     } else if frame.is::<Receipts>() {
-        endpoint.quorum_receipts(&frame.open()?).await?;
+        let receipts: Receipts = frame.open()?;
+        endpoint.quorum_receipts(&receipts).await?;
+        endpoint
+            .run_changed(move |ctx| crate::activation::receive_receipts(ctx, receipts.receipts))
+            .await?;
     } else if frame.is::<rtk_broker::quorum::QuorumState>() {
         let state: rtk_broker::quorum::QuorumState = frame.open()?;
         endpoint

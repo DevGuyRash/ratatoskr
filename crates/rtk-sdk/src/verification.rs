@@ -319,13 +319,16 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
 }
 /// What this device held after everything up to `position`, whatever it applied since: the state
-/// members who go on without another compare (§7.7). `None` when it no longer knows, or was not
-/// there.
+/// members who go on without another compare (§7.7). At the position a member was found at fault it
+/// is the state kept then. `None` when it no longer knows, or was not there.
 pub(crate) fn held_at(
     ctx: &Ctx<'_>,
     space: SpaceId,
     position: Seq,
 ) -> Result<Option<Signed<Checkpoint>>> {
+    if let Some(state) = crate::contradiction::kept(ctx.tx, space, position)? {
+        return Ok(Some(Signed::sign(state, ctx.inner.keys().signing())?));
+    }
     // The broker sequences an item only in the epoch it is framed in, so the next one names the
     // epoch this position ended in. After the last one it is the epoch this device is in.
     let cursor = crate::space::load(ctx.tx, space)?.cursor;
@@ -466,7 +469,13 @@ pub(crate) fn observe(
     let previous = state(ctx, space)?;
     let device = remote.checkpoint.statement.signer;
     // A device's agreement with itself says nothing.
-    if matches!(previous, VerificationState::Contradicted { .. }) || device == ctx.inner.device {
+    if device == ctx.inner.device {
+        return Ok(previous);
+    }
+    // Evidence that names nobody gives way to evidence that names somebody, and to no other.
+    if let VerificationState::Contradicted { evidence } = &previous
+        && evidence.attributed_party().is_some()
+    {
         return Ok(previous);
     }
     let roster = crate::space::roster(ctx, space)?;
@@ -497,8 +506,12 @@ pub(crate) fn observe(
         && (!guest || proves_itself(&result))
     {
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
+        crate::contradiction::mark(ctx, space)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         return Ok(result);
+    }
+    if matches!(previous, VerificationState::Contradicted { .. }) {
+        return Ok(previous);
     }
     let Some(left) = own_against(ctx, &remote)? else {
         if guest {

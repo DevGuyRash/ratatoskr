@@ -201,6 +201,10 @@ pub struct StateConfig {
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
+    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
+    /// without independent journals still accepts, so a server for others leaves it out.
+    #[serde(default)]
+    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -528,7 +532,7 @@ pub struct Rate {
 }
 
 impl Rate {
-    const fn new(count: u32, per_ms: u64) -> Self {
+    pub(crate) const fn new(count: u32, per_ms: u64) -> Self {
         Self { count, per_ms }
     }
 }

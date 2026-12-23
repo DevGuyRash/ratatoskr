@@ -2595,6 +2595,15 @@ where
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+            let wire::QuietHoursRead {} = frame.open()?;
+            let choice = shared
+                .journals
+                .quiet_hours(caller.principal)
+                .await?
+                .map(|(at, hours)| wire::QuietHoursSubmit { at, hours });
+            Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
+        }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
@@ -2639,6 +2648,14 @@ where
             })
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
+        }
+        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+            let exchange: wire::EnrollmentExchange = frame.open()?;
+            crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
+            let requests = shared
+                .enrollment_relay
+                .exchange(exchange.access.authority.org, exchange.answers)?;
+            Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;

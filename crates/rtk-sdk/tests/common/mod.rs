@@ -246,11 +246,6 @@ impl Pki {
             .record_with_attributes(certificate, attributes, self.now())
     }
 
-    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
-    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
-        self.kt_log.lock().unwrap().record_entry(entry, self.now())
-    }
-
     /// KT inclusion evidence that `handle` names `certificate`'s principal, at a head witnessed
     /// now: what a member holds of a peer whose handle it can resolve (§13.9).
     pub fn kt_handle(

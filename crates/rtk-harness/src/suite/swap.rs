@@ -41,7 +41,6 @@ fn swap(
                 e3_stance: E3Stance::AtMostOnce,
                 duplicate_tolerant: false,
                 external_retention: Some(DurationMs::from_days(30)),
-                lookup: None,
                 approval_required: false,
                 human_ceremony: false,
                 completion: Default::default(),

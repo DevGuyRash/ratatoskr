@@ -500,6 +500,12 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
+    // The bridge is still a member: whoever reads it is told that it speaks for the platform no
+    // more. Detaching again says so again, should this not have been queued.
+    endpoint
+        .announce_detached(registration.config().space, registration.config().id)
+        .await
+        .map_err(mapped)?;
     journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 

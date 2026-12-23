@@ -79,6 +79,8 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
+    /// CER-7d: what is recorded about a request whose evidence has a gap.
+    ReconcileEvidenceGap(GapResolution),
     /// Local enrollment recovery handoff. Only the public recovery verifier and, when the code
     /// is released through an API, the key of the native client it is sealed to are rendered.
     RecoverySetup(RecoverySetupDecision),
@@ -171,7 +173,9 @@ impl TypedDecision {
             TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
                 CeremonyClass::AcknowledgeContradiction
             }
-            TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
+                CeremonyClass::AcknowledgeEvidenceGap
+            }
             TypedDecision::Admission(context) => match context {
                 rtk_links::admission::AdmissionContext::Ticket { .. } => {
                     CeremonyClass::ApproveOnRedeem
@@ -280,6 +284,8 @@ pub struct ContradictionDecision {
     pub space: SpaceId,
     /// The kind of conflicting evidence.
     pub evidence: String,
+    /// Its digest: evidence found later is another decision.
+    pub digest: [u8; 32],
 }
 
 /// Acknowledging an `outcome-unknown: evidence-gap` decision.
@@ -289,6 +295,17 @@ pub struct EvidenceGapDecision {
     pub space: SpaceId,
     /// The request.
     pub request: RequestId,
+}
+
+/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapResolution {
+    /// The space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+    /// What is recorded about it.
+    pub resolution: rtk_proto::Resolution,
 }
 
 /// A proposal with its rendering: exactly the text a conforming client shows and the digest its
@@ -472,7 +489,6 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     airlock.inviter, airlock.space
                 ));
             }
-            text.push_str(&transparent_notice(&airlock.policy));
             text.push_str(&format!(
                 "The space is meant to be {}. {}\n",
                 airlock.policy.label,
@@ -486,6 +502,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }
+            text.push_str(&transparent_notice(&airlock.policy));
             text.push_str("Accept?\n");
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
@@ -503,9 +520,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
             text.push_str(&format!("Go on from the contradicted space {} in a new space {}, without principal {}, whose own signatures show that it conflicted (evidence {}).\n", plan.source, plan.destination, recovery.excluded, hex(&recovery.evidence)));
-            text.push_str("Members who go on:\n");
+            text.push_str(&format!("Principal {} creates the new space and owns it: they alone administer it at first, whoever administered the old one.\nMembers who go on:\n", recovery.owner));
             for member in &plan.survivors {
                 text.push_str(&format!("  {member}\n"));
+            }
+            if !recovery.left_out.is_empty() {
+                text.push_str("Members who are left out although no evidence names them:\n");
+                for member in &recovery.left_out {
+                    text.push_str(&format!("  {member}\n"));
+                }
             }
             text.push_str(&format!("They agree on everything up to sequence {} (epoch {}). Nothing after it carries over. Messages that carry over as history:\n", agreed.position.0, agreed.epoch));
             text.push_str(&render_sources(&plan.carry));
@@ -513,28 +536,47 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("  none\n");
             }
             let policy = &plan.template.policy;
-            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its creator joins as an ordinary member.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
             text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
-                "Space {} is contradicted: {}.\nSending and agent automation there stay stopped. \
+                "Space {} is contradicted: {} (evidence {}).\nSending and agent automation there stay stopped. \
                  Acknowledge the contradiction?\n",
-                contradiction.space, contradiction.evidence
+                contradiction.space,
+                contradiction.evidence,
+                hex(&contradiction.digest)
             ));
         }
         TypedDecision::AcknowledgeRegression(lost) => {
+            let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device sent nothing through it and started no work with outside effects.";
             text.push_str(&match lost.space {
-                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. ", lost.broker, lost.held),
-                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. ", lost.broker, lost.held),
+                Some(space) => format!("The broker's record of space {space} ends at sequence {}, and this device holds the space up to sequence {}. {since}\nWork through this broker again in the other spaces? This space can't go on here: the broker would give whatever is sent next a position this device already holds. What you send in it waits on this device, and goes out only if the broker gets its record back. Otherwise go on with its members in a new space.\n", lost.broker, lost.held),
+                None => format!("The broker's record of this device is at state generation {}, and this device is at {}. {since}\nWork through this broker again? It is told of this device's present state. A space the broker lost part of asks on its own.\n", lost.broker, lost.held),
             });
-            text.push_str("The broker was restored from an older state, or withholds part of its record. Since then this device sent nothing through it and started no work with outside effects.\nWork through this broker again? What the broker lost is not sent again; this device keeps its own copy. If the broker gives a lost position to another message, this device treats that space as contradicted.\n");
         }
         TypedDecision::AcknowledgeEvidenceGap(gap) => {
             text.push_str(&format!(
                 "Request {} in space {} is outcome-unknown: evidence-gap. It will not be run \
                  again. Acknowledge?\n",
                 gap.request, gap.space
+            ));
+        }
+        TypedDecision::ReconcileEvidenceGap(gap) => {
+            text.push_str(&format!(
+                "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
+                 attempted for it is incomplete, so nobody can tell from it whether its effect \
+                 happened.\n{}\n",
+                gap.request,
+                gap.space,
+                match gap.resolution {
+                    rtk_proto::Resolution::ConfirmedDone =>
+                        "Record that it happened? It will not be run again.",
+                    rtk_proto::Resolution::ConfirmedNotDone =>
+                        "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
+                    rtk_proto::Resolution::Abandoned =>
+                        "Abandon it? It will not be run again, and whether it happened stays unknown.",
+                }
             ));
         }
     }

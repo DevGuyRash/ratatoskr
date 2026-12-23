@@ -204,6 +204,20 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // What becomes of a request without evidence is recorded only as a person decided it.
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                let client = endpoint.sequencer().await?;
+                rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
+                    .reconcile_evidence_gap(&client, input.proposal, confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
             // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
             if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
                 rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
@@ -958,10 +972,7 @@ async fn join(
         (Some(space), None) => space,
         (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
             let (progress, redemption) = super::link::join(link, endpoint, context).await?;
-            return crate::api::completed(
-                OperationId::Join,
-                join_view(progress, Some(redemption.code)),
-            );
+            return crate::api::completed(OperationId::Join, join_view(progress, Some(redemption)));
         }
         _ => {
             return Err(Error::malformed(
@@ -999,7 +1010,19 @@ async fn join(
     crate::api::completed(OperationId::Join, join_view(progress, None))
 }
 
-fn join_view(progress: rtk_sdk::JoinProgress, code: Option<String>) -> rtk_api::dto::JoinView {
+fn join_view(
+    progress: rtk_sdk::JoinProgress,
+    redemption: Option<rtk_sdk::LinkRedemption>,
+) -> rtk_api::dto::JoinView {
+    let (code, guest_of) = redemption
+        .map(|redemption| {
+            let guest_of = rtk_api::dto::GuestOfView {
+                space_name: redemption.space_name.unwrap_or_default(),
+                creator: redemption.party.map(super::link::party_view),
+            };
+            (redemption.code, guest_of)
+        })
+        .unzip();
     let request = exchange_view(progress);
     rtk_api::dto::JoinView {
         space: request.space,
@@ -1009,11 +1032,21 @@ fn join_view(progress: rtk_sdk::JoinProgress, code: Option<String>) -> rtk_api::
         outcome: request.outcome,
         accepted: request.accepted,
         code,
+        guest_of,
+    }
+}
+
+pub(super) fn requester_kind(kind: rtk_proto::PrincipalKind) -> rtk_api::dto::RequesterKind {
+    use rtk_api::dto::RequesterKind;
+    match kind {
+        rtk_proto::PrincipalKind::Human => RequesterKind::Human,
+        rtk_proto::PrincipalKind::Agent => RequesterKind::Agent,
+        rtk_proto::PrincipalKind::Service => RequesterKind::Service,
+        rtk_proto::PrincipalKind::ExtensionHost => RequesterKind::ExtensionHost,
     }
 }
 
 fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinRequestView {
-    use rtk_api::dto::RequesterKind;
     use rtk_labels::inventory::Placement;
     rtk_api::dto::JoinRequestView {
         request: request.request,
@@ -1022,12 +1055,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         org: request.org,
         device: request.device,
         client_class: request.client_class,
-        principal_kind: match request.kind {
-            rtk_proto::PrincipalKind::Human => RequesterKind::Human,
-            rtk_proto::PrincipalKind::Agent => RequesterKind::Agent,
-            rtk_proto::PrincipalKind::Service => RequesterKind::Service,
-            rtk_proto::PrincipalKind::ExtensionHost => RequesterKind::ExtensionHost,
-        },
+        principal_kind: requester_kind(request.kind),
         key_custody: request.key_custody.to_string(),
         destinations: request
             .destinations
@@ -1173,6 +1201,24 @@ async fn join_approve(
             .queue_join_decision(input.request, input.approve)
             .await
             .map_err(domain)?;
+        // Somebody else, or another device of this person, may have decided first: the broker knows,
+        // and a decline that changes nothing must not read as one that does.
+        if !input.approve {
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let progress = endpoint.endpoint().join_progress(input.request).await?;
+                    match progress.map(|progress| progress.status) {
+                        Some(rtk_sdk::JoinStatus::Pending) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        status => return Ok::<_, rtk_sdk::SdkError>(status),
+                    }
+                }
+            });
+            if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = settled.await {
+                return Err(Error::refused(outcome, "decided elsewhere"));
+            }
+        }
     }
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
 }

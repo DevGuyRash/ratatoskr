@@ -34,6 +34,8 @@ pub use labels::*;
 mod security;
 pub use security::*;
 
+mod adapter;
+pub use adapter::*;
 mod calls;
 pub use calls::*;
 

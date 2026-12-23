@@ -178,9 +178,6 @@ pub struct AirlockItemView {
     pub introduction: bool,
     /// Whether it proposes a direct space.
     pub direct: bool,
-    /// Whether the space's host can read what is said in it (PRD §6.2).
-    #[schemars(with = "Via<Confidentiality>")]
-    pub confidentiality: Confidentiality,
     /// What the sender calls the space.
     pub name: String,
     /// The label the space is meant to earn.
@@ -190,6 +187,9 @@ pub struct AirlockItemView {
     pub history: HistoryPolicy,
     /// Whether its members may hold administrative rights without controller separation.
     pub without_separation: bool,
+    /// Whether the space's host can read what is said in it (PRD §6.2).
+    #[schemars(with = "Via<Confidentiality>")]
+    pub confidentiality: Confidentiality,
     pub note: Option<String>,
     /// When it burns unaccepted.
     #[schemars(with = "Via<Timestamp>")]

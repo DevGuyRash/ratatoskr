@@ -490,6 +490,8 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    /// A server of its own, not one embedded in a member's daemon.
+    pub standalone: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -524,6 +526,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            standalone: false,
             push: None,
             trust: None,
             clock: None,
@@ -895,6 +898,7 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
+        .embedded(!options.standalone)
         .postgres(postgres);
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
@@ -2261,6 +2265,32 @@ pub fn commit(
     }
 }
 
+/// Add the permission of each of `invitees`, whom `commit` adds in this order.
+pub fn permit(
+    commit: &mut MembershipCommit,
+    invitees: &[&Identity],
+    space: SpaceId,
+    sequencer: rtk_proto::BrokerId,
+) {
+    for (invitee, consent) in invitees.iter().zip(commit.consents.clone()) {
+        commit.permissions.push(
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: invitee.principal,
+                    org: invitee.credential.statement.org,
+                    device: invitee.device,
+                    space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent),
+                },
+                &invitee.key,
+            )
+            .unwrap(),
+        );
+    }
+}
+
 /// The commit that adds `invitee`, with its device's permission for the sequencer to validate.
 pub fn permitted_commit(
     owner: &Identity,
@@ -2270,22 +2300,7 @@ pub fn permitted_commit(
     sequencer: rtk_proto::BrokerId,
 ) -> rtk_broker::wire::MembershipCommit {
     let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
-    let consent = commit.consents[0].clone();
-    commit.permissions.push(
-        Signed::sign(
-            rtk_broker::identity_admission::JournalPermission {
-                principal: invitee.principal,
-                org: invitee.credential.statement.org,
-                device: invitee.device,
-                space,
-                sequencer,
-                expires: consent.statement.expiry,
-                consent: Some(consent),
-            },
-            &invitee.key,
-        )
-        .unwrap(),
-    );
+    permit(&mut commit, &[invitee], space, sequencer);
     commit
 }
 

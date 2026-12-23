@@ -256,6 +256,20 @@ impl DeliveryQueue {
         entry.next_at = until;
         Ok(())
     }
+    /// A handling attempt whose handler never started: the row waits again as it did before,
+    /// due at once, with its retry budget unspent.
+    pub fn release(&mut self, message: MessageRef) -> Result<()> {
+        let entry = self.entries.get_mut(&message).ok_or(Outcome::NotFound)?;
+        if entry.state != DeliveryState::Handling {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        entry.state = if entry.failed_attempts > 0 {
+            DeliveryState::RetryPending
+        } else {
+            DeliveryState::Scheduled
+        };
+        Ok(())
+    }
     /// Records successful message handling, not the success of an external effect.
     pub fn handled(&mut self, message: MessageRef) -> Result<()> {
         let entry = self.entries.get_mut(&message).ok_or(Outcome::NotFound)?;

@@ -978,6 +978,48 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     f.close().await;
 }
 
+/// An approval shows in `join.list` until somebody came in by it, and a decline takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_is_taken_back_through_the_local_api() {
+    let f = Fixture::community().await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let join = JoinRequest {
+        space: Some(f.space),
+        link: None,
+        note: "let me in".into(),
+        introduction: None,
+    };
+    let request = api::completed(c.call::<ops::Join>(&join).await).request;
+    let page = PageRequest {
+        space: Some(f.space),
+        cursor: None,
+        limit: 10,
+    };
+    let approved = async || {
+        let page = api::completed(a.call::<ops::JoinList>(&page).await);
+        page.items.first().map(|item| item.approved)
+    };
+    until(async || approved().await == Some(false)).await;
+    // The requester goes away and does not answer.
+    c.close().await;
+    for (approve, listed) in [(true, Some(true)), (false, None)] {
+        reported(
+            a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                request,
+                approve,
+                proposal: None,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+        assert_eq!(approved().await, listed);
+    }
+    a.close().await;
+    f.close().await;
+}
+
 /// The approver first has to compare a short code with the requester (§13.9, §21.2), which this
 /// build cannot do for a join request. Declining needs no comparison.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1628,17 +1670,24 @@ async fn a_defect_report_goes_to_whoever_holds_the_owner_role() {
     assert_eq!(*wake, rtk_types::WakeLevel::Normal);
 
     // Once the role names somebody else, the next report goes there.
-    let mut owner = role(f.space, 0, "send");
-    owner.role = "owner".into();
-    owner.holders = vec![f.members[1].principal()];
     reported(
-        a.call::<ops::RoleCreate>(&owner).await,
+        a.call::<ops::RoleCreate>(&RoleWriteRequest {
+            role: "owner".into(),
+            holders: vec![f.members[1].principal()],
+            ..role(f.space, 0, "send")
+        })
+        .await,
         Outcome::DurablyQueued,
     );
+    let owner = RoleRequest {
+        space: f.space,
+        role: "owner".into(),
+    };
     until(async || {
-        let endpoint = f.members[0].endpoint();
-        let holders = endpoint.role_members(f.space, "owner".into()).await;
-        !holders.unwrap().is_empty()
+        matches!(
+            a.call::<ops::RoleGet>(&owner).await.reply,
+            Reply::Completed { .. }
+        )
     })
     .await;
     a.call::<ops::DefectReport>(&report(3, "cannot find -lssl"))
@@ -1794,8 +1843,10 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 text: "would you see this?".into(),
                 idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: Vec::new(),
+                role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: rtk_types::WakeLevel::None,
@@ -2248,6 +2299,21 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         .await,
     );
     assert_eq!(published.disclosed_to_host.len(), 1);
+    // §20: the consent panel marks what the host was told, and only that.
+    let panel = api::completed(
+        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Consent {})
+            .await,
+    );
+    let rtk_labels::TypedAnswer::Consent(panel) = panel.answer() else {
+        panic!("UX-9")
+    };
+    let told: Vec<_> = panel
+        .rules
+        .iter()
+        .filter(|rule| rule.disclosed_to_host)
+        .map(|rule| (rule.rule, rule.decision.as_str()))
+        .collect();
+    assert_eq!(told, [(0, "ask")]);
     let thread = f.members[1]
         .endpoint()
         .space_info(f.space)
@@ -2388,7 +2454,7 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
 /// a member. Whom it removed may ask again, with the device it had, and is a member again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administers() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;

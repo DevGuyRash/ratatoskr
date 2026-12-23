@@ -208,7 +208,7 @@ impl Running {
         // Alice's daemon reaches its broker over a road that can be cut.
         let port = rtk_testkit::free_port();
         let broker = Road::to(base.world.port, port).await;
-        let client = Arc::new(rtk_sdk::BrokerClient::start(
+        let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             base.alice.endpoint.clone(),
             base.world.connector_at(port),
         ));
@@ -218,6 +218,7 @@ impl Running {
             .close()
             .await;
         base.a.connected(sdk::WAIT).await.unwrap();
+        base.a.flush();
         let sink = WebhookSink::start(&base.world.ca).await;
         let road = Road::to(sdk::port_of(&sink.url()), base.world.hook_port).await;
         let state = rtk_testkit::private_tempdir().unwrap();
@@ -1801,6 +1802,57 @@ async fn severed() {
 }
 
 #[test]
+fn a_repeatable_delivery_that_may_have_arrived_is_unknown_once_it_may_not_be_repeated() {
+    world::on_large_stack(stopped);
+}
+async fn stopped() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let view = approved(&r, &r.request(WebhookKind::Egress)).await;
+    let id = view.registration;
+    r.prove(&view).await;
+    r.road.is(SWALLOWS_ANSWERS);
+    let message = r.says("the fourth secret plan", |_| {}).await;
+    r.sink.wait_for(1, PATIENCE).await;
+    awaited("the lost answer", || async {
+        r.undelivered(id, message)
+            .await
+            .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    // The sink has it, and the next attempts never leave: what is known of the last one alone would
+    // say that it did not arrive.
+    r.road.is(CLOSED);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    tokio::time::sleep(ROUND).await;
+    r.base
+        .grant(&r.base.alice, |held| {
+            held.retain(|right| !right.as_str().starts_with("webhook:register"));
+        })
+        .await;
+    r.base.pass_time(&r.clock, DurationMs::from_hours(1)).await;
+    r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    assert!(!r.keeps("fourth secret"));
+
+    // What a crash left half written goes when the daemon is back.
+    r.stop_worker().await;
+    std::fs::write(
+        r.alice.context.state_dir.join("webhooks/.partial-crash"),
+        "the fifth secret plan",
+    )
+    .unwrap();
+    assert!(r.keeps("fifth secret"));
+    r.start_worker();
+    awaited("the unfinished file to be gone", || async {
+        !r.keeps("fifth secret")
+    })
+    .await;
+    r.close().await;
+}
+
+#[test]
 fn a_burn_takes_the_words_of_every_delivery_and_leaves_what_may_have_happened_to_settle() {
     world::on_large_stack(burned);
 }
@@ -2218,7 +2270,7 @@ async fn ingest() {
     }
     let told = messages().await.0 - before.0;
     assert!(
-        told <= 4,
+        told <= 3,
         "60 forged events left {told} messages in the space"
     );
 
@@ -2267,6 +2319,13 @@ async fn ingest() {
             .await
             .iter()
             .any(|body| body.contains("waiting when the right went"))
+    );
+    let dropped = r.view(view.registration).await.undelivered;
+    assert!(
+        dropped
+            .iter()
+            .any(|row| row.reason == Some(Outcome::PolicyDenied)),
+        "its registrant is told: {dropped:?}"
     );
 
     completed(
@@ -2461,6 +2520,17 @@ async fn host_ingest() {
     awaited("the next event", || async { external().await.len() >= 2 }).await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    // Someone who joins now never saw the declaration, and is told of it again.
+    let (late, _late_client) = r.base.late_member(open).await;
+    let third_event = standard_event(&first, "evt-late", now(), "stopped once more");
+    assert_eq!(third_event.deliver(ca, &url).await, 200);
+    world::vouched_as(
+        &late,
+        open,
+        "stopped once more",
+        "verified by the host, not by a member; forgeable by the host",
+    )
+    .await;
     assert!(held[0].text.as_ref().unwrap().contains("the pump stopped"));
     assert!(held[1].text.as_ref().unwrap().contains("running again"));
     for message in &held {
@@ -2487,7 +2557,7 @@ async fn host_ingest() {
         let event = standard_event(secret, id, now(), id);
         assert_eq!(event.deliver(ca, &url).await, 200);
     }
-    awaited("both", || async { external().await.len() == 4 }).await;
+    awaited("both", || async { external().await.len() == 5 }).await;
     assert!(!holds(
         r.base.world.dir.path(),
         data_encoding::BASE64.encode(&second).as_bytes()

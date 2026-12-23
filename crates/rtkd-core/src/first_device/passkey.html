@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Confirm your enrollment</title>
+<style nonce="@NONCE@">
+  :root { color-scheme: light dark; font: 1.05rem/1.5 system-ui, sans-serif; }
+  body { max-width: 36rem; margin: 10vh auto; padding: 0 1.5rem; }
+  button { font: inherit; padding: .6rem 1.2rem; margin: 0 .5rem .5rem 0; }
+  #said { margin-top: 1.5rem; min-height: 3em; }
+</style>
+</head>
+<body>
+<main>
+<h1>Confirm that this is you</h1>
+<p>This page comes from <code>rtkd</code> on this computer. Your passkey signs what you confirmed in
+the terminal, with the code <strong>@CODE@</strong>. If the terminal shows another code, close this
+page.</p>
+<p>
+<button id="make" type="button">1. Make a passkey</button>
+<button id="sign" type="button" disabled>2. Confirm with it</button>
+<button id="none" type="button">I have no passkey</button>
+</p>
+<p id="said" role="status"></p>
+<p>The passkey is made for this computer and for no website. Another program here could ask your
+browser to use it, so confirm only when you started this step yourself.</p>
+</main>
+<script nonce="@NONCE@">
+"use strict";
+const registration = @REGISTRATION@;
+const challenge = "@CHALLENGE@";
+const id = name => document.getElementById(name);
+const say = text => { id("said").textContent = text; };
+const bytes = text => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+const text = buffer => btoa(String.fromCharCode(...new Uint8Array(buffer))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+let made;
+
+const send = async (body, done) => {
+  const answer = await fetch(location.pathname, { method: "POST", headers: { "content-type": "application/json" }, body });
+  if (!answer.ok) throw new Error(await answer.text());
+  for (const button of document.querySelectorAll("button")) button.disabled = true;
+  say(done);
+};
+// Each use of the authenticator follows a click of its own, which some browsers insist on.
+const step = action => async () => {
+  try {
+    await action();
+  } catch (error) {
+    say(`That did not work: ${error.message}. You can try again.`);
+  }
+};
+
+id("make").addEventListener("click", step(async () => {
+  say("Follow your browser’s instructions.");
+  made = await navigator.credentials.create({ publicKey: {
+    ...registration,
+    challenge: bytes(registration.challenge),
+    user: { ...registration.user, id: bytes(registration.user.id) },
+  } });
+  id("make").disabled = true;
+  id("sign").disabled = false;
+  id("sign").focus();
+  say("The passkey is made. Now confirm with it.");
+}));
+id("sign").addEventListener("click", step(async () => {
+  say("Follow your browser’s instructions.");
+  const signed = await navigator.credentials.get({ publicKey: {
+    challenge: bytes(challenge),
+    rpId: registration.rp.id,
+    allowCredentials: [{ type: "public-key", id: made.rawId }],
+    userVerification: "required",
+  } });
+  await send(JSON.stringify({
+    registration: {
+      id: text(made.rawId),
+      attestationObject: text(made.response.attestationObject),
+      clientDataJSON: text(made.response.clientDataJSON),
+    },
+    assertion: {
+      authenticatorData: text(signed.response.authenticatorData),
+      clientDataJSON: text(signed.response.clientDataJSON),
+      signature: text(signed.response.signature),
+    },
+  }), "Done. Go back to the terminal; you can close this page.");
+}));
+const none = step(() => send('{"unavailable":true}', "Nothing was enrolled. The terminal says how to go on."));
+id("none").addEventListener("click", none);
+if (!window.PublicKeyCredential) none();
+</script>
+</body>
+</html>

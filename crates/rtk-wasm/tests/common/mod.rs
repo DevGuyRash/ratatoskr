@@ -19,7 +19,6 @@ pub fn manifest(caps: impl IntoIterator<Item = Capability>) -> Manifest {
             e3_stance: E3Stance::AtMostOnce,
             duplicate_tolerant: false,
             external_retention: None,
-            lookup: None,
             approval_required: false,
             human_ceremony: false,
             completion: BTreeSet::new(),
