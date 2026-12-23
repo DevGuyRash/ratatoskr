@@ -771,20 +771,30 @@ pub fn complete(
     decided(proposal, confirmed, separation, now)
 }
 
-/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves:
-/// it confirms exactly this proposal, in time, over a channel that `separation` accepts. Whose
-/// device signed it is not among them.
-pub(crate) fn decided(
+/// The conditions of [`complete`] beside whose device signed it.
+fn decided(
     proposal: &Proposal,
     confirmed: &CeremonyConfirmation,
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
-    let rendered = render(proposal)?;
-    if confirmed.proposal != proposal.id
-        || confirmed.class != proposal.class
-        || confirmed.rendered != rendered.digest
-    {
+    if confirmed.rendered != render(proposal)?.digest {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    confirmed_in_form(proposal, confirmed, separation, now)
+}
+
+/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves, alike
+/// in every build: it confirms exactly this proposal, in time, over a channel that `separation`
+/// accepts. Not whose device signed it, and not the words the person was shown. Those are this
+/// build's, so members that compared them would part from each other with the next wording.
+pub(crate) fn confirmed_in_form(
+    proposal: &Proposal,
+    confirmed: &CeremonyConfirmation,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
+    if confirmed.proposal != proposal.id || confirmed.class != proposal.class {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     if confirmed.confirmed_at < proposal.created_at

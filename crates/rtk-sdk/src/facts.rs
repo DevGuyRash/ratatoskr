@@ -154,6 +154,73 @@ pub struct PrincipalFacts {
     pub rotations: Vec<KeyRotationRecord>,
 }
 
+/// How a principal came to its devices, as somebody shows it to members who may know fewer of them.
+/// Every step is signed by one before it, back to the first device. A step can be left out at its
+/// end, never put in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceHistory {
+    chain: Vec<ChainEntry>,
+    recovery_key: Option<VerifyingKey>,
+    recovery_binding: Option<Signed<RecoveryBinding>>,
+    recovery_changes: Vec<RecoveryChange>,
+    removals: Vec<DeviceRemoval>,
+    rotations: Vec<KeyRotationRecord>,
+}
+
+/// The kind of `principal` and its devices as `shown` has them at the sequenced time `at`, alike at
+/// every member: what a member holds of `principal` itself is only its kind and its first device,
+/// which never change and which nobody can put a member of the group in without. A member that
+/// cannot read even those says that it may be the one that is wrong ([`Ctx::unjudged`]).
+///
+/// [`Ctx::unjudged`]: crate::endpoint::Ctx::unjudged
+pub(crate) fn shown_devices(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: PrincipalId,
+    shown: &DeviceHistory,
+    at: Timestamp,
+) -> Result<(rtk_proto::PrincipalKind, DeviceSet)> {
+    let trust = &ctx.inner.trust;
+    let Some(held) = load(ctx.tx, principal)? else {
+        ctx.unjudged.set(true);
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    let kind = held.credential.statement.kind;
+    if shown.chain.first() != held.chain.first()
+        || [
+            shown.chain.len(),
+            shown.recovery_changes.len(),
+            shown.removals.len(),
+            shown.rotations.len(),
+        ]
+        .iter()
+        .any(|steps| *steps > 4096)
+        || shown
+            .chain
+            .iter()
+            .any(|entry| entry.certificate.statement.principal != principal)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let facts = PrincipalFacts {
+        chain: shown.chain.clone(),
+        recovery_key: shown.recovery_key,
+        recovery_binding: shown.recovery_binding.clone(),
+        recovery_changes: shown.recovery_changes.clone(),
+        removals: shown.removals.clone(),
+        rotations: shown.rotations.clone(),
+        ..held.clone()
+    };
+    match facts.device_set_with_trust(ctx.tx, at, trust) {
+        Ok(devices) => Ok((kind, devices)),
+        Err(error) => {
+            if crate::receive::verdict(held.device_set_at(ctx.tx, at, trust))?.is_err() {
+                ctx.unjudged.set(true);
+            }
+            Err(error)
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for PrincipalFacts {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -413,6 +480,17 @@ impl PrincipalFacts {
             credential,
             authority,
             ..longer
+        }
+    }
+
+    pub(crate) fn device_history(&self) -> DeviceHistory {
+        DeviceHistory {
+            chain: self.chain.clone(),
+            recovery_key: self.recovery_key,
+            recovery_binding: self.recovery_binding.clone(),
+            recovery_changes: self.recovery_changes.clone(),
+            removals: self.removals.clone(),
+            rotations: self.rotations.clone(),
         }
     }
 

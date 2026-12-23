@@ -781,7 +781,7 @@ fn record(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::ceremony::decided(
+    crate::ceremony::confirmed_in_form(
         &proof.proposal,
         &proof.confirmation.statement,
         crate::ceremony::Separation::Required,

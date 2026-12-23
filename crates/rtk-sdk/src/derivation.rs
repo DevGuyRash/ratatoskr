@@ -75,6 +75,20 @@ fn breadth(value: DerivativeValue) -> u8 {
     }
 }
 
+/// Whether the projection in `bytes` only takes back something of what this principal has published in
+/// `space`: somebody who says no is heard at once, whoever joined meanwhile.
+pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
+    let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
+    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
+    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+        return Ok(false);
+    };
+    let attached = next.bridge_attachments.is_subset(&held.bridge_attachments);
+    Ok(attached
+        && breadth(next.value) <= breadth(held.value)
+        && (next.bridge_attachments != held.bridge_attachments || next.value != held.value))
+}
+
 /// This device's projection `lost` was sequenced after another projection of the same author
 /// took its generation, and was refused at every member (§12.9). A tightening must reach the
 /// export boundary within `consent-freshness` plus synchronization time, so what `lost` narrows

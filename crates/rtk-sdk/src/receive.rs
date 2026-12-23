@@ -2072,7 +2072,6 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::admission_key::RECEIVER_CONTROL,
             crate::approval::CEREMONY_CONTROL,
             crate::approval::REVOKE_CONTROL,
-            crate::bridge_approval::ATTACHMENT,
             crate::coordination::CONTROL,
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
