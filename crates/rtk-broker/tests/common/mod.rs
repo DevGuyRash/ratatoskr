@@ -92,6 +92,7 @@ macro_rules! on_both {
 /// A pinned org with its identity authority.
 pub struct Org {
     pub id: OrgId,
+    pub root: SigningKey,
     authority: SigningKey,
     pub anchor: TrustAnchor,
 }
@@ -177,28 +178,30 @@ impl Org {
             &root,
         )
         .unwrap();
+        let anchor = TrustAnchor {
+            org: id,
+            root: root.verifying_key(),
+            authorities: vec![certificate],
+            namespace: Some(
+                Signed::sign(
+                    rtk_identity::OrgNamespace {
+                        org: id,
+                        domain: "example.test".into(),
+                        root_generation: 0,
+                    },
+                    &root,
+                )
+                .unwrap(),
+            ),
+            probationary,
+            generation: 0,
+            signers: None,
+        };
         Self {
             id,
+            root,
             authority,
-            anchor: TrustAnchor {
-                org: id,
-                root: root.verifying_key(),
-                authorities: vec![certificate],
-                namespace: Some(
-                    Signed::sign(
-                        rtk_identity::OrgNamespace {
-                            org: id,
-                            domain: "example.test".into(),
-                            root_generation: 0,
-                        },
-                        &root,
-                    )
-                    .unwrap(),
-                ),
-                probationary,
-                generation: 0,
-                signers: None,
-            },
+            anchor,
         }
     }
 

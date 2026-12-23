@@ -376,11 +376,12 @@ impl Sessions {
     }
 
     /// Step 3: verify the proof and establish the session. `exporter` is the TLS exporter of the
-    /// connection the proof arrived on (direct TLS).
+    /// connection the proof arrived on (direct TLS), from `address`.
     pub(crate) async fn prove<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
         prove: SessionProve,
+        address: std::net::IpAddr,
         binding: ChannelBinding,
         liveness: Liveness,
     ) -> BrokerResult<Arc<Session>>
@@ -440,6 +441,7 @@ impl Sessions {
             // requests here (§18.1).
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        enlist(shared, address, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
             .is_revoked(certificate.principal, certificate.device)
@@ -748,6 +750,9 @@ impl Sessions {
                     {
                         Ok(true) => continue,
                         Ok(false) => session.closer.close(Outcome::PolicyDenied),
+                        // Too many questions at once say nothing about this one's standing. The
+                        // next round asks again, and every action still asks for itself.
+                        Err(BrokerError::Overloaded { .. }) => continue,
                         Err(_) => session.closer.close(Outcome::TargetUnavailable),
                     };
                 }
@@ -812,6 +817,50 @@ where
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
 ///
 /// The certificate's signature is checked wherever the admitting key is known here.
+/// Have the log list the device `certificate` is of, where the org's own authority enrolled it and
+/// this broker did not see that: a person at the authority's machine, or a device a recovery code
+/// admitted. Whoever connects can claim to be such a device, so the authority is asked only so
+/// often for one address.
+async fn enlist<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    address: std::net::IpAddr,
+    certificate: &rtk_proto::DeviceCertificate,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(service) = &shared.enrollment else {
+        return Ok(());
+    };
+    let listed = shared
+        .kt
+        .entry(certificate.principal)
+        .is_some_and(|entry| entry.devices.iter().any(|listed| listed == certificate));
+    if listed {
+        return Ok(());
+    }
+    if !shared.limiter.allow(
+        "listing",
+        &[(
+            crate::limits::Subject::Address(address),
+            shared.rates.lookups,
+        )],
+        shared.now(),
+    ) {
+        return Err(BrokerError::Overloaded {
+            retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
+        });
+    }
+    match service
+        .listing(certificate.principal, certificate.device)
+        .await?
+    {
+        Some(listing) => crate::kt::list(shared, listing).await,
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -824,23 +873,6 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    // The org's own authority enrolled the device where this broker did not see it: a person at
-    // the authority's machine, or a device a recovery code admitted.
-    if !vouched && let Some(service) = &shared.enrollment {
-        let (principal, device) = (
-            certificate.statement.principal,
-            certificate.statement.device,
-        );
-        let listed = kt.entry(principal).is_some_and(|entry| {
-            entry
-                .devices
-                .iter()
-                .any(|listed| *listed == certificate.statement)
-        });
-        if !listed && let Some(listing) = service.listing(principal, device).await? {
-            crate::kt::list(shared, listing).await?;
-        }
-    }
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.

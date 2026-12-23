@@ -520,7 +520,7 @@ where
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
-            session_prove(server, request, binding).await
+            session_prove(server, request, ip, binding).await
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
@@ -580,6 +580,7 @@ where
 async fn session_prove<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> Response<Body>
 where
@@ -599,7 +600,7 @@ where
     let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, binding, Liveness::https(idle))
+        .prove(&server.shared, prove, ip, binding, Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -1667,7 +1668,7 @@ where
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        if let Err(error) = ws_session(server, ws, binding).await {
+        if let Err(error) = ws_session(server, ws, ip, binding).await {
             tracing::debug!(%error, "websocket session ended");
         }
     });
@@ -1703,6 +1704,7 @@ where
 async fn ws_session<P, J, S>(
     server: Arc<Server<P, J>>,
     mut ws: WebSocketStream<S>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> BrokerResult<()>
 where
@@ -1744,7 +1746,7 @@ where
                     let liveness = Liveness::wss(probes.clone());
                     match server
                         .sessions
-                        .prove(&shared, prove, binding, liveness)
+                        .prove(&shared, prove, ip, binding, liveness)
                         .await
                     {
                         Ok(session) => {
