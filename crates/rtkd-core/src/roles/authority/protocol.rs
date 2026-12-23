@@ -169,6 +169,13 @@ pub enum AuthorityResponse {
         posture: Box<Signed<rtk_sdk::MemberPosture>>,
         entry: Box<rtk_kt::KtEntry>,
     },
+    /// A principal's credential as it stands, renewed if that was due, one of its devices and its
+    /// KT entry (§4.1).
+    Certified {
+        renewal: Box<rtk_identity::CredentialRenewal>,
+        device: rtk_types::DeviceId,
+        entry: Box<rtk_kt::KtEntry>,
+    },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
     Feed(Box<AuthorityFeed>),

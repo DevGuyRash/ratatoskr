@@ -3433,6 +3433,38 @@ fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String
     }
 }
 
+/// Tell whoever runs a command that something the installation is certified by was not renewed in
+/// time (PRD §4.7: a failed renewal raises an alert). It goes to the error stream, so what a
+/// script reads stays as it was, and a daemon that does not answer at once delays nothing.
+async fn warn_expiring(client: &SurfaceClient) {
+    let spec = rtk_api::ops::DaemonStatus::spec();
+    let Ok(body) = client.call(spec, b"{}", Duration::from_secs(2)).await else {
+        return;
+    };
+    let Ok(rtk_api::dto::Response::<rtk_api::dto::DaemonStatus> {
+        reply: rtk_api::dto::Reply::Completed { result },
+        ..
+    }) = serde_json::from_slice(&body)
+    else {
+        return;
+    };
+    let now = rtk_env::SystemClock.now();
+    for item in result.expiring {
+        let day = rtk_types::DurationMs::from_days(1).as_millis();
+        let when = if item.lapsed {
+            "has expired".to_owned()
+        } else {
+            let left = item.expires.saturating_since(now).as_millis();
+            format!("expires within {} days", left.div_ceil(day))
+        };
+        let what = match item.what {
+            rtk_api::dto::ExpiringThing::Credential => "credential",
+            rtk_api::dto::ExpiringThing::ConsentReview => "reviewed consent",
+        };
+        eprintln!("The {what} of {} {when}: {}.", item.principal, item.remedy);
+    }
+}
+
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
@@ -4225,6 +4257,9 @@ where
             }
         }
     };
+    if operation != OperationId::DaemonStatus {
+        warn_expiring(&client).await;
+    }
     if let Some(decision) = invocation.decision.take() {
         let value = crate::session::decide(&client, decision)
             .await

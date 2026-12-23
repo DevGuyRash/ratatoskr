@@ -13,9 +13,8 @@
 //! member can read it, only the Welcome holds its key, and whoever admitted the newcomer is not
 //! needed for it any more.
 use crate::attachment::BlobTransport;
-use crate::endpoint::{Ctx, TrustAnchors};
+use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
-use crate::store::Tx;
 use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
@@ -114,22 +113,39 @@ impl IdentityCard {
         self.facts.principal()
     }
 
+    /// The log's proofs of the principal's devices, as the card was made.
+    pub(crate) fn lookups(&self) -> &[facts::KtProof] {
+        &self.facts.kt
+    }
+
     /// Check the card and keep what it proves.
     pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
-        self.learn_with(ctx, facts::record)
+        self.learn_at(ctx, ctx.now)
+    }
+
+    /// [`learn`](Self::learn) from an item sequenced at `at`: the credential is judged as it stood
+    /// then, however late this endpoint reads the item.
+    fn learn_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        self.learn_with(ctx, |facts| {
+            facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, facts)
+        })
     }
 
     /// [`take`](Self::take) of somebody who is a member already. Its card shows whose the leaves in
     /// the group are, and a credential that has run out still says that. Whoever asks for more than
     /// that checks the credential itself (§4.3).
     pub(crate) fn take_member(self, ctx: &Ctx<'_>) -> Result<()> {
-        Self::taken(self.principal(), self.learn_with(ctx, facts::record_signer))
+        let principal = self.principal();
+        let learned = self.learn_with(ctx, |facts| {
+            facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        });
+        Self::taken(principal, learned)
     }
 
     fn learn_with(
         self,
         ctx: &Ctx<'_>,
-        record: fn(&Tx<'_>, &TrustAnchors, Timestamp, PrincipalFacts) -> Result<()>,
+        record: impl FnOnce(PrincipalFacts) -> Result<()>,
     ) -> Result<()> {
         let principal = self.principal();
         let held = facts::load(ctx.tx, principal)?;
@@ -143,7 +159,7 @@ impl IdentityCard {
             Some(held) => self.facts.joined(held),
             None => self.facts,
         };
-        match record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        match record(facts) {
             // A history that parts from the one held proves nothing against it.
             Err(error) if held.is_some() && error.outcome() == Outcome::PolicyInputStale => {}
             result => result?,
@@ -162,7 +178,12 @@ impl IdentityCard {
     /// [`learn`](Self::learn) of somebody the receiver can do without: a card that does not hold
     /// refuses nobody, and whoever needs those facts judges by what it has, or waits.
     pub(crate) fn take(self, ctx: &Ctx<'_>) -> Result<()> {
-        Self::taken(self.principal(), self.learn(ctx))
+        self.take_at(ctx, ctx.now)
+    }
+
+    /// [`take`](Self::take) a card presented in an item sequenced at `at`.
+    pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        Self::taken(self.principal(), self.learn_at(ctx, at))
     }
 
     fn taken(principal: PrincipalId, learned: Result<()>) -> Result<()> {

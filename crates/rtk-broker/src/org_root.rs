@@ -77,6 +77,27 @@ impl OrgTrust {
         }
     }
 
+    /// Add the certificates of `renewals` that renew one in force and that the root in force
+    /// signed (§4.1): what a replaced root had renewed counts no more, and a compromised one
+    /// extends nothing.
+    fn renew(&mut self, renewals: Vec<IdentityAuthorityKeyCertificate>) {
+        if self.compromised {
+            return;
+        }
+        for later in renewals {
+            if self.authorities.iter().any(|held| later.renews(held))
+                && later.verify(&self.root, later.issued_at).is_ok()
+            {
+                self.authorities.push(later);
+            }
+        }
+    }
+
+    /// The org's online keys, as certified now.
+    pub(crate) fn authorities(&self) -> &[IdentityAuthorityKeyCertificate] {
+        &self.authorities
+    }
+
     /// The root and online keys anything new is checked under.
     pub(crate) fn current(&self) -> BrokerResult<(&OrgRoot, &[IdentityAuthorityKeyCertificate])> {
         if self.compromised {
@@ -123,6 +144,7 @@ where
         .cloned()
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let statements = statements(shared, org).await?;
+    let renewals = shared.renewals(org);
     let now = shared.now();
     crate::space::run_compute(shared, move || {
         let mut trust = OrgTrust::pinned(&anchor)?;
@@ -130,6 +152,7 @@ where
             // One of a root the operator has since pinned past, or over, no longer applies.
             let _ = trust.apply(statement, now);
         }
+        trust.renew(renewals.clone());
         Ok(trust)
     })
     .await

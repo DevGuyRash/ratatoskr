@@ -1897,6 +1897,16 @@ impl TrustAnchor {
     }
 }
 
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
+    }
+}
+
 /// One record of a space log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

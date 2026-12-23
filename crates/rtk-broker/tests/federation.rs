@@ -1097,6 +1097,7 @@ fn forwarded(
             certificate: origin.certificate.clone(),
             credential: origin.credential.clone(),
             probationary: false,
+            authorities: Vec::new(),
         }),
         frame,
     }

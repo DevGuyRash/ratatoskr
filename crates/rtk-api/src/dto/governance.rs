@@ -100,6 +100,10 @@ pub struct DaemonStatus {
     /// nothing is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// What certifies an agent of this installation, should have been renewed by now and was not
+    /// (PRD §4.1, §4.7). Absent while every renewal happens when it is due.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expiring: Vec<Expiring>,
     /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
     /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
     /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
@@ -107,6 +111,31 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<SpaceId>>")]
     pub rejoining: Vec<SpaceId>,
+}
+
+/// Something an agent works with that ends soon, or has ended, because its renewal did not happen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Expiring {
+    /// The agent.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub what: ExpiringThing,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+    /// Whether it has ended.
+    pub lapsed: bool,
+    /// Who has to do what, in words for a person.
+    pub remedy: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpiringThing {
+    /// The principal credential, with which the agent opens every broker session.
+    Credential,
+    /// The allowances of the agent's consent manifest, which a person has to review every 90 days
+    /// (PRD §25 F3).
+    ConsentReview,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
