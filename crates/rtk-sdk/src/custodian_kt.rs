@@ -28,6 +28,25 @@ impl OwnCustodian {
         }
     }
 
+    /// The custodian `stated` in a principal's identity journal.
+    pub(crate) fn stated(stated: &rtk_identity::DeviceCustodian) -> Self {
+        Self {
+            certificate: stated.certificate.clone(),
+            conformance: stated.conformance,
+        }
+    }
+
+    pub(crate) fn statement(
+        self,
+        principal: rtk_types::PrincipalId,
+    ) -> rtk_identity::DeviceCustodian {
+        rtk_identity::DeviceCustodian {
+            principal,
+            certificate: self.certificate,
+            conformance: self.conformance,
+        }
+    }
+
     fn published_in(&self, entry: &KtEntry) -> bool {
         entry.custodian_keys.contains(&self.certificate.statement)
             && entry.attributes.contains(&self.attribute())

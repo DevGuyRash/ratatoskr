@@ -67,6 +67,8 @@ const MAX_LOG_PAGES: usize = 64;
 const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
+/// The controller set each principal's journal put in force here.
+const IN_FORCE: &str = "controllers-in-force";
 /// The peer directory this endpoint's broker signed last.
 const PEER_DIRECTORY: &[u8] = b"peer-directory";
 
@@ -521,6 +523,88 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64>
     .unwrap_or(0))
 }
 
+/// The controller set `principal`'s identity journal put in force, as it was last evaluated here,
+/// and when it must be evaluated again: an open objection window ends then.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InForce {
+    set: rtk_proto::ControllerSet,
+    until: Option<Timestamp>,
+}
+
+/// The controller set the identity journal of `principal` read here puts in force; `None` where
+/// this endpoint holds no entry of it.
+pub(crate) fn set_in_force(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+) -> Result<Option<rtk_proto::ControllerSet>> {
+    Ok(tx
+        .get::<InForce>(IN_FORCE, principal.as_bytes())?
+        .map(|held| held.set))
+}
+
+/// Keep the set in force of `principal` where its journal changed or an objection window ended.
+fn keep_in_force(ctx: &Ctx<'_>, principal: PrincipalId, changed: bool) -> Result<()> {
+    let held = ctx.tx.get::<InForce>(IN_FORCE, principal.as_bytes())?;
+    if !changed
+        && !held
+            .as_ref()
+            .is_some_and(|held| held.until.is_some_and(|until| ctx.now >= until))
+    {
+        return Ok(());
+    }
+    // A journal that cannot be evaluated now leaves the set it last put in force.
+    let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
+        return Ok(());
+    };
+    let Some(set) = state.controller_set else {
+        return Ok(());
+    };
+    let until = state
+        .statements
+        .iter()
+        .filter_map(|record| match &record.state {
+            StatementState::Pending(change) => Some(change.window_ends),
+            _ => None,
+        })
+        .chain(
+            state
+                .recoveries
+                .iter()
+                .filter_map(|record| match record.state {
+                    RecoveryState::WindowOpen { until } => Some(until),
+                    _ => None,
+                }),
+        )
+        .min();
+    ctx.tx
+        .put(IN_FORCE, principal.as_bytes(), &InForce { set, until })
+}
+
+/// What `principal`'s journal read here says about where its controller keys and custodians are,
+/// with its active devices (§12.9).
+pub(crate) fn custody(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<(
+    rtk_identity::CustodyRecords,
+    std::collections::BTreeSet<rtk_types::DeviceId>,
+)> {
+    let own = principal == ctx.principal()?;
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let records = rtk_identity::replay_custody(
+        &entries(ctx.tx, principal, own)?,
+        principal,
+        &device_set,
+        root.as_ref(),
+        ctx.now,
+    )?;
+    Ok((records, device_set.active_devices().collect()))
+}
+
 /// The controller set in force for this principal.
 pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::ControllerSet> {
     settle(ctx)?
@@ -756,15 +840,27 @@ pub(crate) fn journal_device_set(ctx: &Ctx<'_>, change: DeviceSetChange) -> Resu
     )
 }
 
+/// What a newly recorded entry of `principal`'s journal changes here: its device set, the
+/// controller set in force, and the declaration its org made of one of its devices.
+fn take_on(ctx: &mut Ctx<'_>, principal: PrincipalId, event: &AuthorityEvent) -> Result<()> {
+    learn(ctx, event)?;
+    keep_in_force(ctx, principal, true)?;
+    if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(event) {
+        crate::declaration::learn(ctx, &record)?;
+    }
+    Ok(())
+}
+
 /// Record and broadcast one of this principal's journaled events.
 fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     verify(ctx, notice)?;
-    if notice.receipt.statement.principal != ctx.principal()? {
+    let principal = ctx.principal()?;
+    if notice.receipt.statement.principal != principal {
         return Err(Outcome::PolicyDenied.into());
     }
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
-        learn(ctx, &notice.event)?;
+        take_on(ctx, principal, &notice.event)?;
     }
     deliver(ctx, notice, None)?;
     Ok(new)
@@ -785,7 +881,7 @@ pub(crate) fn receive(
     }
     if sender == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
-            learn(ctx, &notice.event)?;
+            take_on(ctx, sender, &notice.event)?;
             settle(ctx)?;
         }
         // This device carries it on into its other spaces at once, without waiting to read
@@ -793,7 +889,7 @@ pub(crate) fn receive(
         return deliver(ctx, &notice, Some(space));
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
-        learn(ctx, &notice.event)?;
+        take_on(ctx, sender, &notice.event)?;
     }
     Ok(())
 }
@@ -819,9 +915,10 @@ fn record_read(
             return Err(Outcome::PolicyDenied.into());
         }
         if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
-            learn(ctx, &notice.event)?;
+            take_on(ctx, principal, &notice.event)?;
         }
     }
+    keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
     Ok(through)
@@ -998,6 +1095,42 @@ pub(crate) fn require_authorized_revocation(
     authorized(&state, proof, revocation)
 }
 
+/// This device's statement about itself for `principal`, with each of `keys` signing that it is
+/// held here.
+fn standing(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    host: rtk_identity::HostMark,
+    serves_agents: bool,
+    keys: &[rtk_crypto::SigningKey],
+) -> Result<Signed<rtk_identity::DeviceStanding>> {
+    let device = ctx.inner.device;
+    let controllers = keys
+        .iter()
+        .map(|key| {
+            Signed::sign(
+                rtk_identity::ControllerHolding {
+                    principal,
+                    device,
+                    key: key.verifying_key(),
+                },
+                key,
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Signed::sign(
+        rtk_identity::DeviceStanding {
+            principal,
+            device,
+            host,
+            serves_agents,
+            controllers,
+            at: ctx.now,
+        },
+        ctx.inner.keys().signing(),
+    )?)
+}
+
 /// What an identity submission is.
 enum Submission {
     Statement([u8; 32]),
@@ -1152,6 +1285,100 @@ impl Endpoint {
             .await
     }
 
+    /// Journal what this device states about itself (§12.9): the machine it runs on, whether it
+    /// serves agents, and the controller keys it holds, each signing for it. Only the keys of the
+    /// principal's set in force are stated. Stating what is already journaled changes nothing.
+    pub async fn state_standing(
+        &self,
+        client: &BrokerClient,
+        host: rtk_identity::HostMark,
+        serves_agents: bool,
+        keys: Vec<rtk_crypto::SigningKey>,
+    ) -> Result<()> {
+        let record = self
+            .run(move |ctx| {
+                let principal = ctx.principal()?;
+                let Some(set) = state_of(ctx, principal)?.controller_set else {
+                    return Ok(None);
+                };
+                let keys: Vec<_> = keys
+                    .into_iter()
+                    .filter(|key| {
+                        set.keys()
+                            .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+                    })
+                    .collect();
+                let standing = standing(ctx, principal, host, serves_agents, &keys)?;
+                let (records, _) = custody(ctx, principal)?;
+                Ok(records
+                    .latest(ctx.inner.device)
+                    .is_none_or(|held| !standing.statement.same_as(held))
+                    .then_some(IdentityRecord::DeviceStanding(standing)))
+            })
+            .await?;
+        if let Some(record) = record {
+            self.submit_identity_record(client, record).await?;
+        }
+        Ok(())
+    }
+
+    /// What this device states about itself before it belongs to `principal`, for the device that
+    /// links it to journal: the controller keys made here, which the set is to change to.
+    pub async fn standing_for(
+        &self,
+        principal: PrincipalId,
+        host: rtk_identity::HostMark,
+        keys: Vec<rtk_crypto::SigningKey>,
+    ) -> Result<Signed<rtk_identity::DeviceStanding>> {
+        self.run(move |ctx| standing(ctx, principal, host, false, &keys))
+            .await
+    }
+
+    /// Journal the custodian this device certified last ([`Self::certify_custodian`]), where the
+    /// journal does not say it yet: the principal's identity authority publishes it in KT.
+    pub async fn state_custodian(&self, client: &BrokerClient) -> Result<()> {
+        let record = self
+            .run(|ctx| {
+                let Some(own) = crate::custodian_kt::own(ctx)? else {
+                    return Ok(None);
+                };
+                let principal = ctx.principal()?;
+                let statement = own.statement(principal);
+                let (records, _) = custody(ctx, principal)?;
+                if records.custodians.get(&ctx.inner.device) == Some(&statement) {
+                    return Ok(None);
+                }
+                Ok(Some(IdentityRecord::Custodian(Signed::sign(
+                    statement,
+                    ctx.inner.keys().signing(),
+                )?)))
+            })
+            .await?;
+        if let Some(record) = record {
+            self.submit_identity_record(client, record).await?;
+        }
+        Ok(())
+    }
+
+    /// Where each controller key of `principal`'s set is, as seen from `device`, from the journal
+    /// entries held here (§12.9).
+    pub async fn controller_custody(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<Vec<rtk_identity::KeyCustodyClass>> {
+        self.run(move |ctx| {
+            let set = state_of(ctx, principal)?
+                .controller_set
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let (records, active) = custody(ctx, principal)?;
+            Ok(rtk_identity::controller_custody(
+                &set, device, &active, &records,
+            ))
+        })
+        .await
+    }
+
     /// Read this principal's identity journal from the sequencer and record every entry this
     /// device has not seen: how each device of the principal learns of a proposal, a veto or a
     /// recovery event when it is journaled. Newly learned events are broadcast into this
@@ -1195,8 +1422,9 @@ impl Endpoint {
                 break;
             }
         }
-        self.run_changed(|ctx| {
+        self.run_changed(move |ctx| {
             let state = settle(ctx)?;
+            keep_in_force(ctx, principal, false)?;
             relay_open(ctx, &state)?;
             Ok(state)
         })

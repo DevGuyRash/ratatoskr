@@ -52,6 +52,8 @@ pub struct BuildConformance {
     pub sha256: [u8; 32],
     /// The construction IDs proved with it, as `rtk_labels::platform` names them.
     pub constructions: std::collections::BTreeSet<String>,
+    /// The digest of the `rtk-cell-init` that T-CELL was proved with beside this build (§7.11).
+    pub cell_init: Option<[u8; 32]>,
     /// The digest of the harness result this record rests on.
     pub proof: [u8; 32],
     /// When it was signed; a custodian's own statement carries this time, so that it is the same
@@ -66,23 +68,44 @@ impl Statement for BuildConformance {
         )
     }
 }
-impl BuildConformance {
-    /// Whether `record` is a pinned release signer's statement that `construction` was proved
-    /// with the build hashing to `digest`.
+/// A [`BuildConformance`] under the same threshold of release signers as the release itself
+/// (§7.8): one of them alone neither ships a custodian nor says what it earns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceRecord {
+    pub conformance: BuildConformance,
+    pub signatures: Vec<rtk_kt::ReleaseSignature>,
+}
+impl ConformanceRecord {
+    /// Whether the release signers state that `construction` was proved with the build hashing to
+    /// `digest`.
     pub fn check(
-        record: &Signed<Self>,
+        &self,
         construction: &str,
         digest: [u8; 32],
-        release_signers: &[rtk_crypto::VerifyingKey],
+        signers: &rtk_kt::ReleaseSignerSet,
     ) -> Result<()> {
-        if record.statement.sha256 != digest
-            || !record.statement.constructions.contains(construction)
-            || !release_signers.iter().any(|key| record.verify(key).is_ok())
+        if self.conformance.sha256 != digest
+            || !self.conformance.constructions.contains(construction)
         {
             return Err(Outcome::SignatureInvalid.into());
         }
+        signers.verify(
+            self.conformance.statement_class(),
+            &self.conformance,
+            &self.signatures,
+        )?;
         Ok(())
     }
+}
+/// Sign `conformance` as one of the release signers.
+pub fn sign_conformance(
+    key: &rtk_crypto::SigningKey,
+    conformance: &BuildConformance,
+) -> Result<rtk_kt::ReleaseSignature> {
+    Ok(rtk_kt::ReleaseSignature {
+        signer: key.verifying_key(),
+        signature: key.sign(conformance.statement_class(), conformance)?,
+    })
 }
 impl Endpoint {
     /// Verify a signed distribution artifact for `executable` against this endpoint's clock.

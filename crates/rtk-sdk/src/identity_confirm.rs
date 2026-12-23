@@ -107,7 +107,18 @@ impl Endpoint {
                 if pending.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                // A person's first separate device is linked before any channel is separated: that
+                // comparison is confirmed where it is made, and labeled for it (§20.1).
+                let in_shell = matches!(decision, IdentityDecision::LinkDevice { .. })
+                    && confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell
+                    && !crate::declaration::has_separate_device(ctx, principal)?;
+                if !in_shell {
+                    crate::ceremony::separated_device(
+                        ctx,
+                        principal,
+                        confirmation.statement.device,
+                    )?;
+                }
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                     .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
@@ -115,7 +126,11 @@ impl Endpoint {
                     &pending,
                     &confirmation,
                     &devices,
-                    crate::ceremony::Separation::Required,
+                    if in_shell {
+                        crate::ceremony::Separation::Labeled
+                    } else {
+                        crate::ceremony::Separation::Required
+                    },
                     ctx.now,
                 )?;
                 let confirmed = match decision {

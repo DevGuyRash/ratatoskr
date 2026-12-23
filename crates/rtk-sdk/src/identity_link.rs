@@ -11,7 +11,7 @@
 
 use rtk_identity::{LinkApproval, LinkInvitation, LinkOffer};
 use rtk_proto::{Admitter, CeremonyConfirmation, DeviceCertificate, Signed};
-use rtk_types::{ClientClass, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use rtk_types::{ClientClass, DurationMs, Outcome, PrincipalId, ProposalId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, Identity};
@@ -94,6 +94,7 @@ pub(crate) fn complete_link(
             proposal: proposal.clone(),
             confirmation: confirmation.clone(),
             rendered: rendered.text,
+            first_separate_device: !crate::declaration::has_separate_device(ctx, principal)?,
         },
         &set,
     )?;
@@ -103,7 +104,8 @@ pub(crate) fn complete_link(
             principal,
             device_key: offer.statement.device_key,
             client_class: ClientClass::Native,
-            key_custody: KeyCustody::PrincipalHeld,
+            // A service's operator holds the keys of every device it links (§4.1).
+            key_custody: identity.certificate.statement.key_custody.clone(),
             admitted_by: Admitter::Device(ctx.inner.device),
             issued_at: ctx.now,
         },

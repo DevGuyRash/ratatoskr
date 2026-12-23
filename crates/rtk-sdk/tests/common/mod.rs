@@ -94,6 +94,7 @@ impl Pki {
                             ..Default::default()
                         },
                         controllers,
+                        issued: None,
                     },
                     &self.root,
                 )

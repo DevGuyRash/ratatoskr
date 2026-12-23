@@ -537,10 +537,13 @@ fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
-    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
-    // principal's own that denies it still does.
-    if sender == ctx.principal()? && crate::links::is_creation(op) {
+    // Creating a link, creating or using a secret and backing up custody are the principal's own
+    // acts on its own endpoint, which is also the executor: the operator's allow-list for
+    // dispatch (§12.9) includes them, while a published rule of the principal's own that denies
+    // one still does.
+    let own_act = crate::links::is_creation(op)
+        || ["secret.create", "secret.use", crate::BACKUP_OPERATION].contains(&op);
+    if sender == ctx.principal()? && own_act {
         policy
             .get_or_insert_with(Default::default)
             .operation_allow_list

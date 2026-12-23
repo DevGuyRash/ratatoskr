@@ -101,6 +101,7 @@ mod conformance;
 mod consent;
 mod coordination;
 mod custodian_kt;
+mod declaration;
 mod delegate;
 mod derivation;
 mod device_rotation;
@@ -212,6 +213,7 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use declaration::IssuedPosture;
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,

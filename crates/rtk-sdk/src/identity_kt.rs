@@ -192,8 +192,8 @@ impl Endpoint {
     /// device set this endpoint recorded for it (an enrollment it redeemed, a recovery it
     /// admitted, every change journaled since), the external-key role bindings the principal's
     /// journal installed and revoked, and the controller set its replay of that journal with
-    /// those bindings puts in force (§4.11), keeping the handles and custodian keys the log
-    /// carries. `None` when the log already says exactly this.
+    /// those bindings puts in force (§4.11), with the custodians its devices journaled, keeping
+    /// the handles and the other custodian keys the log carries. `None` when the log already says exactly this.
     pub async fn principal_kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
@@ -215,7 +215,7 @@ impl Endpoint {
             // controller statements are evaluated with them.
             let state =
                 crate::receive::verdict(crate::identity_journal::settle_peer(ctx, principal))?.ok();
-            let entry = KtEntry {
+            let mut entry = KtEntry {
                 principal,
                 devices,
                 custodian_keys: current
@@ -240,6 +240,17 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
+            // The custodians its devices certified and journaled (§7.11, §25 F2).
+            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
+                .0
+                .custodians
+            {
+                crate::custodian_kt::publish(
+                    &mut entry,
+                    *device,
+                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+                );
+            }
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
         .await
