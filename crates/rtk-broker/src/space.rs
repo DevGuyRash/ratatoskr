@@ -142,14 +142,18 @@ pub(crate) enum Command {
     },
     Subscribe {
         caller: Caller,
+        /// The last position the device has.
+        after: Seq,
         subscriber: Subscriber,
         reply: oneshot::Sender<BrokerResult<Subscribed>>,
     },
     Unsubscribe {
         session: SessionId,
     },
+    /// Whether, and what, the caller may read of the space after `after`.
     Member {
         caller: Caller,
+        after: Seq,
         reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
@@ -1200,10 +1204,11 @@ where
             }
             Command::Subscribe {
                 caller,
+                after,
                 subscriber,
                 reply,
             } => {
-                let result = self.subscribe(caller, subscriber).await;
+                let result = self.subscribe(caller, after, subscriber).await;
                 let _ = reply.send(result);
             }
             Command::Unsubscribe { session } => {
@@ -1211,12 +1216,12 @@ where
                     self.subscribers = self.subscribers.saturating_sub(1);
                 }
             }
-            Command::Member { caller, reply } => {
-                let _ = reply.send(self.reader(&caller).map(|entry| Recipient {
-                    device: caller.device,
-                    principal: entry.principal,
-                    joined_at: entry.joined_at,
-                }));
+            Command::Member {
+                caller,
+                after,
+                reply,
+            } => {
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
@@ -1417,21 +1422,41 @@ where
             .ok_or_else(BrokerError::not_found)
     }
 
-    /// The caller's roster entry for reading the space: a member, or a device whose sequenced
-    /// rotation moved it off the key its session still authenticates (§4.5), which learns from
-    /// the space that its rotation landed. Nothing else is open to the previous key.
-    fn reader(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
+    /// What the caller may read of the space, having read up to `after`: a member, or a device whose
+    /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
+    /// from the space that its rotation landed. Nothing else is open to the previous key. A device
+    /// that was removed since reads up to its removal and nothing later, also when it was added
+    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended.
+    fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        self.roster
-            .members
+        let is_caller = |entry: &RosterEntry| {
+            entry.principal == caller.principal
+                && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+        };
+        let left = self
+            .roster
+            .departed
             .get(&caller.device)
-            .filter(|entry| {
-                entry.principal == caller.principal
-                    && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
-            })
-            .ok_or_else(BrokerError::not_found)
+            .filter(|left| after < left.until && is_caller(&left.entry));
+        let (entry, until) = match left {
+            Some(left) => (&left.entry, Some(left.until)),
+            None => (
+                self.roster
+                    .members
+                    .get(&caller.device)
+                    .filter(|entry| is_caller(entry))
+                    .ok_or_else(BrokerError::not_found)?,
+                None,
+            ),
+        };
+        Ok(Recipient {
+            device: caller.device,
+            principal: entry.principal,
+            joined_at: entry.joined_at,
+            until,
+        })
     }
 
     /// The checks every write by a member passes first.
@@ -1608,6 +1633,7 @@ where
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
             None => Roster {
+                departed: BTreeMap::new(),
                 epoch: create.epoch,
                 members: BTreeMap::new(),
             },
@@ -2524,6 +2550,7 @@ where
                 device: *device,
                 principal: entry.principal,
                 joined_at: entry.joined_at,
+                until: None,
             });
         let adds = match record {
             LogRecord::Commit(commit) => commit.adds.as_slice(),
@@ -2533,6 +2560,7 @@ where
             device: cert.statement.device,
             principal: cert.statement.principal,
             joined_at: seq,
+            until: None,
         });
         let recipients: Vec<_> = members
             .chain(newcomers)
@@ -2753,6 +2781,40 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
+    /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
+    /// `committer` rests on. What changes authority is sealed; its header says that it is a control
+    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
+    async fn overtaken(
+        &self,
+        committer: DeviceId,
+        basis: crate::wire::CommitBasis,
+        state: &SpaceState,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        if basis.until.is_some_and(|until| now >= until) {
+            return Ok(true);
+        }
+        let from = Seq(basis.after.0.saturating_add(1));
+        let behind = state.next_seq.0.saturating_sub(from.0);
+        let page = self.shared.limits.catch_up_page;
+        if usize::try_from(behind).is_ok_and(|behind| behind > page) {
+            return Ok(true);
+        }
+        if behind == 0 {
+            return Ok(false);
+        }
+        let primary = &self.shared.journals.primary;
+        for item in primary.read_space_from(self.space, from, page).await? {
+            if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
+                let header = &message.header.statement;
+                if header.op_class == OpClass::Control && header.sender_device != committer {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -2788,6 +2850,11 @@ where
             return self.accepted(prior.seq, true).await;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
+        if let Some(basis) = commit.rests_on
+            && self.overtaken(caller.device, basis, &state, now).await?
+        {
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -2932,6 +2999,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        self.limit_joins(&caller, &commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -2973,7 +3041,12 @@ where
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
-                roster.members.remove(device);
+                // A readmission gives a device a new leaf (§4.6): it never left.
+                if c.adds.iter().any(|cert| cert.statement.device == *device) {
+                    roster.members.remove(device);
+                } else {
+                    roster.remove(*device, acceptance.seq);
+                }
             }
             // Each added device keeps its join-consent, given in the order of the adds.
             for cert in &c.adds {
@@ -3048,14 +3121,10 @@ where
     async fn subscribe(
         &mut self,
         caller: Caller,
+        after: Seq,
         subscriber: Subscriber,
     ) -> BrokerResult<Subscribed> {
-        let entry = self.reader(&caller)?;
-        let recipient = Recipient {
-            device: caller.device,
-            principal: entry.principal,
-            joined_at: entry.joined_at,
-        };
+        let recipient = self.reader(&caller, after)?;
         self.fanout
             .send(Fanout::Subscribe(recipient, subscriber))
             .await
@@ -3754,6 +3823,46 @@ where
         Ok(adds
             .iter()
             .all(|added| waiting.contains(&added.statement.principal)))
+    }
+
+    /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
+    /// admits it. A further device of a present member is no join.
+    async fn limit_joins(
+        &self,
+        caller: &Caller,
+        commit: &MembershipCommit,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let members = self.roster.principals();
+        let joining: BTreeSet<_> = commit
+            .adds
+            .iter()
+            .map(|added| added.statement.principal)
+            .filter(|principal| !members.contains(principal))
+            .collect();
+        for principal in joining {
+            // The joining device's own permission names its org; without one, whoever admits it
+            // answers for it.
+            let org = commit
+                .permissions
+                .iter()
+                .find(|permission| permission.statement.principal == principal)
+                .map_or(caller.org, |permission| permission.statement.org);
+            let probationary = self.shared.probationary(org, principal).await?;
+            let rates = &self.shared.rates;
+            if !self.shared.limiter.allow_principal(
+                "join",
+                (principal, org, probationary),
+                rates.joins,
+                rates,
+                now,
+            ) {
+                return Err(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(rates.joins.per_ms),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
