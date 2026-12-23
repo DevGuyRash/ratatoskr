@@ -26,15 +26,16 @@ use rtk_proto::{
 };
 use rtk_sdk::{TicketHandoff, TicketPresented, TypedDecision};
 use rtk_types::Outcome;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 use tokio::sync::mpsc;
 
 /// The relying party of an organization's enrollments, with its origin. The page belongs to the
 /// person's own computer, so it is on no domain; `rtkd server init` gives the authority the same.
 pub const RELYING_PARTY: (&str, &str) = ("localhost", "http://localhost:47654");
+const HOST: &str = "localhost:47654";
 const PORT: u16 = 47654;
-/// How long a person has to find and use an authenticator.
-const PERSON: Duration = Duration::from_secs(15 * 60);
+/// What the page posts when there is no passkey.
+const NO_PASSKEY: &str = r#"{"unavailable":true}"#;
 const PAGE: &str = include_str!("first_device/passkey.html");
 
 /// Enroll this computer as the first device of the person `invitation` invites. The state directory
@@ -124,7 +125,7 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     }
     .challenge()
     .map_err(domain)?;
-    let authentication = authenticate(shown.proposal.principal, challenge).await?;
+    let authentication = authenticate(shown.proposal.principal, challenge, &code, deadline).await?;
     let TicketPresented::Presentation(presentation) =
         present(Some(confirmation.clone()), Some(authentication)).await?
     else {
@@ -211,19 +212,27 @@ struct Assertion {
     signature: String,
 }
 
+enum Answer {
+    Signed(Box<EnrollmentAuthentication>),
+    /// The person or their browser says that there is no passkey to use.
+    Unavailable,
+}
+
 struct Page {
     html: String,
     policy: String,
     party: WebAuthnRelyingParty,
     registration: rtk_crypto::PasskeyRegistration,
     challenge: [u8; 32],
-    done: mpsc::Sender<EnrollmentAuthentication>,
+    done: mpsc::Sender<Answer>,
 }
 
 /// Have the person make a passkey and sign `challenge` with it, in their browser.
 async fn authenticate(
     principal: rtk_types::PrincipalId,
     challenge: [u8; 32],
+    code: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<EnrollmentAuthentication> {
     let base64 = &data_encoding::BASE64URL_NOPAD;
     let random = || {
@@ -239,18 +248,16 @@ async fn authenticate(
     let nonce = random();
     let html = PAGE
         .replace("@NONCE@", &nonce)
-        .replace("@PRINCIPAL@", &principal.to_string())
+        .replace("@CODE@", code)
         // `<` cannot end the script element from inside a JSON string.
         .replace("@REGISTRATION@", &options.replace('<', "\\u003c"))
         .replace("@CHALLENGE@", &base64.encode(&challenge));
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))
-        .await
-        .map_err(|_| {
-            Error::refused(
-                Outcome::TargetUnavailable,
-                "port 47654 of this computer is taken, and passkeys are tied to it: close the program that uses it",
-            )
-        })?;
+    let listeners = listen().await.map_err(|_| {
+        Error::refused(
+            Outcome::TargetUnavailable,
+            "port 47654 of this computer is taken, and passkeys are tied to it: close the program that uses it",
+        )
+    })?;
     // Only the page opened from this address can answer: other programs do not know the path.
     let path = format!("/{}", random());
     let (done, mut answered) = mpsc::channel(1);
@@ -269,26 +276,58 @@ async fn authenticate(
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(page);
     println!(
-        "Now authenticate with a passkey or a security key. Open this in a browser on this computer:\n\n  {}{path}\n",
+        "Now authenticate with a passkey or a security key. Open this in a browser on this computer:\n\n  {}{path}\n\nThe passkey is made for this computer and for no website. Another program here could ask your browser to use it, so confirm in the browser only when you started the step yourself.\n",
         RELYING_PARTY.1
     );
-    let server = async { axum::serve(listener, router).await.map_err(Error::from) };
-    let waited = tokio::time::timeout(PERSON, answered.recv());
-    tokio::select! {
-        ended = server => {
-            ended?;
-            Err(Error::refused(Outcome::Failed, "passkey page"))
+    let mut servers = tokio::task::JoinSet::new();
+    for listener in listeners {
+        let router = router.clone();
+        servers.spawn(async move { axum::serve(listener, router).await });
+    }
+    let answer = tokio::select! {
+        _ = servers.join_next() => {
+            return Err(Error::refused(Outcome::Failed, "passkey page"));
         }
-        answer = waited => answer.ok().flatten().ok_or_else(|| {
-            Error::refused(
-                Outcome::CeremonyRequired,
-                "nobody used a passkey in time: run the same command again",
-            )
-        }),
+        answer = tokio::time::timeout_at(deadline, answered.recv()) => answer.ok().flatten(),
+    };
+    // Let the browser read that its answer arrived.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    match answer {
+        Some(Answer::Signed(authentication)) => Ok(*authentication),
+        Some(Answer::Unavailable) => Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "this browser or device has no passkey, and a person enrolls with one: use another browser or a security key. Nothing was enrolled, and the invitation is still good",
+        )),
+        None => Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "nobody used a passkey in time: ask for a new invitation",
+        )),
     }
 }
 
-async fn show(State(page): State<Arc<Page>>) -> Response {
+/// Listen on every loopback address a browser may try for `localhost`, so that no other account of
+/// this computer receives the page's address on the one left out.
+async fn listen() -> std::io::Result<Vec<tokio::net::TcpListener>> {
+    let first = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT)).await?;
+    match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, PORT)).await {
+        Ok(second) => Ok(vec![first, second]),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(error),
+        // This computer has no IPv6.
+        Err(_) => Ok(vec![first]),
+    }
+}
+
+/// Whether the request names exactly this page's `name`. A website whose own name leads to this
+/// computer reaches the port under that name.
+fn names(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    values.next().is_some_and(|value| value == expected) && values.next().is_none()
+}
+
+async fn show(State(page): State<Arc<Page>>, headers: HeaderMap) -> Response {
+    if !names(&headers, header::HOST, HOST) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
@@ -302,15 +341,18 @@ async fn show(State(page): State<Arc<Page>>) -> Response {
 }
 
 async fn take(State(page): State<Arc<Page>>, headers: HeaderMap, body: String) -> Response {
-    if headers
-        .get(header::ORIGIN)
-        .is_some_and(|origin| origin != RELYING_PARTY.1)
-    {
+    // Browsers send both with every such request.
+    if !names(&headers, header::HOST, HOST) || !names(&headers, header::ORIGIN, RELYING_PARTY.1) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match checked(&page, &body) {
-        Some(authentication) => {
-            let _ = page.done.try_send(authentication);
+    let answer = if body == NO_PASSKEY {
+        Some(Answer::Unavailable)
+    } else {
+        checked(&page, &body).map(|signed| Answer::Signed(Box::new(signed)))
+    };
+    match answer {
+        Some(answer) => {
+            let _ = page.done.try_send(answer);
             StatusCode::NO_CONTENT.into_response()
         }
         None => (

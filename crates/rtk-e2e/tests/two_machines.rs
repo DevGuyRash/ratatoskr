@@ -253,7 +253,7 @@ impl Server {
         );
         writeln!(typed, "CONFIRM {code}").unwrap();
         let (_, page) = line_with("http://localhost:47654/");
-        Passkey::new().use_at(&format!("http://localhost:47654/{page}"));
+        Passkey::new().use_at(&format!("http://localhost:47654/{page}"), &code);
         let (_, code) = line_with("Recovery code");
         drop(typed);
         for line in said {
@@ -283,7 +283,7 @@ impl Passkey {
         .concat()
     }
     /// Make a passkey with the options in the page at `url`, sign its challenge, and answer.
-    fn use_at(&self, url: &str) {
+    fn use_at(&self, url: &str, code: &str) {
         let base64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
         let http = reqwest::blocking::Client::new();
         let page = http.get(url).send().unwrap().text().unwrap();
@@ -342,7 +342,7 @@ impl Passkey {
                 "signature": base64(&signature),
             },
         });
-        let post = |origin: &str| {
+        let post = |origin: &str, url: &str, answer: &Value| {
             http.post(url)
                 .header("origin", origin)
                 .header("content-type", "application/json")
@@ -351,9 +351,16 @@ impl Passkey {
                 .unwrap()
                 .status()
         };
-        // Another site open in the same browser cannot answer in the person's place.
-        assert_eq!(post("https://elsewhere.example"), 403);
-        assert_eq!(post("http://localhost:47654"), 204);
+        let here = "http://localhost:47654";
+        // Neither another site open in the same browser, nor a program that does not know the
+        // page's address, nor a passkey that signed something else answers in their place.
+        assert_eq!(post("https://elsewhere.example", url, &answer), 403);
+        assert_eq!(http.get(here).send().unwrap().status(), 404);
+        let mut other = answer.clone();
+        other["assertion"]["clientDataJSON"] =
+            base64(&client_data("webauthn.get", &base64(&[7; 32]))).into();
+        assert_eq!(post(here, url, &other), 400);
+        assert_eq!(post(here, url, &answer), 204);
     }
 }
 
