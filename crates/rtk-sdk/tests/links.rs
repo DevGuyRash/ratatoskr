@@ -5,8 +5,9 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
-use common::world::*;
 use common::{Member, WAIT, loopback_network};
 use rtk_links::{linkbox, machine::State, snapshot::Snapshot, urls::OpenUrl};
 use rtk_net::{Destination, Limits};
@@ -17,6 +18,7 @@ use rtk_sdk::{
     links::{DropSpec, LinkCreate, LinkCredential},
 };
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
+use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deposed_sequencer_cannot_authorize_a_grant() {
