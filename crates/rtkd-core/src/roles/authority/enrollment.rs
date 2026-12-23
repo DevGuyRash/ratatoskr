@@ -22,10 +22,12 @@ pub(super) const BROKER: u8 = 2;
 
 pub(super) const STANDING: u8 = 3;
 
+pub(super) const LISTING: u8 = 4;
+
 pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     query: &[u8],
-) -> Result<(), AuthorityFailure> {
+) -> Result<rtk_authority::PrincipalRecord, AuthorityFailure> {
     if service.is_fail_closed() {
         return Err(AuthorityFailure::of(Outcome::TargetUnavailable));
     }
@@ -41,7 +43,41 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     {
         return Err(AuthorityFailure::of(Outcome::NotAdmitted));
     }
-    Ok(())
+    Ok(record)
+}
+
+/// What the broker's log says of an enrolled device's principal, for a device it does not list
+/// yet, with the announcement of the recovery that admitted it: the broker journals that first
+/// (§4.6). Enrollment itself never passes the broker, except by device code.
+pub(super) async fn listing<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    query: &[u8],
+) -> Result<AuthorityResponse, AuthorityFailure> {
+    let record = standing(service, query).await?;
+    let (principal, device): (PrincipalId, rtk_types::DeviceId) =
+        rtk_codec::from_slice(query).map_err(|_| AuthorityFailure::of(Outcome::Malformed))?;
+    let rtk_kt::LookupResult::Found(lookup) = service
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await?
+    else {
+        return Err(AuthorityFailure::of(Outcome::NotAdmitted));
+    };
+    let recovery = record
+        .recoveries
+        .into_iter()
+        .find(|recovery| recovery.certificate.statement.device == device)
+        .and_then(|recovery| {
+            Some(Box::new(rtk_identity::IdentityRecord::Recovery {
+                announcement: recovery.announcement?,
+                authority: None,
+                certificate: Some(recovery.certificate),
+            }))
+        });
+    Ok(AuthorityResponse::Listing {
+        authority: Box::new(service.configuration().authority.clone()),
+        entry: Box::new(lookup.entry),
+        recovery,
+    })
 }
 
 /// Only the two signed human operations, three headless steps, what an enrolled device sends of
@@ -203,6 +239,12 @@ async fn recover<P: JournalApplier, J: JournalStore>(
 ) -> Result<rtk_identity::LinkApproval, AuthorityFailure> {
     let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
     let certificate = admission.certificate.clone();
+    // The new device can check its principal's first signer only by the first device's own word.
+    // Refused before the code is spent.
+    let known = service.principal(certificate.statement.principal).await?;
+    if known.recovery_binding.is_none() {
+        return Err(denied());
+    }
     let record = service.recover_device(admission).await?;
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(
@@ -228,8 +270,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
                 recovery_changes.push(rtk_sdk::RecoveryChange {
                     after_certificates: chain.len() + 1,
                     signer: held.statement.device_key,
-                    rotation: recovery.admission.rotation.clone(),
-                    device_signature: recovery.admission.device_signature,
+                    rotation: recovery.rotation.clone(),
+                    device_signature: recovery.device_signature,
                 });
                 recovery.signer
             }
@@ -426,6 +468,7 @@ impl Client {
             &destination,
             provision.ca.clone(),
             provision.addresses.clone(),
+            None,
         )?;
         Ok(Self {
             network,

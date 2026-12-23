@@ -40,7 +40,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
-use crate::mls::ContentType;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify, decode, frame};
@@ -92,8 +91,9 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::INTRODUCTION_CONTENT
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
-                | wire::ops::POST
-                | wire::ops::POST_DELIVER
+                | wire::ops::SPACE_SEARCH
+                | wire::ops::SPACE_SEARCH_RESULTS
+                | wire::ops::POST_MODERATION
                 | wire::ops::SEND_CHILD
                 | wire::ops::SEND_RELAYED
                 | wire::ops::BLOB_PUT
@@ -826,6 +826,23 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
+    // The org's own authority enrolled the device where this broker did not see it: a person at
+    // the authority's machine, or a device a recovery code admitted.
+    if !vouched && let Some(service) = &shared.enrollment {
+        let (principal, device) = (
+            certificate.statement.principal,
+            certificate.statement.device,
+        );
+        let listed = kt.entry(principal).is_some_and(|entry| {
+            entry
+                .devices
+                .iter()
+                .any(|listed| *listed == certificate.statement)
+        });
+        if !listed && let Some(listing) = service.listing(principal, device).await? {
+            crate::kt::list(shared, listing).await?;
+        }
+    }
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.
@@ -1585,7 +1602,7 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-async fn ask<T>(
+pub(crate) async fn ask<T>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
     build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
@@ -1754,19 +1771,12 @@ where
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
                 parent: None,
                 reply,
             })
@@ -1776,69 +1786,40 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
                 parent: Some(parent),
                 reply,
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            let post: wire::TransparentPost = frame.open()?;
-            if post.text.len() > shared.limits.max_frame_bytes / 2 {
-                return Err(BrokerError::refused(Outcome::Malformed));
-            }
-            if post.header.statement.sender_device != caller.device {
-                return Err(BrokerError::refused(Outcome::SignatureInvalid));
-            }
-            // The sender signed the header, and the header commits to exactly this text.
-            let key = caller.key;
-            let checked = post.clone();
-            run_compute(shared, move || {
-                checked
-                    .header
-                    .verify(&key)
-                    .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
-                rtk_crypto::verify_opening(
-                    &checked.header.statement.content_commitment,
-                    &rtk_crypto::FrankingKey::from_bytes(checked.franking_key),
-                    &checked.header.statement.commitment_input()?,
-                    checked.text.as_bytes(),
-                )
-                .map_err(|_| BrokerError::refused(Outcome::HeaderMismatch))
-            })
-            .await?;
-            let space = handle(shared, post.header.statement.space);
-            let message = SendMessage {
-                header: post.header,
-                mls: Vec::new(),
-                device_generation: 0,
-            };
-            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            let search: wire::SpaceSearch = frame.open()?;
+            let found = crate::posts::search(shared, &caller, search).await?;
+            Ok(vec![Frame::wrap(0, &found)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            let moderation: wire::PostModeration = frame.open()?;
+            let space = handle(shared, moderation.post.space);
+            ask_session(session, retry, space, |reply| Command::ModeratePost {
                 caller,
-                message,
-                content: crate::space::Content::Post {
-                    text: post.text,
-                    franking_key: post.franking_key,
-                },
-                parent: None,
+                moderation,
                 reply,
             })
             .await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
@@ -2090,13 +2071,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2593,6 +2579,15 @@ where
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+            let wire::QuietHoursRead {} = frame.open()?;
+            let choice = shared
+                .journals
+                .quiet_hours(caller.principal)
+                .await?
+                .map(|(at, hours)| wire::QuietHoursSubmit { at, hours });
+            Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
+        }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
@@ -2781,13 +2776,11 @@ where
                 .statement
                 .space
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            frame
-                .open::<wire::TransparentPost>()
-                .ok()?
-                .header
-                .statement
-                .space
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            frame.open::<wire::SpaceSearch>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
@@ -3001,12 +2994,12 @@ where
     })
 }
 
-async fn prepare<P, J>(
+/// The sender of a message is the caller, and signed its header.
+async fn check_header<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     header: &rtk_proto::SignedHeader,
-    mls: &[u8],
-) -> BrokerResult<crate::mls::Envelope>
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -3022,7 +3015,14 @@ where
             .map(|_| ())
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
     })
-    .await?;
+    .await
+}
+
+/// The cleartext framing of an MLS message sent under `header`, which it authenticates.
+pub(crate) fn envelope_of(
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope> {
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
@@ -3031,6 +3031,20 @@ where
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }
     Ok(envelope)
+}
+
+async fn prepare<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    check_header(shared, caller, header).await?;
+    envelope_of(header, mls)
 }
 
 /// The join-consents a commit carries (§4.3): none, or one for each device it adds, in the

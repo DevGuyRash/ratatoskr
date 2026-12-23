@@ -137,7 +137,11 @@ pub async fn operation_proposals(
         else {
             continue;
         };
+        // A bridge that did not learn whether it was heard says the same proposal again.
         if proposal.class != rtk_proto::CeremonyClass::BridgeProposedOperation
+            || out
+                .iter()
+                .any(|(held, _): &(Proposal, _)| held.id == proposal.id)
             || taken(&records, bridge, proposal.id)
                 .is_some_and(|(by, _)| by != (me, endpoint.device()))
             || store

@@ -3533,8 +3533,10 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         serde_json::to_vec(&serde_json::json!({"device":device,"plan":plan})).unwrap(),
     )
     .unwrap();
-    let approve = |reply: &str| {
-        use std::io::Write;
+    // The person gives `reply` to what the device shows; "CONFIRM" stands for its code. What
+    // `carried` adds to the code they brought along was there before the device showed anything.
+    let approve = |carried: &str, reply: &str| {
+        use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
         let mut child = Command::new(&cli)
             .current_dir(trusted.path())
@@ -3553,16 +3555,30 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{code}\n{reply}").unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{code}{carried}").unwrap();
+        let mut shown = String::new();
+        let mut lines = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        for line in lines.by_ref().map_while(Result::ok) {
+            shown.push_str(&line);
+            shown.push('\n');
+            if let Some((_, typed)) = line.split_once("To approve, type CONFIRM ") {
+                let reply = match reply {
+                    "CONFIRM" => format!("CONFIRM {typed}"),
+                    other => other.to_owned(),
+                };
+                // A device that already took an earlier answer reads no more.
+                let _ = writeln!(input, "{reply}");
+                break;
+            }
+        }
+        drop(input);
         let output = child.wait_with_output().unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("approver CLI envelope");
-        (
-            value["reply"].clone(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
+        (value["reply"].clone(), shown)
     };
-    let (refused, shown) = approve("NO");
+    let (refused, shown) = approve("", "NO");
     assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
     assert!(shown.contains(code));
     let selection = Signed::sign(
@@ -3605,10 +3621,12 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
     let rendering = decision.render().unwrap();
     assert!(shown.contains(&rendering));
     let digest = rendered_digest(&proposal, &rendering).unwrap();
-    let (approved, confirmed) = approve(&format!(
-        "CONFIRM {}",
-        data_encoding::HEXLOWER.encode(&digest.0)
-    ));
+    // Whoever wrote the text the person carries over can compute what will be shown, and add an
+    // answer to it. It is not the person's.
+    let guessed = format!("\nCONFIRM {}", data_encoding::HEXLOWER.encode(&digest.0));
+    let (forged, _) = approve(&guessed, "NO");
+    assert_eq!(forged["outcome"], "ceremony-required", "{forged}");
+    let (approved, confirmed) = approve("", "CONFIRM");
     assert_eq!(approved["status"], "completed", "{approved}");
     assert!(confirmed.contains(&rendering));
     daemon.stop().await;

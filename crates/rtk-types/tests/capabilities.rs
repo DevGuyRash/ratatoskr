@@ -79,6 +79,7 @@ fn the_prd_example_identifiers_are_registered() {
         "reach.r2",
         "space.direct",
         "space.bridged-pair",
+        "space.transparent",
         "locator",
         "register",
         "secret.s1",

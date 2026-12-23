@@ -47,8 +47,8 @@ where
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
                     request: redemption.exchange().map_err(refused)?,
-                    requester: redemption.principal,
-                    approver: declaration.creator,
+                    requester: (redemption.principal, redemption.device),
+                    approver: (declaration.creator, declaration.device),
                     expires: declaration.expiry,
                     reply,
                 },
@@ -90,7 +90,7 @@ where
             }
             let space = self.space_of(shared, redemption.link).await?;
             self.warm(shared, space).await?;
-            let store = self.store(shared, space, restore)?;
+            let store = super::store(shared, space, restore)?;
             let row = store
                 .inspect(redemption.link)
                 .await

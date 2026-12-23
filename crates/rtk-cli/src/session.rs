@@ -82,7 +82,7 @@ pub(crate) async fn decide(
 ) -> Result<serde_json::Value, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(client.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let (socket, uid) = (&client.socket, client.expected_uid);
+    let (socket, uid) = client.socket()?;
     match decision {
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
@@ -101,24 +101,19 @@ pub(crate) async fn decide(
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(owner.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let credential = rtkd_core::api::named_local_agent(
-        &owner.socket,
-        owner.expected_uid,
-        &token,
-        agent.name,
-        agent.create,
-    )
-    .await
-    .map_err(|error| match error.outcome() {
-        Outcome::NotFound => SurfaceError::NoAgent,
-        Outcome::NotAdmitted => SurfaceError::NotFounder,
-        Outcome::Malformed => SurfaceError::Malformed,
-        Outcome::PolicyDenied => SurfaceError::Authentication,
-        _ => SurfaceError::TargetUnavailable,
-    })?;
+    let (path, uid) = owner.socket()?;
+    let credential = rtkd_core::api::named_local_agent(path, uid, &token, agent.name, agent.create)
+        .await
+        .map_err(|error| match error.outcome() {
+            Outcome::NotFound => SurfaceError::NoAgent,
+            Outcome::NotAdmitted => SurfaceError::NotFounder,
+            Outcome::Malformed => SurfaceError::Malformed,
+            Outcome::PolicyDenied => SurfaceError::Authentication,
+            _ => SurfaceError::TargetUnavailable,
+        })?;
     Ok(SurfaceClient::new(
-        &owner.socket,
-        owner.expected_uid,
+        path,
+        uid,
         credential.authorization.as_str(),
     ))
 }

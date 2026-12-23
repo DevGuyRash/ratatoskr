@@ -18,6 +18,7 @@ pub(crate) mod bridge;
 mod call;
 pub mod config;
 pub mod daemon;
+pub mod delegate;
 pub mod device;
 pub mod diagnostics;
 mod directory;
@@ -41,6 +42,7 @@ mod reminder;
 mod reports;
 pub mod request;
 pub mod secret;
+mod security;
 pub mod space;
 pub mod thread;
 pub mod transfer;
@@ -66,6 +68,8 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
+    /// The local delegates of every endpoint this daemon serves (§12.5).
+    pub delegates: crate::delegates::Delegates,
     pub join_driver:
         Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, Drivers>>>,
     pub changes: watch::Sender<u64>,
@@ -138,7 +142,7 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, async move { endpoint.kt_reader().await.ok() }))
+                Some((client, endpoint.kt_reader().await.ok()))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -220,7 +224,7 @@ pub async fn dispatch_with_caller(
                 "local API token has no agent binding",
             ));
         }
-        if matches!(
+        if (matches!(
             operation,
             OperationId::RequestForceClose
                 | OperationId::BudgetApply
@@ -228,17 +232,18 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
-                | OperationId::DelegateCreate
-                | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
                 | OperationId::CustodianRotate
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
                 | OperationId::SecretRestore
-        ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
+        ) || delegate::for_gateway(&request))
+            && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
         {
@@ -419,7 +424,8 @@ pub async fn dispatch_with_caller(
         AvailabilityDeclare | AvailabilityList => {
             directory::availability(operation, request, context).await
         }
-        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | DeviceAlerts
+        | DeviceAcceptAlerts | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
         CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
@@ -437,6 +443,7 @@ pub async fn dispatch_with_caller(
         | SpaceInvite
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
         | SpaceLegalHoldApply
         | Dm
@@ -447,8 +454,8 @@ pub async fn dispatch_with_caller(
             thread::dispatch(operation, request, context).await
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
+        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
         | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
@@ -461,7 +468,7 @@ pub async fn dispatch_with_caller(
         SpaceRecovery | SpaceRecover => {
             Box::pin(recovery::dispatch(operation, request, context)).await
         }
-        NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
+        NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
         | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
@@ -480,6 +487,7 @@ pub async fn dispatch_with_caller(
         | MessageDerived
         | Summarize
         | DerivativeConsentPublish
+        | ConsentPublish
         | Floor
         | CoordinationApply
         | CoordinationGet
@@ -534,6 +542,7 @@ pub async fn dispatch_with_caller(
         | JoinList
         | JoinGet
         | Andon
+        | AndonList
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve | LocatorRotate => {
@@ -541,8 +550,11 @@ pub async fn dispatch_with_caller(
         }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop => {
             gateway::dispatch(request, context).await
+        }
+        DelegateCreate | DelegateList | DelegateRevoke => {
+            Box::pin(delegate::dispatch(request, context)).await
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
@@ -560,6 +572,7 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
+        SecurityAnswer => security::dispatch(operation, request, context).await,
         StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
         | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };

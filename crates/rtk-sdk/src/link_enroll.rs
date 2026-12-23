@@ -215,7 +215,7 @@ impl Waiting {
             .map(|approval| {
                 let devices = crate::facts::load(ctx.tx, self.declaration.creator)?
                     .ok_or(Outcome::NotAdmitted)?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let context = self.redemption.statement.context(&self.declaration);
                 approval.verify(&devices, &context, ctx.now)
             })
@@ -606,7 +606,7 @@ pub(crate) fn confirm(
     let principal = ctx.principal()?;
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(Outcome::NotAdmitted)?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let decision = match crate::ceremony::complete(
         &pending,
         &confirmation,

@@ -947,6 +947,8 @@ mod shortening {
                         max_visits: 5,
                         tags: vec!["ratatoskr".into()],
                     }),
+                    join: None,
+                    enroll: None,
                 },
                 broker,
                 None,

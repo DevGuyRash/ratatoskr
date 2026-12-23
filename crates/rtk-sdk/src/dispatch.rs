@@ -533,12 +533,36 @@ fn revalidate_at(
         &aad,
         &plaintext,
     )
-    .map_err(|_| damaged())?;
+    .map_err(|_| damaged())?
+    .in_the_clear(crate::transparent::travels(
+        record,
+        &held.header.statement.kind,
+    )?);
     if executing {
         receive::validate_opened_execution(ctx, record, opened, &sender)
     } else {
         receive::validate_opened(ctx, record, opened, &sender)
     }
+}
+
+/// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
+/// A message for others and one it refused were delivered, as far as they were meant to be (§8.5).
+fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
+    let header = &held.header.statement;
+    let never_came = held.sender_certificate.is_none()
+        && held.refused_at.is_none()
+        && header.sender_device != ctx.inner.device
+        && crate::ops::addressed(
+            ctx.tx,
+            &space::load(ctx.tx, header.space)?,
+            header,
+            ctx.principal()?,
+        )?;
+    Ok(if never_came {
+        Outcome::BurnedBeforeDelivery
+    } else {
+        Outcome::TargetBurned
+    })
 }
 
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
@@ -565,7 +589,7 @@ pub(crate) fn retention_gate(
         return Ok(Err(Outcome::TargetMismatch));
     }
     match held.status {
-        MessageStatus::Burned => return Ok(Err(Outcome::TargetBurned)),
+        MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
         _ => {}
     }
@@ -741,7 +765,9 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     let key = seq_key(message.space, message.seq);
     let header = validated.header().statement.clone();
     let annotation = validated.annotation().statement.clone();
-    if record.policy.policy.respond_only_when_addressed
+    // The rule keeps unaddressed traffic from prompting an agent. It stays readable (§6.8).
+    if !explicit
+        && record.policy.policy.respond_only_when_addressed
         && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
     {
         let explicit_audience = matches!(&header.audience, rtk_proto::Audience::Principals(principals) if principals.contains(&me));
@@ -791,9 +817,12 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
     let local_ceiling = LOCAL_WAKE_CEILING.min(crate::quiet_hours::ceiling(ctx)?);
-    if !record
-        .policy
-        .holds_at(entry.sender, "wake:multicast", ctx.now)
+    // A role or group mention wakes no more than one member without `wake:multicast` (§6.8). The
+    // one a sender names is that member; of several, only the one that holds the claim is woken.
+    if header.wake_targets.len() > 1
+        && !record
+            .policy
+            .holds_at(entry.sender, "wake:multicast", ctx.now)
         && validated
             .body()
             .mentions
@@ -1064,6 +1093,7 @@ pub(crate) fn automation_paused(
         .kt_at
         .is_none_or(|at| at > now || now.saturating_since(at) > record.policy.kt_max_staleness);
     Ok(record.state == SpaceState::Contradicted
+        || crate::contradiction::lost(tx, record.space)?
         || record.membership_generation > record.acknowledged_generation
         || kt_stale)
 }
@@ -1205,6 +1235,36 @@ pub(crate) fn component(
             }))
         }
     }
+}
+
+/// Whether every gate but the shared claim would let this device show `message` now, so that a
+/// view is not counted at the broker for a refusal known beforehand (§8.4). Nothing is kept.
+pub(crate) fn claimable(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    ctx.tx.raw().execute_batch("SAVEPOINT view_gates")?;
+    let rehearsed = rehearse(ctx, message);
+    ctx.tx
+        .raw()
+        .execute_batch("ROLLBACK TO view_gates; RELEASE view_gates")?;
+    rehearsed
+}
+
+fn rehearse(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<std::result::Result<(), Outcome>> {
+    // The missing claim holds the entry, here and after an automatic pass; every other gate
+    // comes before it.
+    let missing = Outcome::CapabilityAbsent;
+    if let Some(mut entry) = inbox_entry(ctx.tx, message)?
+        && entry.state == InboxState::Held(missing.clone())
+    {
+        entry.state = InboxState::Pending;
+        store_entry(ctx.tx, &entry)?;
+    }
+    Ok(match component(ctx, message, 0)? {
+        Err(outcome) if outcome != missing => Err(outcome),
+        _ => Ok(()),
+    })
 }
 
 impl Endpoint {
@@ -1520,7 +1580,6 @@ impl SealedBodyView {
 /// never re-injected (§8.4).
 pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
     tx.delete_prefix(VIEW_PARTS, &[])?;
-    crate::read_claim::recover(tx)?;
     let claims: Vec<(Vec<u8>, ReadClaims)> = tx.scan(kind::CLAIM, &[])?;
     for (key, mut claim) in claims {
         if claim.recover_unconfirmed().is_some() {

@@ -2,18 +2,13 @@
 //! namespace-bound proxy listener, and the confined tool's output socket, which only the
 //! custodian's session reads (§17.5: the endpoint never receives a secret value).
 use crate::{Error, Result};
-#[cfg(feature = "egress-proxy")]
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-#[cfg(feature = "egress-proxy")]
-use std::io::IoSliceMut;
-#[cfg(feature = "egress-proxy")]
-use std::os::fd::OwnedFd;
 use std::{
-    io::IoSlice,
+    io::{IoSlice, IoSliceMut},
     mem::MaybeUninit,
     net::TcpListener,
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 const LISTENER: u8 = b'L';
@@ -40,7 +35,6 @@ fn send_fd(socket: impl AsFd, descriptor: BorrowedFd<'_>, tag: u8) -> Result<()>
     Ok(())
 }
 
-#[cfg(feature = "egress-proxy")]
 fn receive_fd(socket: impl AsFd, tag: u8) -> Result<OwnedFd> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -76,7 +70,8 @@ pub(crate) fn send(socket: impl AsFd, listener: &TcpListener) -> Result<()> {
     send_fd(socket, listener.as_fd(), LISTENER)
 }
 
-#[cfg(feature = "egress-proxy")]
+/// Receive the loopback listener a confined program's launcher made in the program's own network
+/// namespace.
 pub(crate) fn receive(socket: impl AsFd) -> Result<TcpListener> {
     let listener = TcpListener::from(receive_fd(socket, LISTENER)?);
     if !listener.local_addr()?.ip().is_loopback() {

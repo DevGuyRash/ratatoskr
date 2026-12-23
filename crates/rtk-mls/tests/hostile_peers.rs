@@ -176,14 +176,19 @@ fn authenticated_aad_mismatch_and_corrupted_ciphertext_are_rejected() {
 
 #[test]
 fn authenticated_requirement_stripping_and_profile_changes_are_refused() {
-    for change in 0..3 {
+    // The last two turn a sealed space transparent and a transparent one sealed (§6.2).
+    let transparent: rtk_types::CapabilityId = "space.transparent".parse().unwrap();
+    for change in 0..5 {
         let w = World::new();
         let mut alice = w.device(1);
         let mut bob = w.device(2);
-        let policy = GroupPolicy {
+        let mut policy = GroupPolicy {
             required: ["register".parse().unwrap()].into(),
             ..Default::default()
         };
+        if change == 4 {
+            policy.required.insert(transparent.clone());
+        }
         let group = alice.create(&w, space(), policy.clone());
         invite(&w, group, &mut alice, &mut bob);
         let header = alice.header(space());
@@ -198,6 +203,10 @@ fn authenticated_requirement_stripping_and_profile_changes_are_refused() {
             changed.required.clear();
         } else if change == 1 {
             changed.profile = Profile::LongTermConfidential;
+        } else if change == 3 {
+            changed.required.insert(transparent.clone());
+        } else if change == 4 {
+            changed.required.remove(&transparent);
         }
         let exts = if change == 2 {
             mls::Extensions::default()

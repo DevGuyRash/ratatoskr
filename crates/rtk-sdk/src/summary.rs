@@ -5,14 +5,9 @@ use crate::{Compose, OutboxId, Result, SdkError};
 use rtk_delivery::{SummaryMembership, SummaryProducer, TaintLineage};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
-use serde::{Deserialize, Serialize};
 
-pub const CONTROL: &str = "rtk-sdk.summary";
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SummaryContent {
-    pub text: String,
-    pub lineage: TaintLineage,
-}
+pub use rtk_delivery::{SUMMARY_CONTROL as CONTROL, SummaryContent};
+
 impl Endpoint {
     /// Seal an endpoint-produced summary with verified source lineage and the strictest source retention (§6.6).
     pub async fn summarize(

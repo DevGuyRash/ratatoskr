@@ -17,7 +17,7 @@ use parties::*;
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::LinkCreate;
 use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus};
-use rtk_types::{ConfidentialityLabel, DurationMs, LinkId, LinkLevel, Outcome, SpaceId, ThreadId};
+use rtk_types::{ConfidentialityLabel, DurationMs, LinkLevel, Outcome, SpaceId, ThreadId};
 use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

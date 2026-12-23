@@ -455,7 +455,7 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let devices = crate::facts::load(ctx.tx, principal)?
                 .ok_or(Outcome::NotAdmitted)?
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             match crate::ceremony::complete(
                 &pending,
                 &confirmation,

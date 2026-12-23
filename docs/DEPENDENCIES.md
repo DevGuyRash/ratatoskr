@@ -62,10 +62,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `time`
 
 - **Version · license:** 0.3.55 · `MIT OR Apache-2.0`
-- **Why:** formats and parses CloudEvents RFC 3339 timestamps and renders burned-evidence attestation times in `rtk-retention`, while keeping the injected `rtk_types::Timestamp` as the only source of time. The shortener client in `rtk-links` uses it to format shlink RFC 3339 validUntil values and parse returned expiry for reconciliation. The `rtk-store/object-journal` I/O adapter also uses it for S3 compliance-retention deadlines and verification of returned retention timestamps; the shared S3 fixture uses it in `rtk-store-pg` tests to emit retention and Last-Modified timestamps. The custodian’s `adapter-aws` feature uses bounded UTC calendar conversion of the injected timestamp for AWS SigV4 signing scopes, without wall-clock access or secret parsing.
+- **Why:** formats and parses CloudEvents RFC 3339 timestamps and renders burned-evidence attestation times in `rtk-retention`, while keeping the injected `rtk_types::Timestamp` as the only source of time. The shortener client in `rtk-links` uses it to format shlink RFC 3339 validUntil values and parse returned expiry for reconciliation. The `rtk-store/object-journal` I/O adapter also uses it for S3 compliance-retention deadlines and verification of returned retention timestamps; the shared S3 fixture uses it in `rtk-store-pg` tests to emit retention and Last-Modified timestamps. `rtk-net`’s `sigv4` feature, which the custodian’s `adapter-aws` and the broker’s object-store journal use, converts the injected timestamp to the UTC calendar date of an AWS SigV4 signing scope, without wall-clock access or secret parsing.
 - **Alternatives considered:** `chrono` (larger dependency surface); hand-written RFC 3339 parsing (rejected: standards-compliant offsets and fractional seconds need a maintained parser); a local Gregorian calendar implementation or a second date library for SigV4 (unnecessary protocol risk or dependency surface).
 - **Attack surface:** parses untrusted timestamp strings under the CloudEvents field-size bound and bounded S3 response headers and shortener responses; pure Rust with no network or native code; actively maintained; ownership: time-rs project.
-- **Features:** `default-features = false`; `formatting`, `parsing`, `std`. Optional in `rtk-custodian`, enabled only by `adapter-aws`.
+- **Features:** `default-features = false`; `formatting`, `parsing`, `std`. Optional in `rtk-net`, enabled only by `sigv4`.
 
 ### `serde`
 
@@ -578,7 +578,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `reqwest`
 
 - **Version · license:** 0.13.5 · `MIT OR Apache-2.0`
-- **Why:** the optional object journal accepts a preconfigured HTTP client for object storage. The test fixtures also use this client. Production webhook egress in `rtk-net` uses `hyper` directly.
+- **Why:** the test fixtures and load clients use it. No shipped crate does: every outbound connection, the object-store journal's included, goes through `rtk-net`, which uses `hyper` directly.
 - **Alternatives considered:** `hyper` client with a custom connector (more code, full control of the pinned address); `ureq` (blocking).
 - **Attack surface:** privileged position — talks to arbitrary external servers and carries injected credentials; unsafe/native — 5 `unsafe` sites, aws-lc beneath; reachable code — response parsing (no decompression features are enabled); `rtk-net` must also disable environment proxies (`no_proxy()`) so the pinned address is the one dialed; publishers — 127 crates beneath it; maintenance — very active; ownership — Sean McArthur.
 - **Features:** `default-features = false`; `rustls`. Only `rtk-testkit` enables `stream` for streaming responses. The W8 load client in `rtk-e2e` enables `blocking` so its isolated build can run without Tokio signal handling in X2.
@@ -629,7 +629,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `mdns-sd`
 
 - **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
-- **Why:** mDNS LAN discovery (`rtkd-core` feature).
+- **Why:** mDNS LAN discovery (`rtkd-core` feature `lan`, on by default in `rtkd`).
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
 - **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.

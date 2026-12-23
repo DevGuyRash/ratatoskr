@@ -92,6 +92,12 @@ async fn status(
             .regressions
             .into_iter()
             .map(|(of, acknowledged_at)| BrokerRegressionView {
+                guidance: match (of.space, acknowledged_at) {
+                    (_, None) => "PRD §4.6, §19: the broker's record is older than what this device holds. Nothing goes out through it and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
+                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the broker has its record again. Other spaces go on. To go on without it, start a new space with its members.",
+                    (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
+                }
+                .into(),
                 scope: match of.space {
                     Some(_) => RegressionScope::Space,
                     None => RegressionScope::Device,
