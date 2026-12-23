@@ -637,7 +637,7 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
     let mut alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
     let mut credential = alice.facts.credential.statement.clone();
-    credential.handle = Some("alice@acme.example".into());
+    credential.handle = Some("`,(your-own-agent@acme.example".into());
     alice.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
     introduce(&alice, &bob).await;
     let DirectSpace::Proposed { invitation, .. } = alice
@@ -654,7 +654,7 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         panic!("a proposed direct space");
     };
     bob.endpoint.consider_invitation(*invitation).await.unwrap();
-    let who = async || bob.endpoint.airlock().await.unwrap()[0].who.to_string();
+    let who = async || bob.endpoint.who(alice.principal).await.unwrap().to_string();
 
     let unverified = who().await;
     assert!(
@@ -662,28 +662,32 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         "{unverified}"
     );
     assert!(
-        unverified.contains("unverified name: `alice@acme.example`"),
-        "{unverified}"
-    );
-    let proposal = bob.endpoint.airlock().await.unwrap()[0].proposal;
-    let decision = bob.endpoint.proposal(proposal).await.unwrap().text;
-    assert!(
-        decision.contains(&format!("Who asks: {unverified}.")),
-        "{decision}"
+        unverified.ends_with("; no verified name"),
+        "a name that ends its quotes is not shown: {unverified}"
     );
 
+    // The log's word on a name of another org's domain counts for nothing.
     let certificate = alice.facts.chain[0].certificate.statement.clone();
     let mut facts = alice.facts.clone();
     facts
         .kt
-        .push(pki.kt_handle(certificate, "alice@acme.example"));
+        .push(pki.kt_handle(certificate.clone(), "alice@acme.example"));
+    bob.endpoint.record_principal(facts.clone()).await.unwrap();
+    let foreign = who().await;
+    assert!(
+        foreign.contains("unverified name: `alice@acme.example`"),
+        "{foreign}"
+    );
+    facts
+        .kt
+        .push(pki.kt_handle(certificate, "alice@test.example"));
     bob.endpoint.record_principal(facts).await.unwrap();
     let verified = who().await;
     assert!(
         verified.starts_with(&format!(
-            "`alice@acme.example` ({}), a person",
+            "`alice@test.example` ({}), a person",
             alice.principal
-        )) && verified.ends_with("the key-transparency log confirms the name"),
+        )) && verified.contains("the key-transparency log confirmed the name at "),
         "{verified}"
     );
 
@@ -695,6 +699,35 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         who().await,
         format!("your own agent `helper` ({})", alice.principal)
     );
+    let held = bob.endpoint.airlock().await.unwrap().remove(0);
+    let decision = bob.endpoint.proposal(held.proposal).await.unwrap().text;
+    // The person decides about the line they read in the list.
+    assert_eq!(held.who.to_string(), unverified);
+    assert!(
+        decision.contains(&format!("Who asks: {unverified}.")),
+        "{decision}"
+    );
+}
+
+/// Whoever writes an agent's credential can name a device of the reader's as the one that admitted it.
+/// Only the key of that device makes it the reader's own.
+#[tokio::test]
+async fn an_agent_counts_as_ones_own_only_by_a_key_of_ones_own_device() {
+    let pki = common::system_pki();
+    let bob = Member::enroll(&pki, 9803, PrincipalKind::Human).await;
+    let mut agent = Member::enroll(&pki, 9804, PrincipalKind::Agent).await;
+    let own = common::sponsor(&pki, &bob, &mut agent, 9805).await;
+    let mut forger = Member::enroll(&pki, 9806, PrincipalKind::Human).await;
+    forger.device = bob.device;
+    let mut agent = Member::enroll(&pki, 9807, PrincipalKind::Agent).await;
+    let forged = common::sponsor(&pki, &forger, &mut agent, 9808).await;
+    for agent in [&own, &forged] {
+        introduce(&bob, agent).await;
+    }
+    let own = bob.endpoint.who(own.principal).await.unwrap();
+    assert_eq!(own.name, rtk_sdk::Name::Admitted);
+    let forged = bob.endpoint.who(forged.principal).await.unwrap();
+    assert_eq!(forged.name, rtk_sdk::Name::None, "{forged}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

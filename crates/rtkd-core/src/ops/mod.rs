@@ -143,7 +143,9 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, endpoint.kt_reader().await.ok()))
+                // Without the log an exchange waits: nothing else says who the others are.
+                let kt = endpoint.kt_reader().await.ok()?;
+                Some((client, Some(kt)))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(

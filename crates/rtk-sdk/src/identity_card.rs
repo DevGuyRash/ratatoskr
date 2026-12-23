@@ -350,6 +350,21 @@ pub(crate) fn introductions(
     })
 }
 
+/// The members `welcome` introduces: in it, and at the broker as [`Endpoint::meet_members`] read them.
+pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTreeSet<PrincipalId>> {
+    let mut introduced: BTreeSet<_> = welcome
+        .introductions
+        .iter()
+        .map(IdentityCard::principal)
+        .collect();
+    if let Some(place) = &welcome.stored {
+        let met: Vec<(PrincipalId, Vec<DeviceId>)> =
+            ctx.tx.get(MET, &place.hash)?.unwrap_or_default();
+        introduced.extend(met.into_iter().map(|(member, _)| member));
+    }
+    Ok(introduced)
+}
+
 /// Whether a Welcome with these introductions can be carried: `mls` is the size of its MLS part.
 /// Nobody is added who could not be sent it (§4.3).
 pub(crate) fn require_carried(
@@ -585,7 +600,8 @@ impl Endpoint {
     ///
     /// `policy-input-stale` while the log does not answer for all of them. `not-admitted` when it no
     /// longer lists a device a card shows as active: the Welcome is for a group that had it, so asking
-    /// again helps once the space has removed that device.
+    /// again helps once the space has removed that device. One it lists under another key changed its
+    /// key since the card was made, which the space tells its members.
     pub async fn meet_members<B: BlobTransport>(
         &self,
         welcome: &crate::Welcome,
@@ -625,7 +641,11 @@ impl Endpoint {
                     continue;
                 };
                 for device in devices {
-                    if !facts.lists(ctx.tx, device, ctx.now, &ctx.inner.trust)? {
+                    let listed = facts.newest_lookup().is_some_and(|proof| {
+                        let mut listed = proof.lookup.entry.devices.iter();
+                        listed.any(|listed| listed.device == device)
+                    });
+                    if !listed {
                         tracing::warn!(target: "rtk_sdk", principal = %member, %device, "the log no longer lists a device of a member; asking to join again works once the space has removed it");
                         return Err(Outcome::NotAdmitted.into());
                     }

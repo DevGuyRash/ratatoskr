@@ -1317,6 +1317,8 @@ struct AirlockEntry {
     invitation: Signed<Invitation>,
     until: Timestamp,
     introduction: bool,
+    /// Who sent it, as the proposal says: the list and the decision show one line.
+    who: crate::Who,
     proposal: rtk_types::ProposalId,
 }
 
@@ -1730,7 +1732,7 @@ impl Endpoint {
                 items.push(AirlockItem {
                     space: statement.space,
                     inviter: statement.inviter,
-                    who: crate::Who::of(ctx, statement.inviter)?,
+                    who: entry.who.clone(),
                     introduction: entry.introduction,
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
@@ -3367,10 +3369,11 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
             // controller decides in a ceremony over the typed proposal kept here.
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
+            let who = crate::Who::of(ctx, statement.inviter)?;
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
-                        sender: crate::Who::of(ctx, statement.inviter)?,
+                        sender: who.clone(),
                         invitation_digest: invitation_digest(&invitation)?,
                         space: statement.space,
                     },
@@ -3379,7 +3382,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
                         space: statement.space,
-                        inviter: crate::Who::of(ctx, statement.inviter)?,
+                        inviter: who.clone(),
                         direct,
                         invitation_digest: invitation_digest(&invitation)?,
                         policy: statement.policy.clone(),
@@ -3395,6 +3398,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                     invitation: invitation.clone(),
                     until,
                     introduction,
+                    who,
                     proposal: proposal.id,
                 },
             )?;
@@ -4453,6 +4457,7 @@ pub(crate) fn remove_device(
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
+    let introduced = crate::identity_card::introduced(ctx, &welcome)?;
     for card in std::mem::take(&mut welcome.introductions) {
         card.take_member(ctx)?;
     }
@@ -4581,6 +4586,18 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     if let Err(error) = joined {
         tracing::warn!(target: "rtk_sdk", "Welcome discarded unprocessed");
         return Err(error);
+    }
+    // Whoever admits a newcomer introduces every member. One it leaves out would be judged by what
+    // this device happens to hold, however old. A device that returns met them before, and so did the
+    // survivors of a space (§7.7).
+    if previous.is_none() && statement.policy.recovery.is_none() {
+        let me = ctx.principal()?;
+        for member in roster(ctx, space)? {
+            if member.principal != me && !introduced.contains(&member.principal) {
+                tracing::warn!(target: "rtk_sdk", principal = %member.principal, "a Welcome does not introduce a member");
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
     }
     // The group joined is at the epoch the authenticated commit produced.
     let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;

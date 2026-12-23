@@ -468,8 +468,8 @@ impl Endpoint {
     }
 
     /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of. `false`
-    /// when that is so and the log was asked too short a time ago to be asked again: what is held is
-    /// then no word of the log's.
+    /// when what is held then is no word of the log's: it was asked too short a time ago to be asked
+    /// again, or whoever answers for it still shows what it said before.
     pub(crate) async fn refresh_aged_lookup(
         &self,
         source: &KtSource,
@@ -483,10 +483,15 @@ impl Endpoint {
                 Ok((current, !current && ask_again(ctx, principal)?))
             })
             .await?;
-        if due {
-            self.refresh_principal_kt(source, principal).await?;
+        if !due {
+            return Ok(current);
         }
-        Ok(current || due)
+        self.refresh_principal_kt(source, principal).await?;
+        self.run(move |ctx| {
+            Ok(crate::facts::load(ctx.tx, principal)?
+                .is_some_and(|facts| facts.log_recent(ctx.now, &ctx.inner.trust)))
+        })
+        .await
     }
 
     /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh
@@ -536,7 +541,7 @@ impl Endpoint {
 
     /// Read the lookups of those `principals` again whose held one is too old for an admission to rest
     /// on (§4.3 check (b)), and say how many still are.
-    pub(crate) async fn refresh_old_lookups(
+    pub async fn refresh_old_lookups(
         &self,
         source: &KtSource,
         principals: Vec<rtk_types::PrincipalId>,
