@@ -3751,7 +3751,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
-pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
     for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
@@ -3779,8 +3779,13 @@ pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 impl Endpoint {
     /// Decide again what waits in the airlock after the consent in force changed.
-    pub async fn reconsider_airlock(&self) -> Result<()> {
-        self.run_changed(reconsider_airlock).await
+    ///
+    /// The consent it follows from stands already: an invitation this endpoint can no longer read
+    /// goes on waiting, and never keeps a person from blocking somebody.
+    pub async fn reconsider_airlock(&self) {
+        if let Err(error) = self.run_changed(reconsider_airlock).await {
+            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "what waits in the airlock could not be decided again");
+        }
     }
 }
 

@@ -615,11 +615,11 @@ impl Endpoint {
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
-            crate::space::reconsider_airlock(ctx)
+            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
-        .await
+        .await?;
+        self.reconsider_airlock().await;
+        Ok(())
     }
 
     /// Apply a routine controller statement at this endpoint: a controller-signed narrowing or

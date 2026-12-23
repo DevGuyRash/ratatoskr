@@ -627,9 +627,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         }
     }
     text.push_str(&format!(
-        "Proposal {}; decide before {} (milliseconds since the epoch).\n",
+        "Proposal {}; decide before {}.\n",
         proposal.id,
-        proposal.expiry.as_millis()
+        proposal.expiry.rfc3339()
     ));
     Ok(text)
 }
