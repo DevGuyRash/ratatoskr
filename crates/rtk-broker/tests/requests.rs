@@ -29,6 +29,7 @@ use rtk_types::{
 
 on_both! {
     a_commit_yields_only_to_a_change_of_authority => overtaken_commit;
+    a_change_of_authority_counts_by_what_its_sender_could_do_then => overtaken_by_former_editors;
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
@@ -152,6 +153,82 @@ async fn overtaken_commit(env: Env) {
     let accepted = owner.call(&removal(change, None)).await;
     open_or_refusal::<SendAccepted>(&accepted).unwrap();
     for client in [owner, mallory, editor] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// The editor's right is gone by the time a commit comes that its control overtook, and the space's
+/// creator gave up administering it. What both sent still counts: they could change authority then.
+async fn overtaken_by_former_editors(env: Env) {
+    use rtk_broker::policy::Departure;
+    use rtk_broker::wire::{CommitBasis, PolicyChange};
+    let broker = env.start(Start::default()).await;
+    let ids = [env.org.identity(), env.org.identity(), env.org.identity()];
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut admin = Client::connect(broker.addr, &env.ca, &ids[1]).await;
+    let mut editor = Client::connect(broker.addr, &env.ca, &ids[2]).await;
+    let mut policy = SpacePolicy::new_private(ids[0].principal);
+    for (id, rights) in [
+        (
+            &ids[1],
+            ["send", "read", "remove", "space:admin"].as_slice(),
+        ),
+        (&ids[2], ["send", "read", "role:edit"].as_slice()),
+    ] {
+        let name = id.principal.to_string();
+        let rights = rights.iter().copied().map(right).collect();
+        policy.roles.insert(name.clone(), rights);
+        policy
+            .assignments
+            .insert(id.principal, BTreeSet::from([name]));
+    }
+    let members = &mut [&mut admin, &mut editor];
+    let (space, added) = space_with_policy(&mut owner, policy.clone(), members).await;
+    let control = |id: &Identity, generation, body: &[u8]| {
+        let header = altered_header(id, space, &Spec::text(), body, |header| {
+            header.kind = Kind::Control;
+            header.op_class = OpClass::Control;
+            header.policy_generation = generation;
+        });
+        message_with(header, space, 1, body)
+    };
+    let removal = |after: u64, generation| {
+        let mut removal = commit(&ids[1], space, 1, generation, &[], &[ids[2].device]);
+        let (after, until) = (Seq(after), None);
+        removal.rests_on = Some(CommitBasis { after, until });
+        removal
+    };
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+
+    let sent = control(&ids[2], Generation(1), b"a tightening");
+    let edit = position(open_or_refusal(&editor.call(&sent).await).unwrap());
+    let gone = |name: &str| Departure {
+        withheld: BTreeSet::from([right(name)]),
+        ..Default::default()
+    };
+    let mut next = policy.with_departures(&std::collections::BTreeMap::from([
+        (ids[0].principal, gone("space:admin")),
+        (ids[2].principal, gone("role:edit")),
+    ]));
+    next.generation = Generation(2);
+    let change = PolicyChange {
+        space,
+        policy: next,
+    };
+    open_or_refusal::<AuthorityAck>(&admin.call(&change).await).unwrap();
+    let refusal = refused(&admin.call(&removal(added, Generation(2))).await);
+    assert_eq!(refusal, Outcome::EpochStale);
+    let sent = control(&ids[0], Generation(2), b"a snapshot");
+    let snapshot = position(open_or_refusal(&owner.call(&sent).await).unwrap());
+    let refusal = refused(&admin.call(&removal(edit, Generation(2))).await);
+    assert_eq!(refusal, Outcome::EpochStale);
+    // What the former editor sends now holds up its removal no longer.
+    let sent = control(&ids[2], Generation(2), b"and again");
+    open_or_refusal::<SendAccepted>(&editor.call(&sent).await).unwrap();
+    let accepted = admin.call(&removal(snapshot, Generation(2))).await;
+    open_or_refusal::<SendAccepted>(&accepted).unwrap();
+    for client in [owner, admin, editor] {
         client.close().await;
     }
     broker.stop().await;
