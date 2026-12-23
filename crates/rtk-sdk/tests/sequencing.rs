@@ -734,6 +734,36 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_on_postg
     a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
 }
 
+/// A message this device cannot open is lost alone: its place says why, and its sender's chain, which
+/// its signed header carries on, accuses nobody (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_does_not_open_is_lost_alone() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, 561, 3).await;
+    let mut damaged = logged(&broker, sent[1]).await;
+    *damaged.mls.last_mut().unwrap() ^= 1;
+    for item in [
+        logged(&broker, sent[0]).await,
+        damaged,
+        logged(&broker, sent[2]).await,
+    ] {
+        bob.endpoint.process_delivery(item).await.unwrap();
+    }
+    for (message, expected) in sent.iter().zip([
+        HistoryStatus::Validated,
+        HistoryStatus::Denied(Outcome::DecryptFailed),
+        HistoryStatus::Validated,
+    ]) {
+        assert_eq!(status(&bob, space, *message).await, Some(expected));
+    }
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    a.close().await;
+}
+
 /// The declaration an org makes of a member's device reaches the others in a message of their space
 /// (§12.1, §12.9), and other items may wait for what it says. They are tried after that message, in
 /// every space, and never from inside it: applied twice, it would count twice in its sender's chain,
