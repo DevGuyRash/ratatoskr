@@ -110,7 +110,9 @@ pub use recovery::{
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };
-pub use renewal::{CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, renewal_due, renews};
+pub use renewal::{
+    CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
+};
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
     RevocationRecord, RevocationTarget, StatementStatus, classify_statement, require_role,

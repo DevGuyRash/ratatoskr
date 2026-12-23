@@ -221,7 +221,11 @@ async fn open_local(
         Err(error) => return Err(error.into()),
     };
     // The root renewed the certificate of the key this authority signs with (§4.1).
-    let config = if identity.authority.renews(&config.statement.authority) {
+    let named = &config.statement.authority;
+    let config = if named != &identity.authority
+        && named.key == identity.authority.key
+        && named.issued_at == identity.authority.issued_at
+    {
         let renewed = Signed::sign(
             OrgConfiguration {
                 version: config.statement.version.saturating_add(1),
@@ -276,7 +280,10 @@ async fn open_local(
     let needs_adoption = match authority.principal(runtime.principal()).await {
         Ok(record) => {
             let held = &record.enrollment.credential.statement;
-            if rtk_identity::renews(held, &identity.credential.statement) {
+            let now = runtime.endpoint().now();
+            if rtk_identity::replaces(held, &identity.credential.statement, now)
+                && held.expiry != identity.credential.statement.expiry
+            {
                 // The handle lives here alone, so the renewal is said again with it.
                 let mut next = identity.credential.statement.clone();
                 next.handle.clone_from(&held.handle);
@@ -285,13 +292,14 @@ async fn open_local(
                     .signing_key(crate::endpoint::AUTHORITY_KEY)
                     .map_err(domain)?
                     .ok_or_else(|| Error::denied("local identity authority"))?;
-                authority
-                    .record_renewal(rtk_identity::CredentialRenewal {
-                        credential: Signed::sign(next, &signer).map_err(domain)?,
-                        authority: identity.authority.clone(),
-                    })
-                    .await
-                    .map_err(domain)?;
+                let renewal = rtk_identity::CredentialRenewal {
+                    credential: Signed::sign(next, &signer).map_err(domain)?,
+                    authority: identity.authority.clone(),
+                };
+                // What it holds otherwise stays usable without the later credential.
+                if let Err(error) = authority.record_renewal(renewal).await {
+                    tracing::warn!(target: "rtk_service", %error, "this org's authority did not take its principal's renewed credential");
+                }
             }
             false
         }

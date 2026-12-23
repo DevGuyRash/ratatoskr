@@ -203,13 +203,15 @@ fn authority_record(
     }
 }
 
-/// Whether `event` renews a principal credential.
-fn renews_credential(event: &AuthorityEvent) -> bool {
-    matches!(event, AuthorityEvent::IdentityRecord { record, .. }
-    if matches!(
-        rtk_identity::IdentityRecord::decode(record),
-        Ok(rtk_identity::IdentityRecord::Renewal(_))
-    ))
+/// The renewed principal credential `event` carries, if it is one.
+fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCredential> {
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match rtk_identity::IdentityRecord::decode(record) {
+        Ok(rtk_identity::IdentityRecord::Renewal(renewal)) => Some(renewal.credential.statement),
+        _ => None,
+    }
 }
 
 /// Whether `announcement` is what the device `certificate` admits says of its own recovery.
@@ -306,13 +308,15 @@ where
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7).
-    if renews_credential(&submit.event)
-        && shared
-            .journals
-            .authority_state(scope, crate::journal::revoked_principal_key())
-            .await?
-            .is_some()
+    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7). One that a
+    // clock far ahead renewed is taken by nobody whose clock is right, so it is not journaled.
+    if let Some(renewed) = renewed_credential(event)
+        && (rtk_identity::overlong(renewed.expiry, shared.now())
+            || shared
+                .journals
+                .authority_state(scope, crate::journal::revoked_principal_key())
+                .await?
+                .is_some())
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
