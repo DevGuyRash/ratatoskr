@@ -919,15 +919,16 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     say(&ada, &space, "welcome back");
     hears(&new, "welcome back");
     // Whoever has the lost computer gets nothing with it any more.
-    let list = json!({ "principal": petra_id }).to_string();
     let devices = || {
-        let listed = new.done(&["device", "list", "--args", &list]);
-        listed["items"].as_array().unwrap().len()
+        let listed = new.done(&["device", "list", &petra_id]);
+        listed["items"].as_array().unwrap().clone()
     };
+    let lost = lost.as_str().unwrap();
     let before = devices();
-    let revoke = json!({ "device": lost }).to_string();
-    new.done(&["device", "revoke", "--args", &revoke]);
-    assert_eq!(devices(), before - 1);
+    assert!(before.iter().any(|item| item["device"] == lost));
+    assert!(before.iter().any(|item| item["this_device"] == true));
+    new.done(&["device", "revoke", lost]);
+    assert!(devices().iter().all(|item| item["device"] != lost));
     new_daemon.stop();
     ada_daemon.stop();
     running.stop();
