@@ -28,7 +28,7 @@ Each `--state-dir` is private to its party. The keys in it are encrypted for tha
 
 Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library and the file of the channel it is updated from. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
 
-**Every file in `packages.json` is a line of its own, with its own log.** A release signature covers a version and a digest, not a name. The log's origin tells the lines apart, because an installation pins it. Two lines that shared an origin would let the download server offer the gateway as an update of the daemon. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with `rtkd` and `rtk-gateway` for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
+**Every file in `packages.json` is a line of its own, with its own log.** A release signature names the log, the generation of the signers, the version and the digest. The log's name keeps the lines apart: nobody, the log's operator included, can offer the gateway as an update of the daemon. The generation keeps a change of signers from being hidden. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with `rtkd` and `rtk-gateway` for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
 
 Build the Linux packages on the oldest distribution they should run on. A package requires the C library version its programs were linked with, and refuses to install on an older one.
 
@@ -70,7 +70,7 @@ Build the Linux packages on the oldest distribution they should run on. A packag
    cargo xtask package target/xtask-auditable/release packages release/channels/PLATFORM
    ```
 
-   They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, they sign their own copy, with the version that file lists: `rtkd release sign --state-dir DIR --artifact FILE --version N > NAME.sig`.
+   They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, they sign their own copy, with the version that file lists: `rtkd release sign --state-dir DIR --channel release/channels/PLATFORM/NAME.rce --artifact FILE --version N > NAME.sig`.
 5. For SC-2 on Linux, one signer runs the `system_install` proof on the exact `rtkd` ([how](../crates/rtk-e2e/tests/system_install.rs)) and shares its result. Each signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF`, the later ones with the first one's `--issued-at`. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
 6. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
 7. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust.
@@ -99,7 +99,7 @@ The remaining signers must still reach the threshold.
 
 1. Join the next set: `rtkd release signers --threshold 2 --signer ... --replaces signers.json > next.json`.
 2. Each signer who stays runs `rtkd release sign-rotation --state-dir DIR --current signers.json --next next.json`.
-3. The next set signs a release. The log operator publishes it with `--rotation` for each statement from step 2. Installations take on the change with that release.
+3. The next set signs a release, with `--signers next.json`, because the channel files keep naming the first set. The log operator publishes it with `--rotation` for each statement from step 2. Installations take on the change with that release.
 
 Keep the first `signers.json` in the channel files. Every published package carries all changes since then, and an installation refuses a channel file whose signers, log or witnesses differ from the one it pinned. Replacing a witness therefore needs a newly pinned installation: the logged change of witnesses that §25 A2 describes is in `rtk-kt`, but the update command does not follow it yet.
 

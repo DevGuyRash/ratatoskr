@@ -83,12 +83,14 @@ impl ReleaseSignerSet {
         }
         Ok(())
     }
+    /// Whether the threshold of this generation released `artifact` in the log `origin`.
     pub fn verify_release(
         &self,
+        origin: &str,
         artifact: &ReleaseArtifact,
         signatures: &[ReleaseSignature],
     ) -> Result<(), KtError> {
-        self.verify(RELEASE, artifact, signatures)
+        self.verify(RELEASE, &(origin, self.generation, artifact), signatures)
     }
     /// Keys removed by the rotation do not contribute to its remaining threshold.
     pub fn accept_rotation(
@@ -119,11 +121,17 @@ fn sign<T: Serialize + ?Sized>(
         signature: key.sign(class, value)?,
     })
 }
+/// Release `artifact` in the log `origin`, as one of the signers of `generation`. The origin keeps
+/// the log's operator from offering one package line as another. The generation keeps a server
+/// from hiding that the signers changed: who does not know of the change cannot verify what the
+/// next signers release.
 pub fn sign_release(
     key: &SigningKey,
+    origin: &str,
+    generation: u64,
     artifact: &ReleaseArtifact,
 ) -> Result<ReleaseSignature, KtError> {
-    sign(key, RELEASE, artifact)
+    sign(key, RELEASE, &(origin, generation, artifact))
 }
 pub fn sign_release_signer_rotation(
     key: &SigningKey,
@@ -141,24 +149,37 @@ pub struct DowngradeStatement {
     pub signatures: Vec<ReleaseSignature>,
 }
 impl DowngradeStatement {
-    pub fn verify(&self, set: &ReleaseSignerSet) -> Result<(), KtError> {
+    pub fn verify(&self, set: &ReleaseSignerSet, origin: &str) -> Result<(), KtError> {
         if self.to_version >= self.from_version {
             return Err(KtError::ReleaseRollbackRefused);
         }
         set.verify(
             DOWNGRADE,
-            &(self.from_version, self.to_version, self.digest),
+            &(
+                origin,
+                set.generation,
+                self.from_version,
+                self.to_version,
+                self.digest,
+            ),
             &self.signatures,
         )
         .map_err(|_| KtError::ReleaseRollbackRefused)
     }
 }
+/// Let installations of version `from` go back to `artifact`, in the scope of [`sign_release`].
 pub fn sign_downgrade(
     key: &SigningKey,
+    origin: &str,
+    generation: u64,
     from: u64,
     artifact: &ReleaseArtifact,
 ) -> Result<ReleaseSignature, KtError> {
-    sign(key, DOWNGRADE, &(from, artifact.version, artifact.digest))
+    sign(
+        key,
+        DOWNGRADE,
+        &(origin, generation, from, artifact.version, artifact.digest),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +220,7 @@ pub fn verify_release_update(
     release_origin: &str,
     release_log_key: &crate::TransparencyPublicKey,
 ) -> Result<(), KtError> {
-    signer_set.verify_release(&update.artifact, &update.signatures)?;
+    signer_set.verify_release(release_origin, &update.artifact, &update.signatures)?;
     if update.artifact.version < installed_version {
         let downgrade = update
             .downgrade
@@ -211,7 +232,7 @@ pub fn verify_release_update(
         {
             return Err(KtError::ReleaseRollbackRefused);
         }
-        downgrade.verify(signer_set)?;
+        downgrade.verify(signer_set, release_origin)?;
     }
     let leaf: ReleaseLogLeaf = rtk_codec::from_slice(&update.log_leaf)?;
     if leaf.artifact != update.artifact {

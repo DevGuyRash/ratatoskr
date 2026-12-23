@@ -138,12 +138,16 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         signatures: vec![
             sign_downgrade(
                 &key(7, KeyClass::ReleaseSigner),
+                support::ORIGIN,
+                0,
                 2,
                 &offered.update.artifact,
             )
             .unwrap(),
             sign_downgrade(
                 &key(8, KeyClass::ReleaseSigner),
+                support::ORIGIN,
+                0,
                 2,
                 &offered.update.artifact,
             )
@@ -328,7 +332,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &path("s3.key"),
         ],
     );
-    let channel = |package: &str, output: &str| {
+    let channel = |origin: &str, package: &str, output: &str| {
         run(&[
             "release",
             "channel",
@@ -357,25 +361,40 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         ])
         .unwrap();
     };
-    channel("1", &path("channel.rce"));
-    channel("3", &path("later.rce"));
+    channel(origin, "1", &path("channel.rce"));
+    channel(origin, "3", &path("later.rce"));
+    channel(
+        "release.example/rtk-gateway/test",
+        "1",
+        &path("gateway.rce"),
+    );
 
-    let sign = |party: &str, version: &str| {
+    let sign_in = |party: &str, version: &str, channel: &str, signers: &str| {
         let artifact = path(&format!("package{version}"));
         std::fs::write(&artifact, format!("package bytes {version}")).unwrap();
-        save(
-            &format!("{party}.sig{version}"),
-            &[
-                "release",
-                "sign",
-                "--state-dir",
-                &path(party),
-                "--artifact",
-                &artifact,
-                "--version",
-                version,
-            ],
-        )
+        run(&[
+            "release",
+            "sign",
+            "--state-dir",
+            &path(party),
+            "--channel",
+            &path(channel),
+            "--signers",
+            signers,
+            "--artifact",
+            &artifact,
+            "--version",
+            version,
+        ])
+        .map(|printed| {
+            let file = path(&format!("{party}.sig{version}"));
+            std::fs::write(&file, printed).unwrap();
+            file
+        })
+    };
+    let signers_in_force = std::cell::RefCell::new(signers.clone());
+    let sign = |party: &str, version: &str| {
+        sign_in(party, version, "channel.rce", &signers_in_force.borrow()).unwrap()
     };
     let publish = |extra: &[&str]| {
         let mut arguments = vec!["release", "publish"];
@@ -414,12 +433,47 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     };
 
     assert!(publish(&[]).unwrap_err().contains("not-found"));
-    for parties in [&["s1"][..], &["s1", "s1"], &["s1", "s4"]] {
+    for parties in [&["s1"][..], &["s1", "s1"]] {
         assert!(
             release("1", parties).is_err(),
             "{parties:?} are not two of the three signers"
         );
     }
+    let publish_two = |first: &str, second: &str| {
+        let artifact = path("package1");
+        publish(&[
+            "--artifact",
+            &artifact,
+            "--signature",
+            first,
+            "--signature",
+            second,
+        ])
+    };
+    // A stranger can sign only as a member of a set of their own.
+    assert!(sign_in("s4", "1", "channel.rce", &signers).is_err());
+    let own_set = save(
+        "own.json",
+        &[
+            "release",
+            "signers",
+            "--threshold",
+            "2",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s4.key"),
+        ],
+    );
+    let stranger = sign_in("s4", "1", "channel.rce", &own_set).unwrap();
+    assert!(publish_two(&sign("s1", "1"), &stranger).is_err());
+    // What both signed for another line is not a release of this one, though the log's operator
+    // holds both logs.
+    let gateway = [
+        sign_in("s1", "1", "gateway.rce", &signers).unwrap(),
+        sign_in("s2", "1", "gateway.rce", &signers).unwrap(),
+    ];
+    assert!(publish_two(&gateway[0], &gateway[1]).is_err());
     assert!(!std::path::Path::new(&path("out/package.rce")).exists());
 
     let log_size = |printed: Vec<u8>| {
@@ -612,6 +666,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             )
         })
         .collect();
+    signers_in_force.replace(next.clone());
     let (package, first, second) = (path("package4"), sign("s2", "4"), sign("s4", "4"));
     let rotated = [
         "--artifact",
@@ -640,9 +695,10 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "repeating the interrupted command adds nothing"
     );
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
+    signers_in_force.replace(signers.clone());
     assert!(
         release("5", &["s2", "s3"]).is_err(),
-        "a removed signer no longer counts"
+        "a removed signer no longer counts, nor does the old set"
     );
 }
 

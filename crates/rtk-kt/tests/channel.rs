@@ -78,8 +78,20 @@ fn update(
     }
     ReleaseUpdate {
         signatures: vec![
-            sign_release(&signer(10, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            sign_release(&signer(11, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(
+                &signer(10, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                &artifact,
+            )
+            .unwrap(),
+            sign_release(
+                &signer(11, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                &artifact,
+            )
+            .unwrap(),
         ],
         artifact,
         log_leaf: leaf,
@@ -130,8 +142,22 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
         to_version: 1,
         digest: old.artifact.digest,
         signatures: vec![
-            sign_downgrade(&signer(10, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
-            sign_downgrade(&signer(11, KeyClass::ReleaseSigner), 2, &old.artifact).unwrap(),
+            sign_downgrade(
+                &signer(10, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                2,
+                &old.artifact,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(11, KeyClass::ReleaseSigner),
+                "release.example/log",
+                0,
+                2,
+                &old.artifact,
+            )
+            .unwrap(),
         ],
     });
     channel.accept(&old, b"version one", now).unwrap();
@@ -271,10 +297,28 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
         channel.accept(&release, b"rotated release", now),
         Err(KtError::ReleaseSignatureInvalid)
     );
-    release.signatures = keys[1..3]
-        .iter()
-        .map(|key| sign_release(key, &release.artifact).unwrap())
-        .collect();
+    let sign = |generation| {
+        keys[1..3]
+            .iter()
+            .map(|key| sign_release(key, &trust.origin, generation, &release.artifact).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (sign(0), sign(1));
+    // The signers that stayed cannot have released it before the change took effect.
+    release.signatures = before;
+    assert_eq!(
+        channel.accept(&release, b"rotated release", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    release.signatures = after;
+    // An installation that a server never told of the change does not accept what follows it.
+    let unaware = directory.path().join("unaware.db");
+    assert_eq!(
+        ReleaseChannel::open(&unaware, trust.clone())
+            .unwrap()
+            .accept(&release, b"rotated release", now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
     channel.accept(&release, b"rotated release", now).unwrap();
     drop(channel);
     assert_eq!(

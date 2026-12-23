@@ -94,10 +94,13 @@ fn signer(state: &Path) -> Result<SigningKey> {
         .ok_or_else(|| Error::refused(Outcome::NotFound, "release signer key"))
 }
 
-/// Sign the package at `artifact` as release `version`, and with `downgrade_from` also that an
-/// installation of that later version may go back to it.
+/// Sign the package at `artifact` as release `version` of the line that `channel` pins, and with
+/// `downgrade_from` also that an installation of that later version may go back to it. After a
+/// change of signers, `signers` is the set in force; the channel keeps naming the first.
 pub fn sign(
     state: &Path,
+    channel: &Path,
+    signers: Option<ReleaseSignerSet>,
     artifact: &Path,
     version: u64,
     downgrade_from: Option<u64>,
@@ -108,14 +111,23 @@ pub fn sign(
         ));
     }
     let key = signer(state)?;
+    let trust = read::<ReleaseConfiguration>(channel)?.trust;
+    let signers = signers.unwrap_or(trust.signers);
+    if !signers.keys.contains(&key.verifying_key()) {
+        return Err(Error::denied("this key is not one of the signers in force"));
+    }
+    let (origin, generation) = (trust.origin.as_str(), signers.generation);
     let artifact = ReleaseArtifact {
         version,
         digest: rtk_crypto::sha256(&std::fs::read(artifact)?),
     };
     Ok(SignedRelease {
-        signature: rtk_kt::sign_release(&key, &artifact).map_err(domain)?,
+        signature: rtk_kt::sign_release(&key, origin, generation, &artifact).map_err(domain)?,
         downgrade: downgrade_from
-            .map(|from| Ok((from, rtk_kt::sign_downgrade(&key, from, &artifact)?)))
+            .map(|from| {
+                let signature = rtk_kt::sign_downgrade(&key, origin, generation, from, &artifact)?;
+                Ok((from, signature))
+            })
             .transpose()
             .map_err(|error: rtk_kt::KtError| domain(error))?,
         artifact,
@@ -402,10 +414,10 @@ fn accept(
         Some((bytes, parts)) => current(bytes, parts)?,
     };
     signers
-        .verify_release(&current.artifact, &current.signatures)
+        .verify_release(&trust.origin, &current.artifact, &current.signatures)
         .map_err(domain)?;
     if let Some(statement) = &current.downgrade {
-        statement.verify(&signers).map_err(domain)?;
+        statement.verify(&signers, &trust.origin).map_err(domain)?;
     }
     if let Some(previous) = &previous
         && current.artifact != previous.artifact

@@ -17,10 +17,16 @@ pub enum Step {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Sign a package you rebuilt, as a release version.
+    /// Sign a package you rebuilt, as a release version of one line.
     Sign {
         #[arg(long)]
         state_dir: PathBuf,
+        /// The channel file of that line. The signature holds for no other.
+        #[arg(long)]
+        channel: PathBuf,
+        /// The signers in force, once they are no longer the ones the channel names.
+        #[arg(long)]
+        signers: Option<PathBuf>,
         #[arg(long)]
         artifact: PathBuf,
         /// The number `cargo xtask package` lists for it.
@@ -155,10 +161,19 @@ pub fn run(step: Step) -> Result<()> {
         Step::SignerKey { state_dir } => print(&desk::signer_key(&state_dir)?),
         Step::Sign {
             state_dir,
+            channel,
+            signers,
             artifact,
             version,
             downgrade_from,
-        } => print(&desk::sign(&state_dir, &artifact, version, downgrade_from)?),
+        } => print(&desk::sign(
+            &state_dir,
+            &channel,
+            signers.as_deref().map(read).transpose()?,
+            &artifact,
+            version,
+            downgrade_from,
+        )?),
         Step::Signers {
             signers,
             threshold,

@@ -99,7 +99,7 @@ fn release(record: &Classification, at: Timestamp, version: u64) -> (ReleaseTrus
     let update = ReleaseUpdate {
         signatures: signers
             .iter()
-            .map(|s| sign_release(s, &artifact).unwrap())
+            .map(|s| sign_release(s, "gateway.test/releases", 0, &artifact).unwrap())
             .collect(),
         artifact,
         log_leaf: leaf,
