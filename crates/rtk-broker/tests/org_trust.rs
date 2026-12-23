@@ -108,7 +108,27 @@ async fn altered_copies(mut env: Env) {
     let alice = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
     let (genuine, root) = rotation(&env, &env.org.root, 1, &signers);
+    // Somebody is faster than the operator, with more signatures than anybody has to read. That
+    // takes no place, so the operator's is held as it is.
+    let named = &genuine.signer_signatures;
+    let outsider = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+    let mut signed = genuine.clone();
+    signed.add_signer(&outsider).unwrap();
+    let stranger = signed.signer_signatures[2].clone();
+    for padding in [
+        vec![named[0].clone(); 65],
+        vec![named[0].clone()],
+        vec![stranger],
+        // One of the signers, with a signature of somebody else's.
+        vec![(signers.0[2].verifying_key(), named[0].1.clone())],
+    ] {
+        let mut padded = genuine.clone();
+        padded.signer_signatures.extend(padding);
+        submit(&mut client, said(&padded)).await.unwrap_err();
+        assert!(kept(&mut client, &env).await.is_empty());
+    }
     submit(&mut client, said(&genuine)).await.unwrap();
+    assert_eq!(kept(&mut client, &env).await, [said(&genuine)]);
 
     let copies: Vec<_> = (1..=33)
         .map(|n| {
