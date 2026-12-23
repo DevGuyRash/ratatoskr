@@ -3032,7 +3032,7 @@ where
                 .federation
                 .as_ref()
                 .is_some_and(|federation| federation.home_of(org).is_some())
-                || self.shared.kt.entry(value.principal).is_some()
+                || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
                     self.validate_identity_permission(org, certificate.clone(), permission.clone())

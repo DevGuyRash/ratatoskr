@@ -124,7 +124,7 @@ where
             || value.device != device.device
             || value.sequencer != peer
             || value.expires <= now
-            || !kt.entry(value.principal).is_some_and(|entry| {
+            || !kt.entry(value.principal)?.is_some_and(|entry| {
                 entry.devices.contains(device)
                     && !entry.credentials.is_empty()
                     && entry

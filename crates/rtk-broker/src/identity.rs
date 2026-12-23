@@ -128,7 +128,7 @@ where
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
-        let entry = kt.entry(principal).ok_or_else(BrokerError::not_found)?;
+        let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
         if entry.credentials.is_empty()
             || entry
                 .credentials
@@ -233,13 +233,13 @@ fn announces_recovery(
 fn newly_recovered<P, J>(
     shared: &Shared<P, J>,
     entry: &rtk_kt::KtEntry,
-) -> Vec<rtk_proto::DeviceCertificate>
+) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let held = shared.kt.entry(entry.principal);
-    entry
+    let held = shared.kt.entry(entry.principal)?;
+    Ok(entry
         .devices
         .iter()
         .filter(|device| {
@@ -251,7 +251,7 @@ where
                 })
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// Journal the announcements among `records` of the devices that `entry` newly names and a
@@ -265,7 +265,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let new = newly_recovered(shared, entry);
+    let new = newly_recovered(shared, entry)?;
     if new.is_empty() {
         return Ok(());
     }
@@ -305,7 +305,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)
+    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)?
         .into_iter()
         .map(|device| device.device)
         .collect();
@@ -512,7 +512,7 @@ where
     };
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
-        Ok(kt.entry(principal).is_some_and(|entry| {
+        Ok(kt.entry(principal)?.is_some_and(|entry| {
             !entry.credentials.is_empty()
                 && entry
                     .credentials
