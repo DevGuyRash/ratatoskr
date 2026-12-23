@@ -117,6 +117,8 @@ pub struct AuthorityView {
     /// For an operation the caller named, the effective-authority decision at a dispatch
     /// boundary now: `None` when it is allowed, else the typed denial.
     pub decision: Option<(String, Option<Outcome>)>,
+    /// What the policy issuer's snapshot states about the member.
+    pub rules: AuthorityRules,
 }
 
 /// An action a member may take in a space without a capability token: a registry operation, in
@@ -598,6 +600,9 @@ impl Endpoint {
                 None => None,
             };
             Ok(AuthorityView {
+                rules: rules_of(&record, principal)
+                    .unwrap_or_default()
+                    .into_owned(),
                 generation: record.policy.generation,
                 rights: record.policy.rights_at(principal, ctx.now),
                 grants: rules_of(&record, principal)
@@ -624,6 +629,31 @@ impl Endpoint {
                 authority_generation: record.policy.authority_generation(),
                 decision,
             })
+        })
+        .await
+    }
+
+    /// As the space's policy issuer, change what `principal`'s authority snapshot states, made at the
+    /// policy generation `base`. What `change` leaves alone stays as it is.
+    pub async fn change_authority(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        base: Generation,
+        change: impl FnOnce(&mut AuthorityRules, Timestamp) + Send + 'static,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if record.policy.generation != base
+                || crate::outbox::generation_in_flight(ctx.tx, space)?
+            {
+                return Err(Outcome::CasConflict.into());
+            }
+            let mut rules = rules_of(&record, principal)
+                .unwrap_or_default()
+                .into_owned();
+            change(&mut rules, ctx.now);
+            queue_authority(ctx, space, principal, rules)
         })
         .await
     }

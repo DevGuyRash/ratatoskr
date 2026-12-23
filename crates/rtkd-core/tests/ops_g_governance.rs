@@ -2229,3 +2229,107 @@ async fn an_admission_overtaken_by_a_tightening_is_refused_and_the_space_goes_on
     a.close().await;
     f.close().await;
 }
+
+/// PRD §12.1, §12.6, §3.5, §7.9: what only the space's policy issuer decides about a member is stated
+/// through the API, read back by every member, and binds at once: a right and an operation withheld,
+/// an enforcement class a right needs, and leave to take a selection elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_policy_issuer_states_what_a_member_may_not_do_and_may_disclose() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let bob = f.members[1].principal();
+    let right = |name: &str| rtk_policy::Right::new(name).unwrap();
+    let mut payer = role(f.space, 0, "call:join");
+    payer.holders = vec![bob];
+    reported(
+        a.call::<ops::RoleCreate>(&payer).await,
+        Outcome::DurablyQueued,
+    );
+    let view = async |of: &api::Api, operation: &str| {
+        let request = AuthorityRequest {
+            space: f.space,
+            principal: bob,
+            operation: Some(operation.into()),
+            thread: None,
+        };
+        api::completed(of.call::<ops::AuthorityGet>(&request).await)
+    };
+    let allowed = async |operation: &str| view(&b, operation).await.decision.unwrap().allowed;
+    until(async || allowed("call:join").await).await;
+    assert_eq!(view(&b, "send").await.stated, MemberAuthority::default());
+
+    let elsewhere = f.members[0]
+        .endpoint()
+        .create_space(
+            f.members[0]
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let export = ExportPermission {
+        right: right("project"),
+        thread: None,
+        destination: elsewhere,
+        audience: vec![bob],
+        expiry: f.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(30)),
+    };
+    let authority = MemberAuthority {
+        withheld_rights: vec![right("call:join")],
+        withheld_operations: vec!["react".into()],
+        minimum_enforcement: vec![RightMinimum {
+            right: right("claim"),
+            enforcement: rtk_types::EnforcementClass::X2,
+        }],
+        host_exports: false,
+        exports: vec![export],
+        contained_secret_uses: vec!["deploy".into()],
+    };
+    let base = view(&a, "send").await.policy_generation;
+    let request = |if_generation, authority: &MemberAuthority| AuthoritySetRequest {
+        space: f.space,
+        principal: bob,
+        if_generation,
+        authority: authority.clone(),
+    };
+    reported(
+        b.call::<ops::AuthoritySet>(&request(base, &authority))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::AuthoritySet>(&request(base, &authority))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || view(&b, "send").await.stated == authority).await;
+    assert_eq!(view(&a, "send").await.stated, authority);
+    assert!(allowed("send").await);
+    for operation in ["call:join", "react", "claim"] {
+        assert!(!allowed(operation).await, "{operation}");
+    }
+    // The generation it was made at has passed.
+    reported(
+        a.call::<ops::AuthoritySet>(&request(base, &authority))
+            .await,
+        Outcome::CasConflict,
+    );
+    // Every write states all of it, and his role was never touched.
+    let open = MemberAuthority::default();
+    let next = view(&a, "send").await.policy_generation;
+    reported(
+        a.call::<ops::AuthoritySet>(&request(next, &open)).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || allowed("call:join").await).await;
+    assert!(allowed("react").await);
+    assert_eq!(view(&b, "send").await.stated, open);
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
