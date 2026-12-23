@@ -606,8 +606,22 @@ impl Endpoint {
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
     ) -> Result<()> {
-        self.publish_introduction_card(client).await?;
         let mut failure = None;
+        // A stranger believes a card only for the log's proof of the devices in it.
+        if let Some(kt) = kt {
+            let me = self
+                .run(|ctx| {
+                    let me = ctx.principal()?;
+                    Ok((!current_device(ctx, me, ctx.inner.device)?).then_some(me))
+                })
+                .await?;
+            if let Some(me) = me
+                && let Err(error) = self.refresh_principal_kt(kt, me).await
+            {
+                failure = Some(error);
+            }
+        }
+        self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
         // What the broker lists no more has lapsed there.
         let kept: BTreeSet<IntroductionId> = listed.introductions.iter().map(|s| s.id).collect();
@@ -623,10 +637,9 @@ impl Endpoint {
         .await?;
         for summary in listed.introductions {
             if let Err(error) = self.receive_introduction(client, summary).await {
-                let outcome = error.outcome();
                 if !waits(&error)
                     && let Err(error) = self
-                        .drop_introduction(client, summary, outcome != Outcome::NotVisible)
+                        .drop_introduction(client, summary, error.outcome() == Outcome::Malformed)
                         .await
                 {
                     failure.get_or_insert(error);
@@ -702,19 +715,33 @@ impl Endpoint {
         .await
     }
 
-    /// Be done with an introduction this device cannot take. Where no other device of this
-    /// principal could either, it ends at the broker too, and gives up its place there.
+    /// Be done with an introduction this device cannot take. It ends at the broker too, and gives up
+    /// its place there, where nobody could take it (`hopeless`), or no other device of this principal
+    /// may: this one answered it, or was the only one asked. Otherwise another device may hold it
+    /// for its controller, who has not decided.
     async fn drop_introduction(
         &self,
         client: &BrokerClient,
         summary: IntroductionSummary,
-        end: bool,
+        hopeless: bool,
     ) -> Result<()> {
         let id = summary.id;
         tracing::info!(introduction = %id, "introduction dropped");
-        if end {
-            let recipient = self.run(|ctx| ctx.principal()).await?;
-            submit(client, recipient, id, IntroductionStep::End).await?;
+        let (me, answered) = self
+            .run(move |ctx| {
+                let state: Option<Received> = ctx.tx.get(RECEIVED, id.as_bytes())?;
+                let answered =
+                    matches!(state, Some(Received::Answering(..) | Received::Answered(_)));
+                Ok((ctx.principal()?, answered))
+            })
+            .await?;
+        let alone = match read(client, me, id).await?.introduction {
+            Some(bytes) => rtk_codec::from_slice::<SealedStep>(&bytes)
+                .is_ok_and(|sealed| sealed.shares.keys().eq([&self.device()])),
+            None => false,
+        };
+        if hopeless || answered || alone {
+            submit(client, me, id, IntroductionStep::End).await?;
         }
         self.run_changed(move |ctx| {
             if let Some(Received::Held(asked)) = ctx.tx.get(RECEIVED, id.as_bytes())? {
@@ -1322,9 +1349,9 @@ fn decide(
         device,
         key,
     };
-    // Another member brought this device in meanwhile, which the sender sees in the space.
+    // Either another member brought this device in meanwhile, and the sender ends this once it sees
+    // that in the space, or this device has yet to learn that it was removed. Both settle later.
     if is_member(ctx, asked.space)? {
-        put_received(ctx, id, &Received::Done)?;
         return Ok(Decided::Waits);
     }
     Ok(match space::consider(ctx, invitation)? {

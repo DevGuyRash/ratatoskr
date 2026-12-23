@@ -141,8 +141,13 @@ pub(crate) fn floor(
             on_agent_host: p.on_agent_host,
         })
         .collect();
-    let separation = rtk_identity::check_template_floor(&keys, set.use_threshold())
-        .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?;
+    let separation = if policy.floor.without_separation() {
+        rtk_identity::controller_set_class(&keys, set.use_threshold())
+            .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?
+    } else {
+        rtk_identity::check_template_floor(&keys, set.use_threshold())
+            .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?
+    };
     if keys.len() < usize::from(policy.floor.min_controller_keys)
         || separation > policy.floor.max_separation
     {

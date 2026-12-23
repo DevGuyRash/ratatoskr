@@ -1173,6 +1173,8 @@ pub struct AirlockItem {
     /// The label the space is meant to earn, and whether newcomers see earlier messages.
     pub label: ConfidentialityLabel,
     pub history: rtk_mls::HistoryPolicy,
+    /// Whether its members may hold administrative rights without controller separation.
+    pub without_separation: bool,
     /// The sender's note: untrusted.
     pub note: Option<String>,
     /// When it burns unaccepted.
@@ -1577,6 +1579,8 @@ impl Endpoint {
                     name: statement.policy.name.clone(),
                     label: statement.policy.label,
                     history: statement.group.history.clone(),
+                    without_separation: statement.policy.kind == SpaceKind::Group
+                        && statement.policy.policy.floor.without_separation(),
                     note: statement.note.clone(),
                     until: entry.until,
                     proposal: entry.proposal,
@@ -2090,7 +2094,7 @@ fn separation_for(policy: &SpacePolicy) -> crate::ceremony::Separation {
         // The template floor binds multi-party spaces (F1). A person whose only interface is a
         // shell decides about their own direct space there, labeled (§20.1).
         || policy.kind == SpaceKind::Group
-            && policy.policy.floor.max_separation < rtk_types::ControllerSeparation::Cc3
+            && !policy.policy.floor.without_separation()
     {
         crate::ceremony::Separation::Required
     } else {
@@ -2146,8 +2150,31 @@ fn create_space(
     auditor: Option<PrincipalId>,
 ) -> Result<SpaceId> {
     let planned = plan_space(ctx, template, kind, auditor)?;
+    require_creator_floor(ctx, &planned.policy)?;
     materialize(ctx, planned)
 }
+
+/// Whether the creator may hold what the space's policy gives it (F1). It is asked once the policy
+/// is final: a creator may choose a floor of its own (§6.15).
+pub(crate) fn require_creator_floor(ctx: &Ctx<'_>, policy: &SpacePolicy) -> Result<()> {
+    if policy.kind != SpaceKind::Group {
+        return Ok(());
+    }
+    let me = ctx.principal()?;
+    crate::posture::floor(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        &policy.policy,
+        me,
+        ctx.inner.device,
+        &expected_rights(policy, me),
+    )
+}
+
+/// What every member and invitee reads where the space lowered F1's floor.
+pub(crate) const WITHOUT_SEPARATION: &str =
+    "Members may hold administrative rights without controller separation.";
 
 /// A space's identifiers, policy, group policy and capability issuer, before its MLS group
 /// exists. The template's policy is applied as a whole (§6.15): its member rights, its
@@ -2241,17 +2268,6 @@ pub(crate) fn plan_space(
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
-        if policy.kind == SpaceKind::Group && principal == me {
-            crate::posture::floor(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                &policy.policy,
-                me,
-                ctx.inner.device,
-                &granted,
-            )?;
-        }
         policy.rights.insert(principal, granted);
     }
     let statement = Signed::sign(
@@ -2391,6 +2407,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             (label.label, label_text)
         }
     };
+    let mut label_text = label_text;
+    if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
+        label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
+    }
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     Ok(SpaceInfo {
@@ -4584,6 +4604,7 @@ pub(crate) fn create_reinitialized(
         SpaceKind::Group
     };
     let mut plan = plan_space(ctx, template, kind, None)?;
+    require_creator_floor(ctx, &plan.policy)?;
     plan.policy.recovery = Some(recovery);
     plan.statement = Signed::sign(
         PolicyStatement {

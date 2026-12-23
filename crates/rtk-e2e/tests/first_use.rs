@@ -443,18 +443,13 @@ fn a_team_fills_with_agents_that_never_met() {
         agents.push(machine.done(Some(name), &["up"]));
     }
     machine.run_daemon();
-    let team = json!({
-        "name": "build",
-        "template": "template.team",
-        "confidentiality": "sealed",
-        "discoverability": "private",
-        "required_capabilities": [],
-        "retention": null,
-        "policy": null,
-        "witnesses": null,
-        "kt_max_staleness": null,
-    });
-    let space = machine.done(None, &["space", "create", "--args", &team.to_string()]);
+    // Nothing keeps an agent of this account from its controller's key, and nobody administers a
+    // team that way unless its creator says so (§25 F1).
+    let plain = ["space", "create", "--name", "build"];
+    assert_eq!(machine.refused(None, &plain), "separation-required");
+    let space = machine.done(None, &[&plain[..], &["--without-separation"]].concat());
+    let floor = "Members may hold administrative rights without controller separation.";
+    assert!(text(&space, "label_text").contains(floor), "{space}");
     let id = text(&space, "space");
     for agent in &agents[1..] {
         let invited = machine.done(None, &["invite", id, text(agent, "principal")]);
@@ -496,18 +491,8 @@ fn a_person_declines_an_invitation_and_another_is_withdrawn() {
     machine.done(Some("bob"), &["up"]);
     machine.run_daemon();
     let bob = Some("bob");
-    let team = json!({
-        "name": "build",
-        "template": "template.team",
-        "confidentiality": "sealed",
-        "discoverability": "private",
-        "required_capabilities": [],
-        "retention": null,
-        "policy": null,
-        "witnesses": null,
-        "kt_max_staleness": null,
-    });
-    let space = machine.done(bob, &["space", "create", "--args", &team.to_string()]);
+    let create = ["space", "create", "--name", "build", "--without-separation"];
+    let space = machine.done(bob, &create);
     let id = text(&space, "space");
     let held = |machine: &Installation| {
         let list = machine.done(None, &["airlock", "list"]);
@@ -520,6 +505,13 @@ fn a_person_declines_an_invitation_and_another_is_withdrawn() {
     assert_eq!(item["name"], "build");
     assert_eq!(item["note"], "please join");
     assert_eq!(item["history"], "none");
+    assert_eq!(item["without_separation"], true);
+    let shown = machine.rtk(None, &["confirm", text(&item, "proposal")]);
+    let decision = text(&shown, "reason");
+    assert!(
+        decision.contains("without controller separation"),
+        "{decision}"
+    );
     assert!(item["label"].is_string(), "{item}");
 
     let space_args = json!({"space": id}).to_string();

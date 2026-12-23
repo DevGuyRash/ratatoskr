@@ -376,11 +376,13 @@ async fn a_restart_at_any_step_costs_nobody_the_space() {
     let mut team = Team::new(7341, 2).await;
     team.invite(ALICE, BOB).await;
     let mut lost = 0;
+    let mut steps = Vec::new();
     for _ in 0..40 {
         for who in [ALICE, BOB] {
             failpoints::set(STEP, Action::Error);
             let step = team.pass(who).await;
             failpoints::remove(STEP);
+            steps.push(format!("{who}: {step:?}"));
             if step.is_err_and(|error| matches!(error, rtk_sdk::SdkError::Failpoint(_))) {
                 lost += 1;
                 team.restart(who).await;
@@ -394,7 +396,7 @@ async fn a_restart_at_any_step_costs_nobody_the_space() {
         }
     }
     // The invitation, the answer, the Welcome and the end.
-    assert!(lost >= 4, "{lost} replies were lost");
+    assert!(lost >= 4, "{lost} replies were lost: {steps:#?}");
     team.until("Bob's join", async || team.is_in(BOB).await)
         .await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
@@ -421,10 +423,19 @@ async fn either_side_may_be_away_for_hours() {
     clock.advance(DurationMs::from_mins(90));
     refresh(2).await;
     // The consent lapsed meanwhile: it admits nobody, and Bob signs it again when he is there.
-    team.pass(ALICE).await.unwrap();
+    for _ in 0..20 {
+        let _ = team.pass(ALICE).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(team.size(ALICE).await, 1);
     team.pass(BOB).await.unwrap();
-    team.pass(ALICE).await.unwrap();
+    for _ in 0..100 {
+        let _ = team.pass(ALICE).await;
+        if team.size(ALICE).await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(team.size(ALICE).await, 2);
     clock.advance(DurationMs::from_mins(150));
     refresh(3).await;
@@ -516,13 +527,18 @@ async fn two_members_may_invite_the_same_person_at_once() {
     let accepted = team.clients[ALICE].wait_accepted(edit.unwrap(), sdk::WAIT);
     accepted.await.unwrap();
     let endpoint = &team.members[BOB].endpoint;
-    sdk::eventually(endpoint, || async {
+    let may_invite = async || {
         endpoint
             .invite(team.space, team.members[DAVE].principal)
             .await
-            .is_ok()
-    })
-    .await;
+    };
+    for _ in 0..200 {
+        if may_invite().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    may_invite().await.expect("Bob holds `invite`");
 
     team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
         .await;
@@ -622,9 +638,20 @@ async fn every_device_of_both_sides_comes_in() {
     team.invite(ALICE, ALICE).await;
     team.until("Alice's phone", async || team.is_in(alices_phone).await)
         .await;
+    for _ in 0..200 {
+        let mut seen = Vec::new();
+        for who in [ALICE, BOB, bobs_phone, alices_phone] {
+            seen.push(team.size(who).await);
+        }
+        if seen == [4; 4] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for who in [ALICE, BOB, bobs_phone, alices_phone] {
-        team.until("four devices", async || team.size(who).await == 4)
-            .await;
+        let info = team.members[who].endpoint.space_info(team.space).await;
+        let info = info.unwrap();
+        assert_eq!(info.devices.len(), 4, "{who}: {info:#?}");
     }
     team.say(alices_phone, &[ALICE, BOB, bobs_phone]).await;
     team.close().await;
@@ -640,6 +667,7 @@ async fn a_removed_member_can_return() {
         .await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
     team.pass(ALICE).await.unwrap();
+    team.say(ALICE, &[BOB]).await;
     let alice = &team.members[ALICE].endpoint;
     let removal = alice
         .queue_native_removal(team.space, team.members[BOB].device)

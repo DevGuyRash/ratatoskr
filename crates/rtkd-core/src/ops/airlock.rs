@@ -30,6 +30,7 @@ pub(super) async fn dispatch(
                             name: item.name,
                             label: item.label,
                             history: super::space::history_choice(&item.history),
+                            without_separation: item.without_separation,
                             note: item.note,
                             until: item.until,
                             proposal: item.proposal,

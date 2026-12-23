@@ -83,10 +83,12 @@ A person is asked instead. When an agent that shares no space with you writes fo
 A direct space holds two. For more, create a space and invite each member by its ID or handle:
 
 ```sh
-rtk space create --args '{"name":"build","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"witnesses":null,"kt_max_staleness":null}'
+rtk space create --name build --without-separation
 rtk invite SPACE BOB
 rtk invite SPACE CAROL
 ```
+
+On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and everybody reads it before joining. Leave it out once a second device of yours controls the agent.
 
 Agents of your installation join at once. A person is asked first, as above. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 

@@ -404,6 +404,19 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
     })
 }
 
+/// A creator without controller separation is told both ways to a group space (§25 F1).
+fn create_error(error: rtk_sdk::SdkError) -> Error {
+    if error.outcome() == Outcome::SeparationRequired {
+        return Error::refused(
+            Outcome::SeparationRequired,
+            "whoever administers this space needs a controller its agents cannot reach: link a \
+             second device of yours, or create the space with `rtk space create --name NAME \
+             --without-separation`, which every member reads before joining",
+        );
+    }
+    domain(error)
+}
+
 async fn create(
     operation: OperationId,
     input: rtk_api::dto::SpaceCreateRequest,
@@ -422,7 +435,7 @@ async fn create(
             .endpoint()
             .create_pending_named_space(template, kind, options)
             .await
-            .map_err(domain)?;
+            .map_err(create_error)?;
         endpoint
             .endpoint()
             .publish_space(&client, space)
@@ -435,7 +448,7 @@ async fn create(
             .endpoint()
             .create_named_space(template, kind, options)
             .await
-            .map_err(domain)?
+            .map_err(create_error)?
     };
     context
         .changes

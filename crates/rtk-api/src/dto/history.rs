@@ -185,6 +185,8 @@ pub struct AirlockItemView {
     pub label: ConfidentialityLabel,
     /// What a newcomer sees of earlier messages (§7.3).
     pub history: HistoryPolicy,
+    /// Whether its members may hold administrative rights without controller separation.
+    pub without_separation: bool,
     pub note: Option<String>,
     /// When it burns unaccepted.
     #[schemars(with = "Via<Timestamp>")]
