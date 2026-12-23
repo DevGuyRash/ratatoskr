@@ -266,10 +266,11 @@ async fn a_forum_works_through_the_shipped_programs_and_says_who_reads_it() {
         },
     };
     daemon.call::<ops::ReactionSend>(&react).await;
-    until(async || forum.search("", "reactions").await.len() == 1).await;
-    let ranked = forum.search("", "reactions").await;
-    assert_eq!(ranked[0]["text"], "Welcome to the parser forum");
-    assert_eq!(ranked[0]["reactions"]["thanks"], 1);
+    until(async || forum.search("welcome", "newest").await[0]["reactions"]["thanks"] == 1).await;
+    assert!(
+        forum.search("", "reactions").await.is_empty(),
+        "nobody lifts their own post"
+    );
     let found = forum.search("PARSER mondays", "newest").await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["message"], json!(question));
@@ -525,6 +526,17 @@ async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     until(async || rtk(&bob, &["request", "get"], &progress).await["accepted"] == true).await;
 
     visitor.post("I am Bob, and I like squirrels").await;
+    let react = ReactionRequest {
+        space,
+        reaction: rtk_proto::Reaction {
+            target: serde_json::from_value(posts[0]["message"].clone()).unwrap(),
+            token: rtk_proto::ReactionToken::Thanks,
+        },
+    };
+    bob.call::<ops::ReactionSend>(&react).await;
+    until(async || owner.search("", "reactions").await.len() == 1).await;
+    let ranked = owner.search("", "reactions").await;
+    assert_eq!(ranked[0]["text"], "Introduce yourself here");
     until(async || owner.search("squirrels", "newest").await.len() == 1).await;
     let post = owner.search("squirrels", "newest").await[0].clone();
     assert_eq!(post["author"], json!(me));

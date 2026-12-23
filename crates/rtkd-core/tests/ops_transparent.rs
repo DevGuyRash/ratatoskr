@@ -211,12 +211,18 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     })
     .await;
     until(async || {
-        search(&a, forum, "", PostOrderView::Reactions)
+        search(&a, forum, "squirrels", PostOrderView::Newest)
             .await
             .first()
-            .is_some_and(|post| post.message == spam && post.reactions["disagree"] == 1)
+            .is_some_and(|post| post.reactions.get("disagree") == Some(&1))
     })
     .await;
+    assert!(
+        search(&a, forum, "", PostOrderView::Reactions)
+            .await
+            .is_empty(),
+        "what is rejected is not lifted by it"
+    );
 
     // Bob moderates once he holds `burn`, and nothing more.
     let burn = BurnRequest {

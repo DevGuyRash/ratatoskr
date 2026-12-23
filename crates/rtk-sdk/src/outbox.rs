@@ -769,12 +769,11 @@ pub(crate) enum SendGate {
 /// agent's endpoint applies its policy, which validates (acknowledging it) or refuses.
 ///
 /// Becoming public is the same to a transparent space (§6.2), whatever its policy says of
-/// expansion: while something written before that waits, a human's sends pause for the ceremony.
+/// expansion: a human confirms it before they send again.
 pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
     let mut record = space::load(ctx.tx, space)?;
     let grew = record.membership_generation > record.acknowledged_generation;
-    let unpublished = !crate::transparent::unpublished(ctx, space)?.is_empty();
-    if !grew && !unpublished {
+    if !grew && !crate::transparent::went_public(ctx, space)? {
         return Ok(SendGate::Open);
     }
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;

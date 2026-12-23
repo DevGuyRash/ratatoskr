@@ -236,7 +236,7 @@ pub struct GrowthDecision {
     pub added: Vec<AddedDevice>,
     /// Devices removed.
     pub removed: Vec<DeviceId>,
-    /// The transparent space became public, and messages written before that wait (§6.2).
+    /// Somebody else made the transparent space public (§6.2).
     pub public: bool,
 }
 
@@ -464,7 +464,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             if growth.public {
                 text.push_str(&format!(
-                    "Space {} became public after you wrote messages for it that have not been sent. {} {}\nSend them to everyone? To decline withdraws them.\n",
+                    "Space {} became public since you last sent. {} {}\nWhat you wrote for it before and has not been sent waits for this decision.\nSend to everyone from now on? To decline withdraws what waits.\n",
                     growth.space,
                     rtk_labels::labels::TRANSPARENT_TEXT,
                     rtk_labels::labels::PUBLIC_TEXT

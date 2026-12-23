@@ -53,9 +53,10 @@ pub(crate) fn is_public(policy: &SpacePolicy) -> bool {
         && policy.policy.discoverability == Discoverability::Listed
 }
 
-/// `space` took the policy `next` in place of `before`, by a change that `author` made. What this
-/// device wrote for a space that was not public yet and has not sent stays here until its author
-/// decides about it: listing a space publishes only what is said after it.
+/// `space` took the policy `next` in place of `before`, by a change that `author` made. Whoever
+/// did not make a space public themselves is told before they send there again (`send_gate`), and
+/// what they wrote for it before and have not sent waits for that decision: listing a space
+/// publishes only what is said after it.
 pub(crate) fn policy_changed(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -69,10 +70,15 @@ pub(crate) fn policy_changed(
     if is_public(before) || author == ctx.inner.device {
         return Ok(());
     }
-    match crate::outbox::entries(ctx.tx, space)?.last() {
-        Some(last) => ctx.tx.put(BEFORE_PUBLIC, space.as_bytes(), &last.order),
-        None => Ok(()),
-    }
+    let last = crate::outbox::entries(ctx.tx, space)?
+        .last()
+        .map_or(0, |entry| entry.order);
+    ctx.tx.put(BEFORE_PUBLIC, space.as_bytes(), &last)
+}
+
+/// Whether somebody else made `space` public and this device's human has not decided about it.
+pub(crate) fn went_public(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.exists(BEFORE_PUBLIC, space.as_bytes())
 }
 
 /// What this device wrote for `space` before it became public, would send in the clear, and has
@@ -86,7 +92,7 @@ pub(crate) fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<OutboxEnt
     Ok(entries)
 }
 
-/// The author decided about what is [`unpublished`] in `space`.
+/// This device's human decided about the space that [`went_public`].
 pub(crate) fn publish_decided(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     ctx.tx.delete(BEFORE_PUBLIC, space.as_bytes())
 }

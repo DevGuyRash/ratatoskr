@@ -30,8 +30,8 @@ use crate::policy::SpacePolicy;
 use crate::session::ask;
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{
-    FoundPost, LogRecord, MessageRecord, PostOrder, SpaceSearch, SpaceSearchResults, decode,
-    encode, state_key,
+    FoundPost, LogRecord, MessageRecord, PostOrder, ShownPost, SpaceSearch, SpaceSearchResults,
+    decode, encode, state_key,
 };
 
 /// The most posts a feed carries.
@@ -45,6 +45,8 @@ const SEARCH_PAGE: usize = 16;
 const SEARCH_BYTES: usize = 16 * 1024 * 1024;
 /// The posts kept at hand for the feed: more than it carries, for those that burn or are hidden.
 const RECENT: usize = 2 * FEED_POSTS;
+/// About how many bytes a feed reads below those when too many of them are gone.
+const REFILL_BYTES: usize = 2 * 1024 * 1024;
 /// The most posts a space ranks. A post that drops out returns with its next reaction, because
 /// its own standing keeps the count.
 const RANKED: usize = 1024;
@@ -70,12 +72,14 @@ struct Standing {
 }
 
 impl Standing {
-    /// What the post is ranked by: how many principals reacted to it, other than to disagree. The
-    /// PRD leaves the formula open (§6.9); what everyone rejects must not come out on top.
+    /// What the post is ranked by: how many principals but its author reacted to it, other than to
+    /// disagree. The PRD leaves the formula open (§6.9); nobody lifts their own post, and what
+    /// everyone rejects does not come out on top. Who left the space since still counts: they
+    /// reacted as members.
     fn rank(&self) -> usize {
         self.reactions
-            .values()
-            .filter(|(token, _)| *token != ReactionToken::Disagree)
+            .iter()
+            .filter(|(who, (token, _))| **who != self.author && *token != ReactionToken::Disagree)
             .count()
     }
 
@@ -101,7 +105,14 @@ fn ranking_key() -> rtk_proto::DedupKey {
 }
 
 /// The newest posts anyone may read where the space is Listed, in their current versions. A feed
-/// reads these and nothing else, so what it costs does not depend on what else is in the space.
+/// reads these first, so what it costs seldom depends on what else is in the space.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Recent {
+    posts: BTreeSet<Seq>,
+    /// There were more, which are not here.
+    older: bool,
+}
+
 fn recent_key() -> rtk_proto::DedupKey {
     state_key("post-recent", &[])
 }
@@ -192,17 +203,18 @@ async fn recent<T: SequencedTxn>(
     if !readable && replaced.is_none() {
         return Ok(());
     }
-    let mut recent: BTreeSet<Seq> = match txn.get(TABLE, recent_key()).await? {
+    let mut recent: Recent = match txn.get(TABLE, recent_key()).await? {
         Some(bytes) => decode(&bytes)?,
-        None => BTreeSet::new(),
+        None => Recent::default(),
     };
     if let Some(replaced) = replaced {
-        recent.remove(&replaced);
+        recent.posts.remove(&replaced);
     }
     if readable {
-        recent.insert(message.seq);
-        if recent.len() > RECENT {
-            recent.pop_first();
+        recent.posts.insert(message.seq);
+        if recent.posts.len() > RECENT {
+            recent.posts.pop_first();
+            recent.older = true;
         }
     }
     txn.put(TABLE, recent_key(), encode(&recent)?).await?;
@@ -351,8 +363,8 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
     if gone {
         tx.delete_sequenced(TABLE, standing_key(place.root)).await?;
         if let Some(bytes) = tx.get_sequenced(TABLE, recent_key()).await? {
-            let mut recent: BTreeSet<Seq> = rtk_codec::from_slice(&bytes).map_err(invalid)?;
-            if recent.remove(&seq) {
+            let mut recent: Recent = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+            if recent.posts.remove(&seq) {
                 let bytes = rtk_codec::to_vec(&recent).map_err(invalid)?;
                 tx.put_sequenced(TABLE, recent_key(), bytes).await?;
             }
@@ -400,6 +412,8 @@ pub(crate) struct Post {
     pub(crate) record: MessageRecord,
     pub(crate) text: String,
     pub(crate) reactions: BTreeMap<ReactionToken, u32>,
+    /// The signed message says no more than the reader may know.
+    pub(crate) signed: bool,
 }
 
 /// A feed's source: the space's card and its newest posts, newest first.
@@ -472,7 +486,10 @@ impl Reading {
         if standing.hidden || standing.current != item.seq {
             return Ok(None);
         }
+        let signed = self.member.is_some()
+            || header.wake_targets.is_empty() && body.mentions.is_empty() && body.quote.is_none();
         Ok(Some(Post {
+            signed,
             seq: item.seq,
             generation: item.generation,
             record,
@@ -494,7 +511,7 @@ async fn newest<P: PrimaryStore>(
     reading: &Reading,
     before: Option<Seq>,
     limit: usize,
-    budget: usize,
+    (budget, most): (usize, usize),
     wanted: impl Fn(&str) -> bool,
 ) -> BrokerResult<(Vec<Post>, Option<Seq>)> {
     let first = reading.since.max(Seq(1));
@@ -503,7 +520,7 @@ async fn newest<P: PrimaryStore>(
     let mut posts = Vec::new();
     let (mut size, mut read) = (0usize, 0usize);
     while end > stop {
-        if read >= SEARCH_BYTES {
+        if read >= most {
             return Ok((posts, Some(end)));
         }
         let from = Seq(end.0.saturating_sub(SEARCH_PAGE as u64)).max(stop);
@@ -647,7 +664,7 @@ where
                 &reading,
                 search.before,
                 limit,
-                budget,
+                (budget, SEARCH_BYTES),
                 wanted,
             )
             .await?
@@ -668,8 +685,9 @@ where
         posts
             .iter()
             .map(|post| {
-                Ok(FoundPost {
-                    post: rtk_proto::Deliver {
+                let header = &post.record.header;
+                let shown = if post.signed {
+                    ShownPost::Signed(Box::new(rtk_proto::Deliver {
                         annotation: signer.annotation(
                             space,
                             post.seq,
@@ -677,9 +695,24 @@ where
                             &LogRecord::Message(post.record.clone()),
                             WakeLevel::None,
                         )?,
-                        header: post.record.header.clone(),
+                        header: header.clone(),
                         mls: post.record.mls.clone(),
-                    },
+                    }))
+                } else {
+                    ShownPost::Told {
+                        message: MessageRef {
+                            space,
+                            seq: post.seq,
+                            header_digest: header.digest()?,
+                        },
+                        thread: header.statement.thread,
+                        device: header.statement.sender_device,
+                        text: post.text.clone(),
+                        at: post.record.accepted_at,
+                    }
+                };
+                Ok(FoundPost {
+                    post: shown,
                     reactions: post.reactions.clone(),
                 })
             })
@@ -701,13 +734,13 @@ where
 {
     let reading = reading(shared, space, None).await?;
     let primary = &shared.journals.primary;
-    let recent: BTreeSet<Seq> = match primary.read_register(space, recent_key()).await? {
+    let recent: Recent = match primary.read_register(space, recent_key()).await? {
         Some(bytes) => decode(&bytes)?,
-        None => BTreeSet::new(),
+        None => Recent::default(),
     };
     let mut posts = Vec::new();
     let mut read = 0usize;
-    for seq in recent.range(reading.since..).rev() {
+    for seq in recent.posts.range(reading.since..).rev() {
         let items = primary.read_space_from(space, *seq, 1).await?;
         let Some(item) = items.into_iter().find(|item| item.seq == *seq) else {
             continue;
@@ -721,6 +754,20 @@ where
         if posts.len() == FEED_POSTS {
             break;
         }
+    }
+    // What was burned or hidden must not take the older posts with it.
+    if recent.older && posts.len() < FEED_POSTS && read <= shared.limits.max_body_bytes {
+        let (older, _) = newest(
+            primary,
+            space,
+            &reading,
+            recent.posts.first().copied(),
+            FEED_POSTS - posts.len(),
+            (shared.limits.max_body_bytes - read, REFILL_BYTES),
+            |_| true,
+        )
+        .await?;
+        posts.extend(older);
     }
     Ok(Feed {
         card: reading.card,

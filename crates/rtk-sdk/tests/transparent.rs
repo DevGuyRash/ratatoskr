@@ -731,6 +731,23 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
     b.wait_accepted(waiting, WAIT).await.unwrap();
     assert!(pair.public("written among ourselves").await);
 
+    // Who has nothing waiting is told all the same, once, before they send again.
+    let seq = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, seq).await;
+    let seq = pair.set_listed(true).await;
+    pair.reaches(&pair.bob, seq).await;
+    let asked = pair
+        .bob
+        .endpoint
+        .send_text(pair.space, pair.thread, "hello".into())
+        .await
+        .unwrap_err();
+    assert_eq!(asked.outcome(), Outcome::CeremonyRequired);
+    let (_, refused) = pair.decide(Confirm).await;
+    assert_eq!(refused, None);
+    let b = pair.b.as_ref().unwrap();
+    pair.say(&pair.bob, b, "hello").await;
+
     // To decline withdraws the message, and leaves the space usable.
     let waiting = pair.overtaken("better not said").await;
     let (_, refused) = pair.decide(Decline).await;
@@ -783,7 +800,7 @@ async fn a_search_survives_a_key_it_does_not_know() {
     };
     let found = |posts: Vec<Deliver>| {
         let post = |post| rtk_broker::wire::FoundPost {
-            post,
+            post: rtk_broker::wire::ShownPost::Signed(Box::new(post)),
             reactions: Default::default(),
         };
         pair.broker.set_found(posts.into_iter().map(post).collect());

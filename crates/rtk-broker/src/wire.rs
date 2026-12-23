@@ -658,12 +658,34 @@ pub enum PostOrder {
     Reactions,
 }
 
-/// A post a search found, as a member would receive it, so that its author, order and content are
-/// checked and never believed.
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPost {
     /// The post.
-    pub post: rtk_proto::Deliver,
+    pub post: ShownPost,
     /// The broker's count of the reactions to it, in a Listed space.
     pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
 }

@@ -10,12 +10,12 @@ use std::collections::BTreeMap;
 use common::*;
 use rtk_broker::SpacePolicy;
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, BurnSubmit, PolicyChange, PostModeration, PostOrder, SpaceCreate,
-    SpaceSearch, SpaceSearchResults,
+    Accepted, AuthorityAck, BurnSubmit, PolicyChange, PostModeration, PostOrder, ShownPost,
+    SpaceCreate, SpaceSearch, SpaceSearchResults,
 };
 use rtk_proto::{
-    Audience, BurnRequest, ClearMessage, JoinMode, Payload, Reaction, ReactionToken, SendAccepted,
-    SendMessage, Signed, TextPayload,
+    Audience, BurnRequest, ClearMessage, JoinMode, Payload, PublicHeader, Reaction, ReactionToken,
+    SealedBody, SendAccepted, SendMessage, Signed, TextPayload,
 };
 use rtk_types::{
     Confidentiality, Discoverability, Kind, MessageRef, Outcome, PrincipalId, SpaceId,
@@ -32,6 +32,8 @@ on_both! {
     a_burn_takes_a_post_out_of_everything => burns;
     the_operators_moderator_hides_a_post_from_the_public => moderation;
     whether_a_space_is_transparent_never_changes => fixed;
+    spam_that_is_gone_does_not_empty_the_feed => crowded;
+    the_public_learns_no_member_from_a_post => names;
 }
 
 fn text(text: &str) -> Payload {
@@ -108,21 +110,57 @@ async fn found(client: &mut Client, search: &SpaceSearch) -> SpaceSearchResults 
     open_or_refusal(&client.call(search).await).unwrap()
 }
 
+/// `message`, a clear message of `id`'s, changed by `change` and signed again with a commitment to
+/// what it then says.
+fn remade(
+    id: &Identity,
+    message: &SendMessage,
+    change: impl FnOnce(&mut PublicHeader, &mut SealedBody),
+) -> SendMessage {
+    let clear = ClearMessage::decode(&message.mls).unwrap();
+    let mut body = clear
+        .open(&message.header, &id.key.verifying_key())
+        .unwrap();
+    let mut statement = message.header.statement.clone();
+    change(&mut statement, &mut body);
+    let (bucket, plaintext) = body.to_plaintext(&[]).unwrap();
+    statement.size_bucket = bucket;
+    statement.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &statement.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    let header = Signed::sign(statement, &id.key).unwrap();
+    let mls = ClearMessage::sign(&header, clear.epoch(), plaintext.to_vec(), &id.key)
+        .unwrap()
+        .encode()
+        .unwrap();
+    SendMessage {
+        header,
+        mls,
+        device_generation: message.device_generation,
+    }
+}
+
 /// The texts found, each read from content that verifies under `author`'s key.
 fn texts(results: &SpaceSearchResults, authors: &[&Identity]) -> Vec<String> {
     results
         .posts
         .iter()
         .map(|found| {
-            let device = found.post.header.statement.sender_device;
+            let post = match &found.post {
+                ShownPost::Signed(post) => post,
+                ShownPost::Told { text, .. } => return format!("told: {text}"),
+            };
+            let device = post.header.statement.sender_device;
             let author = authors.iter().find(|id| id.device == device).unwrap();
-            let clear = ClearMessage::decode(&found.post.mls).unwrap();
+            let clear = ClearMessage::decode(&post.mls).unwrap();
             let body = clear
-                .open(&found.post.header, &author.key.verifying_key())
+                .open(&post.header, &author.key.verifying_key())
                 .unwrap();
             assert_eq!(
-                found.post.annotation.statement.header_digest,
-                found.post.header.digest().unwrap()
+                post.annotation.statement.header_digest,
+                post.header.digest().unwrap()
             );
             let Payload::Text(text) = body.payload else {
                 panic!("a post is a text here")
@@ -222,24 +260,8 @@ async fn admission(env: Env) {
         (text("prose"), Kind::Reaction),
         (reaction(target, ReactionToken::Agree), Kind::Text),
     ] {
-        let mut disguised = clear_message(&alice_id, forum, 1, &Spec::text(), payload);
-        let clear = ClearMessage::decode(&disguised.mls).unwrap();
-        let body = clear
-            .open(&disguised.header, &alice_id.key.verifying_key())
-            .unwrap();
-        let mut statement = disguised.header.statement.clone();
-        statement.kind = claimed;
-        statement.content_commitment = rtk_crypto::commit(
-            &body.franking_key,
-            &statement.commitment_input().unwrap(),
-            &body.encode().unwrap(),
-        );
-        disguised.header = Signed::sign(statement, &alice_id.key).unwrap();
-        let plaintext = clear.plaintext().to_vec();
-        disguised.mls = ClearMessage::sign(&disguised.header, 1, plaintext, &alice_id.key)
-            .unwrap()
-            .encode()
-            .unwrap();
+        let genuine = clear_message(&alice_id, forum, 1, &Spec::text(), payload);
+        let disguised = remade(&alice_id, &genuine, |header, _| header.kind = claimed);
         assert_eq!(
             refusal(&mut alice, &disguised).await,
             Outcome::HeaderMismatch
@@ -323,24 +345,10 @@ async fn feeds(env: Env) {
     let private = clear_message(&alice_id, forum, 1, &named, text("for Bob"));
     open_or_refusal::<SendAccepted>(&alice.call(&private).await).unwrap();
     // One that burns when it is read is never listed.
-    let mut once = clear_message(&alice_id, forum, 1, &Spec::text(), text("once"));
-    let body = ClearMessage::decode(&once.mls)
-        .unwrap()
-        .open(&once.header, &alice_id.key.verifying_key())
-        .unwrap();
-    let mut statement = once.header.statement.clone();
-    statement.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]);
-    statement.content_commitment = rtk_crypto::commit(
-        &body.franking_key,
-        &statement.commitment_input().unwrap(),
-        &body.encode().unwrap(),
-    );
-    once.header = Signed::sign(statement, &alice_id.key).unwrap();
-    let plaintext = body.to_plaintext(&[]).unwrap().1.to_vec();
-    once.mls = ClearMessage::sign(&once.header, 1, plaintext, &alice_id.key)
-        .unwrap()
-        .encode()
-        .unwrap();
+    let once = clear_message(&alice_id, forum, 1, &Spec::text(), text("once"));
+    let once = remade(&alice_id, &once, |header, _| {
+        header.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]);
+    });
     open_or_refusal::<SendAccepted>(&alice.call(&once).await).unwrap();
 
     let atom = feed(&env, &broker, forum, "atom").await;
@@ -441,13 +449,13 @@ async fn listing(env: Env) {
     assert_eq!(items[0]["content_text"], "said to everyone");
     // Nor does a reaction bring it up in the ranking.
     let liking = clear_message(
-        &alice_id,
+        &bob_id,
         place,
         2,
         &Spec::text(),
         reaction(private, ReactionToken::Agree),
     );
-    open_or_refusal::<SendAccepted>(&alice.call(&liking).await).unwrap();
+    open_or_refusal::<SendAccepted>(&bob.call(&liking).await).unwrap();
     let ranked = SpaceSearch {
         order: PostOrder::Reactions,
         ..all.clone()
@@ -656,6 +664,8 @@ async fn standing(env: Env) {
     for member in [&mut alice, &mut carol] {
         post(member, forum, reaction(spam, ReactionToken::Disagree)).await;
     }
+    // Nor does anybody lift their own.
+    post(&mut alice, forum, reaction(quiet, Agree)).await;
     // One that names a post that is not there counts for nothing.
     let mut elsewhere = quiet;
     elsewhere.header_digest = liked.header_digest;
@@ -892,5 +902,93 @@ async fn fixed(env: Env) {
         open_or_refusal::<AuthorityAck>(&alice.call(&change).await).unwrap();
     }
     alice.close().await;
+    broker.stop().await;
+}
+
+async fn crowded(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    post(&mut alice, forum, text("worth reading")).await;
+    let mut spam = Vec::new();
+    for n in 0..101 {
+        spam.push(post(&mut bob, forum, text(&format!("buy now {n}"))).await);
+    }
+    for message in spam {
+        let burned = alice.call(&burn(&alice_id, message)).await;
+        open_or_refusal::<AuthorityAck>(&burned).unwrap();
+    }
+    let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["content_text"], "worth reading");
+    for client in [alice, bob] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// Whom a message wakes or mentions, and what it quotes, is for members. Everyone else reads its
+/// words.
+async fn names(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id, dave_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    // Dave never joins.
+    let mut dave = Client::connect(broker.addr, &env.ca, &dave_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let first = post(&mut alice, forum, text("plain")).await;
+    let reply = clear_message(&alice_id, forum, 1, &Spec::text(), text("as I said"));
+    let reply = remade(&alice_id, &reply, |_, body| {
+        let excerpt = rtk_proto::Excerpt::Text("plain".into());
+        body.reply_to = Some(first);
+        body.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_retention::derivatives::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+    });
+    open_or_refusal::<SendAccepted>(&alice.call(&reply).await).unwrap();
+    let waking = clear_message(&alice_id, forum, 1, &Spec::text(), text("wake up"));
+    let waking = remade(&alice_id, &waking, |header, _| {
+        header.wake_requested = rtk_types::WakeLevel::Normal;
+        header.wake_targets = [bob_id.principal].into();
+    });
+    open_or_refusal::<SendAccepted>(&alice.call(&waking).await).unwrap();
+
+    let all = query(forum, "");
+    let member = found(&mut bob, &all).await;
+    assert_eq!(
+        texts(&member, &[&alice_id]),
+        ["wake up", "as I said", "plain"]
+    );
+    let public = found(&mut dave, &all).await;
+    assert_eq!(
+        texts(&public, &[&alice_id]),
+        ["told: wake up", "told: as I said", "plain"]
+    );
+    let bytes = rtk_codec::to_vec(&public).unwrap();
+    let bob_named = bob_id.principal.to_string();
+    assert!(
+        !bytes
+            .windows(bob_named.len())
+            .any(|part| part == bob_named.as_bytes())
+    );
+    for client in [alice, bob, dave] {
+        client.close().await;
+    }
     broker.stop().await;
 }

@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use rtk_broker::wire::{FoundPost, PostModeration, PostOrder, SpaceSearch, SpaceSearchResults};
+use rtk_broker::wire::{
+    FoundPost, PostModeration, PostOrder, ShownPost, SpaceSearch, SpaceSearchResults,
+};
 use rtk_proto::{ClearMessage, ReactionToken};
 use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, Seq, SpaceId, ThreadId, Timestamp};
 
@@ -27,8 +29,9 @@ pub struct Post {
     /// The device that sent it.
     pub device: DeviceId,
     /// Its author, once the device's signatures verified under a key this endpoint authenticated.
-    /// `None` for a device it knows nothing about, or not that it changed its key: who wrote the
-    /// post, and that it says this, is then only the broker's word.
+    /// `None` for a device it knows nothing about, or not that it changed its key, and for a post
+    /// whose signed form names members to a reader who is none: who wrote the post, and that it
+    /// says this, is then only the broker's word.
     pub author: Option<PrincipalId>,
     /// Its text.
     pub text: String,
@@ -103,9 +106,32 @@ impl BrokerClient {
 /// Check a found post against what its author and the broker signed. `None` when this endpoint
 /// knows that it burned, or it has no text to show.
 fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>> {
-    let header = &found.post.header;
+    let post = match found.post {
+        ShownPost::Signed(post) => post,
+        ShownPost::Told {
+            message,
+            thread,
+            device,
+            text,
+            at,
+        } => {
+            if message.space != space {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            return Ok(Some(Post {
+                message,
+                thread,
+                device,
+                author: None,
+                text,
+                at,
+                reactions: found.reactions,
+            }));
+        }
+    };
+    let header = &post.header;
     let statement = &header.statement;
-    let annotation = found.post.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotation = post.annotation.verify(&ctx.inner.trust.broker)?;
     let message = annotation.message_ref();
     if message.space != space
         || statement.space != space
@@ -113,7 +139,7 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>
     {
         return Err(Outcome::HeaderMismatch.into());
     }
-    let clear = ClearMessage::decode(&found.post.mls)?;
+    let clear = ClearMessage::decode(&post.mls)?;
     let body = clear.body(header)?;
     let mut author = facts::principal_of(ctx.tx, statement.sender_device)?;
     if author.is_some() {
