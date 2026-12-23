@@ -35,7 +35,7 @@ pub enum Trust {
 pub enum SignatureRefusal {
     /// It carries no signed time, so nothing says it is not a replay.
     Undated,
-    /// Its signed time is outside `mail-signature-window` (§3.9).
+    /// Its signed time is outside [`rtk_types::defaults::MAIL_SIGNATURE_WINDOW`].
     OutsideWindow,
     /// What it signed names other recipients than this bridge.
     OtherRecipients,

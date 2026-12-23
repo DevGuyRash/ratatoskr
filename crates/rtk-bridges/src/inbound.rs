@@ -277,7 +277,7 @@ impl<T> Bridge<T> {
     /// S/MIME signature by a key that a live mail-signing binding of a member names makes it that
     /// member's. Mail with no signature, one this build cannot check, one that does not verify or
     /// one by a key nobody here has bound is what unsigned mail is: `bridge-asserted`. So is one
-    /// signed outside `mail-signature-window` or for other recipients, which says so. Only a
+    /// signed too long ago or for other recipients, which says so. Only a
     /// fault in reading a binding that may exist defers it, so an outage never costs a member
     /// their name.
     #[cfg(feature = "email")]
