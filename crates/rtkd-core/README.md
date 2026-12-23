@@ -109,7 +109,7 @@ A service installed with `rtk install --system` takes its pin from its administr
 
 ## Rotating the custodian key
 
-`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once.
+`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once. A secret stays usable through 32 rotations; the next one is refused until the secret is issued again or burned.
 
 ## Bridge credentials
 

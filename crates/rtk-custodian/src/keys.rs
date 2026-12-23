@@ -421,6 +421,17 @@ impl CustodianKeys {
             .unwrap_or_else(|| CustodianId::from(recipient.public))
     }
 
+    /// Whether the next rotation would make this custodian forget the name `policy` has for it,
+    /// after which nothing could use the secret any more.
+    pub(crate) fn would_forget(&self, policy: &rtk_secrets::policy::UsePolicy) -> bool {
+        let recipient = self.recipient();
+        recipient.earlier.len() >= MAX_EARLIER
+            && recipient
+                .earlier
+                .last()
+                .is_some_and(|key| CustodianId::from(*key) == self.named_in(policy))
+    }
+
     /// The name this custodian's leakage slices are held under: its first recipient key. Slices
     /// belong to a lineage and not to a policy, so a rotation neither moves nor renews one
     /// (R-CONT).
