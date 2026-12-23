@@ -88,12 +88,16 @@ pub(crate) mod enabled {
     const DIALOGUE_WAIT: Duration = Duration::from_secs(40);
     const POLL: Duration = Duration::from_millis(250);
 
-    /// An attachment this endpoint made, as the daemon keeps it between calls.
+    /// An attachment this endpoint made, as the daemon keeps it between calls. The codec it is kept in
+    /// reads a record only with every field there, so none is ever left out.
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct Record {
         pub(crate) owner: PrincipalId,
-        pub(crate) view: BridgeView,
+        pub(crate) space: SpaceId,
+        pub(crate) attachment: rtk_sdk::BridgeAttachment,
         pub(crate) removed: bool,
+        /// Why it is over although nobody detached it, until its owner takes it off the list.
+        pub(crate) withdrawn: Option<String>,
         /// The bridge's offer was admitted and its Welcome left for it.
         pub(crate) admitted: bool,
         /// The attachment's announcement was sequenced, and with it judged by every member.
@@ -103,6 +107,17 @@ pub(crate) mod enabled {
         pub(crate) ending: Option<rtk_sdk::OutboxId>,
         /// The members held it as standing once.
         pub(crate) stood: bool,
+    }
+    impl Record {
+        pub(crate) fn id(&self) -> RegistrationId {
+            self.attachment.registration
+        }
+        fn view(self) -> Result<BridgeView> {
+            Ok(BridgeView {
+                withdrawn: self.withdrawn,
+                ..view(self.space, self.attachment)?
+            })
+        }
     }
 
     /// Whether the message `id` is still on its way to the space.
@@ -121,8 +136,8 @@ pub(crate) mod enabled {
         endpoint: &rtk_sdk::Endpoint,
         record: &Record,
     ) -> rtk_sdk::Result<bool> {
-        let held = endpoint.bridge_attachments(record.view.space).await?;
-        let id = record.view.registration;
+        let held = endpoint.bridge_attachments(record.space).await?;
+        let id = record.id();
         Ok(held.iter().any(|row| row.attachment.registration == id))
     }
     /// End the attachment of `record`, which the journal has removed, in its space, unless it does
@@ -134,7 +149,7 @@ pub(crate) mod enabled {
         if !stands(endpoint, record).await? || on_its_way(endpoint, record.ending).await? {
             return Ok(false);
         }
-        let (space, id) = (record.view.space, record.view.registration);
+        let (space, id) = (record.space, record.id());
         record.ending = Some(endpoint.announce_detached(space, id).await?);
         Ok(true)
     }
@@ -270,10 +285,10 @@ pub(crate) mod enabled {
         let record = records(context)
             .await?
             .into_iter()
-            .find(|record| record.owner == runtime.principal() && record.view.registration == id)
+            .find(|record| record.owner == runtime.principal() && record.id() == id)
             .filter(|record| record.removed)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
-        Ok((record.view, true))
+        Ok((record.view()?, true))
     }
 
     pub(super) async fn preflight(
@@ -554,21 +569,15 @@ pub(crate) mod enabled {
         // The approval is spent by the attachment it was asked for. Until here a retry finds the
         // attachment already made and carries on from where it stopped.
         attach::forget(&store, proposal).await.map_err(domain)?;
-        let view = BridgeView {
-            registration: held.registration,
-            space: held.space,
-            principal: held.bridge,
-            platform: input.platform,
-            mode: held.mode,
-            operator: held.operator,
-            infrastructure: held.infrastructure,
-            withdrawn: None,
-        };
+        let attachment = held.attachment(me, endpoint.device()).map_err(domain)?;
+        let view = view(held.space, attachment.clone())?;
         let mut records = records(context).await?;
         records.push(Record {
             owner: me,
-            view: view.clone(),
+            space: held.space,
+            attachment,
             removed: false,
+            withdrawn: None,
             admitted: false,
             announced: false,
             announcing: None,
@@ -592,7 +601,7 @@ pub(crate) mod enabled {
         let client = runtime.sequencer().await?;
         let Some(record) = records
             .iter_mut()
-            .find(|record| record.view.registration == id && record.owner == runtime.principal())
+            .find(|record| record.id() == id && record.owner == runtime.principal())
         else {
             return detach_as_administrator(operation, id, context, runtime, &client).await;
         };
@@ -605,14 +614,11 @@ pub(crate) mod enabled {
             .await
             .map_err(domain)?;
         record.removed = true;
-        record.view.withdrawn = None;
+        record.withdrawn = None;
         save(context, &records).await?;
         // The bridge is still a member: the space is told that it speaks for the platform no more.
         // Should this fail or the daemon stop here, the worker says it.
-        if let Some(record) = records
-            .iter_mut()
-            .find(|record| record.view.registration == id)
-        {
+        if let Some(record) = records.iter_mut().find(|record| record.id() == id) {
             match end_in_space(runtime.endpoint(), record).await {
                 Ok(true) => {
                     client.flush();
@@ -684,16 +690,14 @@ pub(crate) mod enabled {
         super::super::thread::offset(&page)?;
         let mut items = visible(runtime, page.space).await?;
         // Whoever attached one that did not last reads why, where they look for it.
-        items.extend(
-            records(context)
-                .await?
-                .into_iter()
-                .filter(|record| {
-                    record.owner == runtime.principal() && record.view.withdrawn.is_some()
-                })
-                .map(|record| record.view)
-                .filter(|view| page.space.is_none_or(|space| view.space == space)),
-        );
+        for record in records(context).await? {
+            if record.owner == runtime.principal()
+                && record.withdrawn.is_some()
+                && page.space.is_none_or(|space| record.space == space)
+            {
+                items.push(record.view()?);
+            }
+        }
         crate::api::completed(operation, super::super::thread::page(items, &page)?)
     }
 

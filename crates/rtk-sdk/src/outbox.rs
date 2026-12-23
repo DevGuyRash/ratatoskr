@@ -333,6 +333,30 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     }
 }
 
+/// Put `entries`, which are all queued, into the places they hold together, in the order given. This
+/// alone changes an entry's place. Its text lies beside it under that place, where [`store`] leaves
+/// whatever is there, so entry and text move as one, and every text is read before any is written.
+fn rearrange(tx: &Tx<'_>, entries: Vec<OutboxEntry>) -> Result<()> {
+    let mut places: Vec<_> = entries.iter().map(|entry| entry.order).collect();
+    places.sort_unstable();
+    let mut moved = Vec::with_capacity(entries.len());
+    for (mut entry, place) in entries.into_iter().zip(places) {
+        let text = body(tx, &entry)?;
+        entry.order = place;
+        moved.push((entry, text));
+    }
+    for (entry, text) in moved {
+        tx.put_with_secret(
+            kind::OUTBOX,
+            &entry_key(entry.space, entry.order),
+            &entry,
+            text.as_ref().map(|text| text.as_slice()),
+        )?;
+        store(tx, &entry)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
 }
@@ -846,6 +870,24 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
+/// Whether `payload` only stops content from leaving the space: the end of a bridge's attachment, or an
+/// author's withdrawal of a consent. Nothing holds it up.
+fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+    match payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == crate::bridge_approval::DETACHED =>
+        {
+            Ok(true)
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::derivation::CONSENT_CONTROL =>
+        {
+            crate::derivation::withdraws(ctx, space, body)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Whether `payload` is an authenticated admission protocol fact. A carrier that fails its check
 /// is an ordinary message; a check that could not be made (this endpoint's own storage failing)
 /// is no such verdict and comes back as the error.
@@ -853,38 +895,33 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
-    // The end of a bridge's attachment stops content from leaving, so nothing holds it up.
-    let ends = [
-        crate::space_management::LEAVE_CONTROL,
-        crate::bridge_approval::DETACHED,
-    ];
-    Ok(if ends.contains(&name.as_str()) {
-        true
-    } else if name == crate::derivation::CONSENT_CONTROL {
-        crate::derivation::withdraws(ctx, space, body)?
-    } else if name == space::ADMISSION_CONTROL {
-        verdict(space::check_admission_data(
-            ctx,
-            space,
-            ctx.inner.device,
-            ctx.now,
-            body,
-        ))?
-        .is_ok()
-    } else {
-        // An anchor or a request for one says nothing a member of the group could not compute, and
-        // leaving or still serving a call is no content.
-        #[cfg(feature = "calls")]
-        if crate::calls::without_content(name, body) {
-            return Ok(true);
-        }
-        [
-            crate::newcomer::ANCHOR_CONTROL,
-            crate::newcomer::REQUEST_CONTROL,
-            crate::space_close::CONTROL,
-        ]
-        .contains(&name.as_str())
-    })
+    Ok(
+        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, space, payload)? {
+            true
+        } else if name == space::ADMISSION_CONTROL {
+            verdict(space::check_admission_data(
+                ctx,
+                space,
+                ctx.inner.device,
+                ctx.now,
+                body,
+            ))?
+            .is_ok()
+        } else {
+            // An anchor or a request for one says nothing a member of the group could not compute, and
+            // leaving or still serving a call is no content.
+            #[cfg(feature = "calls")]
+            if crate::calls::without_content(name, body) {
+                return Ok(true);
+            }
+            [
+                crate::newcomer::ANCHOR_CONTROL,
+                crate::newcomer::REQUEST_CONTROL,
+                crate::space_close::CONTROL,
+            ]
+            .contains(&name.as_str())
+        },
+    )
 }
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
@@ -1180,47 +1217,50 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     space::store(ctx.tx, &record)
 }
 
-/// `first` is next to be sent. While it waits for a person to confirm who joined, whatever does not
-/// wait for that ([`admission_carrier`]) goes ahead of it and of everything that waits with it: the
-/// end of a bridge's attachment or a withdrawn consent is no use to anybody later. Nothing that waits
-/// is sealed yet, so no link of the sender's chain changes place. Returns whether anything moved.
+/// `first` is next to be sent. While it waits for a person to confirm who joined, whatever takes
+/// something back ([`takes_back`]) goes ahead of it and of everything that waits with it: it is no
+/// use to anybody later. What waits is not sealed, so no link of the sender's chain changes place.
+/// Returns whether the queue changed, and with it the space's record.
 fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
-    if !held_by_pre_send(ctx, first)? || !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
+    if !held_by_pre_send(ctx, first)?
+        || !matches!(send_gate(ctx, space)?, SendGate::Paused(_))
+        // What was written before the space became public is known by its place in the queue, and
+        // must not lose it before its author decided.
+        || crate::transparent::went_public(ctx, space)?
+    {
         return Ok(false);
     }
     let mut urgent = Vec::new();
     let mut waiting = Vec::new();
     for entry in entries(ctx.tx, space)? {
-        if entry.id != first.id
-            && entry.meta.kind == Kind::Control
+        let ahead = entry.meta.kind == Kind::Control
             && matches!(entry.state, EntryState::Queued)
-            && !held_by_pre_send(ctx, &entry)?
-        {
-            urgent.push(entry.id);
-        } else {
-            waiting.push(entry.id);
-        }
+            && match body(ctx.tx, &entry)? {
+                Some(text) => {
+                    let payload = crate::store::stored_body(&text)?.payload;
+                    takes_back(ctx, space, &payload)?
+                }
+                None => false,
+            };
+        if ahead { &mut urgent } else { &mut waiting }.push(entry.id);
     }
     if urgent.is_empty() {
         return Ok(false);
     }
+    // One sealed for the members of before cannot be sent any more, and waits like the rest.
     defer_held_prepared(ctx, space)?;
-    let mut moved = Vec::new();
+    let mut order = Vec::new();
     for id in urgent.into_iter().chain(waiting) {
-        moved.push(load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("outbox entry"))?);
+        order.push(load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("outbox entry"))?);
     }
-    if moved
+    // One that failed as it was taken back is not in the queue any more.
+    order.retain(|entry| !matches!(entry.state, EntryState::Failed(_)));
+    if order
         .iter()
-        .any(|entry| !matches!(entry.state, EntryState::Queued))
+        .all(|entry| matches!(entry.state, EntryState::Queued))
     {
-        return Ok(false);
-    }
-    let mut places: Vec<_> = moved.iter().map(|entry| entry.order).collect();
-    places.sort_unstable();
-    for (mut entry, order) in moved.into_iter().zip(places) {
-        entry.order = order;
-        store(ctx.tx, &entry)?;
+        rearrange(ctx.tx, order)?;
     }
     Ok(true)
 }

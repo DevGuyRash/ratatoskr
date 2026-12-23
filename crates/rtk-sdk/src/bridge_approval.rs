@@ -1077,12 +1077,15 @@ fn judge_in_space(
     let mut candidates = Vec::new();
     let mut asked = None;
     for carried in &standing.approvals {
-        // An approver that is not in the group any more does not count.
+        // An approver that is not in the group any more does not count, nor one that is no human.
         let Ok(signer) = Author::of(roster, carried.device) else {
             continue;
         };
-        let (kind, devices) =
-            crate::facts::shown_devices(ctx, signer.principal, &carried.devices, ctx.now)?;
+        let Some(devices) =
+            crate::facts::human_devices_shown(ctx, signer.principal, &carried.devices, ctx.now)?
+        else {
+            continue;
+        };
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1094,8 +1097,14 @@ fn judge_in_space(
             )?,
             None => None,
         };
+        // The scope says in words what the arguments say already. Those words are the attacher's
+        // build's, so only its bounds are compared.
         let separation = confirmed.map(|(separation, scope)| {
-            asked.get_or_insert(scope);
+            if matches!(&scope, ApprovalScope::Standing { reach_bound, expiry, .. }
+                if (*reach_bound, *expiry) == (attachment.reach_bound, attachment.expires))
+            {
+                asked.get_or_insert(scope);
+            }
             separation
         });
         candidates.push(rtk_delivery::ApprovalCandidate {
@@ -1106,22 +1115,14 @@ fn judge_in_space(
             standing_fresh: true,
             ceremony_confirmed: separation.is_some(),
             separation: separation.unwrap_or(rtk_types::ControllerSeparation::Cc3),
-            human: kind == rtk_proto::PrincipalKind::Human,
+            human: true,
         });
     }
-    // The scope says in words what the arguments say already. Those words are the attacher's build's,
-    // so only its bounds are compared.
-    let scope = asked
-        .filter(|asked| {
-            matches!(asked, ApprovalScope::Standing { reach_bound, expiry, .. }
-                if (*reach_bound, *expiry) == (attachment.reach_bound, attachment.expires))
-        })
-        .unwrap_or_else(|| attachment.scope(record.space));
     let context = rtk_delivery::ApprovalContext {
         space: record.space,
         policy_generation: standing.generation,
         op: OP.into(),
-        scope,
+        scope: asked.unwrap_or_else(|| attachment.scope(record.space)),
         args,
         request: attachment.request_id(),
         request_generation: ceremony::REQUEST_GENERATION,

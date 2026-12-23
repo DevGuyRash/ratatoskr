@@ -159,7 +159,7 @@ async fn keep(
     record: &mut enabled::Record,
 ) -> rtk_bridges::Result<()> {
     let refused = |error: rtk_sdk::SdkError| rtk_bridges::Error(error.outcome());
-    let (space, id) = (record.view.space, record.view.registration);
+    let (space, id) = (record.space, record.id());
     let info = endpoint.space_info(space).await.map_err(refused)?;
     if info.state != rtk_sdk::SpaceState::Active {
         return Ok(());
@@ -216,7 +216,7 @@ async fn keep(
     // why in their list, and attaches anew.
     attach::detach(endpoint, client, &registration).await?;
     record.removed = true;
-    record.view.withdrawn = Some(
+    record.withdrawn = Some(
         if record.stood {
             "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it."
         } else {

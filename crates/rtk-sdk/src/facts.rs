@@ -167,24 +167,28 @@ pub(crate) struct DeviceHistory {
     rotations: Vec<KeyRotationRecord>,
 }
 
-/// The kind of `principal` and its devices as `shown` has them at the sequenced time `at`, alike at
-/// every member: what a member holds of `principal` itself is only its kind and its first device,
-/// which never change and which nobody can put a member of the group in without. A member that
-/// cannot read even those says that it may be the one that is wrong ([`Ctx::unjudged`]).
+/// The devices of `principal` as `shown` has them at the sequenced time `at`, alike at every member, or
+/// `None` where it is no human. What a member holds of `principal` itself is only its kind and its
+/// first device, which never change and which nobody can put a member of the group in without. The
+/// kind is read first: what admitted another principal's first device rests on certificates and log
+/// entries that are older at one member than at another. A member that cannot read even what it needs
+/// says that it may be the one that is wrong ([`Ctx::unjudged`]).
 ///
 /// [`Ctx::unjudged`]: crate::endpoint::Ctx::unjudged
-pub(crate) fn shown_devices(
+pub(crate) fn human_devices_shown(
     ctx: &crate::endpoint::Ctx<'_>,
     principal: PrincipalId,
     shown: &DeviceHistory,
     at: Timestamp,
-) -> Result<(rtk_proto::PrincipalKind, DeviceSet)> {
+) -> Result<Option<DeviceSet>> {
     let trust = &ctx.inner.trust;
     let Some(held) = load(ctx.tx, principal)? else {
         ctx.unjudged.set(true);
         return Err(Outcome::PolicyInputStale.into());
     };
-    let kind = held.credential.statement.kind;
+    if held.credential.statement.kind != rtk_proto::PrincipalKind::Human {
+        return Ok(None);
+    }
     if shown.chain.first() != held.chain.first()
         || [
             shown.chain.len(),
@@ -211,7 +215,7 @@ pub(crate) fn shown_devices(
         ..held.clone()
     };
     match facts.device_set_with_trust(ctx.tx, at, trust) {
-        Ok(devices) => Ok((kind, devices)),
+        Ok(devices) => Ok(Some(devices)),
         Err(error) => {
             if crate::receive::verdict(held.device_set_at(ctx.tx, at, trust))?.is_err() {
                 ctx.unjudged.set(true);
