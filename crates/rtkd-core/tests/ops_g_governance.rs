@@ -926,9 +926,52 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     f.close().await;
 }
 
+/// The approver first has to compare a short code with the requester (§13.9, §21.2), which this
+/// build cannot do for a join request. Declining needs no comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comparison() {
+    let f = Fixture::new().await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let request = api::completed(
+        c.call::<ops::Join>(&JoinRequest {
+            space: f.space,
+            note: "let me in".into(),
+            introduction: None,
+        })
+        .await,
+    )
+    .request;
+    let waiting = async || {
+        let requests = f.members[0].endpoint().join_requests(f.space).await;
+        requests.unwrap().iter().any(|r| r.request == request)
+    };
+    until(&waiting).await;
+    let decide = |approve| JoinDecisionRequest {
+        request,
+        approve,
+        proposal: None,
+    };
+    reported(
+        a.call::<ops::JoinApprove>(&decide(true)).await,
+        Outcome::CapabilityAbsent,
+    );
+    assert!(waiting().await, "the request still waits for a decision");
+    let members = f.members[0].endpoint().space_info(f.space).await.unwrap();
+    assert!(!members.members.contains(&f.members[2].principal()));
+    reported(
+        a.call::<ops::JoinApprove>(&decide(false)).await,
+        Outcome::DurablyQueued,
+    );
+    a.close().await;
+    c.close().await;
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejected_join_offer_notifies_the_requester() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     f.publish_card().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
@@ -1064,7 +1107,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     f.publish_card().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
