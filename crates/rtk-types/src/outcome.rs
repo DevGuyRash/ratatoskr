@@ -21,6 +21,12 @@ use core::str::FromStr;
 pub trait HasOutcome {
     /// The outcome a caller reports for this error.
     fn outcome(&self) -> Outcome;
+
+    /// The proposal a human completes in a ceremony, when this error is the `ceremony-required`
+    /// that names one (§20.1).
+    fn proposal(&self) -> Option<crate::ProposalId> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {
