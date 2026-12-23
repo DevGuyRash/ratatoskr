@@ -1,0 +1,509 @@
+//! Who may still get into a space after the permission for it ended (PRD §4.3, §12.3, §13.2, §13.8,
+//! §13.9). Carol's client is not ours: it keeps what it was sent, answers late, answers one
+//! exchange with what it got in another, and puts answers together from several.
+
+mod common;
+#[path = "common/world.rs"]
+mod world;
+
+use common::{Member, WAIT, eventually};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{JoinMode, PrincipalKind, Signed};
+use rtk_sdk::space_management::PolicyChange;
+use rtk_sdk::{
+    AuthorityRules, BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, JoinOffer,
+    JoinStatus, OutboxStatus, SpaceState, Welcome,
+};
+use rtk_types::{ConfidentialityLabel, HasOutcome, Outcome, PrincipalId, RequestId, SpaceId};
+use world::*;
+
+/// Alice's community, and Carol, who asks to come in through the broker.
+struct Asking {
+    world: World,
+    space: SpaceId,
+    carol: Member,
+    client: BrokerClient,
+}
+impl Asking {
+    async fn new(seed: u64) -> Self {
+        let world = world().await;
+        let space = bare_space_of(&world, SpaceTemplate::Community).await;
+        let alice = &world.alice.endpoint;
+        eventually(alice, || async {
+            let upkeep = alice.maintain_admission_keys(&world.client).await;
+            upkeep.is_ok() && alice.admission_public_key(space).await.is_ok()
+        })
+        .await;
+        let carol = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
+        let client = session(&world, &carol).await;
+        common::introduce(&world.alice, &carol).await;
+        Self {
+            world,
+            space,
+            carol,
+            client,
+        }
+    }
+    fn alice(&self) -> &Endpoint {
+        &self.world.alice.endpoint
+    }
+    async fn drive(&self) {
+        let driven = self.alice().drive_pending_joins(&self.world.client).await;
+        driven.unwrap();
+        self.world.client.flush();
+    }
+    async fn exchange(
+        &self,
+        request: RequestId,
+        sealed: Vec<u8>,
+        answer: Option<JoinHandoff>,
+    ) -> Option<Vec<u8>> {
+        let answer = answer.map(|answer| rtk_codec::to_vec(&answer).unwrap());
+        let to = answer.is_some().then_some(self.world.alice.principal);
+        let sent = self
+            .client
+            .join_request(self.space, request, sealed, answer, to, WAIT);
+        sent.await.unwrap()
+    }
+    /// Carol asks, Alice approves, and Carol holds the invitation without answering.
+    async fn approved(&self, number: u8) -> (RequestId, Signed<Invitation>) {
+        let request = self.asked(number).await;
+        self.alice()
+            .queue_join_decision(request, true)
+            .await
+            .unwrap();
+        (request, self.invited(request).await)
+    }
+    async fn asked(&self, number: u8) -> RequestId {
+        let request = RequestId::from_bytes([number; 16]);
+        let key = self.alice().admission_public_key(self.space).await.unwrap();
+        let sealed = self
+            .carol
+            .endpoint
+            .prepare_join_request_with_key(self.space, request, key, "please".into())
+            .await
+            .unwrap();
+        self.exchange(request, sealed, None).await;
+        eventually(self.alice(), || async {
+            let waiting = self.alice().join_requests(self.space).await.unwrap();
+            waiting.iter().any(|waiting| waiting.request == request)
+        })
+        .await;
+        request
+    }
+    async fn invited(&self, request: RequestId) -> Signed<Invitation> {
+        for _ in 0..200 {
+            self.drive().await;
+            if let Some(bytes) = self.exchange(request, Vec::new(), None).await {
+                let JoinHandoff::Invitation(invitation, _) = rtk_codec::from_slice(&bytes).unwrap()
+                else {
+                    panic!("an invitation");
+                };
+                return invitation;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the invitation did not arrive");
+    }
+    async fn offer(&self, invitation: &Signed<Invitation>) -> JoinOffer {
+        offer(&self.carol, invitation.clone()).await
+    }
+    async fn answer(&self, request: RequestId, handoff: JoinHandoff) {
+        self.exchange(request, Vec::new(), Some(handoff)).await;
+    }
+    async fn status(&self, request: RequestId) -> JoinStatus {
+        let progress = self.alice().join_progress(request).await.unwrap();
+        progress.unwrap().status
+    }
+    /// Alice's side goes on until the exchange is over there and Carol was told.
+    async fn refused(&self, request: RequestId, what: &str) {
+        eventually(self.alice(), || async {
+            self.drive().await;
+            self.status(request).await != JoinStatus::Pending
+        })
+        .await;
+        for _ in 0..3 {
+            self.drive().await;
+        }
+        assert_eq!(
+            self.status(request).await,
+            JoinStatus::NotAdmitted,
+            "{what}"
+        );
+        assert_eq!(
+            self.members().await,
+            [self.world.alice.principal].into(),
+            "{what}"
+        );
+        let shown = self.alice().join_requests(self.space).await.unwrap();
+        assert!(
+            !shown.iter().any(|shown| shown.request == request),
+            "{what}"
+        );
+    }
+    /// Alice's side goes on until Carol has her Welcome.
+    async fn welcomed(&self, request: RequestId) -> Welcome {
+        for _ in 0..200 {
+            self.drive().await;
+            if let Some(bytes) = self.exchange(request, Vec::new(), None).await
+                && let Ok(JoinHandoff::Welcome(welcome)) = rtk_codec::from_slice(&bytes)
+            {
+                return welcome;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("no Welcome: {:?}", self.status(request).await);
+    }
+    async fn members(&self) -> std::collections::BTreeSet<PrincipalId> {
+        self.alice().space_info(self.space).await.unwrap().members
+    }
+    async fn change(&self, change: PolicyChange) {
+        let base = self.alice().space_info(self.space).await.unwrap();
+        let (id, _) = self
+            .alice()
+            .change_space_policy(self.space, base.policy_generation, change)
+            .await
+            .unwrap();
+        self.applied(id).await;
+    }
+    async fn join_mode(&self, mode: JoinMode) {
+        let mut policy = self
+            .alice()
+            .managed_policy(self.space)
+            .await
+            .unwrap()
+            .policy;
+        policy.join_mode = mode;
+        let policy = Some(policy);
+        self.change(PolicyChange {
+            policy,
+            ..Default::default()
+        })
+        .await;
+    }
+    async fn rule(&self) {
+        let anyone = rtk_sdk::AutoAdmitRule {
+            agent: self.world.alice.principal,
+            agent_operator: None,
+            orgs: Default::default(),
+        };
+        self.change(PolicyChange {
+            auto_admit: Some((anyone, ConfidentialityLabel::OpenSealed)),
+            ..Default::default()
+        })
+        .await;
+    }
+    async fn applied(&self, id: rtk_sdk::OutboxId) {
+        let seq = self.world.client.wait_accepted(id, WAIT).await.unwrap();
+        eventually(self.alice(), || async {
+            self.alice().space_info(self.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+    async fn close(self) {
+        self.client.stop().await.ok();
+        shutdown(self.world).await;
+    }
+}
+
+async fn offer(who: &Member, invitation: Signed<Invitation>) -> JoinOffer {
+    let space = invitation.statement.space;
+    match who.endpoint.consider_invitation(invitation).await.unwrap() {
+        JoinDecision::Offer(offer) => *offer,
+        JoinDecision::Held { .. } => common::accept_from_airlock(who, space).await,
+        JoinDecision::Declined => panic!("her manifest allows it"),
+    }
+}
+async fn rights_of(endpoint: &Endpoint, space: SpaceId, who: PrincipalId) -> AuthorityRules {
+    let rights = endpoint.authority_view(space, who).await.unwrap().rights;
+    AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    }
+}
+fn without(rules: &AuthorityRules, right: &str) -> AuthorityRules {
+    let mut rules = rules.clone();
+    let held = rules.rights.as_mut().unwrap();
+    assert!(held.remove(&Right::new(right).unwrap()), "{right} was held");
+    rules
+}
+/// Take `who` out of the space and wait until that is applied at `by`.
+async fn remove(by: &Member, client: &BrokerClient, space: SpaceId, who: &Member) {
+    let removal = by
+        .endpoint
+        .queue_native_removal(space, who.device)
+        .await
+        .unwrap();
+    client.flush();
+    by.endpoint
+        .commit_native_change(client, removal)
+        .await
+        .unwrap();
+    eventually(&by.endpoint, || async {
+        let info = by.endpoint.space_info(space).await.unwrap();
+        !info.devices.contains(&who.device)
+    })
+    .await;
+}
+
+/// The first request was approved, and Carol declined after she had kept its invitation. The
+/// second was approved and taken back. She answers the second with the invitation of the first and
+/// the KeyPackage of the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_put_together_from_two_requests_lets_nobody_in() {
+    let asking = Asking::new(9811).await;
+    let (first, kept) = asking.approved(1).await;
+    asking.answer(first, JoinHandoff::Declined).await;
+    asking.refused(first, "she declined").await;
+    let (second, invitation) = asking.approved(2).await;
+    let honest = asking.offer(&invitation).await;
+    asking
+        .alice()
+        .queue_join_decision(second, false)
+        .await
+        .unwrap();
+    assert_eq!(asking.status(second).await, JoinStatus::NotAdmitted);
+    let forged = JoinOffer {
+        invitation: kept,
+        ..honest
+    };
+    asking.answer(second, JoinHandoff::Offer(forged)).await;
+    asking.refused(second, "taken back").await;
+
+    // She asks once more, and what is approved now lets her in.
+    let (third, invitation) = asking.approved(3).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(third, JoinHandoff::Offer(honest)).await;
+    let welcome = asking.welcomed(third).await;
+    asking.carol.endpoint.accept_welcome(welcome).await.unwrap();
+    assert!(asking.members().await.contains(&asking.carol.principal));
+    asking.close().await;
+}
+
+/// Two requests are approved, and two invitations sent. Whoever came in by one of them and was
+/// removed does not come back by the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_person_does_not_return_by_a_second_permission() {
+    let asking = Asking::new(9821).await;
+    let (first, one) = asking.approved(1).await;
+    let (second, other) = asking.approved(2).await;
+    let (one, other) = (asking.offer(&one).await, asking.offer(&other).await);
+    asking.answer(first, JoinHandoff::Offer(one)).await;
+    asking.welcomed(first).await;
+    let (alice, client) = (&asking.world.alice, &asking.world.client);
+    remove(alice, client, asking.space, &asking.carol).await;
+    asking.answer(second, JoinHandoff::Offer(other)).await;
+    asking.refused(second, "removed since").await;
+
+    let mut offers = Vec::new();
+    for _ in 0..2 {
+        let invited = alice
+            .endpoint
+            .invite(asking.space, asking.carol.principal)
+            .await;
+        offers.push(asking.offer(&invited.unwrap()).await);
+    }
+    let late = offers.pop().unwrap();
+    let pending = alice.endpoint.admit(offers.pop().unwrap()).await.unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    alice.endpoint.welcome(pending).await.unwrap();
+    remove(alice, client, asking.space, &asking.carol).await;
+    let refused = alice.endpoint.admit(late).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    assert_eq!(asking.members().await, [alice.principal].into());
+    asking.close().await;
+}
+
+/// Carol holds her answer back. What she was approved under ends, and is as before again when she
+/// sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ending_that_was_undone_stays_an_ending() {
+    let asking = Asking::new(9831).await;
+    let (alice, space) = (asking.alice(), asking.space);
+
+    let (request, invitation) = asking.approved(1).await;
+    let held = asking.offer(&invitation).await;
+    asking.join_mode(JoinMode::InviteOnly).await;
+    asking.join_mode(JoinMode::RequestToJoin).await;
+    asking.answer(request, JoinHandoff::Offer(held)).await;
+    asking.refused(request, "invite-only, then open").await;
+
+    // Alice is the admission agent and answers by the rule.
+    asking.rule().await;
+    let request = asking.asked(2).await;
+    let held = asking.offer(&asking.invited(request).await).await;
+    asking.join_mode(JoinMode::RequestToJoin).await;
+    asking.rule().await;
+    asking.answer(request, JoinHandoff::Offer(held)).await;
+    asking.refused(request, "the rule off, then on").await;
+    asking.join_mode(JoinMode::RequestToJoin).await;
+
+    let (request, invitation) = asking.approved(3).await;
+    let held = asking.offer(&invitation).await;
+    let me = asking.world.alice.principal;
+    let before = rights_of(alice, space, me).await;
+    for rules in [without(&before, "admit"), before] {
+        let id = alice.publish_authority(space, me, rules).await.unwrap();
+        asking.applied(id).await;
+    }
+    asking.answer(request, JoinHandoff::Offer(held)).await;
+    asking.refused(request, "`admit` lost, then regained").await;
+
+    // Nothing of that stands in the way of a new yes.
+    let (request, invitation) = asking.approved(4).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    asking.welcomed(request).await;
+    asking.close().await;
+}
+
+/// A change of the giver's own is on its way when an invitation is answered: nobody is judged by
+/// what it replaces, and then it ends the invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_waits_for_the_givers_own_change_and_is_refused_after_it() {
+    let asking = Asking::new(9841).await;
+    let (alice, space, me) = (asking.alice(), asking.space, asking.world.alice.principal);
+    let invitation = alice.invite(space, asking.carol.principal).await.unwrap();
+    let held = asking.offer(&invitation).await;
+    let before = rights_of(alice, space, me).await;
+    asking.world.client.stop().await.unwrap();
+    let id = alice
+        .publish_authority(space, me, without(&before, "invite"))
+        .await
+        .unwrap();
+    let early = alice.admit(held.clone()).await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::CasConflict);
+    let client = connect(&asking.world, &asking.world.alice);
+    client.connected(WAIT).await.unwrap();
+    client.flush();
+    let seq = client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let late = alice.admit(held).await.unwrap_err();
+    assert_eq!(late.outcome(), Outcome::NotAdmitted);
+    client.stop().await.ok();
+    asking.close().await;
+}
+
+/// Bob invited Carol and is letting her in when his connection breaks. Meanwhile the owner, or
+/// Bob on his other device, ends the invitation. His Add comes after that and is refused, and so is
+/// every later one by that invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
+    for by_owner in [true, false] {
+        let world = world().await;
+        let space = bare_space(&world).await;
+        let alice = &world.alice.endpoint;
+        let (mut bob, bob_client) = second_member(&world, space, 312).await;
+        let rights = ["read", "send", "invite"].map(|right| Right::new(right).unwrap());
+        let given = alice
+            .extend_authority(&world.client, space, bob.principal, rights.into())
+            .await
+            .unwrap();
+        let seq = world.client.wait_accepted(given, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let phone = bob.link_device(&world.pki, 313).await;
+        let facts = bob.facts.clone();
+        alice.record_principal(facts).await.unwrap();
+        let phone_client = connect(&world, &phone);
+        phone_client.connected(WAIT).await.unwrap();
+        common::join(&world.pki, &world.alice, &world.client, &phone, space).await;
+        let carol = Member::enroll(&world.pki, 314, PrincipalKind::Human).await;
+        let carol_client = session(&world, &carol).await;
+        for member in [&world.alice, &bob, &phone] {
+            common::introduce(member, &carol).await;
+        }
+        let head = alice.space_info(space).await.unwrap().cursor;
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= head
+        })
+        .await;
+
+        let invitation = bob.endpoint.invite(space, carol.principal).await.unwrap();
+        let held = offer(&carol, invitation).await;
+        bob_client.stop().await.unwrap();
+        let pending = bob.endpoint.admit(held.clone()).await.unwrap();
+        // Whoever holds no such invitation ends it through the space.
+        let (by, client) = if by_owner {
+            (&world.alice, &world.client)
+        } else {
+            (&phone, &phone_client)
+        };
+        let before = by.endpoint.space_info(space).await.unwrap().cursor;
+        by.endpoint
+            .withdraw_invitation(space, carol.principal)
+            .await
+            .unwrap();
+        client.flush();
+        eventually(&by.endpoint, || async {
+            by.endpoint.space_info(space).await.unwrap().cursor > before
+        })
+        .await;
+
+        let bob_client = connect(&world, &bob);
+        bob_client.connected(WAIT).await.unwrap();
+        bob_client.flush();
+        eventually(&bob.endpoint, || async {
+            matches!(
+                bob.endpoint.outbox_status(pending.commit).await.unwrap(),
+                OutboxStatus::Failed(_)
+            )
+        })
+        .await;
+        let refused = bob.endpoint.admit(held).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::NotAdmitted, "owner {by_owner}");
+        for member in [&world.alice, &bob, &phone] {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            assert_eq!(info.state, SpaceState::Active);
+            assert!(!info.members.contains(&carol.principal));
+        }
+        // He may invite her again, and that counts.
+        let invitation = bob.endpoint.invite(space, carol.principal).await.unwrap();
+        let anew = offer(&carol, invitation).await;
+        bob.endpoint
+            .prepare_introductions(&bob_client, None, space, carol.principal)
+            .await
+            .unwrap();
+        let pending = bob.endpoint.admit(anew).await.unwrap();
+        bob_client
+            .wait_accepted(pending.commit, WAIT)
+            .await
+            .unwrap();
+        for client in [bob_client, phone_client, carol_client] {
+            client.stop().await.ok();
+        }
+        shutdown(world).await;
+    }
+}
+
+/// Who may not end what others permitted is told so, and nothing ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_without_the_right_ends_nobody_elses_invitation() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 312).await;
+    let carol = Member::enroll(&world.pki, 314, PrincipalKind::Human).await;
+    let carol_client = session(&world, &carol).await;
+    common::introduce(&world.alice, &carol).await;
+    common::introduce(&bob, &carol).await;
+    let alice = &world.alice.endpoint;
+    let invitation = alice.invite(space, carol.principal).await.unwrap();
+    let held = offer(&carol, invitation).await;
+    let refused = bob.endpoint.withdraw_invitation(space, carol.principal);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::NotFound);
+    let pending = alice.admit(held).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
