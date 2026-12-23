@@ -425,11 +425,35 @@
     "response": "7353c233d2ea6f5d7c9a677c6a1a168f2174fd4e3f1407b8372ed8b28197a816",
     "schema": "cli.json.device.rotate/4"
   },
+  "directory.card": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "8a7506b5afe9df1494c944c35e3f8739c26cf148d96f18e47743b86932b9fa44",
+    "response": "b23a4d8928fb0334a2bfd612325074fc12cb0924ef2a025f7c06883184de7fc6",
+    "schema": "cli.json.directory.card/1"
+  },
+  "directory.edit": {
+    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "request": "8adc3c8f4e9f73ba7a2ec6ae59573e357ffbe3c6c40aa96934e03722163ad140",
+    "response": "b6d07e46cdb547ab32798514e303b623539eb67725e4287407dc974b6b8aaaee",
+    "schema": "cli.json.directory.edit/1"
+  },
+  "directory.list": {
+    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "request": "c937e3721fe2029ca4e676053ccf835b12854ca45cedeac8fcc8056e5db1fcf9",
+    "response": "334116a0c3b423b11e854b602e4f95709cd6b697ea75e75a4dcf173abb5975fe",
+    "schema": "cli.json.directory.list/1"
+  },
   "directory.search": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "8f47395f3c8b97c3877d63c70be5c7948cc0b2912d9c97663160d39559127449",
     "response": "ffc28d349f8d083d99281ed71034788b795810a13cb804a463e27205f44973d2",
     "schema": "cli.json.directory.search/3"
+  },
+  "directory.unlist": {
+    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "request": "a693f650e53a22529eba74de055c8bcc0352ae7e55533591b267b330de795cb8",
+    "response": "543b9cd190f17fff1e59332789d1709aeb7f4a1f4090b32ec313e2bcf5aff9e9",
+    "schema": "cli.json.directory.unlist/1"
   },
   "disclosure.detail": {
     "outcomes": "6a5b5c6899e6da5d5c9c280fa997db38cce02c9318fa1936ac65a68ac8fa26b3",
