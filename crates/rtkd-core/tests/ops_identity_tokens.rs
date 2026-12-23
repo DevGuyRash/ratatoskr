@@ -637,8 +637,8 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         target: PrincipalTarget::Id { principal },
         note: None,
     };
-    let invited = alice.call::<ops::SpaceInvite>(&invite(bob.runtime.principal()));
-    assert!(complete(invited.await).accepted);
+    let again = invite(bob.runtime.principal());
+    assert!(complete(alice.call::<ops::SpaceInvite>(&again).await).accepted);
     refuse(
         bob.call::<ops::SpaceInvite>(&invite(alice.runtime.principal()))
             .await,

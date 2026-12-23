@@ -85,7 +85,6 @@ impl World {
             },
             witness_k: None,
             kt_max_staleness: None,
-            verified_within: None,
         };
         let space = alice
             .0
