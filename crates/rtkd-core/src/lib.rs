@@ -8,6 +8,8 @@
 
 #[cfg(any(unix, windows))]
 pub mod api;
+#[cfg(unix)]
+pub(crate) mod bound_use;
 #[cfg(all(unix, feature = "notify"))]
 pub mod bridge_role;
 #[cfg(all(unix, feature = "notify"))]

@@ -6,22 +6,26 @@
 //! handle: every notice is a bound `bridge-platform` use of that handle, authorized here from
 //! the secret's creator policy and sent through the managed custodian's gate. A fault in one
 //! registration is logged and never stops the pass, the daemon or another registration.
-use crate::{Error, Result, custody::CustodianPeer, ops::DispatchContext, secret_state};
+use crate::{
+    Error, Result,
+    bound_use::{BoundUses, UseGate},
+    custody::CustodianPeer,
+    ops::DispatchContext,
+    secret_state,
+};
 use rtk_bridges::{
     notice::LocalAliases,
     registration::Registration,
     sender::Sender,
     transport::{BoundUseAuthorizer, CustodianPlatform, Gate},
 };
-use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_custodian::{
-    CellKind,
     adapter::platform::{Profile, Request},
-    protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, UseCall},
 };
-use rtk_proto::{Signed, UseEffect, UseRequest};
-use rtk_secrets::policy::{Destination, ParameterRule, UseClause};
-use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
+use rtk_proto::{Signed, UseEffect};
+use rtk_secrets::policy::{Destination, ParameterRule};
+use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -29,8 +33,6 @@ use tokio_util::sync::CancellationToken;
 /// How often registrations are visited. A due digest or an interrupted notice waits at most
 /// this long; the sender's own backoff governs retries after a refusal.
 const TICK: Duration = Duration::from_secs(5);
-/// A cell attestation lasts this long and is renewed a minute before it lapses.
-const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
 const CLAUSE: &str = "bound:bridge-platform:";
 
 /// The managed custodian child as the gate a platform transport reaches.
@@ -223,112 +225,32 @@ pub(crate) fn profile(
     ))
 }
 
-struct Cell {
-    key: SigningKey,
-    attestation: Vec<u8>,
-    valid_until: Timestamp,
-}
-
-/// The endpoint side of a bound use (PRD §7.11): a passport signed by the endpoint's own
-/// execution cell, the creator-policy token held for this endpoint, and the gate facts as the
-/// endpoint's SDK states them. The custodian decides; this never sees the credential.
+/// The endpoint side of a platform transport's bound uses.
 pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
-    cell: tokio::sync::Mutex<Option<Cell>>,
+    uses: BoundUses,
     recorded: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
-    /// Handles the custodian was handed in this process; it keeps them across restarts.
-    held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
 }
+
+struct BridgeGate<'a, G>(&'a G);
+impl<G: Gate> UseGate for BridgeGate<'_, G> {
+    async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+        self.0
+            .call(call)
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "custodian gate"))
+    }
+}
+
 impl<G: Gate> SecretUse<G> {
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
         Self {
+            uses: BoundUses::new(context.clone()),
             context,
             gate,
-            cell: tokio::sync::Mutex::new(None),
             recorded: Default::default(),
-            held: Default::default(),
         }
-    }
-
-    /// The custodian holds the credential an activation made. Activation leaves the secret
-    /// message with this endpoint, and a custodian answers a use only for a handle it was handed
-    /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
-    /// it over again is the custodian's no-op, so this is done once for each handle a process
-    /// uses and again after a restart.
-    async fn hold(&self, handle: SecretHandleId, record: &secret_state::Record) -> Result<()> {
-        let mut held = self.held.lock().await;
-        if held.contains(&handle) {
-            return Ok(());
-        }
-        let payload = record
-            .payload
-            .clone()
-            .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        let runtime = self.context.endpoint()?;
-        match self
-            .gate
-            .call(GateCall::Accept {
-                payload,
-                facts: AcceptFacts {
-                    creator_root: record.creator.root,
-                    space: record.space,
-                    sequencer: Some(runtime.endpoint().secret_sequencer_key()),
-                    twin_of: None,
-                    origin: rtk_proto::IngestOrigin::Import,
-                    relay_signers: Vec::new(),
-                    activation: None,
-                },
-            })
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "credential acceptance"))?
-        {
-            GateAnswer::Accepted(_) => {}
-            GateAnswer::Refused(outcome) => {
-                return Err(Error::refused(outcome, "credential acceptance"));
-            }
-            _ => return Err(Error::malformed("credential acceptance reply")),
-        }
-        held.insert(handle);
-        Ok(())
-    }
-
-    /// The endpoint's execution cell, registered with the custodian and renewed before it
-    /// lapses. An unconfined endpoint is not an isolated cell: the custodian rates its
-    /// custody accordingly (PRD §17.5).
-    async fn cell(&self, now: Timestamp) -> Result<(SigningKey, Vec<u8>)> {
-        let mut slot = self.cell.lock().await;
-        if let Some(cell) = slot.as_ref()
-            && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
-        {
-            return Ok((cell.key.clone(), cell.attestation.clone()));
-        }
-        let runtime = self.context.endpoint()?;
-        let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
-        let valid_until = now.saturating_add(CELL_LIFETIME);
-        let answer = self
-            .gate
-            .call(GateCall::RegisterCell {
-                kind: CellKind::Execution,
-                principal: runtime.principal(),
-                key: key.verifying_key(),
-                valid_until,
-                need_bits: 0,
-            })
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "execution cell"))?;
-        let GateAnswer::Cell { attestation, .. } = answer else {
-            return Err(match answer {
-                GateAnswer::Refused(outcome) => Error::refused(outcome, "execution cell"),
-                _ => Error::malformed("execution cell reply"),
-            });
-        };
-        *slot = Some(Cell {
-            key: key.clone(),
-            attestation: attestation.clone(),
-            valid_until,
-        });
-        Ok((key, attestation))
     }
 
     async fn call(
@@ -339,91 +261,24 @@ impl<G: Gate> SecretUse<G> {
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     ) -> Result<(UseCall, secret_state::Record)> {
-        let runtime = self.context.endpoint()?;
-        let endpoint = runtime.endpoint();
-        let record = secret_state::load(&self.context.state_dir, handle)?;
-        self.hold(handle, &record).await?;
-        let name = format!("{CLAUSE}{}", request.operation());
-        let clause: &UseClause = record
-            .policy
-            .uses
-            .iter()
-            .find(|clause| clause.name == name)
-            .ok_or_else(|| Error::denied("credential has no such use"))?;
-        if endpoint
-            .secret_is_revoked(handle)
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?
-        {
-            return Err(Error::refused(
-                Outcome::SecretUseDenied { reason: None },
-                "credential revoked",
-            ));
-        }
-        let state = endpoint
-            .secret_gate_state(record.space, "secret:use".into())
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
-        let now = endpoint.now();
-        let (key, attestation) = self.cell(now).await?;
-        let mut nonce = [0; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
-        let (space, request_id) = space.unwrap_or_else(|| {
-            let mut id = [0; 16];
-            rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
-            (record.space, rtk_types::RequestId::from_bytes(id))
-        });
         let parameters = profile
             .parameters(request)
             .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?;
-        let passport = Signed::sign(
-            UseRequest {
-                handle,
-                use_name: clause.name.clone(),
-                parameters: rtk_codec::to_vec(&parameters)
-                    .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?,
-                space,
-                request_id,
-                effect,
-                clause: clause.name.clone(),
-                nonce,
-                cell_key: key.verifying_key(),
-                attestation,
-            },
-            &key,
-        )
-        .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
-        let token = secret_state::credential(
-            self.context.endpoint()?.policy_keys(false).await?.as_ref(),
-            &record,
-            key.verifying_key().to_bytes(),
-            now,
-        )?;
         let content = request
             .encode()
             .map_err(|error| Error::refused(error.outcome(), "credential content"))?;
-        let call = UseCall {
-            passport,
-            token,
-            facts: GateFacts {
-                model_reservation: None,
-                caller_is_agent: state.caller_is_agent,
-                enforcement: self.context.classes.enforcement,
-                authority_allowed: state.authority_allowed,
-                approvals_satisfied: state.approvals_satisfied,
-                andon_clear: state.andon_clear,
-                revoked: state.revoked,
-                revocation_as_of: state.revocation_as_of,
-                grant: record
-                    .grants
-                    .iter()
-                    .find(|grant| grant.grant.statement.use_name == clause.name)
-                    .cloned(),
-            },
-            content: Some(content.into()),
-            register: None,
-        };
-        Ok((call, record))
+        self.uses
+            .call(
+                &BridgeGate(self.gate.as_ref()),
+                handle,
+                &format!("{CLAUSE}{}", request.operation()),
+                rtk_codec::to_vec(&parameters)
+                    .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?,
+                Some(content.to_vec()),
+                effect,
+                space,
+            )
+            .await
     }
 
     /// A reveal-equivalent use needs the controller's grant on the custodian's record before
