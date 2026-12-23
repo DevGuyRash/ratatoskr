@@ -129,6 +129,8 @@ Source reviews: `.git/review-claude-w2-calls.md`, `.git/review-claude-w2-policy.
 
 - **An invitation whose policy was last written by a device the invitee cannot look up** (owner `rtk-sdk` `space.rs`, `verify_invitation_signature`) is refused `not-admitted` at the invitee: an invitation, unlike the handed state, carries no identity facts of a signer who left. Any later policy change by a current administrator removes the condition.
 
+- **A device that stopped with `missing-control` stays stopped** (owner `rtk-sdk` `newcomer.rs`, `rejoin.rs`): it lacks a control whose content is gone, for instance after it was away for longer than the retention ceiling while a role changed, and by reading the code nothing brings it back: a contradicted space sends no request to leave and takes no new Welcome. It should ask for the readmission of a restored device by itself, and only where that is the sole reason the space is contradicted at it; `accept_welcome` refuses every contradicted space today. Why that is safe is in [newcomer-state.md](notes/newcomer-state.md).
+
 - **A role's wake ceiling reaches the broker through an administrator** (owner `rtk-broker` `policy.rs`, `SpacePolicy::realigns`): the broker cannot see the sealed roles, so it lets an editor of named roles add only rights it holds itself and remove only what a departure had added. A restriction that takes an assigned role's right away is published by the next maintenance round of a member with `space:admin`; every endpoint applies it at its own position meanwhile (§11.3).
 
 
