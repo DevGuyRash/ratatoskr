@@ -391,6 +391,10 @@ fn mention_flag(
             .and_then(|resolution| resolution.statuses.get(&me))
             .copied()
             .unwrap_or(rtk_wake::MentionStatus::NotNotified);
+        if status != rtk_wake::MentionStatus::Notified {
+            // A mention this principal's consent blocks is plain text here too (§6.8).
+            crate::mention::record_result(ctx.tx, message, me, status.into())?;
+        }
         // The mentioner takes a member that does not follow the thread for not reached, so one
         // it was allowed to pull in says that it was.
         if status != rtk_wake::MentionStatus::Notified || !recipient.subscribed {
@@ -1170,6 +1174,8 @@ pub(crate) fn component(
     let refused = match entry.state {
         InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_) => None,
         InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
+        // `after-n-reads` counts per attempt: a lost one leaves the others (§8.4).
+        InboxState::ViewConsumedUnconfirmed if view_available(ctx, message)? => None,
         InboxState::ViewConsumedUnconfirmed => Some(Outcome::ViewConsumedUnconfirmed),
         InboxState::Held(ref outcome) => Some(outcome.clone()),
         InboxState::HistoryOnly => Some(Outcome::BundleStale),
@@ -1383,36 +1389,68 @@ impl Endpoint {
     /// that burn is committed before the refusal.
     pub async fn body(&self, message: MessageRef) -> Result<SealedBodyView> {
         self.run_changed(move |ctx| {
-            if let Err(outcome) = retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            if matches!(
-                held.status,
-                MessageStatus::Burned | MessageStatus::Denied(_)
-            ) {
-                return Ok(Err(Outcome::NotVisible));
-            }
-            let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
-                Ok(body) => body,
+            let (held, body) = match readable(ctx, message)? {
+                Ok(read) => read,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            if held.header.statement.burn_class.is_per_principal() {
+            if views_limited(&held) {
                 return Ok(Err(Outcome::NotVisible));
             }
-            let (reply, reply_meta) = match body.reply_to {
-                Some(_) => (
-                    Some(crate::ops::reply_state(ctx, message)?),
-                    Some(crate::ops::reply_meta(ctx.tx, message, &body)?),
-                ),
-                None => (None, None),
-            };
-            Ok(Ok(SealedBodyView::of(&body, reply, reply_meta)))
+            sealed_view(ctx, message, &body).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
     }
+}
+
+/// A held message and its body after the retention decision in force now. The caller still
+/// decides whether a limited view ([`views_limited`]) may be shown.
+pub(crate) fn readable(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(receive::MessageRecord, SealedBody), Outcome>> {
+    if let Err(outcome) = retention_gate(ctx, message)? {
+        return Ok(Err(outcome));
+    }
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    if matches!(
+        held.status,
+        MessageStatus::Burned | MessageStatus::Denied(_)
+    ) {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    Ok(receive::verdict(receive::held_body(ctx.tx, &held))?.map(|body| (held, body)))
+}
+
+/// Whether each view of this copy is counted (§8.4). The sender is not a recipient: what this
+/// device sent itself is not.
+pub(crate) fn views_limited(held: &receive::MessageRecord) -> bool {
+    held.header.statement.burn_class.is_per_principal() && held.status != MessageStatus::Own
+}
+
+/// Whether this device knows of a permitted view that is still to be taken, and none that waits
+/// for its acknowledgment (§8.4).
+pub(crate) fn view_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let claims: Option<ReadClaims> = ctx
+        .tx
+        .get(kind::CLAIM, &seq_key(message.space, message.seq))?;
+    Ok(claims.is_none_or(|claims| claims.available()))
+}
+
+pub(crate) fn sealed_view(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    body: &SealedBody,
+) -> Result<SealedBodyView> {
+    let (reply, reply_meta) = match body.reply_to {
+        Some(_) => (
+            Some(crate::ops::reply_state(ctx, message)?),
+            Some(crate::ops::reply_meta(ctx.tx, message, body)?),
+        ),
+        None => (None, None),
+    };
+    Ok(SealedBodyView::of(body, reply, reply_meta))
 }
 
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.

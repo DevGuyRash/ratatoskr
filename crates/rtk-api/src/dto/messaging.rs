@@ -441,36 +441,6 @@ pub struct SendResult {
     pub wake_outcome: Option<Outcome>,
 }
 
-/// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct MessageView {
-    #[schemars(with = "Via<MessageRef>")]
-    pub message: MessageRef,
-    #[schemars(with = "Via<PrincipalId>")]
-    pub author: PrincipalId,
-    #[schemars(with = "Via<ThreadId>")]
-    pub thread: ThreadId,
-    #[schemars(with = "Via<Kind>")]
-    pub kind: Kind,
-    pub text: Option<String>,
-    /// For content from outside the space, who vouches for it and who could have made it up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<String>,
-    #[schemars(
-        description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
-    )]
-    pub secret: Option<Rce<SecretHandle>>,
-    #[schemars(with = "Option<Via<MessageRef>>")]
-    pub reply_to: Option<MessageRef>,
-    #[schemars(
-        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
-    )]
-    pub refs: Vec<Rce<rtk_proto::Locator>>,
-    pub attachments: Vec<AttachmentInfo>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub at: Timestamp,
-}
-
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
@@ -834,9 +804,7 @@ pub struct StateValue {
     pub seq: Seq,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
-    #[serde(with = "base64_bytes")]
-    #[schemars(schema_with = "base64_bytes::schema")]
-    pub value: Vec<u8>,
+    pub value: ValueView,
 }
 
 /// Seal a locator to an object visible to this member.

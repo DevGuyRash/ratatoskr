@@ -598,7 +598,10 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
             outcome, reason, ..
         } => panic!("invocation refused: {outcome}: {reason:?}"),
     };
-    assert_eq!(invoked.output[0].bytes, rtk_codec::to_vec(&args).unwrap());
+    assert_eq!(
+        invoked.output[0].bytes,
+        rtk_sdk::encode_json(&args).unwrap()
+    );
     assert_eq!(invoked.output[1].bytes, [1]);
     assert_eq!(invoked.output[0].trust_floor, ExtensionTrustFloor::External);
     assert_eq!(invoked.output[0].provenance.instance, installation.instance);

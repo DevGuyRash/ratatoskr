@@ -162,11 +162,12 @@ pub struct VerifiedReport {
     pub evidence: EvidenceStatus,
 }
 
-pub fn verify_report(
+/// What a member moderator can check without the broker's franking key: the sender signed a header
+/// that commits to exactly this content, and the broker's signed annotation sequenced that header.
+pub fn verify_report_opening(
     report: &FrankedReport,
     devices: &DeviceRoster,
     broker_signing_key: &VerifyingKey,
-    broker_franking_key: &BrokerFrankingKey,
 ) -> Result<VerifiedReport, Error> {
     let h = verify_sender(&report.header, devices)?;
     let a = report.annotation.verify(broker_signing_key)?;
@@ -181,6 +182,23 @@ pub fn verify_report(
         &h.commitment_input()?,
         &report.plaintext,
     )?;
+    Ok(VerifiedReport {
+        message: a.message_ref(),
+        sender: h.sender_device,
+        evidence: REPORTING_EVIDENCE,
+    })
+}
+
+/// The full verification of §9.4, for the holder of the broker's franking key.
+pub fn verify_report(
+    report: &FrankedReport,
+    devices: &DeviceRoster,
+    broker_signing_key: &VerifyingKey,
+    broker_franking_key: &BrokerFrankingKey,
+) -> Result<VerifiedReport, Error> {
+    let verified = verify_report_opening(report, devices, broker_signing_key)?;
+    let h = &report.header.statement;
+    let a = &report.annotation.statement;
     rtk_crypto::verify_broker_tag(
         broker_franking_key,
         &h.content_commitment,
@@ -192,11 +210,7 @@ pub fn verify_report(
         },
         &a.franking_tag,
     )?;
-    Ok(VerifiedReport {
-        message: a.message_ref(),
-        sender: h.sender_device,
-        evidence: REPORTING_EVIDENCE,
-    })
+    Ok(verified)
 }
 
 /// Endpoint reportability. Persist this with the message. The store/SDK owns journal

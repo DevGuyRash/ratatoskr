@@ -149,6 +149,8 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
+    /// The message that carries the request.
+    pub message: MessageRef,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
@@ -374,6 +376,8 @@ pub(crate) fn apply_sequenced(
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         crate::mention::record_sent(ctx, record, &header.statement, &body.mentions, message)?;
+    } else {
+        crate::mention::record_unresolved(ctx, message, &body.mentions)?;
     }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
@@ -1689,6 +1693,7 @@ impl Endpoint {
             };
             Ok(Some(RequestSnapshot {
                 space: record.space,
+                message: record.message(),
                 request: record.request_id(),
                 thread: record.header.statement.thread,
                 deadline: record.deadline,
@@ -2970,6 +2975,11 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
                 ReplyState::TargetUnavailable(Some(Quoted::Hidden(outcome)))
             }
         }
+        // The target arrived after the reply and does not bear the quote out: the quote is dropped
+        // and the reply stays readable (§6.7 rule 8).
+        Err(rtk_retention::Error::Refused(
+            outcome @ (Outcome::QuoteNotInTarget | Outcome::QuoteWeakensClass),
+        )) => ReplyState::Resolved(Some(Quoted::Hidden(outcome))),
         Err(error) => return Err(error.into()),
     })
 }

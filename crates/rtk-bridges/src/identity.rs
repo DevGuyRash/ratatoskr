@@ -328,7 +328,9 @@ impl ConfirmedOperation {
             return Err(Outcome::PolicyDenied.into());
         }
         request.op = self.operation.name;
-        request.args = serde_json::to_vec(&self.operation.args).map_err(malformed)?;
+        request.args = endpoint
+            .encode_arguments(&request.op, &self.operation.args)
+            .map_err(mapped)?;
         endpoint.request(request).await.map_err(mapped)
     }
 }

@@ -183,6 +183,29 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     )
     .unwrap();
     assert_eq!(verified.message, source);
+    // The moderator reads the reported content itself, checked. The reporter, who holds no
+    // moderator key, is told that its packet proves nothing here.
+    let shown = team.bob.endpoint.message_view(sent.message).await.unwrap();
+    assert_eq!(shown.text.as_deref(), Some(request.reason.as_str()));
+    let Some(MessageContent::Report { reported }) = shown.content else {
+        panic!("report content");
+    };
+    assert!(matches!(
+        reported.as_slice(),
+        [ReportedMessage::Verified { source: reported, sender, text: Some(text), .. }]
+            if *reported == source && *sender == team.bob.device && text == "franked source text"
+    ));
+    let sent_view = team
+        .alice
+        .endpoint
+        .message_view(sent.message)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sent_view.content,
+        Some(MessageContent::Report { reported }) if reported
+            == [ReportedMessage::Unverified { source, outcome: Outcome::NotVisible }]
+    ));
     assert_eq!(
         team.alice
             .endpoint

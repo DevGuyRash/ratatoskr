@@ -85,6 +85,8 @@ pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
 mod approval;
 mod archive;
+mod arguments;
+pub use arguments::{DecodedValue, canonical_json, decode_json, decode_untyped, encode_json};
 mod attachment;
 mod authority;
 mod backup;
@@ -198,6 +200,10 @@ mod request_lifecycle;
 mod safety;
 mod search;
 mod summary;
+#[cfg(feature = "surface")]
+mod surface;
+#[cfg(feature = "surface")]
+pub use surface::{HistoricalMessage, outside};
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;

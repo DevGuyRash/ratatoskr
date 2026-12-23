@@ -38,10 +38,13 @@ fn bytes(value: &[u8]) -> String {
         _ => format!("base64:{}", data_encoding::BASE64.encode(value)),
     }
 }
-/// Typed arguments and results are canonical RCE, which only their operation can read.
+/// Typed arguments and results: JSON where they were sealed as JSON, and otherwise canonical RCE,
+/// which only their operation can read.
 fn typed(name: &str, value: &[u8]) -> String {
     if value.is_empty() {
         String::new()
+    } else if let Some(json) = rtk_sdk::decode_json(value) {
+        format!("\n{name}: {json}")
     } else {
         format!("\n{name} (RCE): {}", data_encoding::BASE64.encode(value))
     }
@@ -111,7 +114,12 @@ pub(super) fn render(payload: Payload) -> Option<Rendered> {
             approval.statement.op_id,
             approval.statement.request_id
         ),
-        Payload::State(write) => format!("{} = {}", write.register, bytes(&write.value)),
+        Payload::State(write) => format!(
+            "{} = {}",
+            write.register,
+            rtk_sdk::decode_json(&write.value)
+                .map_or_else(|| bytes(&write.value), |json| json.to_string())
+        ),
         Payload::External(external) => external_words(&external)?,
         Payload::Extension { kind, body } => format!("{kind}: {}", bytes(&body)),
         Payload::Control(_)
@@ -131,7 +139,7 @@ fn external_words(external: &rtk_proto::ExternalPayload) -> Option<String> {
             .text()
             .ok()?;
     }
-    let (body, provenance) = crate::ops::message::outside(external)?;
+    let (body, provenance) = rtk_sdk::outside(external)?;
     Some(format!(
         "{}\nfrom {} ({provenance})",
         bytes(&body),
