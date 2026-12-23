@@ -149,6 +149,37 @@ impl Organization {
         self.create(name, "template.community", "unlisted")
     }
 
+    /// Let the operator's daemon admit the organization's own members to `space` by a rule, which
+    /// is chosen after the label it produces was shown. The organization's root is held by a
+    /// foundation, not by whoever runs the server.
+    pub fn admit_members_by_rule(&self, space: SpaceId) {
+        let connection: toml::Value =
+            toml::from_str(&std::fs::read_to_string(self.connection()).unwrap()).unwrap();
+        let foundation = "Example Foundation";
+        let mut input = json!({
+            "space": space,
+            "if_generation": self.operation("space.get", &json!({"space": space}))["policy_generation"],
+            "rule": {
+                "agent": self.rtk(&["up"])["principal"],
+                "agent_operator": foundation,
+                "orgs": [{
+                    "org": connection["organization"]["id"].as_str().unwrap(),
+                    "operator": foundation,
+                }],
+            },
+        });
+        let shown = self.reply("space.auto-admit", &input);
+        let reason = shown["reason"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{shown}"));
+        let label = reason
+            .rsplit_once("\"label\": \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .unwrap_or_else(|| panic!("{reason}"));
+        input["label"] = json!(label.0);
+        self.operation("space.auto-admit", &input);
+    }
+
     pub fn thread(&self, space: SpaceId, title: &str) -> ThreadId {
         let created = self.operation("thread.create", &json!({"space": space, "title": title}));
         created["thread"].as_str().unwrap().parse().unwrap()

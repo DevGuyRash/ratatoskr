@@ -324,8 +324,21 @@ async fn exercise(
     assert_ne!(status, 200);
 }
 
-/// §3.4 path 4, §13.6: a gateway on the host's side is refused where the host must not read, and
-/// named for what it is elsewhere.
+/// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.
+async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
+    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
+    let request = asked["reply"]["result"]["request"].clone();
+    let mut progress = Value::Null;
+    until("the join ends", || {
+        progress = gateway.call("request.get", &json!({"space": space, "request": request}));
+        progress["accepted"] == true || progress["outcome"] != Value::Null
+    })
+    .await;
+    progress["accepted"] == true
+}
+
+/// §3.4 path 4, §13.6: a gateway on the host's side is kept out of a space whose content the host
+/// must not read. The same gateway is let in from infrastructure of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
     let ca = rtk_testkit::TestCa::new();
@@ -337,27 +350,16 @@ async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
         .unwrap();
     enroll(&organization, &gateway);
     gateway.start().await;
+    // Such a space takes a request by hand only after a comparison of codes, so a rule admits.
     let space = organization.host_confidential_space("host must not read");
-    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
-    let mut shown = Value::Null;
-    until("the approver sees the request", || {
-        let page = organization.operation(
-            "join.list",
-            &json!({"space": space, "cursor": null, "limit": 50}),
-        );
-        shown = page["items"][0].clone();
-        !shown.is_null()
-    })
-    .await;
-    assert_eq!(shown["destinations"][0]["host_operated"], true);
-    // Even an approval does not let it in.
-    organization.decide_join(&request);
-    until("the join ends", || {
-        let progress = gateway.call("request.get", &json!({"space": space, "request": request}));
-        assert_eq!(progress["accepted"], false);
-        progress["outcome"] != Value::Null
-    })
-    .await;
+    organization.admit_members_by_rule(space);
+    assert!(!ask_to_join(&gateway, space).await);
+    let told = organization.label_text(space);
+    assert!(!told.contains(&format!("gateway {OPERATOR}")), "{told}");
+    gateway.stop().await;
+
+    gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
+    gateway.start().await;
+    assert!(ask_to_join(&gateway, space).await);
     gateway.stop().await;
 }
