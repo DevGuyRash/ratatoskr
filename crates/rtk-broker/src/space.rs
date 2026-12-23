@@ -2597,9 +2597,23 @@ where
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
+        // The reduction the sender reads is that of the target granted least.
         let mut outcome: Option<(WakeLevel, Outcome)> = None;
+        let mut reduce = |granted: WakeLevel, reduced: Outcome| {
+            if outcome.as_ref().is_none_or(|(level, _)| granted < *level) {
+                outcome = Some((granted, reduced));
+            }
+        };
         for target in request.wake_targets() {
             if !members.contains(target) {
+                // Its endpoint refuses to name an outsider, so this one left meanwhile. The
+                // roster tells any member as much.
+                reduce(
+                    WakeLevel::None,
+                    Outcome::WakeDenied {
+                        reason: Some(rtk_types::WakeReason::NotInSpace),
+                    },
+                );
                 continue;
             }
             let consent_ceiling = match self.shared.consent_filter(*target).await? {
@@ -2630,12 +2644,8 @@ where
                 grants.insert(*target, grant.granted);
                 let _ = self.cycles.record_edge(now, caller.principal, *target);
             }
-            if let Some(reduced) = grant.outcome()
-                && outcome
-                    .as_ref()
-                    .is_none_or(|(level, _)| grant.granted < *level)
-            {
-                outcome = Some((grant.granted, reduced));
+            if let Some(reduced) = grant.outcome() {
+                reduce(grant.granted, reduced);
             }
         }
         Ok((grants, outcome.map(|(_, outcome)| outcome)))

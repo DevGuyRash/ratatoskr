@@ -481,7 +481,7 @@ where
     let principal = caller.principal;
     let audience = data_encoding::HEXLOWER.encode(shared.broker_id().as_bytes());
     let holder = caller.key.to_bytes();
-    let filter = shared
+    shared
         .journals
         .compute()
         .submit(move || {
@@ -511,20 +511,10 @@ where
         // Each change is a new version; an identical retry is answered by the journal's dedup.
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let committed = shared
+    let outcome = shared
         .journals
         .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
-        .await;
-    let mut consent = shared.consent.lock().unwrap_or_else(|e| e.into_inner());
-    let outcome = match committed {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // The journal decides what is in force; the next read derives it again.
-            consent.remove(&caller.principal);
-            return Err(error);
-        }
-    };
-    consent.insert(caller.principal, Some(Arc::new(filter)));
+        .await?;
     Ok(ack(&outcome))
 }
 
@@ -558,6 +548,10 @@ where
         .is_some_and(|(at, hours)| submit.at < at || (submit.at == at && submit.hours != hours))
     {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    let held = current.and_then(|(_, hours)| hours);
+    if submit.tighten && !rtk_wake::quiet_hours_tighten(held.as_ref(), submit.hours.as_ref()) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let outcome = shared
         .journals

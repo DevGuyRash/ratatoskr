@@ -109,8 +109,10 @@ pub(super) async fn dispatch(
                 .send_idempotent(compose, input.idempotency_key, intent)
                 .await;
             // A one-command client shuts its daemon down as soon as we reply. Let the
-            // resumed local sequencer acknowledge the message while it is still running.
-            if context.embedded_broker
+            // resumed local sequencer acknowledge the message while it is still running. Whoever
+            // asks to wake somebody waits for a remote one too: only its answer says whether it
+            // did (§11.2).
+            if (context.embedded_broker || input.wake != rtk_types::WakeLevel::None)
                 && let Ok(id) = &queued_send
                 && let Ok(client) = endpoint.sequencer().await
             {
@@ -137,7 +139,11 @@ pub(super) async fn dispatch(
                         );
                     }
                     Err(error) if error.outcome() != Outcome::DurablyQueued => {
-                        return Err(domain(error));
+                        let status = endpoint.endpoint().outbox_status(*id).await;
+                        // What a held message waits for is told below, as for any queued one.
+                        if !matches!(status, Ok(rtk_sdk::OutboxStatus::Held(_))) {
+                            return Err(domain(error));
+                        }
                     }
                     _ => {}
                 }

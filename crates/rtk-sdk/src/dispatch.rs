@@ -238,6 +238,10 @@ pub(crate) fn enqueue(
         Some(target) if target.space == record.space && !history_only => {
             let mine = receive::message(ctx.tx, target.space, target.seq)?
                 .is_some_and(|held| held.reference() == target && held.sender == me);
+            if mine && sender != me {
+                let key = seq_key(target.space, target.seq);
+                ctx.tx.put(kind::ANSWERED, &key, &message)?;
+            }
             let consented = mine
                 && crate::consent::decide(
                     ctx,
@@ -410,6 +414,7 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     let key = seq_key(space, seq);
     ctx.tx.delete(VIEW_PARTS, &key)?;
     ctx.tx.delete(kind::REPLIED_TO, &key)?;
+    ctx.tx.delete(kind::ANSWERED, &key)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
         if !matches!(entry.state, InboxState::Dispatched(_)) {
             entry.state = InboxState::BurnedBeforeDelivery;

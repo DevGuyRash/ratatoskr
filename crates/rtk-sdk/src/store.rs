@@ -163,6 +163,8 @@ pub(crate) mod kind {
     pub const DENIAL_SENT: &str = "denial-sent";
     pub const THREAD_SUBSCRIPTION: &str = "thread-subscription";
     pub const REPLIED_TO: &str = "replied-to";
+    /// The latest reply by another member to each message of this principal.
+    pub const ANSWERED: &str = "answered";
     pub const CO_DEVICES: &str = "co-devices";
     pub const MENTION_RESULT: &str = "mention-result";
     pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";

@@ -266,6 +266,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
         || tx.exists(kind::REPLIED_TO, &key)?
+        || tx.exists(kind::ANSWERED, &key)?
         || !tx
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?
             .is_empty()

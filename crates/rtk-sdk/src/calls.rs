@@ -914,9 +914,6 @@ fn queue_control(
         let me = ctx.principal()?;
         compose.wake_targets = everyone.iter().copied().filter(|p| *p != me).collect();
     }
-    if !compose.wake_targets.is_subset(&everyone) {
-        return Err(Outcome::NotAdmitted.into());
-    }
     if compose.wake_targets.len() > rtk_wake::MAX_WAKE_TARGETS {
         return Err(Outcome::Overloaded.into());
     }
