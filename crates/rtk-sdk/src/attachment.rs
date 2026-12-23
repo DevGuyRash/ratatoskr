@@ -4,7 +4,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
 use rtk_proto::Attachment;
-use rtk_types::{MessageRef, Outcome, SpaceId};
+use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
@@ -644,7 +644,7 @@ impl Endpoint {
                     .pool
                     .submit(move || opener.open_final(&bytes).map(Zeroizing::new))?
                     .await??;
-                plaintext.extend_from_slice(&unpad(last, attachment.size)?);
+                plaintext.extend_from_slice(&unpad(last, size)?);
                 break;
             }
             let (returned, bytes) = self
