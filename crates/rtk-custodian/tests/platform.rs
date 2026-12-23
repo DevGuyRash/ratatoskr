@@ -8,13 +8,14 @@
     feature = "adapter-platform-github",
     feature = "adapter-platform-teams",
     feature = "adapter-platform-matrix",
-    feature = "adapter-platform-telegram"
+    feature = "adapter-platform-telegram",
+    feature = "adapter-platform-voice"
 ))]
 mod common;
 use common::*;
 use rtk_custodian::{
     Custodian,
-    adapter::platform::{File, Output, Profile, Request},
+    adapter::platform::{File, Output, PhoneCommand, Profile, Request},
     protocol::{UseAnswer, UseCall},
 };
 use rtk_proto::{ExtKey, ExternalClass, UseEffect, UseResult};
@@ -3065,4 +3066,123 @@ async fn a_discord_command_is_answered_at_once_and_says_nothing_has_run() {
     })
     .await
     .expect("the session finishes");
+}
+
+/// PRD §17.6 "Phone: voice": the custodian speaks the provider's call grammar with its key, and a
+/// call's audio can only go to the origin the key's creator fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_telephone_call_streams_only_to_the_origin_the_creator_fixed() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let secret = data_encoding::HEXLOWER.encode(&random32());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fake = Fake::start(&ca, {
+        let (secret, seen) = (secret.clone(), seen.clone());
+        move |request| {
+            assert_eq!(
+                request.authorization.as_deref(),
+                Some(format!("Bearer {secret}").as_str())
+            );
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            seen.lock().unwrap().push((request.path.clone(), body));
+            Reply::Json(
+                200,
+                json!({"data": {"call_control_id": "v3:leg", "is_alive": false}}),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "voice".into(),
+        account: "1494404757140276705/+15550000001".into(),
+        gateway: "wss://bridge.example.test".into(),
+        gateway_pin: [0; 32],
+    };
+    let dial = |stream_url: &str| {
+        Request::Phone(PhoneCommand::Dial {
+            to: "+15550000002".into(),
+            stream_url: stream_url.into(),
+        })
+    };
+    let good = dial("wss://bridge.example.test/voice/media/one");
+    let (creator, cell, p) = install(
+        &c,
+        &env,
+        &profile,
+        fake.destination(),
+        &good,
+        secret.as_bytes(),
+    )
+    .await;
+    let run = |request: Request| {
+        let used = call(&creator, &cell, &p, &profile, &request, effect(), &env);
+        let c = &c;
+        async move { c.use_secret(used).await }
+    };
+    let leg = || "v3:leg".to_owned();
+    for request in [
+        good,
+        Request::Phone(PhoneCommand::Speak {
+            call: leg(),
+            text: "This call is being recorded.".into(),
+        }),
+        Request::Phone(PhoneCommand::Reject { call: leg() }),
+        Request::Phone(PhoneCommand::Hangup { call: leg() }),
+    ] {
+        assert_eq!(output(&run(request).await, secret.as_bytes()).0, 200);
+    }
+    // Another host's stream, and a text message through a telephone credential, never leave.
+    for request in [
+        dial("wss://elsewhere.example.test/voice/media/one"),
+        Request::Post {
+            target: "+15550000002".into(),
+            text: "hello".into(),
+            files: vec![],
+        },
+    ] {
+        assert!(matches!(run(request).await.result, UseResult::Refused(_)));
+    }
+    for unspeakable in [
+        dial("https://bridge.example.test/voice/media/one"),
+        Request::Phone(PhoneCommand::Dial {
+            to: "sip:someone@example.test".into(),
+            stream_url: "wss://bridge.example.test/voice/media/one".into(),
+        }),
+        Request::Phone(PhoneCommand::Speak {
+            call: leg(),
+            text: "two\nlines".into(),
+        }),
+    ] {
+        assert!(Request::decode(&unspeakable.encode().unwrap()).is_err());
+    }
+    let seen = seen.lock().unwrap();
+    let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/v2/calls",
+            "/v2/calls/v3%3Aleg/actions/speak",
+            "/v2/calls/v3%3Aleg/actions/reject",
+            "/v2/calls/v3%3Aleg/actions/hangup",
+        ]
+    );
+    let dialed = &seen[0].1;
+    assert_eq!(dialed["connection_id"], "1494404757140276705");
+    assert_eq!(dialed["from"], "+15550000001");
+    assert_eq!(dialed["to"], "+15550000002");
+    assert_eq!(
+        dialed["stream_url"],
+        "wss://bridge.example.test/voice/media/one"
+    );
+    assert_eq!(dialed["stream_bidirectional_mode"], "rtp");
+    // Each command has a key of its own, by which the provider drops a repeat.
+    let keys: std::collections::BTreeSet<_> = seen
+        .iter()
+        .map(|(_, body)| body["command_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys.len(), 4);
 }

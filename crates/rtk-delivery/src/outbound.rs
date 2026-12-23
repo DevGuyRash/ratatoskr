@@ -23,6 +23,8 @@ pub enum OutboundKind {
     BridgePhone,
     NotifyNotice,
     BurnDeletion,
+    /// Ending a telephone call: it discloses nothing, and ending it twice ends it once.
+    PhoneEnd,
 }
 impl OutboundKind {
     pub const fn default_stance(self) -> E3Stance {
@@ -32,7 +34,7 @@ impl OutboundKind {
         }
     }
     pub const fn disclosure(self) -> bool {
-        !matches!(self, Self::Ping | Self::BurnDeletion)
+        !matches!(self, Self::Ping | Self::BurnDeletion | Self::PhoneEnd)
     }
 }
 /// Deterministic event identity, stable over attempts and manual redrive. `generation` names

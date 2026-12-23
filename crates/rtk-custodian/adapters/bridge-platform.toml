@@ -16,7 +16,7 @@ class = "MRA-3"
 safe_idempotent = false
 content = { max = 786432 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
@@ -30,7 +30,7 @@ class = "MRA-3"
 safe_idempotent = true
 content = { max = 786432 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
@@ -44,7 +44,7 @@ class = "MRA-3"
 safe_idempotent = true
 content = { max = 786432 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
@@ -58,7 +58,7 @@ class = "MRA-3"
 safe_idempotent = false
 content = { max = 786432 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
@@ -72,7 +72,7 @@ class = "MRA-3"
 safe_idempotent = true
 content = { max = 786432 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
@@ -86,7 +86,7 @@ class = "MRA-3"
 safe_idempotent = false
 content = { max = 2048 }
 params = [
-    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram", "voice"], fixed = true },
     { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
     { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
