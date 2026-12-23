@@ -1437,17 +1437,7 @@ impl Endpoint {
             else {
                 return Ok(None);
             };
-            let Some(invitation) = pending.invitation else {
-                return Ok(None);
-            };
-            Ok(Some(JoinOffer {
-                egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
-                permission: journal_permission(ctx, &invitation, &pending.consent)?,
-                invitation,
-                key_package: pending.key_package,
-                consent: pending.consent,
-                certificate: ctx.identity()?.certificate,
-            }))
+            offer_of(ctx, pending)
         })
         .await
     }
@@ -2642,6 +2632,75 @@ fn join_offer(
         consent,
         certificate: identity.certificate,
     })))
+}
+
+/// The offer a join this device consented to stands for.
+fn offer_of(ctx: &Ctx<'_>, pending: PendingJoin) -> Result<Option<JoinOffer>> {
+    let Some(invitation) = pending.invitation else {
+        return Ok(None);
+    };
+    Ok(Some(JoinOffer {
+        egress: ctx.tx.get(
+            "prepared-join-egress",
+            invitation.statement.space.as_bytes(),
+        )?,
+        permission: journal_permission(ctx, &invitation, &pending.consent)?,
+        invitation,
+        key_package: pending.key_package,
+        consent: pending.consent,
+        certificate: ctx.identity()?.certificate,
+    }))
+}
+
+/// A join-consent is signed again when less than this is left of it.
+const CONSENT_RENEWAL: DurationMs = DurationMs::from_mins(15);
+
+/// The latest join this device consented to for `space` through an invitation.
+fn latest_join(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<PendingJoin>> {
+    Ok(ctx
+        .tx
+        .scan::<PendingJoin>(kind::JOIN, &[])?
+        .into_iter()
+        .map(|(_, pending)| pending)
+        .filter(|pending| {
+            pending
+                .invitation
+                .as_ref()
+                .is_some_and(|invitation| invitation.statement.space == space)
+        })
+        .max_by_key(|pending| pending.consent.statement.expiry))
+}
+
+/// Whether the latest consent given for `space` still stands long enough to be admitted.
+pub(crate) fn offer_stands(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(latest_join(ctx, space)?.is_some_and(|pending| {
+        pending.consent.statement.expiry > ctx.now.saturating_add(CONSENT_RENEWAL)
+    }))
+}
+
+/// The offer this principal's consent to join `space` stands for, signed again over a fresh
+/// KeyPackage when it is about to lapse. `None` when it consented to nothing there. An earlier
+/// consent keeps its key until its Welcome can no longer arrive.
+pub(crate) fn standing_offer(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<JoinOffer>> {
+    let Some(pending) = latest_join(ctx, space)? else {
+        return Ok(None);
+    };
+    if offer_stands(ctx, space)? {
+        return offer_of(ctx, pending);
+    }
+    let Some(invitation) = pending.invitation else {
+        return Ok(None);
+    };
+    match join_offer(ctx, invitation, pending.accepted_in_ceremony)? {
+        JoinDecision::Offer(offer) => Ok(Some(*offer)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an invitation to `space` still waits for this principal's controller.
+pub(crate) fn in_airlock(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    burn_lapsed_airlock(ctx)?;
+    ctx.tx.exists(kind::AIRLOCK, space.as_bytes())
 }
 
 /// Reuse the pending consent to create the same audience-bound permission after an airlock.

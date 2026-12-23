@@ -1148,16 +1148,27 @@ pub(crate) fn admission_trust(
     Ok(selected)
 }
 
+pub(crate) fn bind_admission(ctx: &Ctx<'_>, pending: crate::PendingAdmission) -> Result<()> {
+    let entry =
+        crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. }))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let carrier = crate::outbox::entries(ctx.tx, entry.space)?
+        .into_iter()
+        .filter(|prior| prior.order < entry.order)
+        .max_by_key(|prior| prior.order)
+        .map(|prior| prior.id);
+    ctx.tx
+        .put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
+}
+
 impl Endpoint {
     /// Bind an already validated pending admission to the native membership operation before
     /// connecting a transport driver. Consent and admission were checked by `admit` already.
     pub async fn bind_native_admission(&self, pending: crate::PendingAdmission) -> Result<()> {
-        self.run(move |ctx| {
-            let entry = crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. })) { return Err(Outcome::PolicyDenied.into()); }
-            let carrier = crate::outbox::entries(ctx.tx, entry.space)?.into_iter().filter(|prior| prior.order < entry.order).max_by_key(|prior| prior.order).map(|prior| prior.id);
-            ctx.tx.put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
-        }).await
+        self.run(move |ctx| bind_admission(ctx, pending)).await
     }
 }
 
