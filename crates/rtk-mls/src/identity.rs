@@ -141,6 +141,12 @@ impl Validation<'_> {
     }
 }
 
+/// How long a KeyPackage is valid: the most OpenMLS accepts. Its lifetime does not decide whether
+/// its owner may be added, which the join-consent bound to it does for an hour (§4.3). It decides
+/// how late a member can read the commit that added it: OpenMLS checks it by the clock of
+/// whoever processes that commit, and a member that was away meanwhile still has to follow.
+pub const KEY_PACKAGE_LIFETIME: DurationMs = DurationMs::from_days(84);
+
 pub(crate) fn lifetime(now: Timestamp, ttl: DurationMs) -> Result<Lifetime, Error> {
     let end = now.checked_add(ttl).ok_or(Error::Malformed)?.as_millis() / 1000;
     let start = now.as_millis() / 1000;

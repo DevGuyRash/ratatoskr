@@ -138,7 +138,7 @@ impl Endpoint {
                         provider,
                         ctx.inner.keys().mls(),
                         &certificate,
-                        rtk_types::DurationMs::from_days(1),
+                        rtk_mls::KEY_PACKAGE_LIFETIME,
                         validation,
                     )?;
                     Ok(key_package.reference())

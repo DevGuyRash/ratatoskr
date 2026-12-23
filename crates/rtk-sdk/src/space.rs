@@ -2702,7 +2702,7 @@ fn join_offer(
     let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
     let key_package = with_mls(ctx, |p, v| {
-        let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+        let kp = KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?;
         Ok((kp.encode()?, kp.reference()))
     })?;
     let consent = JoinConsent {

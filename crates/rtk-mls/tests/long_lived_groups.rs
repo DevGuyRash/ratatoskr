@@ -1,0 +1,58 @@
+//! A group outlives the KeyPackages its members joined with (PRD §4.3, RFC 9420 §7.3): members
+//! that never committed keep the leaf they joined with, and a member that was away reads the
+//! commits of that time when it comes back. OpenMLS reads the system clock for those lifetimes,
+//! so these groups live in the past and are used now.
+mod common;
+use common::*;
+use rtk_mls::{GroupPolicy, KEY_PACKAGE_LIFETIME};
+use rtk_types::{DurationMs, Timestamp};
+
+fn ago(now: Timestamp, by: DurationMs) -> Timestamp {
+    Timestamp::from_millis(now.as_millis() - by.as_millis())
+}
+
+#[test]
+fn a_newcomer_joins_a_group_with_a_member_whose_key_package_has_lapsed_since() {
+    let mut w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let last = DurationMs::from_secs(10);
+    let lapses = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let now = w.now;
+    // Bob joins in the last seconds of his KeyPackage and never commits.
+    w.now = ago(now, KEY_PACKAGE_LIFETIME.saturating_sub(last));
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    w.now = now;
+    std::thread::sleep(lapses.saturating_duration_since(std::time::Instant::now()));
+    invite(&w, group, &mut alice, &mut carol);
+    assert_eq!(carol.info(&w, group).members.len(), 3);
+    let (header, message) = carol.encrypt(&w, group, b"hello");
+    assert_eq!(
+        *alice.decrypt(&w, group, &header, &message).plaintext,
+        b"hello"[..]
+    );
+}
+
+#[test]
+fn a_member_that_was_away_for_weeks_follows_the_commits_it_missed() {
+    let mut w = World::new();
+    let now = w.now;
+    w.now = ago(now, DurationMs::from_days(60));
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let (commit, header, consent) = invite(&w, group, &mut alice, &mut carol);
+    // Bob was off. The commit is checked at the time it was sequenced, and read two months later.
+    let summary = bob.process_commit(&w, group, &commit, &header, &[consent]);
+    assert_eq!(summary.adds.len(), 1);
+    w.now = now;
+    let (header, message) = alice.encrypt(&w, group, b"welcome back");
+    assert_eq!(
+        *bob.decrypt(&w, group, &header, &message).plaintext,
+        b"welcome back"[..]
+    );
+}
