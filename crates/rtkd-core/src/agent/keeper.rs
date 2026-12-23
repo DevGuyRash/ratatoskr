@@ -36,7 +36,7 @@ mod linux {
     use rtk_types::EnforcementClass;
     use std::{
         collections::BTreeMap,
-        io::{self, Read, Write},
+        io::{self, Write},
         net::{Shutdown, TcpListener, TcpStream},
         os::unix::net::UnixStream,
         path::{Path, PathBuf},
@@ -82,8 +82,15 @@ mod linux {
         request.args = settings.command.args().to_vec();
         request.workspace = Some(settings.workspace.clone());
 
-        let launcher = SandboxLauncher::new(std::env::current_exe()?)
-            .excluding_cores(settings.excluded_cores.clone());
+        let installed = std::env::current_exe()?;
+        // The client the agent reaches the daemon with, where it is installed beside it.
+        let rtk = installed.with_file_name("rtk");
+        if rtk.is_file() {
+            request.tools.insert("rtk".into(), rtk);
+        }
+
+        let launcher =
+            SandboxLauncher::new(installed).excluding_cores(settings.excluded_cores.clone());
         let host = probe_host(&launcher)?;
         let (mut gate, cell_gate) = UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
@@ -105,19 +112,17 @@ mod linux {
         };
 
         // Nothing of the host's file system is there, so its paths mean nothing inside.
-        environment.insert("PATH".into(), "/usr/bin:/bin".into());
+        environment.insert("PATH".into(), "/tools:/usr/bin:/bin".into());
         environment.insert("HOME".into(), "/workspace".into());
         environment.insert(
             "RTK_API_LOOPBACK".into(),
             listener.local_addr()?.to_string(),
         );
-        let bootstrap = serde_json::to_vec(&ToolBootstrap {
+        ToolBootstrap {
             environment,
-            ca_pem: String::new(),
-        })
-        .map_err(|_| Error::malformed("agent bootstrap"))?;
-        gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
-        gate.write_all(&bootstrap)?;
+            files: BTreeMap::new(),
+        }
+        .send(&mut gate)?;
         listener.set_nonblocking(false)?;
         std::thread::spawn(move || relay(&listener, &api));
         gate.set_read_timeout(None)?;
@@ -172,8 +177,7 @@ mod linux {
             let _ = io::copy(&mut request, &mut to_api);
             let _ = to_api.shutdown(Shutdown::Write);
         });
-        let mut answer = outside.take(u64::MAX);
-        let copied = io::copy(&mut answer, &mut &*inside);
+        let copied = io::copy(&mut &*outside, &mut &*inside);
         let _ = inside.shutdown(Shutdown::Both);
         let _ = up.join();
         copied.map(|_| ())

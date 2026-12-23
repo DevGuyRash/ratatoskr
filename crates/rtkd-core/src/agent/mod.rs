@@ -158,6 +158,17 @@ impl AgentWorker {
     ) {
         let endpoint = agent.runtime.endpoint();
         endpoint.set_wake_ceiling(agent.config.wake);
+        let exposed = agent
+            .config
+            .workspace
+            .as_deref()
+            .filter(|_| agent.config.confined)
+            .is_some_and(|workspace| overlaps(workspace, &context.state_dir));
+        let confinement = if exposed {
+            &Err("its workspace holds the daemon's own state".to_owned())
+        } else {
+            confinement
+        };
         let (view, activates) = plan(agent.runtime.principal(), &agent.config, confinement);
         context.lifecycle.adapters.set(view);
         if agent.config.file_drop.is_some() {
@@ -181,6 +192,13 @@ impl AgentWorker {
         self.stop.cancel();
         while self.tasks.join_next().await.is_some() {}
     }
+}
+
+/// Whether what confinement keeps away would come back in through the workspace (§17.5).
+fn overlaps(workspace: &Path, private: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let (workspace, private) = (real(workspace), real(private));
+    private.starts_with(&workspace) || workspace.starts_with(&private)
 }
 
 /// Whether this host can confine an agent, where one asks for it: the reason it cannot.
@@ -228,7 +246,7 @@ fn plan(
         Err(layer) if wanted && config.confined => refusal(
             Outcome::CapabilityAbsent,
             format!(
-                "this host cannot confine the agent ({layer}); it is not started. `confined = \
+                "the agent cannot be confined ({layer}), so it is not started. `confined = \
                  false` starts it unconfined, as X0"
             ),
         ),
