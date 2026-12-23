@@ -387,18 +387,6 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                 bob.endpoint.process_delivery(delivery).await.unwrap();
             }
         }
-        let pending = alice.endpoint.admit(*offer).await.unwrap();
-        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
-        for delivery in broker.log(space).await.into_iter().filter(|d| {
-            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
-        }) {
-            bob.endpoint.process_delivery(delivery).await.unwrap();
-        }
-        assert_eq!(
-            bob.endpoint.space_info(space).await.unwrap().epoch,
-            before.epoch,
-            "Add waits for Carol's facts"
-        );
         if !same_space {
             for delivery in broker.log(attack_space).await.into_iter().filter(|d| {
                 d.annotation.statement.seq > attack_before
@@ -407,10 +395,14 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                 bob.endpoint.process_delivery(delivery).await.unwrap();
             }
         }
-        bob.endpoint
-            .record_principal(carol.facts.clone())
-            .await
-            .unwrap();
+        let pending = alice.endpoint.admit(*offer).await.unwrap();
+        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        for delivery in broker.log(space).await.into_iter().filter(|d| {
+            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
+        }) {
+            bob.endpoint.process_delivery(delivery).await.unwrap();
+        }
+        // Bob never met Carol, and learned from the Add's own admission data who that is.
         let after = bob.endpoint.space_info(space).await.unwrap();
         assert_eq!(after.state, SpaceState::Active);
         assert_eq!(after.epoch, before.epoch + 1);

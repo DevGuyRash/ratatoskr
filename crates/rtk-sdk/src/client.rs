@@ -1103,8 +1103,8 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
     catching_up: BTreeMap<SpaceId, Seq>,
-    /// Spaces this session resumed.
-    subscribed: BTreeSet<SpaceId>,
+    /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
+    subscribed: BTreeMap<SpaceId, Seq>,
     /// Spaces already present before this connection's handshake. New locally-created native
     /// spaces wait for their publication acknowledgment before either resume or outbox send.
     initial_spaces: BTreeSet<SpaceId>,
@@ -1335,7 +1335,7 @@ async fn resume<T: FrameTransport>(
                 if !matches!(
                     record.state,
                     SpaceState::Active | SpaceState::Contradicted | SpaceState::Leaving
-                ) || subscribed.contains(&record.space)
+                ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
@@ -1350,10 +1350,13 @@ async fn resume<T: FrameTransport>(
                 {
                     continue;
                 }
-                cursors.push(Cursor {
-                    space: record.space,
-                    after: record.cursor,
-                });
+                cursors.push((
+                    Cursor {
+                        space: record.space,
+                        after: record.cursor,
+                    },
+                    record.joined_at,
+                ));
             }
             Ok(cursors)
         })
@@ -1362,14 +1365,15 @@ async fn resume<T: FrameTransport>(
         return Ok(());
     }
     inflight.resumed = true;
-    for cursor in &cursors {
+    for (cursor, joined_at) in &cursors {
         inflight.catching_up.insert(cursor.space, cursor.after);
-        inflight.subscribed.insert(cursor.space);
+        inflight.subscribed.insert(cursor.space, *joined_at);
         if inflight.explicit_cursor_reads {
             inflight.read_after.insert(cursor.space, cursor.after);
             inflight.read_next.insert(cursor.space, cursor.after);
         }
     }
+    let cursors: Vec<_> = cursors.into_iter().map(|(cursor, _)| cursor).collect();
     let corr = session.corr();
     let mut frames = vec![Frame::wrap(
         corr,
@@ -1423,7 +1427,7 @@ async fn flush<T: FrameTransport>(
             SEND_WINDOW,
             inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
-            native.then(|| inflight.subscribed.clone()),
+            native.then(|| inflight.subscribed.keys().copied().collect()),
         )
         .await
     {

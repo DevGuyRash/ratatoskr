@@ -148,6 +148,12 @@ pub(crate) fn epoch_started(
     put_exchange(ctx.tx, space, &exchange)
 }
 
+/// This device joined `space`: what it compared in an earlier stay says nothing about this group.
+pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete(EXCHANGE, space.as_bytes())?;
+    tx.delete(VIEW, space.as_bytes())
+}
+
 /// The time within which this device must have verified `record`'s space to send content there.
 pub(crate) fn required(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<DurationMs>> {
     if !exchange(tx, record.space)?.others {
