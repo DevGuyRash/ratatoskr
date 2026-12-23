@@ -149,11 +149,11 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    pub(crate) fn attach(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
+    pub(crate) fn attach(self: &Arc<Self>, shared: &Arc<Shared<P, J>>) -> BrokerResult<()> {
         self.shared
             .set(Arc::downgrade(shared))
             .map_err(|_| BrokerError::Failed("link handler already attached"))?;
-        let sweep = self.posters.clone().sweep(Arc::downgrade(shared));
+        let sweep = self.clone().sweep(Arc::downgrade(shared));
         let cancel = shared.cancel.clone();
         shared.tracker.spawn(async move {
             tokio::select! {
@@ -769,12 +769,19 @@ where
             // Every outcome waits for the same floor, so an unknown identifier, a hidden one
             // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
             let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let answer = self
-                .public_fetch(request)
-                .await
-                .unwrap_or(LinkAnswer::NotFound);
+            let deposit =
+                request.post && !request.body.is_empty() && request.authorization.is_some();
+            let answer = match self.public_fetch(request).await {
+                Ok(answer) => answer,
+                Err(error) if deposit => deposits::told(error.outcome()),
+                Err(_) => LinkAnswer::NotFound,
+            };
             tokio::time::sleep_until(release).await;
             answer
         })
+    }
+
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::Served(deposits::pending())
     }
 }

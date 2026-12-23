@@ -992,6 +992,39 @@ pub(crate) async fn plan_deposit(
     Ok((record, request))
 }
 
+/// Keep the whole time to activate a deposited secret ahead of its creator, who is told of it only
+/// once its box was redeemed and its space takes the notice: a custodian that is away or a growth
+/// nobody confirmed can take longer than that time. The proposal keeps its ID, which names the
+/// policy it decides, and the time it was made: a confirmation signed since then stays good.
+pub(crate) async fn renew_deposit(
+    handle: SecretHandleId,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<()> {
+    let _write = crate::secret_state::lock(handle).await;
+    let mut record = match crate::secret_state::load(&context.state_dir, handle) {
+        Ok(record) if record.activation.is_none() => record,
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let expiry = record
+        .policy
+        .expires
+        .min(endpoint.endpoint().now().saturating_add(DEPOSIT_PROPOSAL));
+    // Once a day is enough.
+    if record
+        .proposal
+        .expiry
+        .saturating_add(rtk_types::DurationMs::from_days(1))
+        > expiry
+    {
+        return Ok(());
+    }
+    record.proposal.expiry = expiry;
+    crate::secret_state::save(&context.state_dir, &record)
+}
+
 /// Refuse a box's intake metadata at creation as `secret.put` would refuse it.
 pub(crate) async fn check_intake(
     metadata: &rtk_api::dto::SecretMetadataInput,

@@ -372,8 +372,8 @@ pub enum LinkAnswer {
     /// The uniform not-found: an unknown, expired, revoked and already redeemed link are
     /// indistinguishable (§13.4).
     NotFound,
-    /// The link takes no more for now. Only a caller that proved it holds the link's credential
-    /// is told.
+    /// This request did nothing, and the same one may be made again: the link takes no more for
+    /// now, or a passing fault kept this broker from looking.
     Busy,
     /// The answer depends on somebody else, who may take a while. The caller waits for it
     /// without holding a place among the workers that serve links.
@@ -395,6 +395,12 @@ impl From<Option<LinkResponse>> for LinkAnswer {
 pub trait LinkService: Send + Sync {
     /// Answer `request`.
     fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>>;
+
+    /// What a `POST` with a body is told when this broker stops before the service answered it:
+    /// it may have taken effect. The same for every link, whether there is one or not.
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::NotFound
+    }
 }
 
 /// Where a socketless member's frames go: the frames a WSS session would carry (ciphertext,
