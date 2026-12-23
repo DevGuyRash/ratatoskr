@@ -1,4 +1,12 @@
-#![cfg(all(any(unix, windows), feature = "slack"))]
+#![cfg(all(
+    any(unix, windows),
+    feature = "slack",
+    any(
+        feature = "openpgp",
+        feature = "sms",
+        all(feature = "telegram", any(feature = "matrix", feature = "github"))
+    )
+))]
 #[cfg(feature = "openpgp")]
 use rtk_bridges::Platform;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
