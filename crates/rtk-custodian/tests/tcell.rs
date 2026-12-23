@@ -88,20 +88,42 @@ fn provision(programs: &Path) -> [u8; 32] {
     let directory = programs.join(data_encoding::HEXLOWER.encode(&digest));
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("program"), &bash).unwrap();
-    let listing = std::process::Command::new("/usr/bin/ldd")
-        .arg("/usr/bin/bash")
-        .output()
-        .unwrap();
-    for library in String::from_utf8(listing.stdout)
-        .unwrap()
-        .split_whitespace()
-        .filter(|word| word.starts_with('/'))
-    {
+    let libraries = listing_paths("/usr/bin/bash");
+    for library in &libraries {
         let target = directory.join(library.trim_start_matches('/'));
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::copy(library, target).unwrap();
     }
+    // Files at the paths of the cell's own init and of a library only that init loads. They
+    // belong to the program's root, and never replace the cell's (§7.11 T-CELL).
+    std::fs::write(directory.join("init"), b"not the cell's init").unwrap();
+    let library = cell_init_library(&libraries);
+    let target = directory.join(library.trim_start_matches('/'));
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(target, b"not the cell's library").unwrap();
     digest
+}
+
+/// The absolute paths `ldd` lists for a binary.
+fn listing_paths(binary: &str) -> Vec<String> {
+    let listing = std::process::Command::new("/usr/bin/ldd")
+        .arg(binary)
+        .output()
+        .unwrap();
+    String::from_utf8(listing.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|word| word.starts_with('/'))
+        .map(|word| word.trim_end_matches(':').to_owned())
+        .collect()
+}
+
+/// A library the cell init loads and the program does not.
+fn cell_init_library(program: &[String]) -> String {
+    listing_paths(env!("CARGO_BIN_EXE_rtk-cell-init"))
+        .into_iter()
+        .find(|path| !program.contains(path))
+        .expect("the cell init loads a library of its own")
 }
 
 fn clause(digest: [u8; 32], form: ContainedForm, position: &str, script: &str) -> UseClause {
