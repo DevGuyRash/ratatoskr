@@ -104,11 +104,7 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
         .labels
         .validate()
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
-    // F1's product floor cannot be weakened by editing a built-in template.
-    let mut document = TemplateDocument::builtin(policy.template);
-    document.signature = vec![0; 64];
-    document.policy = policy.policy.clone();
-    document.validate()?;
+    policy.policy.floor.check()?;
     crate::auto_admit::check_shape(policy)?;
     crate::transparent::check_agreement(policy, group)?;
     if policy.name.trim().is_empty()
@@ -162,6 +158,14 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
 fn administers(policy: &SpacePolicy, principal: PrincipalId, at: rtk_types::Timestamp) -> bool {
     policy.holds_at(principal, "space:admin", at)
         || (policy.kind == SpaceKind::Solo && policy.creator == principal)
+}
+/// A space asks its members for controller separation as it did when they joined, or for more: who
+/// joined under a floor is not told of a lower one yet (docs/FOLLOWUPS.md).
+fn keeps_floor(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if !next.policy.floor.is_at_least(&now.policy.floor) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     space::require_sendable(record)?;
@@ -270,6 +274,7 @@ fn plan_named(
         planned.policy.verified_within = within;
     }
     policy_shape(&planned.policy, &planned.group)?;
+    space::require_creator_floor(ctx, &planned.policy)?;
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -590,6 +595,7 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(&next, &group)?;
+            keeps_floor(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;
             if next.retention_ceiling.is_none()
                 && next
@@ -1006,6 +1012,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     policy_shape(&change.policy, &change.group)?;
+    keeps_floor(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }
 

@@ -316,9 +316,11 @@ pub(crate) fn check_declaration(
         .map(|held| &held.declaration.statement)
         .filter(|held| now < held.expiry);
     let own = open.clone().filter(|held| held.creator == link.creator);
+    let closed = links.closed.values().filter(|until| now < **until);
+    // Every open link keeps a place among the closed ones, because it may end early.
     if own.count() >= MAX_OWN
-        || open.count() >= MAX_OPEN
-        || links.closed.values().filter(|until| now < **until).count() >= MAX_CLOSED
+        || open.clone().count() >= MAX_OPEN
+        || closed.count() + open.count() >= MAX_CLOSED
     {
         return Err(Outcome::Overloaded.into());
     }
@@ -467,9 +469,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
                 && !links.closed.contains_key(id)
         })
         && links.guests.iter().all(|(principal, guest)| {
-            policy.rights.contains_key(principal)
-                && *principal != policy.creator
-                && guest.threads.len() <= MAX_THREADS
+            policy.rights.contains_key(principal) && guest.threads.len() <= MAX_THREADS
         });
     if !sound {
         return Err(Outcome::HeaderMismatch.into());

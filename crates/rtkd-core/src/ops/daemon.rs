@@ -7,6 +7,8 @@ pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
+    /// What each local agent's adapter is doing.
+    pub(crate) adapters: Arc<crate::agent::Adapters>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
     /// Every bound use of this daemon's own secrets shares one execution cell.
@@ -19,6 +21,7 @@ impl Default for Lifecycle {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
             reminders: Default::default(),
+            adapters: Default::default(),
             introductions: Default::default(),
             #[cfg(feature = "notify")]
             bound_uses: Default::default(),
@@ -251,7 +254,17 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                     outcome,
                 })
             }
-            _ => None,
+            // Or a position the broker says burned without proving it.
+            _ => endpoint
+                .endpoint()
+                .unproven_burn()
+                .await
+                .map_err(domain)?
+                .map(|(space, seq, outcome)| rtk_api::dto::Held::Delivery {
+                    space,
+                    seq,
+                    outcome,
+                }),
         };
     }
     crate::api::completed(

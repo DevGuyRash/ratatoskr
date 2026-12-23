@@ -111,6 +111,62 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::DeviceAlerts, Request::DeviceAlerts(_)) => {
+            use rtk_api::dto::SelfMonitorState;
+            let status = endpoint.transparency_status().await.map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::IdentityAlerts {
+                    state: match status.state {
+                        rtk_sdk::MonitorState::Unchecked => SelfMonitorState::Unchecked,
+                        rtk_sdk::MonitorState::Fresh => SelfMonitorState::Fresh,
+                        rtk_sdk::MonitorState::Stale => SelfMonitorState::Stale,
+                        rtk_sdk::MonitorState::Alert => SelfMonitorState::Alert,
+                        rtk_sdk::MonitorState::Contradicted => SelfMonitorState::Contradicted,
+                    },
+                    at: status.at,
+                    alerts: status
+                        .alerts
+                        .iter()
+                        .map(|alert| {
+                            Ok(rtk_api::dto::IdentityAlert {
+                                id: rtk_sdk::alert_id(alert).map_err(domain)?,
+                                device: match alert {
+                                    rtk_kt::MonitorAlert::UnexpectedDevice(device) => {
+                                        Some(device.device)
+                                    }
+                                    _ => None,
+                                },
+                                description: rtk_sdk::describe_alert(alert),
+                            })
+                        })
+                        .collect::<Result<_>>()?,
+                },
+            )
+        }
+        (OperationId::DeviceAcceptAlerts, Request::DeviceAcceptAlerts(input)) => {
+            let mut raised = Vec::new();
+            for alert in endpoint.transparency_status().await.map_err(domain)?.alerts {
+                raised.push((rtk_sdk::alert_id(&alert).map_err(domain)?, alert));
+            }
+            let alerts = input
+                .alerts
+                .iter()
+                .map(|named| {
+                    raised
+                        .iter()
+                        .find(|(id, _)| id == named)
+                        .map(|(_, alert)| alert.clone())
+                        .ok_or_else(|| Error::refused(Outcome::NotFound, "identity alert"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            prepare(
+                operation,
+                endpoint,
+                IdentityDecision::AcceptAlerts { alerts },
+            )
+            .await
+        }
         (OperationId::Recover, Request::Recover(input)) => {
             prepare(
                 operation,

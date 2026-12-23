@@ -437,7 +437,29 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     );
 
     // The enrollment's own confirmation releases the recovery code, once, to the client it
-    // names; a shared shell releases nothing.
+    // names. Nobody has declared yet that this device is apart from every agent, so the
+    // confirmation alone is not enough: the passkey's signature the authority accepted is.
+    reported(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode {
+            confirmation: confirmed.clone(),
+        }))
+        .await,
+        Outcome::SeparationRequired,
+    );
+    rtkd_core::identity::install_webauthn(
+        d_runtime.endpoint(),
+        config.webauthn().unwrap().unwrap(),
+    )
+    .unwrap();
+    let released = d_runtime
+        .endpoint()
+        .first_device_recovery_code()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(released.proposal, ceremony);
+
+    // So is a declared separation; a shared shell releases nothing.
     d_runtime
         .endpoint()
         .record_posture(posture(
@@ -467,6 +489,7 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     .unwrap()
     .decode()
     .unwrap();
+    assert_eq!(sealed, released.code, "the code is released once");
     assert_eq!(
         open_code(&human, ceremony, &sealed).verifying_key(),
         recovery_key

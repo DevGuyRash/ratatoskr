@@ -214,7 +214,7 @@ pub(crate) enum Command {
     OpenJoinExchange {
         request: RequestId,
         requester: (PrincipalId, DeviceId),
-        approver: PrincipalId,
+        approver: (PrincipalId, DeviceId),
         expires: Timestamp,
         reply: oneshot::Sender<BrokerResult<()>>,
     },
@@ -2205,9 +2205,17 @@ where
     ) -> BrokerResult<SendAccepted> {
         let signer = self.shared.signer();
         let (wake, sender_view) = match record {
+            // The lowest over everybody the sender asked to wake: a target that was denied has
+            // no grant, and counts as none.
             LogRecord::Message(m) => (
                 m.wake.clone(),
-                m.grants.values().copied().min().unwrap_or(WakeLevel::None),
+                m.header
+                    .statement
+                    .wake_targets
+                    .iter()
+                    .map(|target| m.grants.get(target).copied().unwrap_or(WakeLevel::None))
+                    .min()
+                    .unwrap_or(WakeLevel::None),
             ),
             _ => (None, WakeLevel::None),
         };
@@ -3309,9 +3317,12 @@ where
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
             ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
-                let target = crate::quorum::QuorumTarget::Message(*reference);
-                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
-                    .await?;
+                // A burn removed what was counted, and nothing is counted after it.
+                if !self.is_burned(&mut txn, reference.seq).await? {
+                    let target = crate::quorum::QuorumTarget::Message(*reference);
+                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                        .await?;
+                }
             }
         }
         if let Some(seq) = delivered_through {
@@ -3352,6 +3363,16 @@ where
         Ok(())
     }
 
+    /// Whether the message at `seq` burned.
+    async fn is_burned(&self, txn: &mut P::Txn, seq: Seq) -> BrokerResult<bool> {
+        Ok(txn
+            .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?
+            .is_some_and(|history| history.burned))
+    }
+
     /// Count a member that acknowledged a message or claimed a request (§6.6).
     async fn arrive(
         &self,
@@ -3360,7 +3381,7 @@ where
         principal: PrincipalId,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let key = crate::quorum::key(target)?;
+        let key = crate::quorum::key(target);
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -3379,11 +3400,11 @@ where
         caller: Caller,
         asked: crate::quorum::QuorumWatch,
     ) -> BrokerResult<crate::quorum::QuorumState> {
-        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let now = self.shared.now();
-        let key = crate::quorum::key(&asked.target)?;
+        let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3402,7 +3423,7 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if presence.watches.len() >= MAX_WATCHES {
+            if !presence.has_room(caller.principal, now) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -3422,6 +3443,7 @@ where
                         .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
                         .and_then(|record| record.sender());
                     message.space == self.space
+                        && !self.is_burned(&mut txn, message.seq).await?
                         && sender
                             .and_then(|device| self.roster.members.get(&device))
                             .is_some_and(|entry| entry.principal == caller.principal)
@@ -3948,13 +3970,30 @@ where
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
-                    LogRecord::Message(message) => message.header.clone(),
+                    // What changes authority or stops work is no content either: a member that
+                    // was away would miss it and hold another state than the rest.
+                    LogRecord::Message(message)
+                        if message.header.statement.kind != Kind::Control =>
+                    {
+                        message.header.clone()
+                    }
                     // A commit has no content, and nobody could follow the group past a hole
                     // where one was.
-                    LogRecord::Commit(_) | LogRecord::Notice(_) => {
+                    _ => {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                // A report is evidence: only who made it and who it was made to can let go of it,
+                // whoever else holds `burn` (§9.4).
+                if header.statement.kind == rtk_types::Kind::Report
+                    && !self
+                        .roster
+                        .devices_of(caller.principal)
+                        .any(|device| device == header.statement.sender_device)
+                    && !header.statement.audience.names(caller.principal)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4141,13 +4180,14 @@ where
     }
 
     /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
-    /// with the approver fixed to the link's creator, and in a Private space too. The room hears
+    /// between the device that redeemed the link and the one that created it, and in a Private
+    /// space too. The room hears
     /// nothing until the creator admits.
     async fn open_join_exchange(
         &mut self,
         request: RequestId,
-        (requester, device): (PrincipalId, DeviceId),
-        approver: PrincipalId,
+        (requester, requester_device): (PrincipalId, DeviceId),
+        (approver, approver_device): (PrincipalId, DeviceId),
         expires: Timestamp,
     ) -> BrokerResult<()> {
         let lease = self.writable().await?;
@@ -4159,9 +4199,9 @@ where
         }
         let pending = JoinPending {
             requester,
-            requester_device: Some(device),
+            requester_device: Some(requester_device),
             approver: Some(approver),
-            approver_device: None,
+            approver_device: Some(approver_device),
             expires,
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),
@@ -4433,6 +4473,9 @@ where
                         || value
                             .approver
                             .is_some_and(|named| named != caller.principal)
+                        || value
+                            .approver_device
+                            .is_some_and(|named| named != caller.device)
                     {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }

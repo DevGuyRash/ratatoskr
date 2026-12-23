@@ -441,7 +441,7 @@ impl Endpoint {
                     holder,
                     rights: rights.clone(),
                     expires: expiry,
-                    thread,
+                    threads: thread.into_iter().collect(),
                     constraints: constraints.clone(),
                 },
             )?;
@@ -613,6 +613,7 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -1861,6 +1862,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
         ControllerStatementBody::ConsentLoosen(manifest)

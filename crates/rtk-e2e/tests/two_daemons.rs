@@ -70,7 +70,7 @@ async fn pair() -> Pair {
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = SpaceCreateRequest {
         name: "team".into(),
-        template: "template.team".parse().unwrap(),
+        template: "template.community".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],

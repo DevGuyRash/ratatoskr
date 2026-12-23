@@ -41,10 +41,7 @@ pub use guarantees::{
 pub use inventory::{CryptographicMembershipInventory, EgressDeclaration, PlaintextInventory};
 pub use labels::{LabelDecision, LabelHistory, LabelInputs, RenderedLabel};
 pub use ledger::{DetailView, DisclosureLedger, JournalAppend, ShredPlan};
-pub use ux::{
-    ControllerSeparation, PreSendInput, ProbabilityBound, QuestionId, SecretAnswerInput,
-    SecurityAnswer, TypedAnswer,
-};
+pub use ux::{QuestionId, SecurityAnswer, TypedAnswer};
 
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};

@@ -102,8 +102,7 @@ where
         .endpoint
         .report_defect(
             space,
-            thread,
-            alice.principal,
+            Some(thread),
             rtk_proto::DefectReport {
                 target: "engine".into(),
                 steps: vec!["start it".into()],
@@ -112,6 +111,9 @@ where
                 severity: rtk_proto::Severity::High,
                 fingerprint: "stall-1".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();

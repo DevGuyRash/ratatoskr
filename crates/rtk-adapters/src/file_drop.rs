@@ -1,4 +1,8 @@
-//! Tier F's sidecar-owned, write-protected file drop.
+//! Tier F's sidecar-owned, write-protected file drop (§11.6, §17.1).
+//!
+//! Each verified message is one JSON file, because the agents this tier is for can only read
+//! files. The sender's text is one JSON string under `text_from_sender`, so it cannot close
+//! its field or add another.
 
 use std::fs::File;
 use std::fs::{self, OpenOptions};
@@ -6,13 +10,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rtk_proto::DispatchableMessage;
-use rtk_types::{DeviceId, MessageRef};
+use rtk_types::{DeviceId, MessageRef, PrincipalId};
 use rtk_wake::NotificationFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
 
-const MAGIC: &[u8; 8] = b"RTKDROP\0";
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 256;
@@ -24,6 +27,9 @@ const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct DropContents {
     pub message: MessageRef,
     pub sender: DeviceId,
+    /// The verified sender principal, where the sidecar supplied it.
+    pub from: Option<PrincipalId>,
+    #[serde(rename = "text_from_sender")]
     pub text: String,
     /// Computed by the recipient endpoint, never taken from a sender-signed record.
     pub flags: NotificationFlags,
@@ -122,6 +128,32 @@ impl FileDrop {
         message: &DispatchableMessage,
         flags: NotificationFlags,
     ) -> Result<DropWritten, AdapterError> {
+        self.store(message, None, crate::render_payload(message)?, flags)
+    }
+
+    /// As [`write`](Self::write), with the text the endpoint shows for the message on its other
+    /// surfaces. A secret still shows only its handle (§11.6).
+    pub fn write_as(
+        &self,
+        message: &DispatchableMessage,
+        from: PrincipalId,
+        text: String,
+        flags: NotificationFlags,
+    ) -> Result<DropWritten, AdapterError> {
+        let text = match message.payload() {
+            rtk_proto::DispatchPayload::Secret(_) => crate::render_payload(message)?,
+            rtk_proto::DispatchPayload::Content(_) => text,
+        };
+        self.store(message, Some(from), text, flags)
+    }
+
+    fn store(
+        &self,
+        message: &DispatchableMessage,
+        from: Option<PrincipalId>,
+        text: String,
+        flags: NotificationFlags,
+    ) -> Result<DropWritten, AdapterError> {
         ensure_directory_protected(&self.root)?;
         // Serialize cooperating sidecar writers, including separately opened instances.
         #[cfg(windows)]
@@ -151,21 +183,17 @@ impl FileDrop {
         let record = DropContents {
             message: message.message().annotation().statement.message_ref(),
             sender: message.message().header().statement.sender_device,
-            text: crate::render_payload(message)?,
+            from,
+            text,
             flags,
         };
         record.validate()?;
-        let payload = rtk_codec::to_vec(&record)?;
-        if payload.len() > MAX_RECORD_BYTES {
+        let mut encoded = serde_json::to_vec_pretty(&record)
+            .map_err(|_| AdapterError::InvalidInput("file-drop record"))?;
+        encoded.push(b'\n');
+        if encoded.len() > MAX_RECORD_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| AdapterError::RecordTooLarge)?
-            .to_be_bytes();
-        let mut framed = Vec::with_capacity(MAGIC.len() + payload_len.len() + payload.len());
-        framed.extend_from_slice(MAGIC);
-        framed.extend_from_slice(&payload_len);
-        framed.extend_from_slice(&payload);
         let name = file_name(&record.message);
         let path = self.root.join(name);
         if fs::symlink_metadata(&path).is_ok() {
@@ -178,7 +206,7 @@ impl FileDrop {
             }
             return Err(AdapterError::InvalidInput("conflicting file-drop record"));
         }
-        self.check_capacity(framed.len() as u64)?;
+        self.check_capacity(encoded.len() as u64)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".rtk-drop-");
         #[cfg(windows)]
@@ -186,7 +214,7 @@ impl FileDrop {
             builder.make_in(&self.root, |path| rtk_crypto::private_fs::create(path))?;
         #[cfg(not(windows))]
         let mut temporary = builder.tempfile_in(&self.root)?;
-        temporary.write_all(&framed)?;
+        temporary.write_all(&encoded)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -232,7 +260,7 @@ impl FileDrop {
         }
     }
 
-    /// Reads one framed file after checking the same record and size limits.
+    /// Reads one file after checking the same record and size limits.
     pub fn read(path: impl AsRef<Path>) -> Result<DropContents, AdapterError> {
         let path = path.as_ref();
         if !fs::symlink_metadata(path)?.is_file() {
@@ -251,38 +279,19 @@ impl FileDrop {
         if !file.metadata()?.is_file() {
             return Err(AdapterError::PermissionDenied);
         }
-        let mut framed = Vec::new();
-        file.take((MAGIC.len() + 4 + MAX_RECORD_BYTES + 1) as u64)
-            .read_to_end(&mut framed)?;
-        if framed.len() > MAGIC.len() + 4 + MAX_RECORD_BYTES {
+        let mut encoded = Vec::new();
+        file.take(MAX_RECORD_BYTES as u64 + 1)
+            .read_to_end(&mut encoded)?;
+        if encoded.len() > MAX_RECORD_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
-        if framed.len() < MAGIC.len() + 4 || &framed[..MAGIC.len()] != MAGIC {
-            return Err(AdapterError::InvalidInput("invalid file-drop frame"));
-        }
-        let length_start = MAGIC.len();
-        let length_end = length_start + 4;
-        let length = u32::from_be_bytes(
-            framed[length_start..length_end]
-                .try_into()
-                .map_err(|_| AdapterError::InvalidInput("invalid file-drop length"))?,
-        ) as usize;
-        if length > MAX_RECORD_BYTES || framed.len() != length_end + length {
-            return Err(AdapterError::InvalidInput("invalid file-drop length"));
-        }
-        let record: DropContents = rtk_codec::from_slice_with_limits(
-            &framed[length_end..],
-            rtk_codec::Limits {
-                max_size: MAX_RECORD_BYTES,
-                max_depth: 16,
-                max_seq_len: 4096,
-            },
-        )?;
+        let record: DropContents = serde_json::from_slice(&encoded)
+            .map_err(|_| AdapterError::InvalidInput("file-drop record"))?;
         record.validate()?;
         Ok(record)
     }
 
-    /// Lists regular framed records in stable filename order.
+    /// Lists the message files in stable filename order.
     pub fn records(&self) -> Result<Vec<PathBuf>, AdapterError> {
         ensure_directory_protected(&self.root)?;
         let mut paths = Vec::new();
@@ -290,7 +299,7 @@ impl FileDrop {
             let entry = entry?;
             let path = entry.path();
             if entry.file_type()?.is_file()
-                && path.extension().and_then(|extension| extension.to_str()) == Some("msg")
+                && path.extension().and_then(|extension| extension.to_str()) == Some("json")
             {
                 if paths.len() >= MAX_FILES {
                     return Err(AdapterError::Overloaded);
@@ -323,7 +332,7 @@ impl FileDrop {
 
 fn file_name(message: &MessageRef) -> String {
     format!(
-        "{:020}-{}.msg",
+        "{:020}-{}.json",
         message.seq.0,
         hex(message.header_digest.as_bytes())
     )

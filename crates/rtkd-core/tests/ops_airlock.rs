@@ -293,12 +293,21 @@ async fn a_declined_introduction_burns_and_cannot_be_repeated() {
     assert!(!ended.accepted);
     assert!(alice.endpoint().space_info(item.space).await.is_err());
     // The broker keeps the tombstone: the same introduction is not delivered again.
+    let id = {
+        let client = carol.sequencer().await.unwrap();
+        let listed: rtk_broker::wire::Introductions = client
+            .request(&rtk_broker::wire::IntroductionList {}, governance::WAIT)
+            .await
+            .unwrap();
+        assert_eq!(listed.introductions.len(), 2);
+        listed.introductions[0].id
+    };
     let client = alice.sequencer().await.unwrap();
     let repeated = client
         .request::<_, rtk_broker::wire::Accepted>(
             &rtk_broker::wire::IntroductionSubmit {
                 recipient: carol.principal(),
-                space: item.space,
+                id,
                 step: rtk_broker::wire::IntroductionStep::Introduce(b"again".to_vec().into()),
             },
             governance::WAIT,
@@ -312,7 +321,7 @@ async fn a_declined_introduction_burns_and_cannot_be_repeated() {
         .request::<_, rtk_broker::wire::IntroductionContent>(
             &rtk_broker::wire::IntroductionRead {
                 recipient: carol.principal(),
-                space: item.space,
+                id,
             },
             governance::WAIT,
         )

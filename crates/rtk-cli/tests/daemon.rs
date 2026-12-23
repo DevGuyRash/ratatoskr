@@ -495,6 +495,7 @@ async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
     let invoke = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
+            .current_dir(state.path())
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTKD_BIN", &binary)
