@@ -36,6 +36,8 @@ fn outcome<T>(response: Response<T>) -> Option<Outcome> {
 
 fn text(space: SpaceId, key: u8, text: &str, burn: Option<BurnChoice>) -> MessageSendRequest {
     MessageSendRequest {
+        automatic: None,
+        role_mentions: Vec::new(),
         space,
         thread: None,
         text: text.into(),

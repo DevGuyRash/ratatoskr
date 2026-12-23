@@ -60,6 +60,7 @@ pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTree
                             device: **device,
                             principal: entry.principal,
                             joined_at: entry.joined_at,
+                            until: None,
                         }
                     ),
                     ViewClass::Message(_)

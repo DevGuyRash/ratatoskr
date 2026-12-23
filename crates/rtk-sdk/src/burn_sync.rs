@@ -3,12 +3,14 @@ use crate::endpoint::Ctx;
 use crate::store::{kind, seq_key};
 use crate::{BrokerClient, Result, SdkError};
 use rtk_retention::integrity::VerifiedTombstone;
-use rtk_types::{HasOutcome, Outcome, SpaceId};
+use rtk_types::{HasOutcome, Outcome, SpaceId, Timestamp};
 
 /// Burns of messages held here that could not be judged yet, by message.
 const UNVERIFIED: &str = "burn-unverified";
 /// Messages said to be burned that no complete pass of the feed settled: nothing discloses them.
 const PENDING: &str = "native-burn-pending";
+/// When the burns were decided that were applied ahead of the log, by message.
+const AHEAD_OF_LOG: &str = "burn-ahead-of-log";
 
 type Entry = rtk_proto::Signed<rtk_retention::feed::BurnFeedRecord>;
 
@@ -25,6 +27,16 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         return Ok(Judged::Verified(None));
     };
+    let seq = tombstone.statement.seq;
+    if crate::receive::message(ctx.tx, space, seq)?.is_none() {
+        // The log has not brought the message, or passed it before this device joined.
+        let ahead = seq > crate::space::load(ctx.tx, space)?.cursor;
+        return Ok(if ahead {
+            Judged::Waits
+        } else {
+            Judged::Verified(None)
+        });
+    }
     match crate::facts::verify_tombstone_with(ctx, tombstone, Some(annotation)) {
         Ok(verified) => Ok(Judged::Verified(verified.map(Box::new))),
         // The log says who may burn. Until it is applied up to the burn, a right given since may
@@ -36,12 +48,7 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
             Ok(Judged::Waits)
         }
         Err(SdkError::Retention(rtk_retention::Error::Contradicted(_))) => {
-            ctx.tx.put(
-                "burn-feed-conflict",
-                &seq_key(space, tombstone.statement.seq),
-                entry,
-            )?;
-            crate::space::contradict_with(ctx, space, "invalid-burn-authorization")?;
+            refuse(ctx, space, entry, seq)?;
             Ok(Judged::Contradicted)
         }
         Err(error) if error.outcome() == Outcome::PolicyInputStale => Ok(Judged::Waits),
@@ -49,7 +56,30 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
     }
 }
 
-/// Delete the copy that a verified burn names.
+/// Keep an entry that nothing authorizes as evidence and contradict the space (§8.6).
+fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: rtk_types::Seq) -> Result<()> {
+    ctx.tx
+        .put("burn-feed-conflict", &seq_key(space, seq), entry)?;
+    crate::space::contradict_with(ctx, space, "invalid-burn-authorization")
+}
+
+/// A burn of a message held here that the log has passed and that still cannot be judged.
+pub(crate) fn unjudged(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(rtk_types::Seq, Outcome)>> {
+    let until = crate::receive::applied_until(ctx.tx, space)?;
+    Ok(unverified(ctx, space)?
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            entry
+                .statement
+                .proof
+                .map(|(tombstone, _)| tombstone.statement)
+        })
+        .find(|tombstone| until.is_some_and(|at| at > tombstone.time))
+        .map(|tombstone| (tombstone.seq, Outcome::PolicyInputStale)))
+}
+
+/// Delete the copy that a verified burn names. One verified ahead of the applied log counts at
+/// once and is judged again when the log gets there ([`judge_again`]).
 fn commit(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -62,8 +92,37 @@ fn commit(
     if let Some(annotation) = annotation {
         ctx.tx.put("burn-annotation", &key, annotation)?;
     }
+    let time = verified.record().statement.time;
+    if crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at <= time) {
+        ctx.tx.put(AHEAD_OF_LOG, &key, &time)?;
+    }
     crate::receive::apply_burn_notice(ctx, &notice)?;
     ctx.tx.put(kind::BURN, &key, &notice)
+}
+
+/// Before an item sequenced at `at` applies: judge the burns decided before it that were applied
+/// ahead of the log. The state here is now the one they were decided under, so a burn by somebody
+/// who had lost the right shows (§8.6, §18.5).
+pub(crate) fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, at: Timestamp) -> Result<()> {
+    for (key, time) in ctx.tx.scan::<Timestamp>(AHEAD_OF_LOG, space.as_bytes())? {
+        if time >= at {
+            continue;
+        }
+        ctx.tx.delete(AHEAD_OF_LOG, &key)?;
+        let Some(tombstone) = ctx
+            .tx
+            .get::<rtk_proto::Signed<rtk_proto::Tombstone>>("burn-tombstone", &key)?
+        else {
+            continue;
+        };
+        let annotation = ctx.tx.get("burn-annotation", &key)?;
+        if let Err(SdkError::Retention(rtk_retention::Error::Contradicted(_))) =
+            crate::facts::verify_tombstone_again(ctx, &tombstone, annotation.as_ref())
+        {
+            crate::space::contradict_with(ctx, space, "invalid-burn-authorization")?;
+        }
+    }
+    Ok(())
 }
 
 fn unverified(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Entry)>> {
@@ -244,16 +303,13 @@ impl BrokerClient {
                         let proof = &record.proof;
                         let verified = match proof {
                             Some((tombstone, _))
-                                if crate::receive::message(
-                                    ctx.tx,
-                                    space,
-                                    tombstone.statement.seq,
-                                )?
-                                .is_some()
-                                    && !crate::facts::has_verified_tombstone(
-                                        ctx.tx, tombstone,
-                                    )? =>
+                                if !crate::facts::has_verified_tombstone(ctx.tx, tombstone)? =>
                             {
+                                // Nothing burned later than the broker says it is now.
+                                if tombstone.statement.time > head.at {
+                                    refuse(ctx, space, entry, tombstone.statement.seq)?;
+                                    return Ok(Err(Outcome::PolicyDenied));
+                                }
                                 match judge(ctx, space, entry)? {
                                     Judged::Verified(verified) => verified.map(|v| *v),
                                     // The rest of the feed does not wait for it. The copy is

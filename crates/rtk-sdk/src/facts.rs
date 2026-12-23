@@ -1040,7 +1040,7 @@ pub(crate) fn verify_tombstone_with(
     // Explicit/time authorizations do not carry a policy generation. Keep only a reference
     // to the authenticated history used at first verification; later holds cannot invalidate
     // an already committed burn (PRD §8.3, §8.6).
-    let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
+    let proof_digest = generation_key(tombstone)?;
     let verified_generation: Option<rtk_types::Generation> =
         ctx.tx.get("burn-policy-generation", &proof_digest)?;
     let mut roster = if verified_generation.is_some() {
@@ -1117,9 +1117,19 @@ pub(crate) fn verify_tombstone_with(
         burners.insert(requester.principal);
     }
     if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
+        && !roster.contains_key(&request.statement.requester)
+        && let Some((principal, key)) = device_at(ctx, request.statement.requester, statement.time)?
+    {
+        // Removed since. It burned while it was one of its principal's devices.
+        roster.insert(
+            request.statement.requester,
+            rtk_retention::integrity::DeviceAuthority { principal, key },
+        );
+    }
+    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get_mut(&request.statement.requester)
         && request.verify(&requester.key).is_err()
-        && let Some(key) = replaced_key(ctx.tx, requester.principal, request)?
+        && let Some(key) = replaced_key(ctx.tx, requester.principal, request, statement.time)?
     {
         requester.key = key;
     }
@@ -1262,11 +1272,41 @@ pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
     Ok(None)
 }
 
+/// How long a burn request signed before a key rotation may take to be decided.
+const REPLACED_KEY_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
+/// The principal and key of `device` as they were at `at`, if it was active then.
+fn device_at(
+    ctx: &Ctx<'_>,
+    device: DeviceId,
+    at: Timestamp,
+) -> Result<Option<(PrincipalId, VerifyingKey)>> {
+    let Some(principal) = principal_of(ctx.tx, device)? else {
+        return Ok(None);
+    };
+    let Some(facts) = load(ctx.tx, principal)? else {
+        return Ok(None);
+    };
+    let set = facts.device_set_at(ctx.tx, at, &ctx.inner.trust);
+    let Ok(set) = crate::receive::verdict(set)? else {
+        return Ok(None);
+    };
+    Ok(set
+        .active_devices()
+        .any(|active| active == device)
+        .then(|| {
+            set.device(device)
+                .map(|entry| (principal, entry.current_key()))
+        })
+        .flatten())
+}
+
 /// The key that `request` verifies with among those its device replaced after it signed it (§4.5).
 fn replaced_key(
     tx: &Tx<'_>,
     principal: PrincipalId,
     request: &Signed<rtk_proto::BurnRequest>,
+    at: Timestamp,
 ) -> Result<Option<VerifyingKey>> {
     let Some(facts) = load(tx, principal)? else {
         return Ok(None);
@@ -1278,6 +1318,8 @@ fn replaced_key(
         .find(|rotation| {
             rotation.device == request.statement.requester
                 && request.statement.requested_at <= rotation.rotated_at
+                // The burn, too, was decided about then: the old key burns nothing later.
+                && at <= rotation.rotated_at.saturating_add(REPLACED_KEY_GRACE)
                 && request.verify(&rotation.old_key).is_ok()
         })
         .map(|rotation| rotation.old_key))
@@ -1335,13 +1377,19 @@ fn historical_burn_roster(
 /// Exact proof identity in the trusted endpoint store preserves a committed burn (PRD §8.6).
 pub(crate) fn has_verified_tombstone(tx: &Tx<'_>, tombstone: &Signed<Tombstone>) -> Result<bool> {
     let statement = &tombstone.statement;
-    Ok(tx
-        .get::<Signed<Tombstone>>(
-            "burn-tombstone",
-            &seq_key(statement.signed_header.statement.space, statement.seq),
-        )?
-        .as_ref()
-        == Some(tombstone))
+    let (space, seq) = (statement.signed_header.statement.space, statement.seq);
+    let stored: Option<Signed<Tombstone>> = tx.get("burn-tombstone", &seq_key(space, seq))?;
+    if stored.as_ref() != Some(tombstone) {
+        return Ok(false);
+    }
+    // A proof stored while nothing was held to verify it against settles nothing about a message
+    // that came since.
+    Ok(match crate::receive::message(tx, space, seq)? {
+        Some(held) if held.status != crate::receive::MessageStatus::Burned => {
+            proven(tx, statement.message_ref()?)?
+        }
+        _ => true,
+    })
 }
 
 fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
@@ -1462,9 +1510,55 @@ pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The global burn notice for a message, if the burn feed carried one.
+/// The one answer to "is this message burned?": the global burn notice that counts for it here.
+///
+/// For a message this endpoint has a record of, a notice counts only once its proof was verified
+/// ([`proven`]): the broker's word alone neither hides a message it withheld nor erases one it
+/// delivered (§8.6). For one it has no record of there is nothing to hide or erase, and the
+/// notice alone keeps quotes and copies of it from showing (§6.7).
 pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<BurnNotice>> {
-    tx.get(kind::BURN, &seq_key(space, seq))
+    let Some(notice) = tx.get::<BurnNotice>(kind::BURN, &seq_key(space, seq))? else {
+        return Ok(None);
+    };
+    let counts = match crate::receive::message(tx, space, seq)? {
+        None => true,
+        Some(held) => {
+            held.status == crate::receive::MessageStatus::Burned
+                || (held.reference().header_digest == notice.header_digest
+                    && proven(tx, held.reference())?)
+        }
+    };
+    Ok(counts.then_some(notice))
+}
+
+/// Whether this endpoint verified a tombstone of exactly `message`. The policy generation it was
+/// verified under is recorded with the verification and by nothing else.
+pub(crate) fn proven(tx: &Tx<'_>, message: rtk_types::MessageRef) -> Result<bool> {
+    let Some(tombstone) =
+        tx.get::<Signed<Tombstone>>("burn-tombstone", &seq_key(message.space, message.seq))?
+    else {
+        return Ok(false);
+    };
+    Ok(tombstone.statement.message_ref()? == message
+        && tx.exists("burn-policy-generation", &generation_key(&tombstone)?)?)
+}
+
+fn generation_key(tombstone: &Signed<Tombstone>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.sdk.burn-policy-generation",
+        tombstone,
+    )?)
+}
+
+/// Judge a burn again by what the log says now, without what its first verification settled.
+pub(crate) fn verify_tombstone_again(
+    ctx: &Ctx<'_>,
+    tombstone: &Signed<Tombstone>,
+    annotation: Option<&rtk_proto::SignedAnnotation>,
+) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
+    ctx.tx
+        .delete("burn-policy-generation", &generation_key(tombstone)?)?;
+    verify_tombstone_with(ctx, tombstone, annotation)
 }
 
 /// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).

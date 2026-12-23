@@ -4031,7 +4031,8 @@ where
                     // What changes authority or stops work is no content either: a member that
                     // was away would miss it and hold another state than the rest.
                     LogRecord::Message(message)
-                        if message.header.statement.op_class != OpClass::Control =>
+                        if message.header.statement.op_class != OpClass::Control
+                            && message.header.statement.kind != Kind::Interrupt =>
                     {
                         message.header.clone()
                     }

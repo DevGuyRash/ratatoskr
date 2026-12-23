@@ -1139,12 +1139,29 @@ fn buffer(
             ) {
                 // The same notice, sent again: the digest covers what it says, not the proof
                 // beside it, which may be missing or of no use in the one held.
-                ctx.tx.put(kind::AHEAD, &key, item)?;
+                if !proves(ctx, &existing)? {
+                    ctx.tx.put(kind::AHEAD, &key, item)?;
+                }
             }
             Ok(())
         }
         None => ctx.tx.put(kind::AHEAD, &key, item),
     }
+}
+
+/// Whether `item`, held ahead of the cursor, is the notice of a burn with a proof that fills the
+/// burned position.
+fn proves(ctx: &mut Ctx<'_>, item: &Sequenced) -> Result<bool> {
+    let Sequenced::BrokerNotice(notice) = item else {
+        return Ok(false);
+    };
+    let rtk_broker::wire::Notice::Burn(burn) = &notice.notice else {
+        return Ok(true);
+    };
+    Ok(matches!(
+        burned_ahead(ctx, burn.space, burn.seq)?,
+        Some(Ok(_))
+    ))
 }
 
 /// When the item at the cursor of `space` was sequenced.
@@ -1246,6 +1263,7 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
         let Some(next) = next else {
             return Ok(applied);
         };
+        crate::burn_sync::judge_again(ctx, space, next.annotation().statement.delivered_at)?;
         match apply(ctx, next, reports)? {
             Step::Applied => {
                 ctx.tx.delete(kind::AHEAD, &key)?;
@@ -1562,7 +1580,7 @@ fn header_only(
         return Ok(Processed::Wait);
     }
     // The space's state is sent without a burn trigger, so what carries one and burned was none.
-    let burned = facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some();
+    let burned = facts::proven(ctx.tx, message)?;
     // A notice counts here only with the proof that names this very message: anybody at the
     // broker can say that something burned.
     let proven = matches!(
@@ -2390,7 +2408,8 @@ pub struct Refusal {
 impl Endpoint {
     /// A position the broker says burned without proving it, and why the proof fails (§8.6). The
     /// message there may have been kept from this device, so nothing after it in the space is
-    /// applied until the broker proves the burn or delivers the message.
+    /// applied until the broker proves the burn or delivers the message. Or a burn of a message held
+    /// here that this endpoint cannot judge although the log has passed it.
     pub async fn unproven_burn(&self) -> Result<Option<(SpaceId, Seq, Outcome)>> {
         self.run(|ctx| {
             for record in space::all(ctx.tx)? {
@@ -2401,6 +2420,9 @@ impl Endpoint {
                     && let Some(Err(outcome)) = burned_ahead(ctx, record.space, position)?
                 {
                     return Ok(Some((record.space, position, outcome)));
+                }
+                if let Some((seq, outcome)) = crate::burn_sync::unjudged(ctx, record.space)? {
+                    return Ok(Some((record.space, seq, outcome)));
                 }
             }
             Ok(None)

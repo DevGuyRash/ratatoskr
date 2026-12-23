@@ -513,9 +513,13 @@ async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
     let client = away.f.members[0].sequencer().await.unwrap();
     let request = away.endpoint(0).request_burn(gone).await.unwrap();
     client.burn(request).await.unwrap();
-    // Signed before the rotation, and refused or taken by the broker as it knows the device now.
-    let _ = client.burn(old_request).await;
+    // Signed before the rotation. When the broker still takes it, the member judges it by the key
+    // of then.
+    let taken = client.burn(old_request).await.is_ok();
     away.returns_past(gone).await;
+    if taken {
+        until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
+    }
     owner.close().await;
     away.f.close().await;
 }

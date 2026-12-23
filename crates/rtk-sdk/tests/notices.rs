@@ -1620,15 +1620,79 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    /// A header its sender never signed, beside a notice in the log.
+    Forged,
+    /// The genuine header without content, beside a notice in the log.
+    Log,
+    /// The same after a notice in the burn feed.
+    Feed,
+    /// The whole message after a notice in the burn feed.
+    FeedThenContent,
+}
+
+/// A burn feed of one entry that claims a burn and proves nothing.
+fn proofless_page(
+    pki: &common::Pki,
+    space: SpaceId,
+    notice: rtk_proto::BurnNotice,
+) -> rtk_broker::burn_feed::Page {
+    let event = rtk_proto::AuthorityEvent::Burn(notice.clone());
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space)),
+        Generation(1),
+        event.dedup_key().unwrap(),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let sign = |statement| Signed::sign(statement, &pki.broker).unwrap();
+    rtk_broker::burn_feed::Page {
+        query: rtk_broker::burn_feed::Query {
+            space,
+            after: 0,
+            nonce: [0; 32],
+        },
+        head: Signed::sign(
+            rtk_retention::feed::BurnFeedHead {
+                space,
+                journal: rtk_proto::FeedHead {
+                    position: entry.position(),
+                    hash: entry.hash().0,
+                },
+                through: notice.seq,
+                at: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap(),
+        entries: vec![sign(rtk_retention::feed::BurnFeedRecord {
+            head: entry.head(),
+            prev_hash: entry.prev_hash(),
+            notice: Some(notice),
+            proof: None,
+        })],
+    }
+}
+
 /// PRD §8.6, §18.5: what the broker alone says about a burn hides nothing. A made-up header beside
 /// a notice without a proof leaves the member knowing that it may miss a change of the space's
 /// state, and a message kept from it stays withheld, never burned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
-    for forged in [true, false] {
+    for (index, route) in [
+        Claim::Forged,
+        Claim::Log,
+        Claim::Feed,
+        Claim::FeedThenContent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let forged = route == Claim::Forged;
         let pki = common::system_pki();
         let broker = pki.sqlite_broker();
-        let seed = if forged { 200 } else { 202 };
+        let seed = 200 + 2 * index as u64;
         let alice = Member::enroll(&pki, seed, rtk_proto::PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, seed + 1, rtk_proto::PrincipalKind::Human).await;
         common::introduce(&alice, &bob).await;
@@ -1654,7 +1718,9 @@ async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
             .into_iter()
             .find(|item| item.annotation.statement.message_ref() == target)
             .unwrap();
-        delivery.mls.clear();
+        if route != Claim::FeedThenContent {
+            delivery.mls.clear();
+        }
         if forged {
             // Not what Alice signed, with a trigger that no control of the space's state carries.
             delivery.header.statement.burn_class.triggers =
@@ -1680,11 +1746,25 @@ async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
             .open()
             .unwrap()
         };
-        // The notice stands far ahead, where the member never gets to judge it.
-        bob.endpoint
-            .apply_initial_broker_notice(claim(target.seq.0 + 50))
-            .await
-            .unwrap();
+        if matches!(route, Claim::Feed | Claim::FeedThenContent) {
+            // As the daemon does when it returns: the feed first, before any cursor moves.
+            let notice = claim(target.seq.0 + 1).notice;
+            let Notice::Burn(notice) = notice else {
+                unreachable!()
+            };
+            broker.burn_sync_page(space, Ok(proofless_page(&pki, space, notice)));
+            let feed = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+            feed.connected(WAIT).await.unwrap();
+            let _ = feed.synchronize_burns().await;
+            feed.close().await;
+            assert_eq!(at().await, info.cursor);
+        } else {
+            // The notice stands far ahead, where the member never gets to judge it.
+            bob.endpoint
+                .apply_initial_broker_notice(claim(target.seq.0 + 50))
+                .await
+                .unwrap();
+        }
         bob.endpoint.process_delivery(delivery).await.unwrap();
         assert_eq!(at().await, target.seq);
         if forged {
@@ -1701,7 +1781,16 @@ async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
                 .unwrap();
             assert_eq!(at().await, Seq(target.seq.0 + 1));
             let entry = bob.endpoint.history_entry(target).await.unwrap().unwrap();
-            assert_eq!(entry.status, rtk_sdk::HistoryStatus::Withheld);
+            if route == Claim::FeedThenContent {
+                bob.endpoint.body(target).await.unwrap();
+                assert_ne!(entry.status, rtk_sdk::HistoryStatus::Burned);
+            } else {
+                assert_eq!(entry.status, rtk_sdk::HistoryStatus::Withheld);
+                assert_ne!(
+                    bob.endpoint.body(target).await.unwrap_err().outcome(),
+                    Outcome::BurnedBeforeDelivery
+                );
+            }
         }
         a.close().await;
     }

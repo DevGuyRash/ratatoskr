@@ -47,6 +47,8 @@ impl Life {
     }
     fn message(&self, text: &str, burn: Option<BurnChoice>) -> MessageSendRequest {
         MessageSendRequest {
+            automatic: None,
+            role_mentions: Vec::new(),
             space: self.space(),
             thread: None,
             text: text.into(),
@@ -295,7 +297,10 @@ async fn closing_a_space_burns_what_was_to_burn_with_it_and_leaves_the_rest_read
     // What is left can still be burned by whoever wrote it.
     completed(
         life.api[0]
-            .call::<ops::Burn>(&BurnRequest { message: kept })
+            .call::<ops::Burn>(&BurnRequest {
+                message: kept,
+                preserve_for_report: None,
+            })
             .await,
     );
     life.gone(1, kept).await;
@@ -317,7 +322,10 @@ async fn a_message_burns_once_every_recipient_acknowledged_it() {
     let ack = async |member: usize| {
         assert_outcome(
             &life.api[member]
-                .call::<ops::Ack>(&AckRequest { message })
+                .call::<ops::Ack>(&AckRequest {
+                    message,
+                    acted_upon: false,
+                })
                 .await,
             Outcome::DurablyQueued,
         );
@@ -461,6 +469,7 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
         &life.api[1]
             .call::<ops::Ack>(&AckRequest {
                 message: acknowledged,
+                acted_upon: false,
             })
             .await,
         Outcome::DurablyQueued,
@@ -530,6 +539,7 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
     completed(
         life.api[0]
             .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
+                register_writers: None,
                 space,
                 if_generation: generation,
                 confidentiality: None,
@@ -578,7 +588,10 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
     // The author's burn takes the copy, which the newcomer alone holds the original's text in.
     completed(
         life.api[0]
-            .call::<ops::Burn>(&BurnRequest { message: shared })
+            .call::<ops::Burn>(&BurnRequest {
+                message: shared,
+                preserve_for_report: None,
+            })
             .await,
     );
     life.gone(2, copy).await;
