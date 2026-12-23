@@ -12,7 +12,7 @@ use rtk_identity::{
     RecoveryState,
 };
 use rtk_proto::{Admitter, CeremonyConfirmation, RevocationTarget, Signed};
-use rtk_types::{DeviceId, Outcome, ProposalId, Seq, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, ProposalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::identity_ops::IdentityDecision;
