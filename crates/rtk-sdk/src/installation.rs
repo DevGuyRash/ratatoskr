@@ -43,6 +43,47 @@ impl DistributionArtifact {
         Ok(())
     }
 }
+/// A release signer's custodian conformance record for one exact build (§25 F2): whoever ships a
+/// custodian signs which §17.5 constructions the §21.2 harness proved with exactly these bytes.
+/// Without it a custodian of this build earns no class above SC-3.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildConformance {
+    /// The executable's exact bytes.
+    pub sha256: [u8; 32],
+    /// The construction IDs proved with it, as `rtk_labels::platform` names them.
+    pub constructions: std::collections::BTreeSet<String>,
+    /// The digest of the harness result this record rests on.
+    pub proof: [u8; 32],
+    /// When it was signed; a custodian's own statement carries this time, so that it is the same
+    /// document at every start.
+    pub issued_at: Timestamp,
+}
+impl Statement for BuildConformance {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.custodian-build-conformance/1",
+            KeyClass::ReleaseSigner,
+        )
+    }
+}
+impl BuildConformance {
+    /// Whether `record` is a pinned release signer's statement that `construction` was proved
+    /// with the build hashing to `digest`.
+    pub fn check(
+        record: &Signed<Self>,
+        construction: &str,
+        digest: [u8; 32],
+        release_signers: &[rtk_crypto::VerifyingKey],
+    ) -> Result<()> {
+        if record.statement.sha256 != digest
+            || !record.statement.constructions.contains(construction)
+            || !release_signers.iter().any(|key| record.verify(key).is_ok())
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        Ok(())
+    }
+}
 impl Endpoint {
     /// Verify a signed distribution artifact for `executable` against this endpoint's clock.
     pub async fn verify_distribution_artifact(

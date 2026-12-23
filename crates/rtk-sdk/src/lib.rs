@@ -100,6 +100,7 @@ mod compaction;
 mod conformance;
 mod consent;
 mod coordination;
+mod custodian_kt;
 mod delegate;
 mod derivation;
 mod device_rotation;

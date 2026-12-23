@@ -248,7 +248,8 @@ impl Endpoint {
     /// The KT entry this principal's identity authority publishes now, given the entry the log
     /// holds (`current`) and the log's size: the principal's active devices, its credential,
     /// the controller set its identity journal put in force and its installed external-key role
-    /// bindings, keeping the handles and custodian keys the log carries. `None` when the log
+    /// bindings, this device's certified custodian ([`Self::certify_custodian`]), keeping the
+    /// handles and the other devices' custodian keys the log carries. `None` when the log
     /// already says exactly this.
     pub async fn kt_entry(&self, current: Option<KtEntry>, size: u64) -> Result<Option<KtEntry>> {
         self.run(move |ctx| {
@@ -276,7 +277,7 @@ impl Endpoint {
                 None => None,
             };
             let attributes = attributes(ctx, principal, current.as_ref(), size)?;
-            let entry = KtEntry {
+            let mut entry = KtEntry {
                 principal,
                 devices,
                 custodian_keys: current
@@ -287,6 +288,11 @@ impl Endpoint {
                 controller_set,
                 attributes,
             };
+            crate::custodian_kt::publish(
+                &mut entry,
+                ctx.inner.device,
+                crate::custodian_kt::own(ctx)?.as_ref(),
+            );
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
         .await
