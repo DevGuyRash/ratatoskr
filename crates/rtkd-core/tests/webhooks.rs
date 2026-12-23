@@ -1014,11 +1014,12 @@ async fn local_use() {
             .now()
             .saturating_add(DurationMs::from_mins(5))
     };
-    let within = async |deadline: rtk_types::Timestamp,
-                        id: u8,
-                        use_name: &str,
-                        parameters: serde_json::Value,
-                        body: &[u8]| {
+    let asked = async |context: Arc<rtkd_core::ops::DispatchContext>,
+                       deadline: rtk_types::Timestamp,
+                       id: u8,
+                       use_name: &str,
+                       parameters: serde_json::Value,
+                       body: &[u8]| {
         let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
             space: r.base.space,
             request: rtk_types::RequestId::from_bytes([id; 16]),
@@ -1030,13 +1031,19 @@ async fn local_use() {
             }),
             deadline,
         });
-        let answer =
-            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
-                .await
-                .unwrap();
+        let answer = rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context)
+            .await
+            .unwrap();
         serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
             .unwrap()
             .reply
+    };
+    let within = async |deadline: rtk_types::Timestamp,
+                        id: u8,
+                        use_name: &str,
+                        parameters: serde_json::Value,
+                        body: &[u8]| {
+        asked(context.clone(), deadline, id, use_name, parameters, body).await
     };
     let call = async |id: u8, use_name: &str, parameters: serde_json::Value, body: &[u8]| {
         within(fresh(), id, use_name, parameters, body).await
@@ -1159,6 +1166,38 @@ async fn local_use() {
         outcome(failing().await),
         Outcome::OutcomeUnknown { .. }
     ));
+    // Nor while this daemon has no broker, or after the call's deadline.
+    let pki = &r.base.world.pki;
+    let mut detached = (*context).clone();
+    detached.endpoint = Some(Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            r.base.alice.endpoint.clone(),
+            pki.release.clone(),
+            pki.root.verifying_key(),
+            context.state_dir.clone(),
+            None,
+        )
+        .await
+        .unwrap(),
+    ));
+    for (context, deadline) in [
+        (Arc::new(detached), fresh()),
+        (context.clone(), rtk_types::Timestamp::from_millis(1)),
+    ] {
+        let again = asked(
+            context,
+            deadline,
+            5,
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "event-4", "repeat": false}),
+            body,
+        )
+        .await;
+        assert!(
+            matches!(outcome(again), Outcome::OutcomeUnknown { .. }),
+            "a use that began"
+        );
+    }
     tokio::time::sleep(ROUND).await;
     assert_eq!(
         r.sink.deliveries().len(),
