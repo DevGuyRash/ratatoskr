@@ -355,7 +355,13 @@ pub enum Command {
         command: KeyCommand,
     },
     Recover(JsonArgs),
-    Report(JsonArgs),
+    #[command(args_conflicts_with_subcommands = true)]
+    Report {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<ReportCommand>,
+    },
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -632,7 +638,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -676,6 +682,7 @@ simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => De
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
+simple_group!(ReportCommand { Offer => ReportOffer, Declare => ReportDeclare, Recipients => ReportRecipients, Preserve => ReportPreserve, List => ReportList, Read => ReportRead });
 simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
 simple_group!(DirectoryCommand { Search => DirectorySearch, Card => DirectoryCard, List => DirectoryList, Edit => DirectoryEdit, Unlist => DirectoryUnlist });
@@ -2025,7 +2032,9 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Device { command } => generic(operation, command.request().1).map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
-        Command::Report(args) => generic(OperationId::Report, &args).map(Some),
+        Command::Report { args, command } => {
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+        }
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -2175,7 +2184,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Device { command } => command.request().0,
         Command::Key { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
-        Command::Report(_) => OperationId::Report,
+        Command::Report { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Report, |c| c.request().0),
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,

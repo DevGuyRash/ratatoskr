@@ -116,6 +116,7 @@ mod conformance;
 mod consent;
 mod consent_review;
 mod contacts;
+mod contradiction;
 mod coordination;
 mod delegate;
 mod derivation;
@@ -256,6 +257,7 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
@@ -308,11 +310,14 @@ pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };
 pub use reinitialize::{
-    RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
+    RecoveryAgreement, RecoveryAnswer, RecoveryInvitation, RecoveryMembership, RecoveryProposal,
+    ReinitializationDecision, ReinitializationPlan,
 };
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
-    EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
+    EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
+    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
+    VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
@@ -320,6 +325,8 @@ pub use reputation::{
 };
 pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
+pub use rtk_kt::ForkResponse;
+pub use rtk_retention::report::REPORTING_LIMITS;
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,

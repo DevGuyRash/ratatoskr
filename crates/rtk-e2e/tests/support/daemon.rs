@@ -462,6 +462,7 @@ async fn canonical(backend: super::common::Backend) {
     request_lifecycle(&a, space, message.thread).await;
     let burned = completed(
         a.call::<ops::Burn>(&BurnRequest {
+            preserve_for_report: None,
             message: message.message,
         })
         .await,

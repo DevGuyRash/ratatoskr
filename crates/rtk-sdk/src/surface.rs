@@ -613,53 +613,40 @@ fn introduced(bytes: &[u8], human: bool) -> Content {
     }
 }
 
-/// A report as its moderator reads it (§9.4): each packet sealed to this device is opened and
-/// checked. What cannot be checked is named with its outcome and claims nothing.
+/// A report as its moderator reads it (§9.4): what each reported message says, once it is proved.
+/// One that is not proved is named with its outcome and claims nothing. The messages given for
+/// context are not reported, and only `report.read` shows them.
 fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
-    let Ok((reason, packets)) =
-        rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(bytes)
-    else {
+    let Ok(bundle) = rtk_codec::from_slice::<crate::ReportBundle>(bytes) else {
         return Ok(Content::typed(MessageContent::Malformed));
     };
-    let devices = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let reported = packets
+    let reported = bundle
+        .reported
         .iter()
         .map(|packet| {
-            reported(ctx, &devices, packet).unwrap_or_else(|error| ReportedMessage::Unverified {
+            reported(ctx, packet).unwrap_or_else(|error| ReportedMessage::Unverified {
                 source: packet.source,
                 outcome: error.outcome(),
             })
         })
         .collect();
     Ok(Content::with_text(
-        reason,
+        bundle.reason,
         MessageContent::Report { reported },
     ))
 }
 
-fn reported(
-    ctx: &Ctx<'_>,
-    devices: &rtk_retention::integrity::DeviceRoster,
-    packet: &crate::EncryptedReport,
-) -> Result<ReportedMessage> {
-    let report = crate::reporting::open(ctx, packet)?;
-    let verified =
-        rtk_retention::report::verify_report_opening(&report, devices, &ctx.inner.trust.broker)?;
-    // A report carries the unpadded encoding; the plaintext form is that, length-prefixed.
-    let mut framed = zeroize::Zeroizing::new(Vec::new());
-    rtk_codec::write_bytes(&mut framed, report.plaintext());
-    let body = rtk_proto::SealedBody::from_plaintext(&framed)?;
-    let kind = report.header().statement.kind.clone();
-    // The opened body is what the sender committed to; a secret still shows only its handle.
-    let content = content(
-        &ctx.inner.registry,
-        Some(&report.header().statement),
-        SealedBodyView::of(&body, None, None).payload,
-    )?;
+fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMessage> {
+    let proved = crate::reporting::verify(ctx, packet)?;
+    let content = match proved.body {
+        // The body is what the sender committed to; a secret still shows only its handle.
+        Some(body) => content(&ctx.inner.registry, None, body.payload)?,
+        None => Content::typed(MessageContent::Malformed),
+    };
     Ok(ReportedMessage::Verified {
-        source: verified.message,
-        sender: verified.sender,
-        kind,
+        source: proved.entry.message,
+        sender: proved.sender_device,
+        kind: proved.entry.kind,
         text: content.text,
         content: content.content.map(Box::new),
         secret: content.secret,

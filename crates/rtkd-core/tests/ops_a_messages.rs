@@ -61,6 +61,7 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let committed = completed(
         daemon
             .call::<Burn>(&BurnRequest {
+                preserve_for_report: None,
                 message: target.message,
             })
             .await,
@@ -70,6 +71,7 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let repeated = completed(
         daemon
             .call::<Burn>(&BurnRequest {
+                preserve_for_report: None,
                 message: target.message,
             })
             .await,

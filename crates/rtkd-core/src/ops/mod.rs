@@ -34,7 +34,9 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+mod recovery;
 mod reminder;
+mod reports;
 pub mod request;
 pub mod secret;
 pub mod space;
@@ -271,6 +273,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::SubscriptionList
                     | OperationId::QuorumList
                     | OperationId::CallList
+                    | OperationId::ReportList
             ) && spaces.is_empty()
             {
                 spaces.extend(
@@ -416,7 +419,7 @@ pub async fn dispatch_with_caller(
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
         | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
@@ -424,6 +427,11 @@ pub async fn dispatch_with_caller(
             Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
+        Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
+        | ReportRead => Box::pin(reports::dispatch(operation, request, context)).await,
+        SpaceRecovery | SpaceRecover => {
+            Box::pin(recovery::dispatch(operation, request, context)).await
+        }
         NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
         | QuietHoursGet | ReputationInspect | ReputationRespond => {
@@ -559,6 +567,13 @@ fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerificati
         VerificationState::Unchecked => (View::Unchecked, None),
         VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
         VerificationState::Contradicted { .. } => (View::Contradicted, None),
+    };
+    // Every kind of conflicting evidence stops a space, not a comparison's alone, and none of it
+    // may look like an offline or stale state (§7.7).
+    let (state, verified_at) = if info.state == rtk_sdk::SpaceState::Contradicted {
+        (View::Contradicted, None)
+    } else {
+        (state, verified_at)
     };
     rtk_api::dto::SpaceVerification {
         state,

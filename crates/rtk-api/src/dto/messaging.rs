@@ -752,6 +752,11 @@ pub struct InterruptRequest {
 pub struct BurnRequest {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
+    /// Whether to keep, before the burn, a copy only the space's declared moderator can open, so
+    /// that the message can still be reported (§9.4). Where that is possible and this is absent,
+    /// nothing burns and the answer asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_for_report: Option<bool>,
 }
 
 /// Request a signed chain checkpoint for the space.
@@ -908,6 +913,11 @@ pub struct BundleResult {
 pub struct ReportRequest {
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
+    /// Messages of the same space that show what surrounded the reported ones. The moderator sees
+    /// them marked as context, and each is verified on its own.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    #[serde(default)]
+    pub context: Vec<MessageRef>,
     #[schemars(with = "Via<PrincipalId>")]
     pub moderator: PrincipalId,
     pub reason: String,

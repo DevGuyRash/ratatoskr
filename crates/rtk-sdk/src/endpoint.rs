@@ -490,6 +490,10 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
+        let regressed = endpoint
+            .run(|ctx| crate::contradiction::held(ctx.tx))
+            .await?;
+        endpoint.set_regressed(regressed);
         endpoint.recover_monetary_budgets().await?;
         endpoint.run_changed(crate::handling::recover).await?;
         Ok(endpoint)

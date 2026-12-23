@@ -513,8 +513,8 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::reporting::CONTROL if !history_only => {
-                crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            crate::reporting::OFFER_CONTROL if !history_only => {
+                crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
             }
             crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
                 crate::space_archive::receive_request(

@@ -1638,6 +1638,7 @@ pub(crate) fn follow_roster(
         roster.iter().any(|member| member.device == *device)
             && removes.iter().all(|removed| removed.device != *device)
     });
+    crate::reporting::follow_roster(policy, roster);
     let left: BTreeSet<PrincipalId> = removes
         .iter()
         .map(|removed| removed.principal)
