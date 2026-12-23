@@ -228,7 +228,7 @@ fn issue(
     custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
-    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, lifetime)?;
+    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, custody, lifetime)?;
     let sealed_token = rtk_crypto::hpke_seal(
         &recipient,
         rtk_identity::TICKET_GRANT_CONTEXT,
@@ -247,6 +247,7 @@ fn issue(
 pub(crate) fn issue_bearer(
     ctx: &mut Ctx<'_>,
     principal_kind: PrincipalKind,
+    custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;

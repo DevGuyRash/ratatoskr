@@ -97,8 +97,12 @@ pub(crate) fn content(
     spec: EnrollSpec,
 ) -> Result<Vec<u8>> {
     let lifetime = declaration.expiry.saturating_since(ctx.now);
-    let (ticket, token, claim_key) =
-        crate::identity_ticket::issue_bearer(ctx, spec.kind, Some(lifetime))?;
+    let (ticket, token, claim_key) = crate::identity_ticket::issue_bearer(
+        ctx,
+        spec.kind,
+        KeyCustody::PrincipalHeld,
+        Some(lifetime),
+    )?;
     ctx.tx
         .put(ISSUED, declaration.link.as_bytes(), &ticket.id)?;
     Ok(rtk_codec::to_vec(&TicketContent::Enroll {
