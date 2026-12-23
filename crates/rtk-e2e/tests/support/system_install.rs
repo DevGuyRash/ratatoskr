@@ -1097,7 +1097,7 @@ async fn proof(report: &mut Report) {
     report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
 
     // ---- A bridge whose identity another organization makes ----
-    organized_bridge(&release, &rtkd).await;
+    organized_bridge(release.options(&rtkd, true)).await;
     report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
 
     // ---- The operator's agents ----
@@ -1177,7 +1177,7 @@ async fn proof(report: &mut Report) {
 /// authority, the operator enrolls it there, and a person of the organization approves it on
 /// their own device. The organization holds its controllers, declares it and publishes its
 /// custodian: no key of this machine's own organization takes part.
-async fn organized_bridge(release: &Release, rtkd: &Path) {
+async fn organized_bridge(build: Vec<String>) {
     use authority::{Org, enroll_approver, start_enrollment_host};
     use rtkd_core::roles::{AuthorityRequest, AuthorityResponse};
     const BRIDGE: &str = "bridge-discord";
@@ -1206,7 +1206,7 @@ async fn organized_bridge(release: &Release, rtkd: &Path) {
             .to_vec(),
     );
     installed(&with(
-        release.options(rtkd, true),
+        build,
         &[
             "--bridge",
             &format!("discord={configuration}"),
