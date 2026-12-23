@@ -293,6 +293,8 @@ pub enum Command {
     },
     Andon(JsonArgs),
     Burn(JsonArgs),
+    /// Delete this endpoint's own copy of a message; other members keep theirs.
+    BurnOwnCopy(JsonArgs),
     Checkpoint(JsonArgs),
     Enroll(EnrollArgs),
     Device {
@@ -542,7 +544,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Close => SpaceClose, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -567,7 +569,7 @@ simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
 simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
-simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
+simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Reshare => MessageReshare, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
 simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
@@ -1699,6 +1701,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reminder { command } => generic(operation, command.request().1).map(Some),
         Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
+        Command::BurnOwnCopy(args) => generic(OperationId::BurnOwnCopy, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command } => generic(operation, command.request().1).map(Some),
@@ -1835,6 +1838,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Reminder { command } => command.request().0,
         Command::Andon(_) => OperationId::Andon,
         Command::Burn(_) => OperationId::Burn,
+        Command::BurnOwnCopy(_) => OperationId::BurnOwnCopy,
         Command::Checkpoint(_) => OperationId::Checkpoint,
         Command::Enroll(_) => OperationId::Enroll,
         Command::Device { command } => command.request().0,

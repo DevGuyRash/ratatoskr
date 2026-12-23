@@ -206,6 +206,23 @@ fn retention_envelope(
     })
 }
 
+/// What the event triggers of one message have come to.
+#[derive(Default)]
+struct Fired {
+    /// The trigger that fired, and the authorization a tombstone of it carries.
+    event: Option<(TriggerFacts, BurnAuthorization)>,
+    /// When a trigger will fire if nothing else happens: the end of a dispute window.
+    due: Option<Timestamp>,
+}
+impl Fired {
+    fn now(facts: TriggerFacts, authorization: BurnAuthorization) -> Self {
+        Self {
+            event: Some((facts, authorization)),
+            due: None,
+        }
+    }
+}
+
 impl<P, J> Actor<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -228,6 +245,110 @@ where
             (Some(old), Some(at)) => Some(old.min(at)),
             (old, at) => old.or(at),
         })
+    }
+
+    /// Whether an event trigger of `target` fired, with what authorizes its burn (§8.4, §8.6).
+    async fn fired(
+        &mut self,
+        target: MessageRef,
+        record: &LogRecord,
+        generation: Generation,
+        now: Timestamp,
+    ) -> BrokerResult<Fired> {
+        use rtk_types::BurnTrigger;
+        let LogRecord::Message(message) = record else {
+            return Ok(Fired::default());
+        };
+        let header = &message.header.statement;
+        let triggers = header.burn_class.triggers.triggers();
+        if let Some(closure) = self.closure
+            && triggers.contains(&BurnTrigger::OnSpaceClose)
+        {
+            return Ok(Fired::now(
+                TriggerFacts::sequenced(target, BurnTrigger::OnSpaceClose, closure.at, generation),
+                BurnAuthorization::SpaceClose {
+                    close_statement: *closure.statement.as_bytes(),
+                },
+            ));
+        }
+        let mut due = None;
+        if crate::closure::burns_with_request(header)
+            && let Some(bytes) = self
+                .shared
+                .journals
+                .primary
+                .read_register(
+                    self.space,
+                    crate::closure::request_key(header.subject_request()),
+                )
+                .await?
+        {
+            let timeline: rtk_retention::request::RequestTimeline = decode(&bytes)?;
+            for trigger in [BurnTrigger::OnOperationalClose, BurnTrigger::OnDisputeClose] {
+                if !triggers.contains(&trigger) {
+                    continue;
+                }
+                if let Some(closure) = timeline
+                    .closure(header.subject_request(), trigger, now)
+                    .map_err(|e| BrokerError::from_outcome(&e))?
+                {
+                    let at = closure
+                        .dispute_closed_at
+                        .unwrap_or(closure.operational_closed_at);
+                    return Ok(Fired::now(
+                        TriggerFacts::sequenced(target, trigger, at, generation),
+                        closure.authorization(),
+                    ));
+                }
+                due = timeline
+                    .closes_at(trigger)
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+            }
+        }
+        let recipients = crate::acknowledgment::recipients(record, target.seq, &self.roster);
+        if !recipients.is_empty()
+            && let Some(bytes) = self
+                .shared
+                .journals
+                .primary
+                .read_register(self.space, crate::acknowledgment::key(target.seq))
+                .await?
+        {
+            let held: Acknowledgments = decode(&bytes)?;
+            if recipients.iter().all(|device| held.contains_key(device)) {
+                let acknowledgments: Vec<_> = held.into_values().collect();
+                let digests = acknowledgments
+                    .iter()
+                    .map(rtk_retention::integrity::receipt_digest)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                // The evidence precedes the burn in the log. Its key makes a repetition harmless.
+                self.sequence_notices(
+                    vec![(
+                        crate::acknowledgment::notice_key(target)?,
+                        NoticeRecord {
+                            legacy_encoding: false,
+                            accepted_at: now,
+                            epoch: self.state.epoch,
+                            burn_proof: None,
+                            notice: Notice::Acknowledged {
+                                target,
+                                acknowledgments,
+                            },
+                        },
+                    )],
+                    None,
+                )
+                .await?;
+                return Ok(Fired::now(
+                    TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
+                    BurnAuthorization::AcknowledgmentBased {
+                        acknowledgments: digests,
+                    },
+                ));
+            }
+        }
+        Ok(Fired { event: None, due })
     }
 
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
@@ -328,33 +449,46 @@ where
                         .map_or(PrincipalId::from_bytes([0; 16]), |member| member.principal),
                     record.accepted_at(),
                 );
+                let fired = self
+                    .fired(target, &record, envelope.generation, now)
+                    .await?;
+                let facts = fired
+                    .event
+                    .as_ref()
+                    .map_or_else(TriggerFacts::default, |(facts, _)| *facts);
                 let decision = copy
-                    .evaluate(&envelope, &header.burn_class, now, TriggerFacts::default())
+                    .evaluate(&envelope, &header.burn_class, now, facts)
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                let authorization = match decision.burn {
-                    BurnDecision::Delete(BurnCause::Ceiling) => BurnAuthorization::Ceiling {
+                let authorization = match (decision.burn, fired.event) {
+                    (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
                         policy_generation: envelope.generation,
                     },
-                    BurnDecision::Delete(BurnCause::Trigger(
-                        rtk_types::BurnTrigger::AtTime { .. }
-                        | rtk_types::BurnTrigger::AfterDuration { .. },
-                    )) => BurnAuthorization::TimeBased {
+                    (
+                        BurnDecision::Delete(BurnCause::Trigger(
+                            rtk_types::BurnTrigger::AtTime { .. }
+                            | rtk_types::BurnTrigger::AfterDuration { .. },
+                        )),
+                        _,
+                    ) => BurnAuthorization::TimeBased {
                         sequenced_at: record.accepted_at(),
                         fired_at: now,
                     },
-                    _ => {
-                        if let Some(at) = rtk_retention::policy::next_deadline(
+                    (BurnDecision::Delete(_), Some((_, authorization))) => authorization,
+                    (decision, _) => {
+                        // A trigger that fired inside the floor deletes at the floor (§8.3).
+                        let pending = match decision {
+                            BurnDecision::Hide { cause, .. } => Some(cause),
+                            _ => None,
+                        };
+                        let at = rtk_retention::policy::next_deadline(
                             &envelope,
                             &header.burn_class,
                             record.accepted_at(),
                             None,
-                            None,
+                            pending,
                         )
-                        .map_err(|e| BrokerError::from_outcome(&e))?
-                        {
-                            next_deadline =
-                                Some(next_deadline.map_or(at, |old: Timestamp| old.min(at)));
-                        }
+                        .map_err(|e| BrokerError::from_outcome(&e))?;
+                        next_deadline = [next_deadline, at, fired.due].into_iter().flatten().min();
                         continue;
                     }
                 };

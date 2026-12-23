@@ -350,6 +350,21 @@ fn apply_notice_payload(
                 &notice,
             )?;
         }
+        rtk_broker::wire::Notice::Acknowledged {
+            target,
+            acknowledgments,
+        } => {
+            if target.space != annotation.space || target.seq >= annotation.seq {
+                return Err(Outcome::Malformed.into());
+            }
+            crate::acknowledgment::receive(
+                ctx,
+                annotation.seq,
+                annotation.delivered_at,
+                *target,
+                acknowledgments,
+            )?;
+        }
         rtk_broker::wire::Notice::JoinRequest {
             requester,
             request,

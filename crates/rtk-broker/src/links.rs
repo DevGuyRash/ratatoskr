@@ -633,6 +633,10 @@ where
         .get(&d.device)
         .is_some_and(|member| member.principal == d.creator);
     let revoked = shared.is_revoked(d.creator, d.device).await?;
+    // A closed space reaches nobody outside it any more (§8.4).
+    let closed = crate::closure::load(&shared.journals.primary, d.space)
+        .await?
+        .is_some();
     let mut burned = false;
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, _) in sources {
@@ -649,7 +653,7 @@ where
         None
     };
     Ok(ActionFacts {
-        creator_authorized: creator && !revoked && !ended,
+        creator_authorized: creator && !revoked && !ended && !closed,
         revoked_capabilities: BTreeSet::new(),
         visible: d.level != LinkLevel::L0 || admission_key.is_some(),
         admission_key,

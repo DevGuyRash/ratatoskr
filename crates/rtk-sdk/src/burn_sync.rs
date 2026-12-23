@@ -10,7 +10,7 @@ impl BrokerClient {
             .run(|ctx| {
                 Ok(crate::space::all(ctx.tx)?
                     .into_iter()
-                    .filter(|s| s.state == crate::SpaceState::Active)
+                    .filter(|s| s.is_followed())
                     .map(|s| s.space)
                     .collect::<Vec<_>>())
             })

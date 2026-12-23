@@ -80,6 +80,7 @@ pub mod services {
 }
 
 mod acceptance;
+mod acknowledgment;
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
@@ -181,6 +182,9 @@ mod rejoin;
 mod reporting;
 mod reputation;
 mod request;
+mod request_close;
+mod reshare;
+pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
 mod search;
@@ -190,6 +194,8 @@ pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 pub mod secret_gate;
 mod space;
+mod space_close;
+pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 mod trust;

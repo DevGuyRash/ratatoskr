@@ -373,6 +373,21 @@ pub(crate) fn authority_changed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec
     Ok(left)
 }
 
+/// The space closed: its call ends for everybody in it (§8.4).
+pub(crate) fn space_closed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
+        return Ok(());
+    };
+    if state.call.is_active() {
+        state.call.close().map_err(error)?;
+        ended(ctx.tx, &mut state)?;
+        save(ctx.tx, &state)?;
+        ctx.tx
+            .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Apply a sequenced call control, at its sequenced time.
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,

@@ -182,8 +182,9 @@ pub use frame::{
     SendMessage, TransportError, caps, ops,
 };
 pub use header::{
-    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink, HeaderBurnClass,
-    IdempotencyKey, PublicHeader, SignedHeader, SizeBucket, StateChange,
+    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,
+    DEFAULT_SIZE_BUCKETS, HeaderBurnClass, IdempotencyKey, PublicHeader, SignedHeader, SizeBucket,
+    StateChange,
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,

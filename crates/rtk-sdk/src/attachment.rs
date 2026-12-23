@@ -47,6 +47,24 @@ pub struct PreparedAttachment {
     pub(crate) attachment: Attachment,
 }
 impl PreparedAttachment {
+    /// The attachment of `source` as it is, for a copy inside the same space (§7.3).
+    pub(crate) fn shared(source: MessageRef, attachment: &Attachment) -> Self {
+        copy_prepared(&Self {
+            source: Some(source),
+            space: source.space,
+            attachment: Attachment {
+                name: attachment.name.clone(),
+                media_type: attachment.media_type.clone(),
+                size: attachment.size,
+                sealed: rtk_crypto::SealedAttachment {
+                    key: rtk_crypto::AttachmentKey::from_bytes(
+                        *attachment.sealed.key.expose_secret(),
+                    ),
+                    ciphertext_hash: attachment.sealed.ciphertext_hash,
+                },
+            },
+        })
+    }
     /// Non-secret metadata for presentation.
     pub fn info(&self) -> AttachmentInfo {
         AttachmentInfo::of(&self.attachment)
@@ -94,6 +112,41 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
         used += count;
     }
     Ok(used)
+}
+
+/// The length the last chunk of an attachment is padded to, with zeros (§5): `tail` bytes of it
+/// end the `size` bytes of content. Buckets divide the chunk, so padding never adds a chunk.
+fn padded_tail(size: u64, tail: usize, buckets: &[u32]) -> Result<usize> {
+    let size = usize::try_from(size).map_err(|_| SdkError::Outcome(Outcome::Overloaded))?;
+    let padded = rtk_proto::SizeBucket::choose(size, buckets)
+        .and_then(|bucket| usize::try_from(bucket.0).ok())
+        .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
+    Ok(tail + (padded - size))
+}
+
+/// How many bytes of content the last chunk of an attachment of `size` bytes holds.
+fn tail(size: u64) -> usize {
+    match size {
+        0 => 0,
+        size => ((size - 1) % CHUNK_SIZE as u64) as usize + 1,
+    }
+}
+
+/// Whether the last sealed chunk can hold its content: that many bytes, and padding.
+fn last_chunk_fits(size: u64, sealed: usize) -> bool {
+    (tail(size) + 16..=SEALED_CHUNK_SIZE).contains(&sealed)
+}
+
+/// Take the padding off the opened last chunk.
+fn unpad(mut plain: Zeroizing<Vec<u8>>, size: u64) -> Result<Zeroizing<Vec<u8>>> {
+    if plain
+        .get(tail(size)..)
+        .is_none_or(|rest| rest.iter().any(|byte| *byte != 0))
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    plain.truncate(tail(size));
+    Ok(plain)
 }
 
 const CACHE: &str = "attachment-ciphertext-cache";
@@ -227,12 +280,12 @@ impl Endpoint {
                 let bytes = blobs
                     .get(message.space, selected.sealed.ciphertext_hash, index)
                     .await?;
-                let expected = if chunk + 1 == count {
-                    (selected.size - chunk * CHUNK_SIZE as u64) as usize + 16
+                let fits = if chunk + 1 == count {
+                    last_chunk_fits(selected.size, bytes.len())
                 } else {
-                    SEALED_CHUNK_SIZE
+                    bytes.len() == SEALED_CHUNK_SIZE
                 };
-                if bytes.len() != expected {
+                if !fits {
                     return Err(Outcome::HeaderMismatch.into());
                 }
                 hash.update(&bytes);
@@ -317,10 +370,14 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<PreparedAttachment> {
         validate_metadata(&name, &media_type)?;
-        let sealer = self
+        let (sealer, buckets) = self
             .run(move |ctx| {
-                crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
-                Ok(AttachmentSealer::new(&mut *ctx.rng))
+                let record = crate::space::load(ctx.tx, space)?;
+                crate::space::require_sendable(&record)?;
+                Ok((
+                    AttachmentSealer::new(&mut *ctx.rng),
+                    record.policy.padding().to_vec(),
+                ))
             })
             .await?;
         let (file, attachment, chunks) = self
@@ -339,6 +396,7 @@ impl Endpoint {
                     }
                     let following = fill(&mut reader, &mut next)?;
                     if following == 0 {
+                        let count = padded_tail(size, count, &buckets)?;
                         let (bytes, sealed) = sealer.seal_final(&current[..count])?;
                         file.write_all(&bytes).map_err(io_error)?;
                         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -362,6 +420,8 @@ impl Endpoint {
                     file.write_all(&sealer.seal_chunk(&current[..count])?)
                         .map_err(io_error)?;
                     std::mem::swap(&mut current, &mut next);
+                    // What is left of the chunk before is not what the last one is padded with.
+                    current[following..].fill(0);
                     count = following;
                     chunks = chunks
                         .checked_add(1)
@@ -430,7 +490,7 @@ impl Endpoint {
         if source.space != destination {
             return Err(Outcome::PolicyDenied.into());
         }
-        let (original, once, sealer) = self
+        let (original, once, sealer, buckets) = self
             .run_changed(move |ctx| {
                 let (original, once) = match attachment(ctx, source, index)? {
                     Ok(original) => original,
@@ -444,8 +504,14 @@ impl Endpoint {
                 let held = crate::receive::held(ctx.tx, source)?;
                 let body = crate::receive::held_body(ctx.tx, &held)?;
                 crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
-                crate::space::require_sendable(&crate::space::load(ctx.tx, destination)?)?;
-                Ok(Ok((original, once, AttachmentSealer::new(&mut *ctx.rng))))
+                let record = crate::space::load(ctx.tx, destination)?;
+                crate::space::require_sendable(&record)?;
+                Ok(Ok((
+                    original,
+                    once,
+                    AttachmentSealer::new(&mut *ctx.rng),
+                    record.policy.padding().to_vec(),
+                )))
             })
             .await?
             .map_err(SdkError::Outcome)?;
@@ -473,19 +539,22 @@ impl Endpoint {
         for chunk in 0..chunks {
             let ciphertext = blobs.get(source.space, hash, chunk).await?;
             let last = chunk + 1 == chunks;
-            let expected = if last {
-                (size - u64::from(chunk) * CHUNK_SIZE as u64) as usize + 16
+            let fits = if last {
+                last_chunk_fits(size, ciphertext.len())
             } else {
-                SEALED_CHUNK_SIZE
+                ciphertext.len() == SEALED_CHUNK_SIZE
             };
-            if ciphertext.len() != expected {
+            if !fits {
                 return Err(Outcome::HeaderMismatch.into());
             }
             if last {
                 let (returned, value) = self
                     .pool
                     .submit(move || -> Result<_> {
-                        let plain = Zeroizing::new(opener.open_final(&ciphertext)?);
+                        let mut plain =
+                            unpad(Zeroizing::new(opener.open_final(&ciphertext)?), size)?;
+                        let padded = padded_tail(size, plain.len(), &buckets)?;
+                        plain.resize(padded, 0);
                         let (bytes, value) = sealer.seal_final(&plain)?;
                         file.write_all(&bytes).map_err(io_error)?;
                         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -576,7 +645,7 @@ impl Endpoint {
                     .pool
                     .submit(move || opener.open_final(&bytes).map(Zeroizing::new))?
                     .await??;
-                plaintext.extend_from_slice(&last);
+                plaintext.extend_from_slice(&unpad(last, attachment.size)?);
                 break;
             }
             let (returned, bytes) = self

@@ -72,6 +72,19 @@ pub struct EnvelopeRequest {
     pub auditor: Option<PrincipalId>,
 }
 
+/// Choose what everything sealed for a space is padded to (PRD §5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaddingRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    /// Ascending powers of two from 256 to 65536 bytes. A larger message or attachment is padded
+    /// to a multiple of the last one. Null takes the default buckets.
+    pub size_buckets: Option<Vec<u32>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LegalHoldRequest {

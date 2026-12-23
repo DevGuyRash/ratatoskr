@@ -114,7 +114,13 @@ impl DerivedContent {
                     pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
                     None
                 }
-                Payload::External(value) => String::from_utf8(value.content).ok(),
+                Payload::External(value) => match crate::reshare::payload(&value) {
+                    Some(original) => {
+                        pending.push((depth + 1, original));
+                        None
+                    }
+                    None => String::from_utf8(value.content).ok(),
+                },
                 Payload::Control(ControlPayload::Domain { name, body })
                     if name == crate::SUMMARY_CONTROL =>
                 {
@@ -556,9 +562,7 @@ pub(crate) fn seed_fork(
             ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
         }
         for source in &plan.sources {
-            let mut key = seq_key(source.space, source.seq);
-            key.extend_from_slice(&id.0);
-            ctx.tx.put(SOURCE, &key, &id)?;
+            track_draft(ctx, id, *source)?;
         }
         last = Some(id);
     }
@@ -866,9 +870,7 @@ impl ExternalSystem for ExportSystem {
                 let id = crate::outbox::queue(ctx, compose)?;
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
-                    let mut key = seq_key(source.space, source.seq);
-                    key.extend_from_slice(&id.0);
-                    ctx.tx.put(SOURCE, &key, &id)?;
+                    track_draft(ctx, id, *source)?;
                 }
                 Ok(id)
             })
@@ -911,6 +913,7 @@ pub(crate) fn record(
         }
         return Ok(());
     }
+    crate::reshare::record(ctx, reference, body)?;
     let Payload::External(value) = &body.payload else {
         return Ok(());
     };
@@ -962,7 +965,23 @@ pub(crate) fn record(
     )
 }
 
-fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
+/// What `author` last published in `space` about derivatives of its messages.
+pub(crate) fn projection(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    tx.get(CONSENT, &rtk_codec::to_vec(&(space, author))?)
+}
+
+/// Hold a queued copy to the burns of its source until it leaves (§8.8).
+pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Result<()> {
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&id.0);
+    ctx.tx.put(SOURCE, &key, &id)
+}
+
+pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
     if source == copy {
         return Err(Outcome::TargetMismatch.into());
     }
@@ -976,9 +995,7 @@ pub(crate) fn track_summary_draft(ctx: &Ctx<'_>, id: OutboxId, body: &SealedBody
     if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
     {
         for source in &body.lineage.derived_from {
-            let mut key = seq_key(source.space, source.seq);
-            key.extend_from_slice(&id.0);
-            ctx.tx.put(SOURCE, &key, &id)?;
+            track_draft(ctx, id, *source)?;
         }
     }
     Ok(())
@@ -1371,6 +1388,7 @@ fn author_consent_at(
     kind: rtk_policy::DerivativeKind,
     within_space: bool,
 ) -> Result<()> {
+    let author = crate::reshare::decides(body, author)?;
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -1429,6 +1447,7 @@ pub(crate) fn quote_consent(
     if body.derivative_policy.quote == DerivativeValue::Deny {
         return Err(Outcome::QuoteDeniedByAuthor.into());
     }
+    let author = crate::reshare::decides(body, author)?;
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(Outcome::NotFound)?;

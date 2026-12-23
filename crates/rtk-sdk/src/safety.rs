@@ -643,11 +643,23 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&command)?,
                 }),
             );
-            if let Command::Stopped {
-                request,
-                generation,
-            } = command
-            {
+            // The header states the change, so that the sequencer burns what the request's
+            // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+            let cancelled = match command {
+                Command::Stopped {
+                    request,
+                    generation,
+                } => Some((request, generation)),
+                Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
+                    .filter(|held| {
+                        held.claim.is_none()
+                            && held.result.is_none()
+                            && held.header.statement.sender_device == ctx.inner.device
+                    })
+                    .map(|_| (request, rtk_types::Generation(0))),
+                _ => None,
+            };
+            if let Some((request, generation)) = cancelled {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,

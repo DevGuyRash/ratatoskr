@@ -187,6 +187,9 @@ pub enum SpaceState {
     Removed,
     /// A self-remove was submitted; only its removal commits are processed (§12.4).
     Leaving,
+    /// A signed close statement was sequenced (§8.4): nothing new is sent or admitted, and what
+    /// the members hold stays readable under the space's retention policy.
+    Closed,
 }
 
 /// The policy bundle every member holds (§6.1): the template's full policy, the space's label,
@@ -216,7 +219,7 @@ pub struct SpacePolicy {
     pub retention_ceiling: Option<DurationMs>,
     /// The default burn class of messages.
     pub default_burn: HeaderBurnClass,
-    /// Size-padding buckets (§5); empty pads nothing.
+    /// The size-padding buckets the space chose (§5); empty while it uses the default ones.
     pub buckets: Vec<u32>,
     /// The root key of the space's capability tokens.
     pub capability_root: CapabilityRoot,
@@ -444,6 +447,15 @@ impl SpacePolicy {
             }
         }
         Ok(())
+    }
+
+    /// What everything sealed for the space is padded to (§5).
+    pub(crate) fn padding(&self) -> &[u32] {
+        if self.buckets.is_empty() {
+            &rtk_proto::DEFAULT_SIZE_BUCKETS
+        } else {
+            &self.buckets
+        }
     }
 
     pub(crate) fn envelope(&self) -> Result<rtk_retention::policy::Envelope> {
@@ -684,6 +696,12 @@ impl SpaceRecord {
     pub fn is_operational(&self) -> bool {
         self.state == SpaceState::Active
     }
+
+    /// Whether this device still follows the space's log and feeds and commits the updates that
+    /// erase the keys of what burned (§8.1). A closed space moves in no other way.
+    pub fn is_followed(&self) -> bool {
+        matches!(self.state, SpaceState::Active | SpaceState::Closed)
+    }
 }
 
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId) -> Result<SpaceRecord> {
@@ -754,9 +772,10 @@ pub(crate) fn require_sendable(record: &SpaceRecord) -> Result<()> {
     match record.state {
         SpaceState::PendingPublication => Err(SdkError::Outcome(Outcome::PolicyInputStale)),
         SpaceState::Active | SpaceState::Rejoining => Ok(()),
-        SpaceState::Contradicted | SpaceState::Removed | SpaceState::Leaving => {
-            Err(SdkError::Outcome(Outcome::PolicyDenied))
-        }
+        SpaceState::Contradicted
+        | SpaceState::Removed
+        | SpaceState::Leaving
+        | SpaceState::Closed => Err(SdkError::Outcome(Outcome::PolicyDenied)),
     }
 }
 
@@ -1290,6 +1309,10 @@ pub struct SpaceInfo {
     /// whether content waits for that now.
     pub verified_within: Option<DurationMs>,
     pub content_held: bool,
+    /// What everything sealed for the space is padded to (§5).
+    pub size_buckets: Vec<u32>,
+    /// Who closed the space and when (§8.4).
+    pub closed: Option<crate::SpaceClosure>,
 }
 
 /// A thread's sealed title, announced to members inside the group.
@@ -2335,6 +2358,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     };
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
+    let size_buckets = record.policy.padding().to_vec();
     Ok(SpaceInfo {
         name: if record.policy.name.is_empty() {
             record.policy.template.id().to_owned()
@@ -2366,6 +2390,8 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         },
         verified_within,
         content_held,
+        size_buckets,
+        closed: crate::space_close::view(ctx.tx, space)?,
     })
 }
 

@@ -81,6 +81,7 @@ pub fn exchange(
         Request::SpaceGet(args) => Box::pin(unary::<ops::SpaceGet>(client, args)),
         Request::SpaceUpdate(args) => Box::pin(unary::<ops::SpaceUpdate>(client, args)),
         Request::SpaceLeave(args) => Box::pin(unary::<ops::SpaceLeave>(client, args)),
+        Request::SpaceClose(args) => Box::pin(unary::<ops::SpaceClose>(client, args)),
         Request::SpaceInvite(args) => Box::pin(unary::<ops::SpaceInvite>(client, args)),
         Request::SpaceRemove(args) => Box::pin(unary::<ops::SpaceRemove>(client, args)),
         Request::SpaceFork(args) => Box::pin(unary::<ops::SpaceFork>(client, args)),
@@ -227,6 +228,11 @@ pub fn exchange(
         Request::Andon(args) => Box::pin(unary::<ops::Andon>(client, args)),
         Request::Interrupt(args) => Box::pin(unary::<ops::Interrupt>(client, args)),
         Request::Burn(args) => Box::pin(unary::<ops::Burn>(client, args)),
+        Request::BurnOwnCopy(args) => Box::pin(unary::<ops::BurnOwnCopy>(client, args)),
+        Request::MessageReshare(args) => Box::pin(unary::<ops::MessageReshare>(client, args)),
+        Request::SpacePolicySetPadding(args) => {
+            Box::pin(unary::<ops::SpacePolicySetPadding>(client, args))
+        }
         Request::Checkpoint(args) => Box::pin(unary::<ops::Checkpoint>(client, args)),
         Request::Enroll(args) => Box::pin(unary::<ops::Enroll>(client, args)),
         Request::DeviceList(args) => Box::pin(unary::<ops::DeviceList>(client, args)),

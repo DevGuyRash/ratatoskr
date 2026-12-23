@@ -80,6 +80,8 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Size-padding buckets (§5); an empty list takes the default ones.
+    pub size_buckets: Option<Vec<u32>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -121,6 +123,9 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
+    if !rtk_proto::SizeBucket::valid(policy.padding()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
     let envelope = policy.envelope()?;
@@ -417,6 +422,9 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(buckets) = options.size_buckets {
+                next.buckets = buckets;
+            }
             if let Some(labels) = options.labels {
                 next.labels = labels;
             }

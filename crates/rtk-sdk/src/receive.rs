@@ -1250,6 +1250,12 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before)?;
+            if header.statement.claimed_state_change == Some(rtk_proto::StateChange::CloseSpace)
+                && let Some(sender) = facts::principal_of(ctx.tx, header.statement.sender_device)?
+                && sender_signed(ctx, &header, sender, header.statement.sender_device, before)?
+            {
+                crate::space_close::apply(ctx, &annotation, &header, sender)?;
+            }
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
@@ -1262,6 +1268,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     space::store(ctx.tx, &record)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
+    crate::acknowledgment::settle(ctx, statement.space)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
@@ -1704,10 +1711,16 @@ pub(crate) fn accept_entry(
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
-        annotation,
-        header,
+        annotation: annotation.clone(),
+        header: header.clone(),
     };
     outbox::store(ctx.tx, &entry)?;
+    crate::space_close::apply(
+        ctx,
+        &annotation,
+        &header,
+        identity.certificate.statement.principal,
+    )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
@@ -2032,11 +2045,18 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
                 }
                 _ => record.header.statement.sender_device == ctx.inner.device,
             },
-            None => true,
+            // The trigger of a global burn can fire here before its tombstone arrives.
+            None => {
+                record.header.statement.sender_device == ctx.inner.device
+                    || !ctx
+                        .tx
+                        .get::<rtk_retention::copy::RecipientCopy>(kind::COPY, &key)?
+                        .is_some_and(|copy| copy.burned_globally())
+            }
         };
         if initiates_update
             && let Some(mut space_record) = space::find(ctx.tx, space)?
-            && space_record.is_operational()
+            && space_record.is_followed()
             && space_record
                 .policy
                 .retention_options
@@ -2075,19 +2095,20 @@ pub enum Erasure {
 /// quoting replies held here carry of it, whether or not this endpoint held the target.
 pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
-    if let Some(record) = message(ctx.tx, notice.space, notice.seq)?
-        && record.reference().header_digest == notice.header_digest
-    {
-        burn_copy(ctx, notice.space, notice.seq)?;
+    let target = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    match message(ctx.tx, notice.space, notice.seq)? {
+        Some(record) if record.reference() == target => {
+            burn_copy(ctx, notice.space, notice.seq)?;
+        }
+        Some(_) => {}
+        // Never held here, but a copy of it may be: one shared with this newcomer (§7.3).
+        None => crate::derivation::burn_sources(ctx, target)?,
     }
-    crate::burn::redact_quotes_of(
-        ctx.tx,
-        MessageRef {
-            space: notice.space,
-            seq: notice.seq,
-            header_digest: notice.header_digest,
-        },
-    )
+    crate::burn::redact_quotes_of(ctx.tx, target)
 }
 
 /// How a held message stands in this endpoint's history.

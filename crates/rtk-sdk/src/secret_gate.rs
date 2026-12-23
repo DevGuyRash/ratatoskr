@@ -348,7 +348,7 @@ pub(crate) async fn refresh_authority(
             .run(|ctx| {
                 let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
                     .into_iter()
-                    .filter(|space| space.state == crate::SpaceState::Active)
+                    .filter(|space| space.is_followed())
                     .map(|space| space.space)
                     .collect();
                 let cursors = ctx

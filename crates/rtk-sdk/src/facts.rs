@@ -971,7 +971,7 @@ pub(crate) fn verify_tombstone_with(
     let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
     let verified_generation: Option<rtk_types::Generation> =
         ctx.tx.get("burn-policy-generation", &proof_digest)?;
-    let roster = if verified_generation.is_some() {
+    let mut roster = if verified_generation.is_some() {
         historical_burn_roster(ctx.tx, statement)?
     } else {
         let mut roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -1043,20 +1043,126 @@ pub(crate) fn verify_tombstone_with(
         // The exact proof was already authorized, before any later rights withdrawal.
         burners.insert(requester.principal);
     }
+    if let Some(held) = &held {
+        // The device may have rotated or retired the key it signed this message with (§4.5). An
+        // explicit request of the same device needs its current key all the same.
+        let device = statement.signed_header.statement.sender_device;
+        let requests = matches!(&statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Explicit(request)
+                if request.statement.requester == device);
+        if let Some(certificate) = &held.sender_certificate
+            && !requests
+            && roster
+                .get(&device)
+                .is_none_or(|known| held.header.verify(&known.key).is_err())
+        {
+            roster.insert(
+                device,
+                rtk_retention::integrity::DeviceAuthority {
+                    principal: held.sender,
+                    key: certificate.device_key,
+                },
+            );
+        }
+    }
+    let closure = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::SpaceClose { .. } => Some(
+            // The statement precedes the burn in the log. Until this endpoint has it, the burn
+            // waits.
+            crate::space_close::load(ctx.tx, space)?.ok_or(rtk_retention::Error::Unverifiable(
+                "space close statement is not here yet",
+            ))?,
+        ),
+        _ => None,
+    };
+    let acknowledged = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::AcknowledgmentBased { .. } => Some(
+            // The evidence precedes the burn in the log, and counts once it is checked.
+            crate::acknowledgment::load(ctx.tx, statement.message_ref()?)?.ok_or(
+                rtk_retention::Error::Unverifiable("acknowledgments are not here yet"),
+            )?,
+        ),
+        _ => None,
+    };
+    for (device, principal, key) in acknowledged.iter().flat_map(|a| &a.issuers) {
+        roster.insert(
+            *device,
+            rtk_retention::integrity::DeviceAuthority {
+                principal: *principal,
+                key: *key,
+            },
+        );
+    }
+    let request_closure = match (&statement.burn_authorization, &held) {
+        (rtk_proto::BurnAuthorization::RequestClose { .. }, Some(held)) => {
+            match crate::request_close::closure(ctx.tx, held, statement)? {
+                Some(closure) => Some(closure),
+                // This endpoint's own record of the request decides (§6.5).
+                None => return Ok(None),
+            }
+        }
+        _ => None,
+    };
+    let statements: Vec<_> = closure
+        .iter()
+        .map(|closure| (&closure.header, &closure.annotation, closure.closer))
+        .chain(
+            request_closure
+                .iter()
+                .flat_map(|(_, statements)| statements)
+                .map(|statement| (&statement.header, &statement.annotation, statement.sender)),
+        )
+        .collect();
+    for (header, _, principal) in &statements {
+        let device = header.statement.sender_device;
+        if roster
+            .get(&device)
+            .is_some_and(|known| header.verify(&known.key).is_ok())
+        {
+            continue;
+        }
+        match historical_key(ctx.tx, device, header)? {
+            Some(key) if !roster.contains_key(&device) => {
+                roster.insert(
+                    device,
+                    rtk_retention::integrity::DeviceAuthority {
+                        principal: *principal,
+                        key,
+                    },
+                );
+            }
+            // One device signed the message and the statement under different keys. This endpoint
+            // applied the statement itself, and burns by it.
+            _ => return Ok(None),
+        }
+    }
+    let state_messages: Vec<_> = statements
+        .iter()
+        .map(
+            |(header, annotation, _)| rtk_retention::integrity::SequencedHeader {
+                header,
+                annotation,
+            },
+        )
+        .collect();
     let context = rtk_retention::integrity::BurnVerification {
         broker_key: &ctx.inner.trust.broker,
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,
         effective_burn: &statement.signed_header.statement.burn_class,
-        recipient_endpoints: &BTreeSet::new(),
-        receipts: &[],
+        // Checked against the recipients this endpoint knows before it was kept.
+        recipient_endpoints: &acknowledged
+            .iter()
+            .flat_map(|a| a.issuers.iter().map(|(device, ..)| *device))
+            .collect(),
+        receipts: acknowledged.as_ref().map_or(&[], |a| &a.receipts),
         authorized_burners: &burners,
         own_copy_principal: None,
         secret_body: None,
-        request_closure: None,
-        state_messages: &[],
-        authorized_space_close: None,
+        request_closure: request_closure.as_ref().map(|(closure, _)| closure),
+        state_messages: &state_messages,
+        authorized_space_close: closure.as_ref().map(crate::space_close::Closure::statement),
     };
     let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
     ctx.tx.put(
@@ -1065,6 +1171,23 @@ pub(crate) fn verify_tombstone_with(
         &envelope.generation,
     )?;
     Ok(Some(verified))
+}
+
+/// The key `device` signed `signed` with, among those its recorded certificates ever named.
+pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
+    tx: &Tx<'_>,
+    device: DeviceId,
+    signed: &Signed<T>,
+) -> Result<Option<rtk_crypto::VerifyingKey>> {
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if certificate.device == device && signed.verify(&certificate.device_key).is_ok() {
+                return Ok(Some(certificate.device_key));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve authenticated historical keys for an already verified proof or the held header

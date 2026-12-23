@@ -86,9 +86,9 @@ pub(super) async fn dispatch(
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
             compose.derivative_policy = input.derivative_policy.unwrap_or_default();
-            compose.burn = input.burn.map(|triggers| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(triggers),
-                hide_until_floor: false,
+            compose.burn = input.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(burn.triggers),
+                hide_until_floor: burn.hide_until_floor,
             });
             let queued_send = endpoint
                 .endpoint()
@@ -151,6 +151,21 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
+        }
+        (OperationId::MessageReshare, Request::MessageReshare(input)) => {
+            reshare(operation, input, &endpoint, &context).await
+        }
+        (OperationId::BurnOwnCopy, Request::BurnOwnCopy(input)) => {
+            entry(&endpoint, input.message).await?;
+            endpoint
+                .endpoint()
+                .burn_own_copy(input.message)
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::completed(operation, input)
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
             let blobs = endpoint.sequencer().await?;
@@ -501,6 +516,59 @@ async fn require_attachment_read(
         return Err(Error::refused(Outcome::NotVisible, "attachment read right"));
     }
     Ok(())
+}
+
+/// Queue the copies for the newcomers and wait for the broker to sequence them.
+async fn reshare(
+    operation: OperationId,
+    input: rtk_api::dto::ReshareRequest,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let intent = intent_digest(operation, &input)?;
+    let queued = endpoint
+        .endpoint()
+        .reshare(
+            input.messages,
+            input.to.into_iter().collect(),
+            input.idempotency_key,
+            intent,
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    let pending = || {
+        crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some("the copies are queued; they are sent when the broker is reachable"),
+        )
+    };
+    let Ok(client) = endpoint.sequencer().await else {
+        return pending();
+    };
+    client.flush();
+    let mut results = Vec::new();
+    for id in queued {
+        match client
+            .wait_accepted(id, std::time::Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::DurablyQueued => return pending(),
+            Err(error) => return Err(domain(error)),
+        }
+        results.push(rtk_api::dto::SendResult {
+            message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
+            requested: rtk_types::WakeLevel::None,
+            granted: rtk_types::WakeLevel::None,
+            wake_outcome: None,
+        });
+    }
+    crate::api::completed(operation, results)
 }
 
 async fn cross_post(
@@ -912,6 +980,8 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         reply_to,
         refs,
         attachments,
+        shared,
+        hidden_until,
         ..
     } = body;
     let (text, secret) = match payload {
@@ -991,5 +1061,16 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
             })
             .collect(),
         at: entry.at,
+        shared: shared.map(|shared| rtk_api::dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        burn_label: hidden_until.map(|floor| {
+            format!(
+                "A burn trigger hides this message from every view at once. It is deleted at the retention floor, {floor}."
+            )
+        }),
     })
 }

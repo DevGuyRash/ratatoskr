@@ -20,6 +20,9 @@ fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
     key
 }
 pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Result<()> {
+    if let Some((original, _)) = crate::reshare::open(tx, body)? {
+        return index(tx, message, &original);
+    }
     let derived = match &body.payload {
         Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
             // Unrenderable nested prose has no text index; it must not stall acceptance

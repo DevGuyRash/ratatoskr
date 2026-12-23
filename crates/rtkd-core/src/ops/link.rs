@@ -708,6 +708,8 @@ fn snapshot_view(
             })
             .collect(),
         at: message.at,
+        shared: None,
+        burn_label: None,
     })
 }
 
