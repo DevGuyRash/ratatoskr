@@ -129,6 +129,7 @@ mod credential_renewal;
 mod custodian_kt;
 mod declaration;
 mod delegate;
+mod departure;
 mod derivation;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
@@ -295,6 +296,7 @@ pub use declaration::IssuedPosture;
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
 };
+pub use departure::{Departure, DepartureReason};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };

@@ -10,8 +10,8 @@ mod common;
 use common::*;
 use rtk_broker::ServingMode;
 use rtk_broker::wire::{
-    AuthorityAck, KtPublication, KtPublish, KtPublished, MemberRevoke, PolicyChange, RevokeSubmit,
-    SpaceCreate,
+    AuthorityAck, IdentityReceipt, IdentitySubmit, KtPublication, KtPublish, KtPublished,
+    MemberRevoke, PolicyChange, RevokeSubmit, SpaceCreate,
 };
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
@@ -545,6 +545,30 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal))
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // The members of its spaces read the authority's word in its journal. The authority of another
+    // access puts none there.
+    let word = |access: PrincipalId| {
+        let access = env.org.authority_access(access, now());
+        let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+            principal: member.principal,
+            org: env.org.id,
+            at: now(),
+        });
+        let record = rtk_identity::IdentityRecord::Expulsion {
+            expulsion,
+            authority: access.authority.clone(),
+        };
+        IdentitySubmit {
+            event: rtk_identity::IdentityEvent::Record(record)
+                .to_authority()
+                .unwrap(),
+            authority: Some(access),
+        }
+    };
+    let reply = session.call(&word(other.principal)).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let reply = session.call(&word(member.principal)).await;
+    open_or_refusal::<IdentityReceipt>(&reply).unwrap();
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;

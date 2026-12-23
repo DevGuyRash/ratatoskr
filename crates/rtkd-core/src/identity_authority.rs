@@ -574,16 +574,19 @@ pub(crate) async fn revoke(
         .map_err(domain)?;
     let mut seq = rtk_types::Seq(position);
     for space in spaces {
-        let outbox = runtime
-            .endpoint()
-            .queue_native_removal(space, device)
-            .await
-            .map_err(domain)?;
-        seq = runtime
-            .endpoint()
-            .commit_native_change(&client, outbox)
-            .await
-            .map_err(domain)?;
+        let removed = async {
+            let endpoint = runtime.endpoint();
+            let outbox = endpoint.queue_native_removal(space, device).await?;
+            endpoint.commit_native_change(&client, outbox).await
+        };
+        match removed.await {
+            Ok(at) => seq = at,
+            // The revocation stands. Another member knows of it by now and may have committed
+            // first, and what is left is removed by the next round of maintenance (§4.7).
+            Err(error) => {
+                tracing::info!(target: "rtk_service", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a revoked device was not removed now");
+            }
+        }
     }
     Ok(rtk_api::dto::Committed {
         generation: Generation(1),
