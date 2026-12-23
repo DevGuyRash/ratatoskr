@@ -163,12 +163,19 @@ async fn accept(
         .refresh_authority()
         .await
         .map_err(domain)?;
+    // One sealed before this custodian rotated its key is still its own (§4.5).
     let identity = custodian.describe().await?.identity;
-    let key = identity.custodian_key;
-    let payload = sdk
-        .secret_for_custodian(message, key)
-        .await
-        .map_err(|error| refused(error, "received secret"))?
+    let mut own = vec![identity.custodian_key];
+    own.extend(identity.earlier);
+    let mut found = Err(Outcome::NotVisible.into());
+    for key in &own {
+        found = sdk.secret_for_custodian(message, *key).await;
+        if !matches!(&found, Err(error) if error.outcome() == Outcome::NotVisible) {
+            break;
+        }
+    }
+    let payload = found
+        .map_err(|error: rtk_sdk::SdkError| refused(error, "received secret"))?
         .into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
     let policy = bundle.policy.clone();
@@ -242,9 +249,10 @@ async fn accept(
                 .relays
                 .iter()
                 .any(|relay| relay.statement.source == named.custodian);
-        // A policy still names this custodian by a key it rotated away from.
-        let own = named_key == key || identity.earlier.contains(&named_key);
-        if own || !signs || relay_signers.iter().any(|(held, _)| *held == named_key) {
+        if own.contains(&named_key)
+            || !signs
+            || relay_signers.iter().any(|(held, _)| *held == named_key)
+        {
             continue;
         }
         let signer = sdk

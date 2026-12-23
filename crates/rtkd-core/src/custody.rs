@@ -739,7 +739,8 @@ impl CustodianPeer {
         }
     }
     /// Import one deposit of a secret drop box (§13.5): the custodian opens it and holds it
-    /// pending the creator's activation.
+    /// pending the creator's activation. A refusal in the answer is about the deposit; an error
+    /// means that the custodian could not decide.
     pub async fn import_deposit(
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
@@ -1459,11 +1460,14 @@ impl Calls {
                 drop_box,
                 depositor,
                 ciphertext,
-            }) => Answer::Ingest(Box::new(
-                self.custodian
-                    .import_deposit(&creator, request, &drop_box, depositor, &ciphertext)
-                    .await,
-            )),
+            }) => match self
+                .custodian
+                .import_deposit(&creator, request, &drop_box, depositor, &ciphertext)
+                .await
+            {
+                Ok(answer) => Answer::Ingest(Box::new(answer)),
+                Err(error) => Answer::Refused(error.outcome),
+            },
             Ok(Command::Generate {
                 creator,
                 request,

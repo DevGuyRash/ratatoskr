@@ -376,7 +376,12 @@ pub enum LinkAnswer {
     Busy,
     /// The answer depends on somebody else, who may take a while. The caller waits for it
     /// without holding a place among the workers that serve links.
-    Later(Pin<Box<dyn Future<Output = LinkAnswer> + Send>>),
+    Later {
+        /// The answer.
+        answer: Pin<Box<dyn Future<Output = LinkAnswer> + Send>>,
+        /// What is true meanwhile, for a caller that can wait no longer.
+        meanwhile: LinkResponse,
+    },
 }
 
 impl From<Option<LinkResponse>> for LinkAnswer {

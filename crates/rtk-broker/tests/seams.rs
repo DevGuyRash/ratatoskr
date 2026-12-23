@@ -491,13 +491,17 @@ impl LinkService for Boxes {
                 ("busy", true) => LinkAnswer::Busy,
                 (id, true) if id.starts_with("deposit") => {
                     let taken = self.taken.clone();
-                    LinkAnswer::Later(Box::pin(async move {
-                        taken.acquire().await.unwrap().forget();
-                        LinkAnswer::Served(LinkResponse {
-                            content_type: "text/plain".into(),
-                            body: Bytes::from_static(b"taken"),
-                        })
-                    }))
+                    let says = |body: &'static [u8]| LinkResponse {
+                        content_type: "text/plain".into(),
+                        body: Bytes::from_static(body),
+                    };
+                    LinkAnswer::Later {
+                        answer: Box::pin(async move {
+                            taken.acquire().await.unwrap().forget();
+                            LinkAnswer::Served(says(b"taken"))
+                        }),
+                        meanwhile: says(b"waiting"),
+                    }
                 }
                 _ => LinkAnswer::NotFound,
             }
@@ -661,7 +665,17 @@ async fn links(env: Env) {
     let busy = https.request("POST", "/l/busy", vec![1], &[]).await;
     assert_eq!(busy.status, 503);
     assert!(busy.headers.contains_key("retry-after"));
+    // A poster still waiting when the broker stops is told what is true, not "not found".
+    let https = Https::new(broker.addr, &env.ca);
+    let calls = boxes.calls.load(Ordering::SeqCst);
+    let left = tokio::spawn(async move { https.request("POST", "/l/deposit", vec![1], &[]).await });
+    while boxes.calls.load(Ordering::SeqCst) == calls {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     broker.stop().await;
+    let left = left.await.unwrap();
+    assert_eq!((left.status, left.body.as_slice()), (200, &b"waiting"[..]));
 
     let plain = env.start(Start::default()).await;
     let reply = Https::new(plain.addr, &env.ca)

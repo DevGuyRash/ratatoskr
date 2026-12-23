@@ -195,6 +195,16 @@ pub enum ReplyState {
     TargetMismatch,
 }
 
+impl ReplyState {
+    /// Withhold the excerpt, if there is one, and say why.
+    pub(crate) fn hide_quote(&mut self, outcome: Outcome) {
+        if let ReplyState::Resolved(Some(quote)) | ReplyState::TargetUnavailable(Some(quote)) = self
+        {
+            *quote = Quoted::Hidden(outcome);
+        }
+    }
+}
+
 /// What a reply's verified structure says at this endpoint (§6.7): whether it answers a message
 /// in another thread (rendered with a cross-thread marker), and its effective depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2024,7 +2034,7 @@ impl Endpoint {
                         space,
                         record.main_thread,
                         Payload::Control(ControlPayload::Domain {
-                            name: "rtk-sdk.egress-growth-acknowledged".into(),
+                            name: crate::egress::ACKNOWLEDGED_CONTROL.into(),
                             body: rtk_codec::to_vec(&confirmation)?,
                         }),
                     ),
@@ -2661,6 +2671,13 @@ pub(crate) struct NoticeRecord {
     scope: String,
     expiry: Timestamp,
     cancelled: bool,
+}
+
+/// Whether this message posted a notice its author had the right to post (§14.7).
+pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(tx
+        .get::<NoticeRecord>(kind::NOTICE, &seq_key(message.space, message.seq))?
+        .is_some_and(|posted| posted.message == message))
 }
 
 /// A notice in force.

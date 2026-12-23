@@ -891,7 +891,12 @@ where
 }
 
 /// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
-async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+async fn feed<P, J>(
+    server: Arc<Server<P, J>>,
+    path: &str,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -909,20 +914,34 @@ where
         return not_found();
     };
     let shared = &server.shared;
-    let (reply, response) = tokio::sync::oneshot::channel();
-    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
-    if crate::space::handle(shared, space)
-        .submit(crate::space::Command::Feed { reply }, retry)
-        .is_err()
-    {
+    let rate = shared.rates.feeds;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-feed" } else { "feed" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
             Bytes::from_static(b"overloaded"),
         );
     }
-    let Ok(Ok(feed)) = response.await else {
-        return not_found();
+    let feed = match crate::posts::feed(shared, space).await {
+        Ok(feed) => feed,
+        Err(crate::BrokerError::Overloaded { .. }) => {
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+        Err(_) => return not_found(),
     };
     if format == "atom" {
         respond(
@@ -1028,7 +1047,9 @@ where
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => {
+            feed(server, path, ip, relayed).await
+        }
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
             link(server, request, ip, relayed).await
         }
@@ -1518,22 +1539,25 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = async {
-        let mut answer = shared
+    // A stalled link service, or an answer that is long in coming, never holds the request past
+    // shutdown.
+    let mut answer = tokio::select! {
+        answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch))
-            .await?;
-        while let LinkAnswer::Later(later) = answer {
-            answer = later.await;
-        }
-        Ok::<_, BrokerError>(answer)
-    };
-    // A stalled link service never holds the request past shutdown.
-    let answer = tokio::select! {
-        answer = served => answer,
+            .run(id.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
+    while let Ok(LinkAnswer::Later {
+        answer: later,
+        meanwhile,
+    }) = answer
+    {
+        answer = Ok(tokio::select! {
+            answer = later => answer,
+            () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
+        });
+    }
     match answer {
         Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
@@ -1562,7 +1586,7 @@ where
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later(_)) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
     }
 }
 

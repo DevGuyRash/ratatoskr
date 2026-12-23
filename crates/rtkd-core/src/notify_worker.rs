@@ -305,7 +305,7 @@ impl<G: Gate> SecretUse<G> {
         for (handle, ledgers) in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = secret_state::load(&self.context.state_dir, handle)?;
+                let record = usable(&self.context, handle)?;
                 crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
             };
             if let Err(error) = told.await {

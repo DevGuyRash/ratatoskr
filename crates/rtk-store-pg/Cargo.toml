@@ -24,6 +24,7 @@ workspace = true
 [dev-dependencies]
 rtk-store = { workspace = true, features = ["object-journal"] }
 reqwest = { workspace = true }
+http = { workspace = true }
 tokio = { workspace = true }
 rtk-testkit = { workspace = true }
 tokio-rustls = { workspace = true }

@@ -512,6 +512,8 @@ pub struct Start {
     pub witnessing: Option<rtk_broker::witnessing::JournalWitnessing>,
     /// The operator statement's inclusion in the release transparency log.
     pub inclusion: Option<rtk_broker::OperatorInclusion>,
+    /// Who moderates transparent spaces for the operator.
+    pub moderators: Vec<PrincipalId>,
 }
 
 impl Default for Start {
@@ -534,6 +536,7 @@ impl Default for Start {
             witnessed: None,
             witnessing: None,
             inclusion: None,
+            moderators: Vec::new(),
         }
     }
 }
@@ -718,6 +721,7 @@ pub fn operator() -> OperatorConfig {
         transparency_report_cadence: "yearly".into(),
         roles: Vec::new(),
         inclusion: None,
+        moderators: Vec::new(),
     }
 }
 
@@ -886,6 +890,7 @@ impl Env {
         )
         .limits(options.limits)
         .rates(options.rates)
+        .moderators(options.moderators)
         .trust(
             options
                 .trust
@@ -2121,6 +2126,38 @@ pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u
     }
 }
 
+/// A message in the clear at `epoch`, as a member of a transparent space sends it.
+pub fn clear_message(
+    id: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    spec: &Spec,
+    payload: rtk_proto::Payload,
+) -> SendMessage {
+    let franking = rtk_crypto::FrankingKey::from_bytes(random16().repeat(2).try_into().unwrap());
+    let body = rtk_proto::SealedBody::new(payload, franking);
+    let (bucket, plaintext) = body.to_plaintext(&[]).unwrap();
+    let encoded = body.encode().unwrap();
+    let mut statement = header(id, space, spec, &[]).statement;
+    statement.kind = body.payload.kind();
+    statement.size_bucket = bucket;
+    statement.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &statement.commitment_input().unwrap(),
+        &encoded,
+    );
+    let header = Signed::sign(statement, &id.key).unwrap();
+    let mls = rtk_proto::ClearMessage::sign(&header, epoch, plaintext.to_vec(), &id.key)
+        .unwrap()
+        .encode()
+        .unwrap();
+    SendMessage {
+        header,
+        mls,
+        device_generation: 1,
+    }
+}
+
 /// The message for an already signed header (for headers a test altered and re-signed).
 pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8]) -> SendMessage {
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
@@ -2156,6 +2193,7 @@ pub fn join_consent(
             key_package_ref: rtk_proto::KeyPackageRef([7; 32]),
             inviter_principal: inviter,
             expiry: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            redemption: None,
         },
         &invitee.key,
     )

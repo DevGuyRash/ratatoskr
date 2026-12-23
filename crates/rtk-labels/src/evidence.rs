@@ -179,6 +179,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "consent.bridge-opt-in",
     "space.direct",
     "space.bridged-pair",
+    "space.transparent",
     "locator",
     "register",
     "link.l0",
