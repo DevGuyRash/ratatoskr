@@ -156,3 +156,19 @@ rtkd server restore --from /mnt/move --dir /srv/ratatoskr    # on the new machin
 ```
 
 Keep the address that is in the connection file. Members look for the server there.
+
+## Add independent witnesses
+
+Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
+
+Each witness operator sets one up with `rtkd witness-configure` and `rtkd witness`, and sends you the record that the first command prints. Then:
+
+```sh
+rtkd server witnesses --dir /srv/ratatoskr --witness north.json --witness south.json
+```
+
+Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
+
+## What is not there yet
+
+[The follow-up register](FOLLOWUPS.md#setting-up-a-server) lists what this journey still lacks and what to do by hand meanwhile.
