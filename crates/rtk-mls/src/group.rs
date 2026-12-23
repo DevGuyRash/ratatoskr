@@ -125,15 +125,15 @@ impl ExporterSecret {
 pub enum ExporterPurpose {
     Locator,
     SFrame,
-    /// The sealed call state a committer hands a newcomer in its Welcome.
-    CallHandoff,
+    /// The sealed space state a committer hands a newcomer in its Welcome.
+    StateHandoff,
 }
 impl ExporterPurpose {
     fn label(self) -> &'static str {
         match self {
             Self::Locator => "ratatoskr.locator.v1",
             Self::SFrame => "ratatoskr.sframe.v1",
-            Self::CallHandoff => "ratatoskr.call-handoff.v1",
+            Self::StateHandoff => "ratatoskr.state-handoff.v1",
         }
     }
 }
