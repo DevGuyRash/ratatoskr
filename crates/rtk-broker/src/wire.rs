@@ -803,6 +803,9 @@ pub struct QuietHoursSubmit {
     pub at: Timestamp,
     /// The hours, or none.
     pub hours: Option<rtk_types::QuietHours>,
+    /// Take them only if they let no wake through that the ones in force hold back: the choice
+    /// of an agent, which may not loosen what its controller set meanwhile (§12.9).
+    pub tighten: bool,
 }
 
 /// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
@@ -814,7 +817,16 @@ pub struct QuietHoursRead {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuietHoursCurrent {
     /// The choice.
-    pub choice: Option<QuietHoursSubmit>,
+    pub choice: Option<QuietHoursChoice>,
+}
+
+/// A principal's choice of quiet hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursChoice {
+    /// When it was made.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the

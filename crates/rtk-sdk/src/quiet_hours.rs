@@ -20,8 +20,27 @@ const WAIT: Duration = Duration::from_secs(30);
 struct Choice {
     at: Timestamp,
     hours: Option<QuietHours>,
-    /// Nothing is left to tell the broker: it took this choice, or holds a later one.
+    /// The broker may take it only where it tightens the hours in force there.
+    tighten: bool,
+    /// Nothing is left to tell the broker: it took this choice, or holds one that stands.
     settled: bool,
+}
+
+/// Where the hours just chosen hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuietHoursReach {
+    /// Here and at the broker.
+    Broker,
+    /// Here alone: this device's clock runs so far ahead that the broker refused the date. It is
+    /// told again once the clock is right.
+    ClockAhead,
+}
+
+/// What the broker made of a choice.
+enum Answer {
+    Took,
+    HoldsLater,
+    ClockAhead,
 }
 
 /// What the broker applies to this principal's wakes.
@@ -59,28 +78,40 @@ impl Endpoint {
     /// Choose this principal's quiet hours, or none. They hold here at once; the broker takes
     /// them with [`publish_quiet_hours`](Self::publish_quiet_hours).
     pub async fn set_quiet_hours(&self, hours: Option<QuietHours>) -> Result<()> {
-        self.choose_quiet_hours(hours, None).await
+        self.choose_quiet_hours(hours, None, false).await
     }
 
-    /// Record a choice, dated after `after` when the broker holds one from then.
+    /// Record a choice, dated after `after`, the date of the one the broker holds.
     async fn choose_quiet_hours(
         &self,
         hours: Option<QuietHours>,
         after: Option<Timestamp>,
+        tighten: bool,
     ) -> Result<()> {
         if hours.is_some_and(|hours| !hours.is_valid()) {
             return Err(Outcome::Malformed.into());
         }
         self.run_changed(move |ctx| {
+            let held = choice(ctx)?;
+            let old = held.and_then(|held| held.hours);
+            if tighten && !rtk_wake::quiet_hours_tighten(old.as_ref(), hours.as_ref()) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             // The latest choice stands at the broker. This one is, also when it repeats what
-            // this device chose before: another device may have chosen in between.
-            let last = choice(ctx)?.map(|choice| choice.at).max(after);
+            // this device chose before: another device may have chosen in between. A date the
+            // broker never took does not count: a clock that ran ahead then would date every
+            // later choice ahead as well.
+            let last = held
+                .filter(|held| held.settled)
+                .map(|held| held.at)
+                .max(after);
             let at = last.map_or(ctx.now, |last| {
                 ctx.now.max(last.saturating_add(DurationMs::from_millis(1)))
             });
             let choice = Choice {
                 at,
                 hours,
+                tighten,
                 settled: false,
             };
             ctx.tx.put(kind::SINGLETON, KEY, &choice)?;
@@ -90,64 +121,131 @@ impl Endpoint {
         .await
     }
 
-    /// Choose quiet hours and give them to the broker now. A clock of this device that runs
-    /// behind another's does not lose to it.
+    /// Choose quiet hours and give them to the broker now. They hold here also when the broker
+    /// could not be told.
     pub async fn set_and_publish_quiet_hours(
         &self,
         client: &BrokerClient,
         hours: Option<QuietHours>,
-    ) -> Result<()> {
-        self.set_quiet_hours(hours).await?;
-        if self.submit_quiet_hours(client).await? {
-            return Ok(());
-        }
-        let current: QuietHoursCurrent = client.request(&QuietHoursRead {}, WAIT).await?;
-        self.choose_quiet_hours(hours, current.choice.map(|choice| choice.at))
-            .await?;
-        if self.submit_quiet_hours(client).await? {
-            Ok(())
-        } else {
-            Err(Outcome::PolicyInputStale.into())
-        }
+    ) -> Result<QuietHoursReach> {
+        self.choose_at_broker(client, hours, false).await
     }
 
-    /// Give the broker the choice made here if it was not told yet: one made while it was away.
+    /// As [`set_and_publish_quiet_hours`](Self::set_and_publish_quiet_hours), for hours that let
+    /// no wake through that the ones in force hold back, here or at the broker. Others are
+    /// `policy-denied`, also when the stricter ones are set at this moment (§12.9).
+    pub async fn tighten_quiet_hours(
+        &self,
+        client: &BrokerClient,
+        hours: Option<QuietHours>,
+    ) -> Result<QuietHoursReach> {
+        self.choose_at_broker(client, hours, true).await
+    }
+
+    async fn choose_at_broker(
+        &self,
+        client: &BrokerClient,
+        hours: Option<QuietHours>,
+        tighten: bool,
+    ) -> Result<QuietHoursReach> {
+        // Another device may choose between the question and the submission, so once more.
+        for _ in 0..2 {
+            // This device's clock may run behind the one that dated the choice in force.
+            let current = match client.request(&QuietHoursRead {}, WAIT).await {
+                Ok(QuietHoursCurrent { choice }) => choice,
+                Err(error) => {
+                    // What tightens is not known without the broker.
+                    if !tighten {
+                        self.set_quiet_hours(hours).await?;
+                    }
+                    return Err(error);
+                }
+            };
+            let applied = current.and_then(|choice| choice.hours);
+            if tighten && !rtk_wake::quiet_hours_tighten(applied.as_ref(), hours.as_ref()) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let after = current.map(|choice| choice.at);
+            self.choose_quiet_hours(hours, after, tighten).await?;
+            match self.submit_quiet_hours(client).await? {
+                Answer::Took => return Ok(QuietHoursReach::Broker),
+                Answer::ClockAhead => return Ok(QuietHoursReach::ClockAhead),
+                Answer::HoldsLater => {}
+            }
+        }
+        Err(Outcome::PolicyInputStale.into())
+    }
+
+    /// Give the broker the choice made here if it was not told yet: one made while it was away,
+    /// or while this device's clock ran ahead.
     pub async fn publish_quiet_hours(&self, client: &BrokerClient) -> Result<()> {
         self.submit_quiet_hours(client).await.map(|_| ())
     }
 
-    /// Whether the broker took the choice made here, or already had it. One that another device
-    /// overtook is settled: the broker holds the later one.
-    async fn submit_quiet_hours(&self, client: &BrokerClient) -> Result<bool> {
-        let Some(open) = self
-            .run(|ctx| choice(ctx))
-            .await?
-            .filter(|choice| !choice.settled)
-        else {
-            return Ok(true);
-        };
-        let submit = QuietHoursSubmit {
-            at: open.at,
-            hours: open.hours,
-        };
-        let taken = match client.request::<_, AuthorityAck>(&submit, WAIT).await {
-            Ok(_) => true,
-            Err(error) if error.outcome() == Outcome::PolicyInputStale => false,
-            Err(error) => return Err(error),
-        };
+    /// Submit the choice made here unless it is settled. One that another device overtook, or
+    /// that would loosen what the broker holds and may not, is settled by that answer.
+    async fn submit_quiet_hours(&self, client: &BrokerClient) -> Result<Answer> {
+        loop {
+            let Some(open) = self
+                .run(|ctx| choice(ctx))
+                .await?
+                .filter(|choice| !choice.settled)
+            else {
+                return Ok(Answer::Took);
+            };
+            let submit = QuietHoursSubmit {
+                at: open.at,
+                hours: open.hours,
+                tighten: open.tighten,
+            };
+            let answer = match client.request::<_, AuthorityAck>(&submit, WAIT).await {
+                Ok(_) => Ok(Answer::Took),
+                Err(error) => match error.outcome() {
+                    Outcome::PolicyInputStale => Ok(Answer::HoldsLater),
+                    Outcome::PolicyDenied => Err(error),
+                    // The hours were checked here, so the broker means the date.
+                    Outcome::Malformed => {
+                        if self.redate_quiet_hours(open).await? {
+                            continue;
+                        }
+                        return Ok(Answer::ClockAhead);
+                    }
+                    _ => return Err(error),
+                },
+            };
+            self.run(move |ctx| {
+                // A choice made meanwhile still has to go out.
+                if choice(ctx)? == Some(open) {
+                    let settled = Choice {
+                        settled: true,
+                        ..open
+                    };
+                    ctx.tx.put(kind::SINGLETON, KEY, &settled)?;
+                }
+                Ok(())
+            })
+            .await?;
+            return answer;
+        }
+    }
+
+    /// Whether there is another date to submit than the one of `open`: the present one, when the
+    /// clock was put back since, or that of a choice made meanwhile.
+    async fn redate_quiet_hours(&self, open: Choice) -> Result<bool> {
         self.run(move |ctx| {
-            // A choice made meanwhile still has to go out.
-            if choice(ctx)? == Some(open) {
-                let settled = Choice {
-                    settled: true,
-                    ..open
-                };
-                ctx.tx.put(kind::SINGLETON, KEY, &settled)?;
+            if choice(ctx)? != Some(open) {
+                return Ok(true);
             }
-            Ok(())
+            let again = Choice {
+                at: ctx.now,
+                ..open
+            };
+            if again.at < open.at {
+                ctx.tx.put(kind::SINGLETON, KEY, &again)?;
+            }
+            Ok(again.at < open.at)
         })
-        .await?;
-        Ok(taken)
+        .await
     }
 
     /// The quiet hours this device applies. The broker is not asked.

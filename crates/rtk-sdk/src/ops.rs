@@ -1246,17 +1246,12 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
 /// its target is a message of the same space that this endpoint holds, its depth is one more
 /// than the chain it answers, and an automatic reply stops where rule 6 stops it.
 pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32> {
-    // An edit stands where the message it replaces does. It is not another turn, and it does not
-    // start the chain again.
     if let Payload::Text(TextPayload {
         supersedes: Some(original),
         ..
     }) = &compose.payload
     {
-        let body = receive::message_body(ctx.tx, original.space, original.seq)?
-            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-        let body = crate::store::stored_body(&body)?;
-        return Ok(derived_depth(ctx.tx, body.reply_depth, body.reply_to)?.depth);
+        return prepare_edit(ctx, *original);
     }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
@@ -1274,16 +1269,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
     if held.status == MessageStatus::Burned {
         return Err(Outcome::TargetBurned.into());
     }
-    let chain = match receive::message_body(ctx.tx, target.space, target.seq)? {
-        Some(plaintext) => {
-            let body = crate::store::stored_body(&plaintext)?;
-            derived_depth(ctx.tx, body.reply_depth, body.reply_to)?
-        }
-        None => rtk_wake::ReplyDepth {
-            depth: 0,
-            verified: false,
-        },
-    };
+    let chain = chain_of(ctx.tx, target)?;
     let automatic = match compose.automatic {
         Some(stated) => stated,
         None => replies_automatically(ctx, held.sender)?,
@@ -1292,6 +1278,77 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         automatic_reply(ctx, &held, chain)?;
     }
     Ok(chain.depth.saturating_add(1))
+}
+
+/// How deep in its chain a held message stands, whose text may be gone.
+fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
+    match receive::message_body(tx, message.space, message.seq)? {
+        Some(plaintext) => {
+            let body = crate::store::stored_body(&plaintext)?;
+            derived_depth(tx, body.reply_depth, body.reply_to)
+        }
+        None => Ok(rtk_wake::ReplyDepth {
+            depth: 0,
+            verified: false,
+        }),
+    }
+}
+
+/// The message at `seq` and the edits that replaced it, oldest first.
+fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::MessageRecord>> {
+    /// More edits in a row than this are not followed.
+    const MOST: usize = 64;
+    let mut versions = Vec::new();
+    let mut next = Some(seq);
+    while let Some(seq) = next.filter(|_| versions.len() < MOST) {
+        let Some(held) = receive::message(tx, space, seq)? else {
+            break;
+        };
+        // A later message replaces an earlier one, so this ends.
+        next = held.superseded_by.filter(|later| *later > seq);
+        versions.push(held);
+    }
+    Ok(versions)
+}
+
+/// The depth an edit claims (§6.7 rule 6). It stands where the message it replaces does, unless
+/// another member has answered that message since, or edited what it answers: the edit then
+/// answers them, and two agents that edit what they said in turn stop like two that reply.
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef) -> Result<u32> {
+    let body = receive::message_body(ctx.tx, original.space, original.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let answers = crate::store::stored_body(&body)?.reply_to;
+    let mine = versions(ctx.tx, original.space, original.seq)?;
+    let mut depth = 0;
+    let mut heard: Vec<_> = answers.into_iter().collect();
+    for version in &mine {
+        let message = version.reference();
+        depth = depth.max(chain_of(ctx.tx, message)?.depth);
+        let key = seq_key(message.space, message.seq);
+        heard.extend(ctx.tx.get::<MessageRef>(kind::ANSWERED, &key)?);
+    }
+    let last = mine
+        .last()
+        .map_or(original.seq, |held| held.reference().seq);
+    let mut newest: Option<receive::MessageRecord> = None;
+    for message in heard {
+        if let Some(held) = versions(ctx.tx, message.space, message.seq)?.pop()
+            && held.reference().seq > last
+            && newest
+                .as_ref()
+                .is_none_or(|newest| newest.reference().seq < held.reference().seq)
+        {
+            newest = Some(held);
+        }
+    }
+    if let Some(held) = newest
+        && replies_automatically(ctx, held.sender)?
+    {
+        let chain = chain_of(ctx.tx, held.reference())?;
+        automatic_reply(ctx, &held, chain)?;
+        depth = depth.max(chain.depth.saturating_add(1));
+    }
+    Ok(depth)
 }
 
 /// What a reply is when its sender does not say. An agent answers on its own, so its reply is

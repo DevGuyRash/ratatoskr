@@ -2617,7 +2617,7 @@ where
                 .journals
                 .quiet_hours(caller.principal)
                 .await?
-                .map(|(at, hours)| wire::QuietHoursSubmit { at, hours });
+                .map(|(at, hours)| wire::QuietHoursChoice { at, hours });
             Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
         }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {

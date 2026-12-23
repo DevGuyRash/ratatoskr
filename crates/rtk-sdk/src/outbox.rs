@@ -537,7 +537,34 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
-pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    check_wake_targets(ctx, compose.space, &compose.wake_targets)?;
+    queue_checked(ctx, compose)
+}
+
+/// Only members of the space are woken (§11.2): the sender learns now of one that is not.
+pub(crate) fn check_wake_targets(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    targets: &BTreeSet<PrincipalId>,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let members: BTreeSet<_> = space::roster(ctx, space)?
+        .iter()
+        .map(|member| member.principal)
+        .collect();
+    if targets.is_subset(&members) {
+        Ok(())
+    } else {
+        Err(Outcome::NotAdmitted.into())
+    }
+}
+
+/// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
+/// names one that has left since.
+pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);

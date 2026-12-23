@@ -331,7 +331,7 @@ pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
-pub use quiet_hours::{BrokerQuietHours, QuietHoursView};
+pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};

@@ -19,7 +19,8 @@ const QUORUM: &str = "quorum-wake";
 const PENDING: &str = "quorum-wake-pending";
 /// The most quorums one endpoint waits for at a time.
 const MAX_PENDING: usize = 256;
-/// How soon a deadline that passed here is asked about again when the sequencer's clock is behind.
+/// How soon the sequencer is asked again when it did not answer for now, or when a deadline that
+/// passed here has not passed by its clock.
 const RETRY: DurationMs = DurationMs::from_secs(1);
 
 /// A quorum wake to arrange.
@@ -169,14 +170,20 @@ fn is_final(outcome: &Outcome) -> bool {
     )
 }
 
-/// The sequencer refused to say how a pending quorum stands. A final refusal ends it.
+/// The sequencer refused to say how a pending quorum stands. A final refusal ends it; after any
+/// other it is asked again soon, because nothing else may happen before the deadline.
 pub(crate) fn refused(ctx: &mut Ctx<'_>, id: RequestId, outcome: Outcome) -> Result<()> {
+    if !is_final(&outcome) {
+        let again = ctx.now.saturating_add(RETRY);
+        let mut clock = clock(ctx);
+        clock.next = Some(clock.next.map_or(again, |next| next.min(again)));
+        return Ok(());
+    }
     let key = id.as_bytes();
     let Some(mut record) = ctx
         .tx
         .get::<QuorumRecord>(QUORUM, key)?
         .filter(|record| record.progress == QuorumProgress::Pending)
-        .filter(|_| is_final(&outcome))
     else {
         return Ok(());
     };
@@ -204,7 +211,7 @@ fn queue(ctx: &mut Ctx<'_>, record: &QuorumRecord, text: String) -> Result<Outbo
     );
     compose.wake = record.wake;
     compose.wake_targets.clone_from(&record.wake_targets);
-    crate::outbox::queue(ctx, compose)
+    crate::outbox::queue_checked(ctx, compose)
 }
 
 impl Endpoint {
@@ -238,6 +245,7 @@ impl Endpoint {
         let kept = record.clone();
         self.run(move |ctx| {
             crate::space::require_sendable(&crate::space::load(ctx.tx, kept.watch.space)?)?;
+            crate::outbox::check_wake_targets(ctx, kept.watch.space, &kept.wake_targets)?;
             let key = kept.watch.id.as_bytes();
             if let Some(held) = ctx.tx.get::<QuorumRecord>(QUORUM, key)? {
                 return if held.watch == kept.watch

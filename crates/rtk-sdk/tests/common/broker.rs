@@ -106,6 +106,8 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     overload_sends: AtomicU64,
+    /// What the next questions about a quorum wake are answered; met, once this is used up.
+    quorum_answers: StdMutex<std::collections::VecDeque<Result<rtk_wake::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
@@ -185,6 +187,7 @@ where
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 overload_sends: AtomicU64::new(0),
+                quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
@@ -286,6 +289,13 @@ where
     /// lease does.
     pub fn fence_next(&self, count: u64) {
         self.inner.fence_next.store(count, Ordering::SeqCst);
+    }
+
+    pub fn answer_quorums(
+        &self,
+        answers: impl IntoIterator<Item = Result<rtk_wake::QuorumDecision, Outcome>>,
+    ) {
+        *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
@@ -1062,6 +1072,23 @@ where
                 )
                 .ok()?,
             ]);
+        }
+        if frame.is::<rtk_broker::quorum::QuorumWatch>() {
+            let watch: rtk_broker::quorum::QuorumWatch = frame.open().ok()?;
+            let answer = self.inner.quorum_answers.lock().unwrap().pop_front();
+            let answer = match answer.unwrap_or(Ok(rtk_wake::QuorumDecision::Fired)) {
+                Ok(decision) => Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::quorum::QuorumState {
+                        space: watch.space,
+                        id: watch.id,
+                        decision,
+                        arrived: Default::default(),
+                    },
+                ),
+                Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }),
+            };
+            return Some(vec![answer.ok()?]);
         }
         if frame.is::<rtk_broker::wire::AuthorityHeadsRead>() {
             return Some(vec![
