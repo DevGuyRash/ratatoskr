@@ -414,7 +414,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn/2"
+    "schema": "cli.json.burn/3"
   },
   "call.end": {
     "operation": "call.end",
@@ -8962,7 +8962,126 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.report/2"
+    "schema": "cli.json.report/3"
+  },
+  "report.declare": {
+    "operation": "report.declare",
+    "reply": {
+      "result": {
+        "generation": 3,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.declare/1"
+  },
+  "report.list": {
+    "operation": "report.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "report": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reporter": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.list/1"
+  },
+  "report.offer": {
+    "operation": "report.offer",
+    "reply": {
+      "result": {
+        "generation": 3,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.offer/1"
+  },
+  "report.preserve": {
+    "operation": "report.preserve",
+    "reply": {
+      "result": {
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "until": 5000
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.preserve/1"
+  },
+  "report.read": {
+    "operation": "report.read",
+    "reply": {
+      "result": {
+        "limits": "The moderator sees only what is reported.",
+        "messages": [
+          {
+            "content": null,
+            "context": true,
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 6,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refused": "signature-invalid",
+            "sender_device": null,
+            "verified": false
+          }
+        ],
+        "reason": "harassment",
+        "summary": {
+          "at": 1000,
+          "report": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "reporter": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.read/1"
+  },
+  "report.recipients": {
+    "operation": "report.recipients",
+    "reply": {
+      "result": {
+        "moderator": {
+          "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires": 5000,
+          "host_operated": false,
+          "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "retention": 86400000
+        },
+        "offers": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires": 5000,
+            "host_operated": false,
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "retention": 86400000
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "state": "on"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.recipients/1"
   },
   "reputation.inspect": {
     "operation": "reputation.inspect",
@@ -9653,6 +9772,70 @@
       "status": "completed"
     },
     "schema": "cli.json.space.policy.set_envelope/2"
+  },
+  "space.recover": {
+    "operation": "space.recover",
+    "reply": {
+      "result": {
+        "handovers": [
+          {
+            "text": "AQID",
+            "to": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.recover/1"
+  },
+  "space.recovery": {
+    "operation": "space.recovery",
+    "reply": {
+      "result": {
+        "broker_regressions": [
+          {
+            "acknowledged_at": null,
+            "broker": 4,
+            "held": 7,
+            "scope": "space"
+          }
+        ],
+        "contradiction": {
+          "acknowledged_at": 1000,
+          "evidence": "authenticated-peer-comparison",
+          "evidence_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "fault": {
+            "last_before": 6,
+            "party": "member",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "guidance": "The other members can go on in a new space without it."
+        },
+        "evidence_gaps": [
+          {
+            "acknowledged_at": null,
+            "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "recovered_from": {
+          "agreed": 6,
+          "carried": [
+            {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 5,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "excluded": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.recovery/1"
   },
   "space.remove": {
     "operation": "space.remove",
