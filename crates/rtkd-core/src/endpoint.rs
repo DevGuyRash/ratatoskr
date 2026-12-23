@@ -574,6 +574,14 @@ impl EndpointRuntime {
         let _ = self.custodian.set(custodian);
         self
     }
+    /// The custodian of the system install this daemon belongs to, if it does.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+        match self.custodian.get() {
+            Some(crate::custody::Separated::Service(peer)) => Some(peer),
+            _ => None,
+        }
+    }
     #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
     pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
         self.custodian.get()
@@ -590,10 +598,7 @@ impl EndpointRuntime {
             return Ok(Some(configured.to_owned()));
         }
         #[cfg(target_os = "linux")]
-        if matches!(
-            self.separated_custodian(),
-            Some(crate::custody::Separated::Service(_))
-        ) {
+        if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
         Ok(None)
