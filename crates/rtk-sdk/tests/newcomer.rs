@@ -2445,6 +2445,42 @@ async fn a_removed_device_joins_the_same_space_again() {
     t.close(vec![c, d]).await;
 }
 
+/// Leaving is asked for once per stay (§12.4): Carol leaves, is admitted again, and leaves again.
+/// The first leave, long carried out, does not answer for the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joined_again_can_leave_again() {
+    let t = team(10_281).await;
+    let (carol, mut c) = carol_of(&t, 10_283).await;
+    let mut before = None;
+    for _ in 0..2 {
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        assert_eq!(t.state(&carol).await, SpaceState::Active);
+        let leave = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(t.state(&carol).await, SpaceState::Leaving);
+        assert_ne!(before.replace(leave), Some(leave));
+        // Asking twice is one leave.
+        let repeated = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(repeated, leave);
+        c.flush();
+        eventually(&carol.endpoint, || async {
+            t.state(&carol).await == SpaceState::Removed
+        })
+        .await;
+        for member in [&t.alice, &t.bob] {
+            eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(t.space).await.unwrap();
+                !info.members.contains(&carol.principal)
+            })
+            .await;
+        }
+        c.close().await;
+        c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+        c.connected(WAIT).await.unwrap();
+    }
+    t.close(vec![c]).await;
+}
+
 /// Carol knows who Alice is, and never got the org's word on where Alice keeps her keys. Alice's
 /// right to invite needs it (§25 F1), so her admission of Dave presents it: Carol follows a commit
 /// everybody else accepts.

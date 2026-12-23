@@ -1471,7 +1471,11 @@ impl Endpoint {
             let mut record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
             let key = rtk_codec::to_vec(&(space, principal))?;
-            if let Some(id) = ctx.tx.get("outgoing-space-leave", &key)? {
+            // Asked again before a peer committed it, this is the same leave. One from an earlier
+            // stay is over: this device was removed then and has joined again.
+            if record.state == crate::SpaceState::Leaving
+                && let Some(id) = ctx.tx.get("outgoing-space-leave", &key)?
+            {
                 return Ok(id);
             }
             space::require_sendable(&record)?;
