@@ -46,8 +46,11 @@ pub struct BridgeConfig {
     pub workspace: String,
     /// The conversation on the platform that attachments of this bridge mirror.
     pub target: String,
-    /// The custodian handle of the platform credential.
-    pub credential: SecretHandleId,
+    /// The custodian handle of the platform credential. A bridge that has none yet runs, so that
+    /// its operator can create one through its local API, and takes the handle the operator then
+    /// configures under the platform's name in the daemon configuration's `credentials`.
+    #[serde(default)]
+    pub credential: Option<SecretHandleId>,
     /// GitHub only: the operator attests the repository is private.
     #[serde(default)]
     pub private_repository: bool,
@@ -84,6 +87,18 @@ impl Role {
         Ok(crate::endpoint::EnrollAs::Bridge(
             self.config.operator_party()?,
         ))
+    }
+    /// The credential's handle: the provisioned one, or the one configured since.
+    fn credential(&self, context: &DispatchContext) -> Result<SecretHandleId> {
+        if let Some(handle) = self.config.credential {
+            return Ok(handle);
+        }
+        let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
+        config
+            .credentials()
+            .get(self.platform.as_str())
+            .copied()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "bridge credential handle"))
     }
     /// The platform this process serves, or the exact refusal for one this build cannot.
     pub fn platform(&self) -> Result<rtk_bridges::Platform> {
@@ -232,7 +247,7 @@ async fn round<G: Gate + 'static>(
     let platform = role.platform()?;
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
-    let handle = role.config.credential;
+    let handle = role.credential(context)?;
     let record = secret_state::load(&context.state_dir, handle)?;
     let (profile, origin) = profile(&record, "send")?;
     let transport = Arc::new(CustodianPlatform::with_gate(

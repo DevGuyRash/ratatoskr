@@ -66,6 +66,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// The classes in force now. A system install verifies its custodian's construction afresh
+    /// (§17.5), so damage, or a repair, shows at the next question.
+    pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
+        #[cfg(target_os = "linux")]
+        if let Some(CustodianPeer::Service(peer)) = &self.custodian {
+            let veiled = self
+                .classes
+                .unavailable
+                .iter()
+                .any(|capability| capability.to_string() == "secret.veiled");
+            match peer.classes(veiled).await {
+                Ok(classes) => return classes,
+                Err(error) => tracing::warn!(%error, "installed custodian classes"),
+            }
+        }
+        self.classes.clone()
+    }
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {

@@ -51,6 +51,10 @@ pub struct Cli {
     /// State directory used when a daemon is started by this invocation.
     #[arg(long, global = true, env = "RTK_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Operate this service of the Linux system install (`endpoint` or `bridge-<platform>`) as
+    /// its operator: socket, credential and identities come from the installation.
+    #[arg(long, global = true, env = "RTK_SERVICE", conflicts_with_all = ["start_daemon", "api_token_stdin"])]
+    pub service: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
     #[arg(long, global = true, conflicts_with = "start_daemon")]
     pub api_token_stdin: bool,
@@ -375,10 +379,20 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
+    /// Install, upgrade or remove the Linux system install, as root. The options after it are
+    /// those of `rtkd install --system`: `--operator`, `--distribution`, `--release-signer`,
+    /// `--conformance`, `--bridge`, `--network`, `--broker`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        requires = "system",
+        value_name = "INSTALLER OPTIONS"
+    )]
+    pub installer: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args, Debug)]
@@ -1159,6 +1173,83 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
     read_trust_bundle(&path)
+}
+
+/// How this account operates a service of the Linux system install (§17.5).
+#[cfg(target_os = "linux")]
+use rtkd_core::service::Access;
+#[cfg(not(target_os = "linux"))]
+struct Access {
+    socket: PathBuf,
+    server_uid: u32,
+    custodian_uid: u32,
+    authorization: Zeroizing<String>,
+}
+fn installed_service(name: &str) -> rtkd_core::Result<Access> {
+    #[cfg(target_os = "linux")]
+    {
+        Access::load(rtkd_core::service::Service::parse(name)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        Err(rtkd_core::Error::refused(
+            Outcome::CapabilityAbsent,
+            "system service installation on this platform",
+        ))
+    }
+}
+
+/// `rtk install --system` is the native installer in `rtkd`, run here by the same user with the
+/// same options: root installs, anyone else is refused before anything changes.
+#[cfg(target_os = "linux")]
+async fn install_system(options: &[std::ffi::OsString]) -> Value {
+    let run = tokio::process::Command::new(crate::daemon_binary())
+        .args(["install", "--system"])
+        .args(options)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+    let Ok(output) = run else {
+        return reported(
+            OperationId::Install,
+            Outcome::TargetUnavailable,
+            Some("rtkd is not beside this command"),
+        );
+    };
+    if output.status.success() {
+        return ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            });
+    }
+    // The installer ends with `outcome: reason`; anything a system tool said comes before it.
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let last = diagnostics.trim_end().lines().last().unwrap_or_default();
+    match last.split_once(": ") {
+        Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
+            if let Some((before, _)) = diagnostics.trim_end().rsplit_once('\n') {
+                eprintln!("{before}");
+            }
+            reported(
+                OperationId::Install,
+                outcome.parse().unwrap_or(Outcome::Failed),
+                Some(reason),
+            )
+        }
+        _ => {
+            eprint!("{diagnostics}");
+            reported(OperationId::Install, Outcome::Failed, Some("installer"))
+        }
+    }
 }
 
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
@@ -2188,6 +2279,7 @@ async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
     route: &str,
+    installed_custodian: Option<u32>,
 ) -> Result<IngestAnswer, SurfaceError> {
     // Explicit operator provisioning remains authoritative. Otherwise the authenticated
     // daemon's direct-custodian plan uses its one-shot, owner-only token handoff.
@@ -2222,8 +2314,17 @@ async fn stream_secret_plan(
         .open(&token_path)
         .map_err(|_| SurfaceError::Authentication)?;
     let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
+    // An installed custodian leaves the token in a directory of its own, which this account can
+    // neither list nor write; its socket admits this account alone.
     #[cfg(unix)]
-    if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o777 != 0o600 {
+    let handed = match installed_custodian {
+        Some(custodian) => metadata.uid() == custodian && metadata.mode() & 0o022 == 0,
+        None => {
+            metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o777 == 0o600
+        }
+    };
+    #[cfg(unix)]
+    if !handed {
         return Err(SurfaceError::Authentication);
     }
     if !metadata.is_file() || metadata.len() > 4096 {
@@ -2233,14 +2334,16 @@ async fn stream_secret_plan(
     file.take(4096)
         .read_to_string(&mut token)
         .map_err(|_| SurfaceError::Authentication)?;
-    std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    if installed_custodian.is_none() {
+        std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    }
     stream_secret_plan_to(
         value,
         plan,
         route,
         &token,
         &trusted_socket,
-        expected_uid_from_environment(),
+        installed_custodian.unwrap_or_else(expected_uid_from_environment),
     )
     .await
 }
@@ -2464,6 +2567,15 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    #[cfg(target_os = "linux")]
+    if let Command::Install(args) = &cli.command
+        && args.system
+        && args.args.is_none()
+    {
+        let value = install_system(&args.installer).await;
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -2478,10 +2590,24 @@ where
         }
     };
     let operation = invocation.operation;
-    let socket = cli
-        .socket
-        .clone()
-        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let installed = match cli.service.as_deref().map(installed_service).transpose() {
+        Ok(installed) => installed,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    let socket = match (&installed, &cli.socket) {
+        (Some(installed), _) => installed.socket.clone(),
+        (None, Some(socket)) => socket.clone(),
+        (None, None) => socket_from_environment(cli.state_dir.as_deref()),
+    };
+    let server_uid = installed
+        .as_ref()
+        .map_or_else(expected_uid_from_environment, |installed| {
+            installed.server_uid
+        });
     // §4.4: the workspace identity is checked before anything else runs. Only enrolling the
     // workspace as a new device proceeds on a machine it is not bound to, and the workspace
     // acts only through the daemon of the device it refers to.
@@ -2611,7 +2737,9 @@ where
             }
         };
     }
-    let authorization = if cli.api_token_stdin {
+    let authorization = if let Some(installed) = &installed {
+        Some(installed.authorization.clone())
+    } else if cli.api_token_stdin {
         match auth_from_stdin() {
             Ok(value) => Some(value),
             Err(error) => {
@@ -2625,11 +2753,7 @@ where
     };
     let mut lease = None;
     let client = if let Some(authorization) = authorization {
-        SurfaceClient::new(
-            socket,
-            expected_uid_from_environment(),
-            authorization.as_str().to_owned(),
-        )
+        SurfaceClient::new(socket, server_uid, authorization.as_str().to_owned())
     } else if cli.start_daemon || operation == OperationId::Up {
         let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
         let state =
@@ -2654,7 +2778,7 @@ where
             }
         }
     } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+        SurfaceClient::new(socket, server_uid, "")
     } else {
         let value = reported(
             operation,
@@ -2796,7 +2920,8 @@ where
             } else {
                 "imports"
             };
-            match stream_secret_plan(secret_value, &plan, route).await {
+            let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
+            match stream_secret_plan(secret_value, &plan, route, custodian).await {
                 Ok(answer) => {
                     if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
                         value = reported(operation, error.outcome(), Some("custodian ingestion"));
@@ -2975,6 +3100,7 @@ mod tests {
             kt_trust: None,
             system: false,
             args: None,
+            installer: Vec::new(),
         })
         .unwrap();
         assert_eq!(invocation.operation, OperationId::Install);

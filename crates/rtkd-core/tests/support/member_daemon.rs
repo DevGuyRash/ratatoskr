@@ -80,6 +80,10 @@ impl Daemon {
         if let Some(keys) = keys {
             runtime = runtime.with_key_store(keys);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(CustodianPeer::Service(peer)) = &custodian {
+            runtime = runtime.with_installed_custodian(peer.clone());
+        }
         let mut running = vec![DaemonRole::Endpoint];
         if custodian.is_some() {
             running.push(DaemonRole::Custodian);
@@ -92,21 +96,17 @@ impl Daemon {
                 pki.pool.clone(),
             )
             .unwrap(),
-            // A daemon with a custodian role stands for a system install under separate service
-            // identities (PRD §17.5): the custodian is SC-2 and the daemon's own paths are
-            // confined. One without is the user install the other tests use.
+            // An installed custodian's class is read afresh from its construction
+            // (`DispatchContext::current_classes`); the daemon's own paths are mediated, as in
+            // `rtkd run`. One without a custodian is the user install the other tests use.
             classes: ClassReport {
                 construction_id: None,
                 enforcement: if custodian.is_some() {
-                    rtk_types::EnforcementClass::X2
+                    rtk_types::EnforcementClass::X1
                 } else {
                     rtk_types::EnforcementClass::X0
                 },
-                custodian: if custodian.is_some() {
-                    rtk_types::CustodianClass::Sc2
-                } else {
-                    rtk_types::CustodianClass::Sc3
-                },
+                custodian: rtk_types::CustodianClass::Sc3,
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,

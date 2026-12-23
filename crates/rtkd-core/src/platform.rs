@@ -57,20 +57,25 @@ pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
     #[cfg(target_os = "linux")]
     {
         host.sandbox = launcher.probe()?;
-        host.container_detected = Path::new("/.dockerenv").exists()
-            || Path::new("/run/.containerenv").exists()
-            || std::fs::read_to_string("/run/systemd/container")
-                .is_ok_and(|s| !s.trim().is_empty())
-            || container_evidence(
-                &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
-                &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
-                &std::fs::read_to_string("/proc/1/comm").unwrap_or_default(),
-            );
+        host.container_detected = container_detected();
         host.cgroup_delegated = probe_cgroup();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = launcher;
     Ok(host)
+}
+/// Whether this host shows signs of being a container, where the §17.5 container row applies
+/// instead of the local-install ones.
+#[cfg(target_os = "linux")]
+pub(crate) fn container_detected() -> bool {
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::fs::read_to_string("/run/systemd/container").is_ok_and(|s| !s.trim().is_empty())
+        || container_evidence(
+            &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+            &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+            &std::fs::read_to_string("/proc/1/comm").unwrap_or_default(),
+        )
 }
 #[cfg(target_os = "linux")]
 fn container_evidence(cgroup: &str, mountinfo: &str, pid_one: &str) -> bool {
@@ -264,6 +269,41 @@ impl PlatformReport {
         }
     }
 }
+/// `report` as the local API states it, with what S2 it leaves unavailable, and veiled use when
+/// the custodian has no T-CELL (§7.11).
+#[cfg(any(unix, windows))]
+pub fn class_report(
+    report: &PlatformReport,
+    veiled_unavailable: bool,
+) -> Result<rtk_api::dto::ClassReport> {
+    let s2: &[&str] = if report.require_s2().is_err() {
+        &["secret.s2.bound", "secret.s2.contained"]
+    } else {
+        &[]
+    };
+    let veiled: &[&str] = if veiled_unavailable {
+        &["secret.veiled"]
+    } else {
+        &[]
+    };
+    Ok(rtk_api::dto::ClassReport {
+        construction_id: Some(report.construction_id.to_owned()),
+        enforcement: report.x.class,
+        custodian: report.sc.class,
+        controller: report.cc.class,
+        delegate: report.delegate.class,
+        basis: rtk_api::dto::ClassBasis::Declared,
+        s2_guidance: report.s2_guidance.map(str::to_owned),
+        unavailable: s2
+            .iter()
+            .chain(veiled)
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| Error::malformed("unavailable capability"))
+            })
+            .collect::<Result<_>>()?,
+    })
+}
 fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
     ClassReport {
         class,
@@ -344,7 +384,7 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     let sc2_reason: String = match (host.platform, install) {
         (_, InstallType::Container) => "separate-container custodian construction is not built".into(),
         (Platform::Linux, InstallType::User) => x2_reason.clone(),
-        (Platform::Linux, InstallType::System) => "dedicated rtk-custodian peer and private key store not established; system installation is gated in this build".into(),
+        (Platform::Linux, InstallType::System) => "dedicated rtk-custodian peer and private key store not established".into(),
         (Platform::MacOs, InstallType::User) => "macOS user installs cannot separate custody from same-user agents".into(),
         (Platform::Windows, InstallType::User) => "Windows user installs cannot separate custody from same-user agents".into(),
         (Platform::MacOs, _) => "macOS dedicated launchd custodian construction is not built".into(),

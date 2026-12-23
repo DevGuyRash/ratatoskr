@@ -15,8 +15,8 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match config.broker_endpoint() {
-                    Some(origin) => Some(origin.to_owned()),
+                let origin = match endpoint.remote_broker(&config)? {
+                    Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
                 origin
@@ -216,8 +216,8 @@ pub(super) async fn dispatch(
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match config.broker_endpoint() {
-        Some(origin) => origin.to_owned(),
+    let origin = match endpoint.remote_broker(&config)? {
+        Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
             .await?
@@ -293,11 +293,11 @@ fn link_view(
 ///
 /// A caller with a separated custodian ([`rtk_sdk::links::BrokerClient::shorten_link`] takes the
 /// [`rtk_sdk::ExternalSystem`] that uses it) attaches its shortener after the link is live; this
-/// build assembles neither the system-install separation nor a remote custodian.
+/// daemon does not drive that call yet, whichever custodian it has.
 fn shortener_refusal(
     shortener: &rtk_api::dto::ShortenerInput,
     input: &rtk_api::dto::LinkCreateRequest,
-    context: &DispatchContext,
+    classes: &rtk_api::dto::ClassReport,
 ) -> Error {
     let spec = match u32::try_from(shortener.max_visits) {
         Ok(max_visits) => rtk_sdk::links::ShortenSpec {
@@ -311,8 +311,8 @@ fn shortener_refusal(
     if let Err(error) = spec.check(input.level, input.verb) {
         return domain(error);
     }
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -321,7 +321,7 @@ fn shortener_refusal(
     }
     Error::refused(
         Outcome::CapabilityAbsent,
-        "a shortener needs a separated custodian construction this build lacks",
+        "this daemon does not call a shortener through its custodian yet",
     )
 }
 
@@ -338,7 +338,11 @@ async fn create(
         ));
     }
     if let Some(shortener) = &input.shortener {
-        return Err(shortener_refusal(shortener, &input, context));
+        return Err(shortener_refusal(
+            shortener,
+            &input,
+            &context.current_classes().await,
+        ));
     }
     // Levels L0 to L2 are the broker's own; L3 is served through a named gateway.
     if !matches!(

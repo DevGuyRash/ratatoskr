@@ -439,7 +439,7 @@ async fn restore(
         .decode()
         .map_err(|_| Error::malformed("custody backup"))?;
     let connection = peer(&context)?.http_creator(endpoint.principal()).await?;
-    let plan = stage_restore(connection.socket(), connection.token(), &backup).await?;
+    let plan = stage_restore(&connection, &backup).await?;
     crate::api::completed(
         OperationId::SecretRestore,
         handoff(&connection, plan.request, None)?,
@@ -448,22 +448,24 @@ async fn restore(
 
 /// The handoff the CLI streams a value or recovery key through, straight to the custodian:
 /// its socket and request, with the creator channel's token beside the socket, readable only
-/// by this user.
+/// by this user. A system install's custodian, in whose directory the socket is, put it there.
 fn handoff(
     connection: &crate::custody::CreatorConnection,
     request: rtk_types::RequestId,
     proposal: Option<rtk_types::ProposalId>,
 ) -> Result<rtk_api::dto::SecretIngestPlan> {
-    let mut token_file =
-        rtk_crypto::private_fs::create(connection.socket().with_extension("token"))?;
-    token_file.write_all(
-        connection
-            .token()
-            .authorization_header()
-            .as_str()
-            .as_bytes(),
-    )?;
-    token_file.sync_all()?;
+    if connection.hands_off() {
+        let mut token_file =
+            rtk_crypto::private_fs::create(connection.socket().with_extension("token"))?;
+        token_file.write_all(
+            connection
+                .token()
+                .authorization_header()
+                .as_str()
+                .as_bytes(),
+        )?;
+        token_file.sync_all()?;
+    }
     Ok(rtk_api::dto::SecretIngestPlan {
         custodian_socket: connection.socket().to_string_lossy().into_owned(),
         request,
@@ -472,12 +474,11 @@ fn handoff(
 }
 
 async fn stage_restore(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     backup: &rtk_proto::CustodyBackup,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
     let body = serde_json::to_vec(backup).map_err(|_| Error::malformed("custody backup"))?;
-    custodian_request(socket, token, "/v1/restores", body).await
+    custodian_request(connection, "/v1/restores", body).await
 }
 
 async fn prepare_put(
@@ -819,7 +820,7 @@ async fn prepare_put(
     drop(_write);
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
-    let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
+    let plan = prepare_import(&connection, &import).await?;
     let plan = handoff(&connection, plan.request, Some(proposal.id))?;
     crate::api::completed(
         OperationId::SecretPut,
@@ -828,19 +829,17 @@ async fn prepare_put(
 }
 
 async fn prepare_import(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     import: &crate::ingest_http::HttpImport,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
     let body =
         serde_json::to_vec(import).map_err(|_| Error::malformed("secret import metadata"))?;
-    custodian_request(socket, token, "/v1/imports", body).await
+    custodian_request(connection, "/v1/imports", body).await
 }
 
 /// POST `body` to the custodian's creator listener and read the plan it answers.
 async fn custodian_request(
-    socket: &Path,
-    token: &rtk_ipc::ClientToken,
+    connection: &crate::custody::CreatorConnection,
     route: &str,
     body: Vec<u8>,
 ) -> Result<crate::ingest_http::HttpImportPlan> {
@@ -848,19 +847,19 @@ async fn custodian_request(
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
-    let stream = rtk_ipc::connect_stream(socket).await?;
+    let stream = rtk_ipc::connect_stream(connection.socket()).await?;
     let peer = rtk_ipc::peer_credentials(&stream)?;
-    if peer.uid != rtk_ipc::current_user_id() {
+    if peer.uid != connection.uid() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "custodian creator peer",
         ));
     }
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "custodian import channel"))?;
     let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let _ = connection.await;
+        let _ = driver.await;
     }));
     let request = Request::builder()
         .method("POST")
@@ -869,7 +868,7 @@ async fn custodian_request(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(
             http::header::AUTHORIZATION,
-            token.authorization_header().as_str(),
+            connection.token().authorization_header().as_str(),
         )
         .body(Full::new(Bytes::from(body)))
         .map_err(|_| Error::malformed("custodian import request"))?;

@@ -91,7 +91,43 @@ fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
 pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> {
     let client = runtime.sequencer().await?;
     let authority = authority_key(runtime)?;
-    maintain_with(runtime.endpoint(), &client, authority.as_ref()).await
+    // A custodian that cannot be described now keeps what KT says of it.
+    #[cfg(target_os = "linux")]
+    let custodian = match runtime.installed_custodian() {
+        Some(custodian) => custodian
+            .certify(runtime.endpoint())
+            .await
+            .inspect_err(
+                |error| tracing::warn!(target: "rtk_service", %error, "installed custodian"),
+            )
+            .ok()
+            .map(|()| custodian),
+        None => None,
+    };
+    let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
+    // The class waits for what KT holds, whoever publishes this principal's entry.
+    #[cfg(target_os = "linux")]
+    if let Some(custodian) = custodian {
+        let current: KtCurrent = client
+            .request(
+                &KtRead {
+                    principal: runtime.principal(),
+                },
+                REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(domain)?;
+        let carried = match current.entry {
+            Some(entry) => runtime
+                .endpoint()
+                .custodian_published(entry)
+                .await
+                .map_err(domain)?,
+            None => false,
+        };
+        custodian.publication(carried);
+    }
+    published
 }
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.

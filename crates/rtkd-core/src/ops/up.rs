@@ -13,9 +13,12 @@ pub(super) async fn dispatch(
         endpoint.set_display_name(display_name)?;
     }
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let broker = input.broker.as_deref().or(config.broker_endpoint());
+    let broker = match input.broker {
+        Some(broker) => Some(broker),
+        None => endpoint.remote_broker(&config)?,
+    };
     let embedded_broker = if let Some(broker) = broker {
-        if let Err(error) = endpoint.start_remote_broker(broker).await {
+        if let Err(error) = endpoint.start_remote_broker(&broker).await {
             return crate::api::reported(
                 operation,
                 error.outcome(),
@@ -35,6 +38,16 @@ pub(super) async fn dispatch(
         }
         true
     };
+    // Publish what the installed custodian earns now rather than at the next maintenance round:
+    // S2 waits for it (§25 F2).
+    #[cfg(target_os = "linux")]
+    if matches!(
+        &context.custodian,
+        Some(crate::custody::CustodianPeer::Service(_))
+    ) && let Err(error) = crate::identity::maintain(&endpoint).await
+    {
+        tracing::warn!(target: "rtk_service", %error, "custodian publication waits for the next maintenance round");
+    }
     let (_space, info) = endpoint.ensure_solo().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,
@@ -51,7 +64,7 @@ pub(super) async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
-            classes: context.classes.clone(),
+            classes: context.current_classes().await,
         },
     )
 }

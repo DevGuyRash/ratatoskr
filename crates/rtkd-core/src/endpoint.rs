@@ -62,6 +62,10 @@ pub struct EndpointRuntime {
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
+    /// The custodian a system install runs beside this endpoint, whose key and conformance the
+    /// identity maintenance publishes (§4.1, §25 F2).
+    #[cfg(target_os = "linux")]
+    custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
@@ -451,9 +455,71 @@ impl EndpointRuntime {
             keystore: None,
             extensions: None,
             policy_keys: Default::default(),
+            #[cfg(target_os = "linux")]
+            custodian: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
+    }
+
+    /// Publish `custodian` as this device's from now on.
+    #[cfg(target_os = "linux")]
+    pub fn with_installed_custodian(self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+        // A runtime has one custodian for its life.
+        let _ = self.custodian.set(custodian);
+        self
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+        self.custodian.get()
+    }
+    /// The remote broker this daemon attaches to, if any: the one its configuration names, or
+    /// the one an installed service's administrator provisioned for it.
+    pub fn remote_broker(&self, config: &crate::config::DaemonConfig) -> Result<Option<String>> {
+        if let Some(configured) = config.broker_endpoint() {
+            return Ok(Some(configured.to_owned()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.installed_custodian().is_some() {
+            return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
+        }
+        Ok(None)
+    }
+
+    /// Attach an installed service to the remote broker its administrator provisioned, at every
+    /// start and without a session behind it, trying again until it can or `stop` is cancelled;
+    /// the broker client then keeps the session. The custodian's class waits for this
+    /// principal's KT entry, so the identity is maintained at once.
+    #[cfg(target_os = "linux")]
+    pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
+        let mut wait = std::time::Duration::from_secs(1);
+        loop {
+            let attached = match load_remote_provision(&self.state_dir) {
+                Ok(Some(remote)) => self.start_remote_broker(&remote.endpoint).await,
+                // An embedded broker was resumed, or waits for the operator's `rtk up`.
+                Ok(None) => {
+                    let _ = crate::identity::maintain(self).await;
+                    return;
+                }
+                Err(error) => Err(error),
+            };
+            match attached {
+                Ok(()) => match crate::identity::maintain(self).await {
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(target: "rtk_service", %error, "identity publication; trying again");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "broker attachment; trying again");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        }
     }
 
     /// This runtime with the key store its bridge signer is kept in. A runtime assembled around
@@ -988,7 +1054,12 @@ impl EndpointRuntime {
                 ));
             }
         }
-        self.ensure_solo().await?;
+        // A solo space admits only a principal-held key custody (PRD §4.3), which a bridge, a
+        // service whose keys its operator holds, does not have.
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        if identity.credential.statement.kind != PrincipalKind::Service {
+            self.ensure_solo().await?;
+        }
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
         // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
@@ -1158,8 +1229,12 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let provision: RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
-        .map_err(|_| Error::malformed("remote broker provisioning"))?;
+    decode_remote_provision(&bytes).map(Some)
+}
+
+pub(crate) fn decode_remote_provision(bytes: &[u8]) -> Result<RemoteBrokerProvision> {
+    let provision: RemoteBrokerProvision =
+        rtk_codec::from_slice(bytes).map_err(|_| Error::malformed("remote broker provisioning"))?;
     if provision.endpoint.len() > 2048
         || provision.ca.is_empty()
         || provision.ca.len() > 64 * 1024
@@ -1174,7 +1249,7 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
     if destination.protocol() != rtk_net::Protocol::Wss || path.path() != "/v1/ws" {
         return Err(Error::malformed("remote broker endpoint"));
     }
-    Ok(Some(provision))
+    Ok(provision)
 }
 
 fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
