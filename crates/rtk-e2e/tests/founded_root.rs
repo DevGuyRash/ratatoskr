@@ -21,6 +21,18 @@ fn step(
     confirm: bool,
     failpoint: Option<&str>,
 ) -> Result<Vec<Value>, String> {
+    let (printed, refused) = watched(rtkd, args, carried, confirm, failpoint);
+    refused.map_or(Ok(printed), Err)
+}
+
+/// [`step`], with what it printed even when it then refused.
+fn watched(
+    rtkd: &Path,
+    args: &[&str],
+    carried: Option<&str>,
+    confirm: bool,
+    failpoint: Option<&str>,
+) -> (Vec<Value>, Option<String>) {
     let mut command = Command::new(rtkd);
     command.arg("org-root").args(args).env_clear();
     if let Some(failpoint) = failpoint {
@@ -48,11 +60,22 @@ fn step(
         }
     }
     let output = child.wait_with_output().unwrap();
-    if output.status.success() {
-        Ok(printed)
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
-    }
+    let refused =
+        (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned());
+    (printed, refused)
+}
+
+/// The principals `list` names under `field`, each with its kind and when it was enrolled.
+fn named<'a>(list: &'a Value, field: &str) -> Vec<&'a str> {
+    list[field]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| {
+            assert!(member["enrolled"].is_string() && member["kind"].is_string());
+            text(&member["principal"])
+        })
+        .collect()
 }
 
 async fn reply(daemon: &Daemon, args: &[&str]) -> Value {
@@ -243,22 +266,11 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let [list, pin] = printed.as_slice() else {
         panic!("the list and what to pin: {printed:?}")
     };
-    let named = |field: &str| -> Vec<&str> {
-        list[field]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|member| {
-                assert!(member["enrolled"].is_string() && member["kind"].is_string());
-                text(&member["principal"])
-            })
-            .collect()
-    };
-    let members = named("members");
+    let members = named(list, "members");
     assert_eq!(members.len(), 3, "{list}");
     assert!(members.contains(&prompt.principal.as_str()));
     assert!(members.contains(&late.principal.as_str()));
-    assert_eq!(named("left_out"), [intruder.principal.as_str()]);
+    assert_eq!(named(list, "left_out"), [intruder.principal.as_str()]);
     let told = text(&pin["fingerprint"]);
 
     // The operator's daemon goes on under the new root, and so does a member who pinned it.
@@ -316,4 +328,15 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
         "hello, I am new here",
     )
     .await;
+
+    // Another theft would find the same members, and nobody who was left out.
+    drop(operator.process.take());
+    let (printed, refused) = watched(&rtkd, &replace, None, false, None);
+    assert!(refused.is_some());
+    let members = named(&printed[0], "members");
+    assert_eq!(members.len(), 4, "{printed:?}");
+    for member in [&prompt, &late, &newcomer] {
+        assert!(members.contains(&member.principal.as_str()));
+    }
+    assert!(!members.contains(&intruder.principal.as_str()));
 }
