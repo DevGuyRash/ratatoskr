@@ -462,12 +462,12 @@ impl SecretBox {
 
 /// Wait until the room was told of `count` secrets that its receiver's custodian holds.
 #[cfg(target_os = "linux")]
-async fn held(fixture: &secret::Fixture, count: usize) -> Vec<MessageView> {
+async fn notices(fixture: &secret::Fixture, count: usize) -> Vec<MessageView> {
     tokio::time::timeout(support::WAIT, async {
         loop {
-            let notices = search(&fixture.daemon, fixture.up.solo.space, "custodian").await;
-            if notices.len() >= count {
-                break notices;
+            let found = search(&fixture.daemon, fixture.up.solo.space, "custodian").await;
+            if found.len() >= count {
+                break found;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -515,7 +515,7 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
         .await;
     assert!(status.success(), "{revoked}");
     fixture.restart(None).await;
-    held(&fixture, 2).await;
+    notices(&fixture, 2).await;
     tokio::time::timeout(support::WAIT, async {
         while records(&fixture) != 2 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -548,8 +548,7 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     );
 
     // The room learns that a value is held and which proposal activates it, never the value.
-    let notices = search(&fixture.daemon, space, "custodian").await;
-    let text = notices[0].text.clone().unwrap();
+    let text = notices(&fixture, 1).await[0].text.clone().unwrap();
     assert!(
         !text
             .as_bytes()
@@ -641,7 +640,7 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         started.elapsed()
     );
     // It is redeemed and announced with nobody there to be told.
-    held(&fixture, 2).await;
+    notices(&fixture, 2).await;
     assert_eq!(records(&fixture), before + 1);
     // The box's two uses are gone.
     let late = boxed.post(&fixture, b"one too many").await;
