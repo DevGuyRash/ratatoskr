@@ -883,7 +883,10 @@ fn plan(
             .map(|join| join.threads.clone())
             .unwrap_or_default(),
         enrollment_org: match input.enroll {
-            Some(_) => Some(ctx.identity()?.credential.statement.org),
+            Some(enroll) => {
+                crate::link_enroll::check_spec(ctx, enroll, input.expiry)?;
+                Some(ctx.identity()?.credential.statement.org)
+            }
             None => None,
         },
         receiver: extras.receiver.clone(),

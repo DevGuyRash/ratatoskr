@@ -58,6 +58,22 @@ pub struct LinkEnrollInput {
     pub principal: super::TicketPrincipal,
     /// Compare a short code with the enrolling device first. A human's link always asks for it.
     pub approve_on_redeem: bool,
+    /// For an agent the org manages: the ticket its enrollment service issued to an operator
+    /// (§4.2). The link hands it over, and the agent redeems it at that service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ticket: Option<OrgTicketInput>,
+}
+
+/// The org's own enrollment ticket. The link lasts no longer than the ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrgTicketInput {
+    #[schemars(
+        description = "Canonical RCE artifact: EnrollmentTicket, as the service issued it."
+    )]
+    pub ticket: super::Rce<rtk_identity::EnrollmentTicket>,
+    /// The bearer secret that opens it, which never travels in a request body.
+    pub bearer_transfer: TransferId,
 }
 
 /// How a join link admits, and what its guests may do (§13.5). A guest reads every thread of the
