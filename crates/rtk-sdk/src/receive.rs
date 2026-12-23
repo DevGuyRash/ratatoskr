@@ -1768,11 +1768,23 @@ fn foreign_delivery(
     // A commit travels under a membership header. MLS says which one it really is, and the two
     // must agree. Each delivery is processed once: decrypting consumes its ratchet key.
     let labeled_commit = header.statement.op_class == OpClass::Membership;
+    // Whether it is in the clear is the group's and the kind's to say (§6.2), before anything is
+    // read of it. A commit is a control, which never is.
+    let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
     let processed = with_savepoint(tx, || {
+        if clear {
+            is_commit = Some(false);
+            let (plaintext, sender) = crate::transparent::open(ctx, space_id, &header, &mls)?;
+            return Ok(Decrypted::Application(Box::new((
+                Zeroizing::new(plaintext),
+                header.aad()?,
+                sender,
+            ))));
+        }
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
@@ -1887,7 +1899,7 @@ fn foreign_delivery(
         &aad,
         &plaintext,
     ) {
-        Ok(opened) => opened,
+        Ok(opened) => opened.in_the_clear(clear),
         Err(error) => {
             return Ok(Processed::Done(deny(
                 ctx,
@@ -2126,16 +2138,24 @@ pub struct HistoryEntry {
     pub thread: rtk_types::ThreadId,
     /// Where it stands.
     pub status: HistoryStatus,
+    /// It travelled in the clear: its space's host can read it (§3.5).
+    pub host_readable: bool,
 }
 
 impl HistoryEntry {
-    pub(crate) fn of(record: MessageRecord) -> Self {
-        HistoryEntry {
+    /// The row of `record`, a message of `space`.
+    pub(crate) fn of(record: MessageRecord, space: Option<&SpaceRecord>) -> Result<Self> {
+        let host_readable = match space {
+            Some(space) => crate::transparent::travels(space, &record.header.statement.kind)?,
+            None => false,
+        };
+        Ok(HistoryEntry {
             message: record.reference(),
             sender: record.sender,
             kind: record.header.statement.kind.clone(),
             at: record.annotation.statement.delivered_at,
             thread: record.header.statement.thread,
+            host_readable,
             status: match record.status {
                 MessageStatus::Validated => HistoryStatus::Validated,
                 MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
@@ -2146,7 +2166,7 @@ impl HistoryEntry {
                 MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
                 MessageStatus::Withheld => HistoryStatus::Withheld,
             },
-        }
+        })
     }
 }
 
@@ -2238,10 +2258,10 @@ impl Endpoint {
         self.run(move |ctx| {
             let rows: Vec<(Vec<u8>, MessageRecord)> =
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
-            Ok(rows
-                .into_iter()
-                .map(|(_, record)| HistoryEntry::of(record))
-                .collect())
+            let space = space::find(ctx.tx, space)?;
+            rows.into_iter()
+                .map(|(_, record)| HistoryEntry::of(record, space.as_ref()))
+                .collect()
         })
         .await
     }
@@ -2250,9 +2270,11 @@ impl Endpoint {
     /// content still requires `body` or the dispatch gates.
     pub async fn history_entry(&self, reference: MessageRef) -> Result<Option<HistoryEntry>> {
         self.run(move |ctx| {
-            Ok(self::message(ctx.tx, reference.space, reference.seq)?
+            let space = space::find(ctx.tx, reference.space)?;
+            self::message(ctx.tx, reference.space, reference.seq)?
                 .filter(|record| record.reference() == reference)
-                .map(HistoryEntry::of))
+                .map(|record| HistoryEntry::of(record, space.as_ref()))
+                .transpose()
         })
         .await
     }

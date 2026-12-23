@@ -708,6 +708,7 @@ fn snapshot_view(
             })
             .collect(),
         at: message.at,
+        host_readable: None,
     })
 }
 

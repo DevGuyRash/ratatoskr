@@ -882,7 +882,12 @@ where
 }
 
 /// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
-async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+async fn feed<P, J>(
+    server: Arc<Server<P, J>>,
+    path: &str,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -899,7 +904,26 @@ where
     let (Some(space), "atom" | "json") = (space, format) else {
         return not_found();
     };
-    let feed = match crate::posts::feed(&server.shared, space).await {
+    let shared = &server.shared;
+    let rate = shared.rates.feeds;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-feed" } else { "feed" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let feed = match crate::posts::feed(shared, space).await {
         Ok(feed) => feed,
         Err(crate::BrokerError::Overloaded { .. }) => {
             return respond(
@@ -1014,7 +1038,9 @@ where
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => {
+            feed(server, path, ip, relayed).await
+        }
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
             link(server, request, ip, relayed).await
         }

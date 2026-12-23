@@ -92,6 +92,7 @@ impl UnvalidatedMessage {
             digest,
             body,
             padded_len: plaintext.len(),
+            host_readable: false,
         })
     }
 }
@@ -103,9 +104,17 @@ pub struct Opened {
     digest: HeaderDigest,
     body: SealedBody,
     padded_len: usize,
+    host_readable: bool,
 }
 
 impl Opened {
+    /// Record that the message travels in the clear in its space, as the pipeline that opened it
+    /// knows from the space and the header's kind (§6.2). Sealed unless it says so.
+    pub fn in_the_clear(mut self, clear: bool) -> Self {
+        self.host_readable = clear;
+        self
+    }
+
     /// The verified annotation.
     pub fn annotation(&self) -> &SignedAnnotation {
         &self.message.annotation
@@ -236,6 +245,7 @@ pub struct ValidatedMessage {
     annotation: SignedAnnotation,
     header: SignedHeader,
     digest: HeaderDigest,
+    host_readable: bool,
     body: SealedBody,
 }
 
@@ -258,6 +268,7 @@ impl ValidatedMessage {
         }
         Ok(ValidatedMessage {
             annotation: opened.message.annotation,
+            host_readable: opened.host_readable,
             header: opened.message.header,
             digest,
             body: opened.body,
@@ -282,6 +293,11 @@ impl ValidatedMessage {
     /// The body.
     pub fn body(&self) -> &SealedBody {
         &self.body
+    }
+
+    /// Whether the message travelled in the clear, so that its space's host can read it (§3.5).
+    pub fn host_readable(&self) -> bool {
+        self.host_readable
     }
 
     /// Whether `dispatch-attempted` must be recorded durably before injection: the message

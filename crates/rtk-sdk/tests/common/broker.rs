@@ -1212,12 +1212,19 @@ where
         if header.sender_device != device {
             return refuse(Outcome::PolicyDenied);
         }
-        let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
-            return refuse(Outcome::Malformed);
+        // A clear message is taken as it comes: what a member makes of it is the members' to
+        // decide, and the real broker's checks have their own tests.
+        let epoch = if let Ok(clear) = rtk_proto::ClearMessage::decode(&send.mls) {
+            clear.epoch()
+        } else {
+            let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
+                return refuse(Outcome::Malformed);
+            };
+            if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
+                return refuse(Outcome::HeaderMismatch);
+            }
+            envelope.epoch
         };
-        if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
-            return refuse(Outcome::HeaderMismatch);
-        }
         let Ok(digest) = send.header.digest() else {
             return refuse(Outcome::Malformed);
         };
@@ -1267,7 +1274,7 @@ where
             }
             SequencerDecision::Accepted(acceptance) => acceptance,
         };
-        if envelope.epoch != log.epoch {
+        if epoch != log.epoch {
             return refuse(Outcome::EpochStale);
         }
         // A claim is fenced by its generation (§14.2).
@@ -1329,14 +1336,14 @@ where
                 delivered_at: now,
                 wake_granted: header.wake_requested.min(WakeLevel::Urgent),
                 header_digest: digest,
-                epoch: envelope.epoch,
+                epoch,
                 franking_tag: rtk_crypto::broker_tag(
                     &self.inner.franking,
                     &header.content_commitment,
                     &FrankingContext {
                         sender: header.sender_device,
                         space: header.space,
-                        epoch: envelope.epoch,
+                        epoch,
                         seq: acceptance.seq,
                     },
                 ),

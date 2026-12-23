@@ -354,6 +354,7 @@ pub async fn dispatch_with_caller(
         | SpaceInvite
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
         | SpaceLegalHoldApply
         | Dm
@@ -364,8 +365,8 @@ pub async fn dispatch_with_caller(
             thread::dispatch(operation, request, context).await
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
+        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
+        | ProgressSend | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,

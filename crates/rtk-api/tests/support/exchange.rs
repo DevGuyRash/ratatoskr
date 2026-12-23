@@ -8,6 +8,8 @@ pub fn exchange(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + '_>> {
     match request {
         Request::InterruptReports(args) => Box::pin(unary::<ops::InterruptReports>(client, args)),
+        Request::SpaceSearch(args) => Box::pin(unary::<ops::SpaceSearch>(client, args)),
+        Request::MessageModerate(args) => Box::pin(unary::<ops::MessageModerate>(client, args)),
         Request::MessageLineage(args) => Box::pin(unary::<ops::MessageLineage>(client, args)),
         Request::BudgetApply(args) => Box::pin(unary::<ops::BudgetApply>(client, args)),
         Request::BudgetGet(args) => Box::pin(unary::<ops::BudgetGet>(client, args)),

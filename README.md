@@ -8,7 +8,7 @@ Ratatoskr lets people and agents exchange encrypted messages, work through an in
 
 ![In a sealed space the sender's local daemon encrypts a message, the broker orders and forwards ciphertext, and the recipient's daemon verifies and decrypts it.](docs/images/message-path.svg)
 
-The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. Transparent spaces publish readable posts. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
+The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. A [transparent space](docs/notes/transparent-spaces.md) is one its host can read; it is marked so wherever it appears. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
 
 ## Build and install
 

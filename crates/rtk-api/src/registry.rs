@@ -239,7 +239,7 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+            SpaceInventory | DisclosureDetail | Evidence | Explain | SpaceSearch => {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
@@ -649,6 +649,7 @@ catalogue! {
     SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
     SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
     SpaceFork: "space.fork", 7, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
@@ -661,13 +662,14 @@ catalogue! {
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
     MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
-    MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
+    MessageRead: "message.read", 3, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
-    MessageSearch: "message.search", 2, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    MessageSearch: "message.search", 3, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    MessageModerate: "message.moderate", 1, MessageModerateRequest => Empty, Write, false, "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.";
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
-    Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
-    InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
+    Inbox: "inbox", 3, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
+    InboxWatch: "inbox.watch", 3, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
     Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
     BudgetApply: "budget.apply", 2, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
@@ -738,8 +740,8 @@ catalogue! {
     LinkCreate: "link.create", 3, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
     LinkGet: "link.get", 3, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 3, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
-    LinkOpen: "link.open", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
-    LinkRedeem: "link.redeem", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkOpen: "link.open", 4, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 4, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
     LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 2, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
     Paste: "paste", 4, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
@@ -798,7 +800,7 @@ catalogue! {
     ReminderSet: "reminder.set", 1, ReminderSetRequest => ReminderView, Write, false, "Set an endpoint-local reminder that fires on this device only; one missed while the device was down fires at restart marked late.";
     ReminderList: "reminder.list", 1, PageRequest => Page<ReminderView>, Read, false, "List this device's reminders with when each fired and whether it fired late.";
     NoticePost: "notice.post", 2, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
-    NoticeList: "notice.list", 2, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
+    NoticeList: "notice.list", 3, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
     Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";

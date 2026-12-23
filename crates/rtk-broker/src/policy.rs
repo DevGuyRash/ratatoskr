@@ -295,6 +295,12 @@ impl SpacePolicy {
                 })
     }
 
+    /// Whether a message of `kind` is in the clear in this space (§6.2): the one rule by which the
+    /// broker takes a message in, and reads it later.
+    pub fn reads(&self, kind: &rtk_types::Kind) -> bool {
+        self.confidentiality == Confidentiality::Transparent && rtk_proto::travels_clear(kind)
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)

@@ -61,6 +61,8 @@ pub struct PreparedGatewayRead {
     pub refs: Vec<rtk_proto::Locator>,
     /// Display metadata only; attachment keys never leave the endpoint through this view.
     pub attachments: Vec<rtk_api::dto::AttachmentInfo>,
+    /// It travelled in the clear: its space's host can read it (§3.5).
+    pub host_readable: bool,
     pub disclosure: GatewayDisclosure,
 }
 impl DelegatedEndpoint {
@@ -191,6 +193,10 @@ impl DelegatedEndpoint {
                             size: a.size,
                         })
                         .collect(),
+                    host_readable: crate::transparent::travels(
+                        &crate::space::load(ctx.tx, message.space)?,
+                        &held.header.statement.kind,
+                    )?,
                     disclosure,
                 }))
             })

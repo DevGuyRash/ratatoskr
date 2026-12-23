@@ -116,7 +116,6 @@ pub(crate) enum Command {
     Send {
         caller: Caller,
         message: SendMessage,
-        content: Content,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
@@ -221,17 +220,6 @@ pub(crate) enum Command {
     },
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
-}
-
-/// What a sent message carries.
-pub(crate) enum Content {
-    /// MLS ciphertext, with its cleartext framing.
-    Sealed(Envelope),
-    /// A message in the clear, checked against its sender's signatures (a transparent space).
-    Clear {
-        body: Box<rtk_proto::SealedBody>,
-        epoch: u64,
-    },
 }
 
 /// A subscription's starting point: the subscriber's place in the roster, and the space's
@@ -1138,11 +1126,10 @@ where
             Command::Send {
                 caller,
                 message,
-                content,
                 parent,
                 reply,
             } => {
-                let result = self.send(caller, message, content, parent).await;
+                let result = self.send(caller, message, parent).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1668,7 +1655,6 @@ where
         &mut self,
         caller: Caller,
         message: SendMessage,
-        content: Content,
         proven_parent: Option<ParentAncestry>,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
@@ -1678,6 +1664,7 @@ where
         let digest = message.header.digest()?;
         let now = self.now();
         let retention_next = self.retention_deadline(&header, now)?;
+        let (epoch, body) = self.read_content(&caller, &message).await?;
         // An operator-installed policy sees the public header and nothing else (§16.1). It runs
         // before the transaction opens, on the compute pool, so that a slow policy never holds
         // the store's writer. It judges every submission, including the retry of one the broker
@@ -1707,15 +1694,6 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
-        // A transparent space takes in the clear what travels that way, and a sealed space takes
-        // nothing in the clear (§6.2).
-        let clear = self.policy.confidentiality == rtk_types::Confidentiality::Transparent
-            && rtk_proto::travels_clear(&header.kind);
-        let (epoch, body) = match content {
-            Content::Sealed(envelope) if !clear => (envelope.epoch, None),
-            Content::Clear { body, epoch } if clear => (epoch, Some(body)),
-            _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
-        };
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -1856,6 +1834,32 @@ where
         let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
         self.publish(acceptance.seq, lease.generation, record).await;
         reply
+    }
+
+    /// Read as much of a message's content as its form lets the broker read: the epoch it was
+    /// written in, and its body where it travels in the clear. Which form it has to have is the
+    /// space's policy and the header's kind to say, never the content; one in the other form is
+    /// refused.
+    async fn read_content(
+        &self,
+        caller: &Caller,
+        message: &SendMessage,
+    ) -> BrokerResult<(u64, Option<rtk_proto::SealedBody>)> {
+        if self.policy.reads(&message.header.statement.kind) {
+            let key = caller.key;
+            let message = message.clone();
+            return run_compute(&self.shared, move || {
+                let clear = rtk_proto::ClearMessage::decode(&message.mls)?;
+                let body = clear.open(&message.header, &key)?;
+                Ok((clear.epoch(), Some(body)))
+            })
+            .await;
+        }
+        let envelope = crate::session::envelope_of(&message.header, &message.mls)?;
+        if envelope.content_type == ContentType::Commit {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        Ok((envelope.epoch, None))
     }
 
     async fn settle_budget(

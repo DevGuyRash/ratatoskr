@@ -774,6 +774,7 @@ fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
             .map_err(|e| Error::from(e.outcome()))?,
         attachments: read.attachments,
         at: read.at,
+        host_readable: Some(read.host_readable),
     })
 }
 fn private_error(error: rtk_sdk::SdkError) -> Error {

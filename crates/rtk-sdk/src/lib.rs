@@ -120,6 +120,7 @@ mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
+mod transparent;
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
@@ -165,6 +166,7 @@ mod reminder;
 pub use reminder::{Reminder, ReminderId};
 mod outbound;
 mod outbox;
+mod posts;
 mod posture;
 mod preflight;
 pub use preflight::{SendPreview, SendPreviewInput};
@@ -267,6 +269,7 @@ pub use ops::{
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
+pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
@@ -285,6 +288,7 @@ pub use reputation::{
     REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
     SignalKind,
 };
+pub use rtk_broker::wire::PostOrder;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,

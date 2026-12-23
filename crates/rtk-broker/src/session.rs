@@ -1718,13 +1718,12 @@ where
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
-            let content = content(shared, &caller, &message).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content,
                 parent: None,
                 reply,
             })
@@ -1734,14 +1733,13 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
-            let content = content(shared, &caller, &message).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content,
                 parent: Some(parent),
                 reply,
             })
@@ -2795,48 +2793,12 @@ where
     })
 }
 
-/// Check a message as far as the broker can before its space decides on it, and read what it
-/// may of its content.
-async fn content<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    message: &SendMessage,
-) -> BrokerResult<crate::space::Content>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    if rtk_proto::ClearMessage::is(&message.mls) {
-        if message.header.statement.sender_device != caller.device {
-            return Err(BrokerError::refused(Outcome::SignatureInvalid));
-        }
-        let key = caller.key;
-        let message = message.clone();
-        return run_compute(shared, move || {
-            let clear = rtk_proto::ClearMessage::decode(&message.mls)?;
-            Ok(crate::space::Content::Clear {
-                body: Box::new(clear.open(&message.header, &key)?),
-                epoch: clear.epoch(),
-            })
-        })
-        .await;
-    }
-    let envelope = prepare(shared, caller, &message.header, &message.mls).await?;
-    if !matches!(
-        envelope.content_type,
-        ContentType::Application | ContentType::Proposal
-    ) {
-        return Err(BrokerError::refused(Outcome::HeaderMismatch));
-    }
-    Ok(crate::space::Content::Sealed(envelope))
-}
-
-async fn prepare<P, J>(
+/// The sender of a message is the caller, and signed its header.
+async fn check_header<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     header: &rtk_proto::SignedHeader,
-    mls: &[u8],
-) -> BrokerResult<crate::mls::Envelope>
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2852,7 +2814,14 @@ where
             .map(|_| ())
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
     })
-    .await?;
+    .await
+}
+
+/// The cleartext framing of an MLS message sent under `header`, which it authenticates.
+pub(crate) fn envelope_of(
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope> {
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
@@ -2861,6 +2830,20 @@ where
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }
     Ok(envelope)
+}
+
+async fn prepare<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    check_header(shared, caller, header).await?;
+    envelope_of(header, mls)
 }
 
 /// The join-consents a commit carries (§4.3): none, or one for each device it adds, in the

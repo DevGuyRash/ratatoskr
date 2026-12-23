@@ -34,7 +34,6 @@ fn a_clear_message_travels_and_opens_under_its_senders_key() {
     let (header, plaintext) = signed(&keys.device, &full_body(), |_| {});
     let sent = ClearMessage::sign(&header, 9, plaintext, &keys.device).unwrap();
     let bytes = sent.encode().unwrap();
-    assert!(ClearMessage::is(&bytes));
     let received = ClearMessage::decode(&bytes).unwrap();
     let body = received
         .open(&header, &keys.device.verifying_key())

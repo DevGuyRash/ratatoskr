@@ -1156,6 +1156,8 @@ pub struct AirlockItem {
     pub introduction: bool,
     /// Whether it opens a direct space with the sender.
     pub direct: bool,
+    /// Whether the host can read what is said in it (§6.2).
+    pub confidentiality: Confidentiality,
     /// The sender's note: untrusted.
     pub note: Option<String>,
     /// When it burns unaccepted.
@@ -1527,6 +1529,7 @@ impl Endpoint {
                         .map(|facts| facts.credential.statement.org),
                     introduction: entry.introduction,
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
+                    confidentiality: statement.policy.policy.confidentiality,
                     note: statement.note.clone(),
                     until: entry.until,
                     proposal: entry.proposal,
@@ -2121,10 +2124,6 @@ pub(crate) fn plan_space(
     if kind != SpaceKind::Group && template.policy.discoverability != Discoverability::Private {
         return Err(Outcome::PolicyDenied.into());
     }
-    if template.policy.confidentiality == Confidentiality::Transparent {
-        // Broker-readable spaces need the broker's plaintext path, search and feeds.
-        return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
-    }
     if template.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
     }
@@ -2146,7 +2145,7 @@ pub(crate) fn plan_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (group, principals) = kind.initial_group(me, template.policy.history_none)?;
+    let (mut group, principals) = kind.initial_group(me, template.policy.history_none)?;
     let retention_floor = DurationMs::from_days(u64::from(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
@@ -2181,6 +2180,7 @@ pub(crate) fn plan_space(
         departed: Default::default(),
         issuers: BTreeMap::new(),
     };
+    crate::transparent::require(&policy, &mut group)?;
     for principal in principals {
         let granted = expected_rights(&policy, principal);
         if policy.kind == SpaceKind::Group && principal == me {
@@ -2553,6 +2553,7 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         .policy
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
+    crate::transparent::check_agreement(&statement.policy, &statement.group)?;
     if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2653,16 +2654,22 @@ fn admission_consent(
     );
     // Safe rejoin (§4.6) deliberately discarded the local MLS roster. Returning to that
     // same authenticated pair is not a new contact (§6.11), but still needs current consent.
-    let rejoining_pair = find(ctx.tx, invitation.space)?.is_some_and(|record| {
-        record.state == SpaceState::Rejoining
-            && record.group.membership == invitation.group.membership
-    });
+    let rejoining =
+        find(ctx.tx, invitation.space)?.filter(|record| record.state == SpaceState::Rejoining);
+    let rejoining_pair = rejoining
+        .as_ref()
+        .is_some_and(|record| record.group.membership == invitation.group.membership);
+    // Everyone who joins a transparent space is told that it is one (§6.2). A person is told by
+    // the ceremony that accepts it, so a standing allowance does not stand in for it.
+    let untold = invitation.group.is_transparent()
+        && identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
+        && rejoining.is_none();
     let introduction = direct && !shares_a_space && !rejoining_pair;
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
             // An introduction is accepted only by a ceremony, whatever the manifest allows.
-            rtk_policy::ConsentResult::Allow { .. } if !introduction => {
+            rtk_policy::ConsentResult::Allow { .. } if !introduction && !untold => {
                 rtk_proto::ConsentDecision::Allow
             }
             _ => rtk_proto::ConsentDecision::Ask,

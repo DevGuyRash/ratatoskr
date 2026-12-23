@@ -1422,8 +1422,9 @@ async fn preflight_other(
         if let Some(policy) = &create.policy {
             document.policy = policy.clone();
         }
-        document.policy.confidentiality = create.confidentiality;
-        document.policy.discoverability = create.discoverability;
+        document
+            .policy
+            .set_axes(create.confidentiality, create.discoverability);
         document.validate().map_err(domain)?;
         if create.profile == CryptoProfile::LongTermConfidential {
             return crate::api::reported(

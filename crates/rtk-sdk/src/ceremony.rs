@@ -290,6 +290,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::OutgoingInvitation { invitation } => {
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
+            text.push_str(&transparent_notice(&i.policy));
         }
         TypedDecision::SpaceFork {
             sources,
@@ -300,6 +301,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
+            text.push_str(&transparent_notice(policy));
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
@@ -398,6 +400,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     airlock.inviter, airlock.space
                 ));
             }
+            text.push_str(&transparent_notice(&airlock.policy));
             text.push_str("Accept?\n");
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
@@ -647,6 +650,16 @@ impl Endpoint {
             )?)
         })
         .await
+    }
+}
+
+/// What a person deciding about a transparent space is told first (§3.5, §6.2).
+fn transparent_notice(policy: &crate::SpacePolicy) -> String {
+    match policy.policy.confidentiality {
+        rtk_types::Confidentiality::Transparent => {
+            format!("Transparent. {}\n", rtk_labels::labels::TRANSPARENT_TEXT)
+        }
+        rtk_types::Confidentiality::Sealed => String::new(),
     }
 }
 

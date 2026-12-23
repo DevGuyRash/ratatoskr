@@ -552,6 +552,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 refs: args.refs,
                                 attachments: vec![],
                                 at: Timestamp::from_millis(100),
+                                host_readable: Some(false),
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {

@@ -422,6 +422,10 @@ pub struct RateLimits {
     pub lookups: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
+    /// Searches of transparent spaces, per member and per org.
+    pub space_searches: Rate,
+    /// Feed reads, per address.
+    pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
     /// Push pings, per device.
@@ -446,6 +450,8 @@ impl Default for RateLimits {
             join_requests: Rate::new(10, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
+            space_searches: Rate::new(600, 60_000),
+            feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
@@ -616,6 +622,21 @@ transparency_report_cadence = "yearly"
         ))
         .unwrap();
         assert_eq!(config.state.bootstrap_kt, vec![PathBuf::from("first.rce")]);
+    }
+
+    #[test]
+    fn parses_the_operators_moderators() {
+        let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let named = format!("[operator]\nmoderators = [\"{principal}\"]");
+        let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
+        assert_eq!(config.operator.moderators, vec![principal]);
+        assert!(
+            BrokerConfig::parse(BASE)
+                .unwrap()
+                .operator
+                .moderators
+                .is_empty()
+        );
     }
 
     #[test]

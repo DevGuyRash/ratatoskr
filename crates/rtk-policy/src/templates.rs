@@ -47,6 +47,31 @@ impl SpaceTemplate {
         }
     }
 
+    /// What the template is for, and what choosing it means (§6.15).
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Direct => "A sealed conversation locked to two principals.",
+            Self::Solo => "A sealed note-to-self space for one principal's devices.",
+            Self::Team => "A private, sealed, invite-only space without history for newcomers.",
+            Self::Swarm => "A private, sealed space for agents, with roles, budgets and approvals.",
+            Self::Incident => {
+                "A private, sealed space with a retention floor for evidence and a declared auditor."
+            }
+            Self::Community => "A listed, sealed space joined on request, with reporting.",
+            Self::Forum => {
+                "A listed, transparent space joined on request: its host and moderators can read \
+                 it, and the broker searches, ranks and moderates its posts and publishes them in \
+                 a feed."
+            }
+            Self::Announce => {
+                "A space in which only publishers send and members read and react. It is sealed \
+                 unless created transparent. MLS cost grows with the number of readers: a very \
+                 large readership is better served by a listed transparent space with a feed."
+            }
+            Self::Paste => "A sealed, unlisted space for a paste.",
+        }
+    }
+
     /// Built-in template policy before caller edits.
     pub fn policy(self) -> TemplatePolicy {
         let mut policy = match self {
@@ -247,6 +272,28 @@ pub struct TemplatePolicy {
     pub forum_reaction_ranking: bool,
     #[serde(default)]
     pub moderation: bool,
+}
+
+impl TemplatePolicy {
+    /// Set where the space stands on the two axes of §6.2, with everything that follows from it, so
+    /// that a policy shown before creation says what the space will do: the broker searches and
+    /// moderates what it can read, and it feeds and ranks a transparent space that is Listed
+    /// (§6.9, §13.1, §17.5).
+    pub fn set_axes(&mut self, confidentiality: Confidentiality, discoverability: Discoverability) {
+        self.confidentiality = confidentiality;
+        self.discoverability = discoverability;
+        let readable = confidentiality == Confidentiality::Transparent;
+        let public = readable && discoverability == Discoverability::Listed;
+        self.forum_search = readable;
+        self.moderation = readable;
+        self.forum_feeds = public;
+        self.forum_reaction_ranking = public;
+        if readable {
+            self.min_label = ConfidentialityLabel::Transparent;
+        } else if self.min_label == ConfidentialityLabel::Transparent {
+            self.min_label = ConfidentialityLabel::Sealed;
+        }
+    }
 }
 
 impl Default for TemplatePolicy {

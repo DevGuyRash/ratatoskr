@@ -333,7 +333,9 @@ impl Reading {
         let LogRecord::Message(record) = LogRecord::decode(&item.ciphertext)? else {
             return Ok(None);
         };
-        if !rtk_proto::ClearMessage::is(&record.mls) || !self.shows(&record.header.statement) {
+        // The space is transparent, or there would be no `Reading` of it.
+        let header = &record.header.statement;
+        if !rtk_proto::travels_clear(&header.kind) || !self.shows(header) {
             return Ok(None);
         }
         let clear = rtk_proto::ClearMessage::decode(&record.mls)?;
@@ -495,12 +497,12 @@ where
     if !shared.limiter.allow_identity(
         "space-search",
         caller,
-        shared.rates.directory_searches,
+        shared.rates.space_searches,
         &shared.rates,
         shared.now(),
     ) {
         return Err(BrokerError::Overloaded {
-            retry_after: rtk_types::DurationMs::from_millis(shared.rates.directory_searches.per_ms),
+            retry_after: rtk_types::DurationMs::from_millis(shared.rates.space_searches.per_ms),
         });
     }
     let reading = reading(shared, search.space, Some(caller.clone())).await?;

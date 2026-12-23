@@ -112,6 +112,7 @@ async fn connect_world(pki: common::Pki, alice: Member) -> World {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),

@@ -583,6 +583,7 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
         return Err(Outcome::HeaderMismatch.into());
     }
     space::verify_policy(ctx, space, policy, &state.statement)?;
+    crate::transparent::check_agreement(policy, &space::load(ctx.tx, space)?.group)?;
     for (device, change) in &state.pending {
         crate::space_management::verify_pending(ctx, space, *device, change)?;
     }

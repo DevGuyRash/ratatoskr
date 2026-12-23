@@ -45,7 +45,9 @@ impl Statement for ClearFrame {
 }
 
 /// A clear message's content. It travels where a sealed message carries its MLS message
-/// ([`crate::SendMessage::mls`], [`crate::Deliver::mls`]), behind a prefix no MLS message has.
+/// ([`crate::SendMessage::mls`], [`crate::Deliver::mls`]), behind a prefix no MLS message has, so
+/// that neither is ever read as the other. The prefix does not say which form a message should
+/// have: a reader knows that from the space and the header's kind, and refuses the other form.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearMessage {
     frame: Signed<ClearFrame>,
@@ -75,11 +77,6 @@ impl ClearMessage {
             )?,
             plaintext,
         })
-    }
-
-    /// Whether `content` is a clear message rather than an MLS message.
-    pub fn is(content: &[u8]) -> bool {
-        content.starts_with(PREFIX)
     }
 
     /// The bytes that travel.

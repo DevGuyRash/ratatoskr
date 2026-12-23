@@ -292,6 +292,9 @@ pub struct MessageView {
     pub attachments: Vec<AttachmentInfo>,
     #[schemars(with = "Via<Timestamp>")]
     pub at: Timestamp,
+    /// Whether the space's host can read this message, because it was sent in a transparent space
+    /// (PRD §3.5). Absent for a snapshot opened from a link, which does not say.
+    pub host_readable: Option<bool>,
 }
 
 /// Attachment metadata; content is read by message reference and index.
@@ -773,6 +776,66 @@ pub struct SearchRequest {
     pub space: Option<SpaceId>,
     pub query: String,
     pub page: PageRequest,
+}
+
+/// Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the
+/// query. A sealed space is never searched there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceSearchRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Every word of it occurs in a post found; empty finds every post.
+    pub query: String,
+    #[serde(default)]
+    pub order: PostOrderView,
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: u32,
+    /// `next_cursor` of the page before.
+    pub cursor: Option<String>,
+}
+
+/// The order a search at the broker answers in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostOrderView {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// Most reactions first, over the posts with a reaction, in a Listed space (PRD §6.9).
+    Reactions,
+}
+
+/// A post the broker found.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PostView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// The author, once its device's signatures verified under a key this endpoint authenticated.
+    /// Absent for a device this endpoint knows nothing about: who wrote the post is then only the
+    /// broker's word.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub author: Option<PrincipalId>,
+    pub text: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    /// The broker's count of the reactions to the post, in a Listed space.
+    pub reactions: std::collections::BTreeMap<String, u32>,
+}
+
+/// Hide a post of a transparent space from the broker's search and feed, or show it again, as a
+/// moderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post
+/// everywhere with `burn` instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageModerateRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
