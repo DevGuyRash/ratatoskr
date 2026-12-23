@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 pub const GITHUB_MARK: &str = "<!-- posted by a ratatoskr bridge -->";
 pub const MAX_FILE: usize = 512 * 1024;
 pub const MAX_DOCUMENT: usize = 768 * 1024;
+/// The name of a post: up to 17 of the longest IDs Matrix has, with a space between two.
+pub const MAX_POST: usize = 17 * 256;
 /// Non-secret, creator-fixed routing facts for a platform use. `gateway` is the exact
 /// allowed session/upload origin (or the exact callback URL for Twilio verification, and the
 /// media origin of an SMS provider that serves received MMS files without authentication).
@@ -242,7 +244,7 @@ impl Request {
             }
             Self::Delete { target, post } => {
                 atom(target, 256)?;
-                atom(post, 256)?;
+                atom(post, MAX_POST)?;
             }
             Self::Mail { from, to, mime } => {
                 mail::address(from)?;

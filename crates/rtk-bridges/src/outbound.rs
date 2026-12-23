@@ -1102,18 +1102,26 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if platform == Platform::Slack {
         slack_response_outcome(body).map_err(Error::from)?;
     }
-    if platform == Platform::Telegram {
-        // Numbered within its chat, so named by both.
-        let number = |pointer: &str| json.pointer(pointer).and_then(serde_json::Value::as_i64);
-        return match (number("/result/chat/id"), number("/result/message_id")) {
-            (Some(chat), Some(message)) => Ok(Some(format!("{chat}/{message}"))),
-            _ => Err(Outcome::Malformed.into()),
-        };
+    if matches!(platform, Platform::Matrix | Platform::Telegram) {
+        // A text and each of its files are messages of their own there; the custodian names them
+        // all, so that a burn takes back every one.
+        let parts = json
+            .get("bridge_parts")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|parts| {
+                parts
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or(Error(Outcome::Malformed))?;
+        let id = parts.join(" ");
+        crate::store::check_post(&id)?;
+        return Ok(Some(id));
     }
     let value = match platform {
         Platform::Slack => json.get("ts"),
         Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
-        Platform::Matrix => json.get("event_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

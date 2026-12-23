@@ -114,7 +114,7 @@ impl BridgeStore {
         at: Timestamp,
     ) -> Result<()> {
         check_id(&namespace)?;
-        check_id(&post)?;
+        check_post(&post)?;
         let origin = key("own", &(platform, &namespace, &post))?;
         let source = key("post", &(registration, message))?;
         self.transaction(move |tx| {
@@ -166,6 +166,14 @@ impl BridgeStore {
 }
 pub(crate) fn check_id(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 256 || s.chars().any(char::is_control) {
+        Err(Outcome::Malformed.into())
+    } else {
+        Ok(())
+    }
+}
+/// The name of a whole post, which may be several messages of its platform.
+pub(crate) fn check_post(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 17 * 256 || s.chars().any(char::is_control) {
         Err(Outcome::Malformed.into())
     } else {
         Ok(())

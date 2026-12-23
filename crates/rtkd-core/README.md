@@ -246,6 +246,8 @@ Each verdict on a shared secret is recorded in the secret's space. Anyone who kn
 
 The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint. For Matrix it is the bridge account's full user ID, and for Telegram the bot's username; both have the API origin as their gateway.
 
+A bridge attachment waits for another member the same way, in `approval.list`.
+
 Join the Matrix account to the room it mirrors, and leave the room unencrypted. A Telegram bot reads a whole group only with its privacy mode off, and the target is the group's number. Someone who links a Telegram account opens the bot first, because a bot cannot write to a person who has not.
 
 A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. `bridge.confirm` runs it as whoever confirms it first.

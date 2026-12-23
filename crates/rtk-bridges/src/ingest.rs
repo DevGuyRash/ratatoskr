@@ -1195,8 +1195,10 @@ pub(crate) fn connection_event(
             )
         }
         Platform::Telegram => {
-            // A press is as old as the read that brings it; the message is the one it is under.
-            if json.get("pressed").is_none() {
+            // A press is as old as the read that brings it.
+            let id = id_at(&json, "/update_id")?;
+            let pressed = json.get("pressed").is_some();
+            if !pressed {
                 let stamp = json
                     .pointer("/message/date")
                     .and_then(|v| v.as_i64())
@@ -1205,16 +1207,18 @@ pub(crate) fn connection_event(
                     return Err(Outcome::SignatureInvalid.into());
                 }
             }
-            (
-                id_at(&json, "/update_id")?,
-                // Telegram numbers messages within a chat.
+            // The message a button is under is the bot's own, and pressing it is not. Telegram
+            // numbers messages within a chat.
+            let post = if pressed {
+                format!("pressed/{id}")
+            } else {
                 format!(
                     "{}/{}",
                     id_at(&json, "/message/chat/id")?,
                     id_at(&json, "/message/message_id")?
-                ),
-                serde_json::to_vec(&json).map_err(malformed)?,
-            )
+                )
+            };
+            (id, post, serde_json::to_vec(&json).map_err(malformed)?)
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     };

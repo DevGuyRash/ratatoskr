@@ -2,7 +2,7 @@
 //! reached. A room is the only address Matrix has, so a person is reached in a room the bridge's
 //! own `m.direct` account data names as theirs alone: one they invited the bridge's account to, or
 //! one it opened for them.
-use super::transfer::{effect_id, field, json_bytes, object, segment};
+use super::transfer::{effect_id, field, json_bytes, object, segment, whole};
 use super::*;
 use rtk_types::HasOutcome;
 use serde_json::{Map, Value, json};
@@ -227,6 +227,7 @@ impl Custodian {
             events.push((format!("{effect}-file-{index}"), event));
         }
         let mut first = None;
+        let mut parts = Vec::with_capacity(events.len());
         for (transaction, event) in events {
             let path = format!(
                 "/_matrix/client/v3/rooms/{}/send/m.room.message/{transaction}",
@@ -238,7 +239,9 @@ impl Custodian {
             // Once something is up, a later part that failed leaves the whole half made.
             match sent {
                 Ok((200, body)) => {
-                    first.get_or_insert((200, body));
+                    let id = object(200, &body).and_then(|reply| field(&reply, "/event_id"));
+                    parts.push(id.map_err(|_| Error::unknown("the event has no ID"))?);
+                    first.get_or_insert(body);
                 }
                 _ if first.is_some() => {
                     return Err(Error::unknown("platform transfer incomplete"));
@@ -246,7 +249,29 @@ impl Custodian {
                 sent => return sent,
             }
         }
-        first.ok_or_else(outside)
+        Ok((200, whole(&first.ok_or_else(outside)?, &parts)?))
+    }
+
+    /// Take back one event of a post.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn matrix_redact(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        room: &str,
+        event: &str,
+        index: usize,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/redact/{}/{}-{index}",
+            segment(room),
+            segment(event),
+            effect_id(plan)?
+        );
+        self.matrix(plan, dest, value, received, "PUT", &path, Some(&json!({})))
+            .await
     }
 
     /// Join the conversations someone opened with the bridge's account alone, and remember whose

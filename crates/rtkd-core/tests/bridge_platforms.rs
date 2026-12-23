@@ -620,6 +620,19 @@ impl Running {
         }
         panic!("nobody said {text:?}")
     }
+    /// A burn takes back the file as well as the words about it.
+    async fn burned_with_its_file(&self, message: MessageRef, text: &str, file: &str) {
+        self.burn(message).await;
+        awaited("the words and their file to be deleted", || async {
+            let posts = self.fake.posts();
+            [text, file].iter().all(|wanted| {
+                posts
+                    .iter()
+                    .any(|post| post.text == *wanted && post.deleted)
+            })
+        })
+        .await;
+    }
     /// What is burned while the platform holds the bridge off is never posted there, and what is
     /// said next is.
     async fn burned_unsent(&self) {
@@ -1662,7 +1675,8 @@ async fn telegram() {
     })
     .await;
     // A file follows the words about it, under its own name.
-    r.bob_sends("the plan", &[("pl\"an.pdf", "application/pdf", b"%PDF")])
+    let plan = r
+        .bob_sends("the plan", &[("pl\"an.pdf", "application/pdf", b"%PDF")])
         .await;
     r.shows("pl_an.pdf").await;
     let texts = r.posted();
@@ -1672,6 +1686,7 @@ async fn telegram() {
         r.fake.received_files(),
         [("pl_an.pdf".to_owned(), b"%PDF".to_vec())]
     );
+    r.burned_with_its_file(plan, "the plan", "pl_an.pdf").await;
 
     // The group becomes a supergroup and has another number from then on. Telegram refuses a post
     // to the old one and says where the group is; what is said there is still this conversation.
@@ -1731,6 +1746,14 @@ async fn telegram() {
         r.fake
             .telegram_told(&press)
             .is_some_and(|told| told.contains("Nothing has run"))
+    })
+    .await;
+    // And it is the proposal they were told of, though the button is under the bridge's own post.
+    awaited("the press to be heard", || async {
+        r.heard().await.iter().any(|message| {
+            message["operation"]["name"] == "telegram.action"
+                && message["operation"]["args"]["data"] == "deploy"
+        })
     })
     .await;
 
@@ -1822,13 +1845,15 @@ async fn matrix() {
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
     assert_eq!(r.file_with("the site today").await, b"a picture");
-    r.bob_sends("the plan", &[("plan.pdf", "application/pdf", b"%PDF")])
+    let plan = r
+        .bob_sends("the plan", &[("plan.pdf", "application/pdf", b"%PDF")])
         .await;
     r.shows("plan.pdf").await;
     assert_eq!(
         r.fake.received_files(),
         [("plan.pdf".to_owned(), b"%PDF".to_vec())]
     );
+    r.burned_with_its_file(plan, "the plan", "plan.pdf").await;
 
     // Restored from a backup, the homeserver knows none of the positions it gave out. The bridge
     // starts anew, and what it already took in is not taken in again.

@@ -599,9 +599,24 @@ impl Custodian {
                 self.matrix_messages(plan, dest, value, received, room, from, to)
                     .await
             }
-            Request::Delete { post, .. } if plan.platform == "telegram" => {
-                self.telegram_delete(plan, dest, value, received, post)
-                    .await
+            Request::Delete { target, post }
+                if matches!(plan.platform.as_str(), "matrix" | "telegram") =>
+            {
+                // Every message the post was made of, whatever became of the ones before it.
+                let mut reply = None;
+                for (index, part) in post.split(' ').enumerate() {
+                    let (status, body) = if plan.platform == "matrix" {
+                        self.matrix_redact(plan, dest, value, received, target, part, index)
+                            .await?
+                    } else {
+                        self.telegram_delete(plan, dest, value, received, part)
+                            .await?
+                    };
+                    if reply.as_ref().is_none_or(|(held, _)| *held == 200) {
+                        reply = Some((status, body));
+                    }
+                }
+                reply.ok_or_else(outside)
             }
             Request::Delete { target, post } => {
                 let (method, path, body) = match plan.platform.as_str() {
@@ -636,16 +651,6 @@ impl Custodian {
                             segment(post)
                         ),
                         vec![],
-                    ),
-                    "matrix" => (
-                        "PUT",
-                        format!(
-                            "/_matrix/client/v3/rooms/{}/redact/{}/{}",
-                            segment(target),
-                            segment(post),
-                            effect_id(plan)?
-                        ),
-                        json_bytes(&json!({}))?,
                     ),
                     _ => return Err(Outcome::CapabilityAbsent.into()),
                 };
@@ -1093,6 +1098,17 @@ fn addressed(plan: &PlatformPlan, conversation: String) -> Result<PlatformPlan> 
         _ => return Err(outside()),
     }
     Ok(opened)
+}
+
+/// The reply that names a whole post: the first message's, and in `bridge_parts` every message the
+/// post was made of, so that a deletion reaches its files too.
+pub(super) fn whole(first: &[u8], parts: &[String]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut reply: Value = serde_json::from_slice(first).map_err(|_| fixed_error())?;
+    reply
+        .as_object_mut()
+        .ok_or_else(fixed_error)?
+        .insert("bridge_parts".into(), json!(parts));
+    Ok(Zeroizing::new(json_bytes(&reply)?))
 }
 
 pub(super) fn effect_id(plan: &PlatformPlan) -> Result<String> {

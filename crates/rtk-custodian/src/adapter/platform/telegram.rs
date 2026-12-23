@@ -1,7 +1,7 @@
 //! Telegram's Bot API (§17.6, §25 E3). The bot's token is part of every path, so only the request
 //! builder in `transfer` ever sees a whole URL. A post to a group that has since become a
 //! supergroup is refused with the group's new number, and is made there.
-use super::transfer::{json_bytes, multipart, object, segment};
+use super::transfer::{json_bytes, multipart, object, segment, whole};
 use super::*;
 use rtk_types::HasOutcome;
 use serde_json::{Value, json};
@@ -135,7 +135,7 @@ impl Custodian {
     }
 
     /// The text first, so that its files follow the words about them. Telegram gives each its own
-    /// message; the reply returned is the first one's.
+    /// message; the reply returned is the first one's, and names them all.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn telegram_post(
         &self,
@@ -149,6 +149,7 @@ impl Custodian {
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         let mut chat = target.to_owned();
         let mut first = None;
+        let mut parts = Vec::with_capacity(files.len() + 1);
         let words = (!text.trim().is_empty() || files.is_empty()).then_some(None);
         for part in words.into_iter().chain(files.iter().map(Some)) {
             let sent = self
@@ -162,16 +163,25 @@ impl Custodian {
                 sent => sent?,
             };
             let taken = object(status, &body)
-                .is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
-            if !taken {
+                .ok()
+                .filter(|reply| reply.get("ok") == Some(&Value::Bool(true)));
+            let Some(taken) = taken else {
                 if first.is_some() {
                     return Err(Error::unknown("platform transfer incomplete"));
                 }
                 return Ok((status, body));
-            }
-            first.get_or_insert((status, body));
+            };
+            let number = |pointer: &str| taken.pointer(pointer).and_then(Value::as_i64);
+            let (Some(chat), Some(message)) =
+                (number("/result/chat/id"), number("/result/message_id"))
+            else {
+                return Err(Error::unknown("the message has no number"));
+            };
+            // Telegram numbers messages within a chat, so each is named by both.
+            parts.push(format!("{chat}/{message}"));
+            first.get_or_insert(body);
         }
-        first.ok_or_else(outside)
+        Ok((200, whole(&first.ok_or_else(outside)?, &parts)?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,7 +228,7 @@ impl Custodian {
         }
     }
 
-    /// Telegram numbers messages within a chat, so a post is named by both.
+    /// Delete one message of a post, which its chat and its number name.
     pub(super) async fn telegram_delete(
         &self,
         plan: &PlatformPlan,
