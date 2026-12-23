@@ -172,11 +172,9 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
-/// The event of an authority-journal entry, or `None` for the two records that are not events
-/// of the closed catalogue: a principal's certified status, and a KT publication.
-pub(crate) fn authority_event(
-    body: &[u8],
-) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
+/// The authority event in an entry, or `None` for the two records that are no events of their own:
+/// a principal's certified enrollment status, and a KT publication.
+pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
     if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok()
         || decode::<crate::kt::KtRecord>(body).is_ok()
     {
@@ -1486,6 +1484,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             } => {
                 tx.put(registration_removed_key(*registration), store_encode(kind)?)
                     .await
+            }
+            AuthorityEvent::OrgRoot { org, statement } => {
+                crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())

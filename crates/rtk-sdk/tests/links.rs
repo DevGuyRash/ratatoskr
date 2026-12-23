@@ -2308,8 +2308,12 @@ async fn strangers_complete_a_join_request() {
         [world.alice.principal].into(),
         "a request does nothing by itself, whatever it says"
     );
+    assert!(!waiting[0].approved);
     alice.queue_join_decision(request, true).await.unwrap();
-    assert!(alice.join_requests(space).await.unwrap().is_empty());
+    assert!(
+        alice.join_requests(space).await.unwrap()[0].approved,
+        "it can be taken back until somebody came in by it"
+    );
     common::eventually(&carol.endpoint, || async {
         drive().await;
         world.client.flush();
@@ -2458,6 +2462,19 @@ async fn an_admission_agent_admits_by_rule_and_the_mark_outlives_the_rule() {
         alice.space_info(space).await.unwrap().label,
         Label::OpenSealed
     );
+    // The space cannot be made host-confidential around a rule the host can satisfy (PC-01).
+    let mut raised = alice.managed_policy(space).await.unwrap().policy;
+    raised.min_label = Label::HostConfidential;
+    assert!(matches!(
+        change(PolicyChange {
+            policy: Some(raised),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::ProhibitedCombination { .. }
+    ));
     common::eventually(&carol.endpoint, || async {
         drive().await;
         carol
@@ -2512,6 +2529,121 @@ async fn an_admission_agent_admits_by_rule_and_the_mark_outlives_the_rule() {
         assert_eq!(marked, [carol.principal]);
     }
     c.close().await;
+    shutdown(world).await;
+}
+
+/// An invitation can wait at its requester for days. What the space demands when the offer comes
+/// back decides, not what it demanded when the invitation was written (§13.2, §13.9 step 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
+    use rtk_sdk::space_management::PolicyChange;
+    use rtk_types::ConfidentialityLabel as Label;
+    #[derive(Clone, Copy, Debug)]
+    enum Overtaken {
+        RuleEnded,
+        ApprovalWithdrawn,
+        MadeHostConfidential,
+    }
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let change = async |change: PolicyChange| {
+        let base = alice.space_info(space).await.unwrap().policy_generation;
+        let (id, _) = alice
+            .change_space_policy(space, base, change)
+            .await
+            .unwrap();
+        world.client.wait_accepted(id, WAIT).await.unwrap();
+        alice
+            .publish_managed_policy(&world.client, space)
+            .await
+            .unwrap();
+    };
+    for (seed, overtaken) in [
+        (7421, Overtaken::RuleEnded),
+        (7422, Overtaken::ApprovalWithdrawn),
+        (7423, Overtaken::MadeHostConfidential),
+    ] {
+        if matches!(overtaken, Overtaken::RuleEnded) {
+            let anyone = rtk_sdk::AutoAdmitRule {
+                agent: world.alice.principal,
+                agent_operator: None,
+                orgs: Default::default(),
+            };
+            change(PolicyChange {
+                auto_admit: Some((anyone, Label::OpenSealed)),
+                ..Default::default()
+            })
+            .await;
+        }
+        let member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
+        let client = session(&world, &member).await;
+        client.register_endpoint_state().await.unwrap();
+        common::introduce(&world.alice, &member).await;
+        let request = rtk_types::RequestId::from_bytes([u8::try_from(seed - 7400).unwrap(); 16]);
+        let key = alice.admission_public_key(space).await.unwrap();
+        let sealed = member
+            .endpoint
+            .prepare_join_request_with_key(space, request, key, "please".into())
+            .await
+            .unwrap();
+        member.endpoint.queue_join_submission(sealed).await.unwrap();
+        member.endpoint.drive_pending_joins(&client).await.unwrap();
+        // Alice's side runs alone until her invitation is out.
+        let approved = async || {
+            let requests = alice.join_requests(space).await.unwrap();
+            requests.first().map(|request| request.approved)
+        };
+        common::eventually(alice, || async {
+            alice.drive_pending_joins(&world.client).await.unwrap();
+            if approved().await == Some(false) && !matches!(overtaken, Overtaken::RuleEnded) {
+                alice.queue_join_decision(request, true).await.unwrap();
+            }
+            approved().await == Some(true)
+        })
+        .await;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+
+        let mut policy = alice.managed_policy(space).await.unwrap().policy;
+        policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+        match overtaken {
+            Overtaken::ApprovalWithdrawn => {
+                alice.queue_join_decision(request, false).await.unwrap();
+                assert_eq!(approved().await, None);
+            }
+            Overtaken::MadeHostConfidential => policy.min_label = Label::HostConfidential,
+            Overtaken::RuleEnded => {}
+        }
+        if !matches!(overtaken, Overtaken::ApprovalWithdrawn) {
+            change(PolicyChange {
+                policy: Some(policy),
+                ..Default::default()
+            })
+            .await;
+        }
+        let status = async || {
+            let progress = member.endpoint.join_progress(request).await.unwrap();
+            progress.unwrap().status
+        };
+        common::eventually(&member.endpoint, || async {
+            member.endpoint.drive_pending_joins(&client).await.unwrap();
+            alice.drive_pending_joins(&world.client).await.unwrap();
+            world.client.flush();
+            status().await != rtk_sdk::JoinStatus::Pending
+        })
+        .await;
+        assert_eq!(
+            status().await,
+            rtk_sdk::JoinStatus::NotAdmitted,
+            "{overtaken:?}"
+        );
+        assert_eq!(
+            alice.space_info(space).await.unwrap().members,
+            [world.alice.principal].into(),
+            "{overtaken:?}"
+        );
+        client.close().await;
+    }
     shutdown(world).await;
 }
 

@@ -284,6 +284,8 @@ async fn scenario(mut env: Env) {
                 authorities: vec![pki.authority_cert.clone()],
                 namespace: None,
                 probationary: false,
+                generation: 0,
+                signers: None,
             }]),
             ..Default::default()
         })

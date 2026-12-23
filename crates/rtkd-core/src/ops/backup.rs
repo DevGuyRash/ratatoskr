@@ -40,6 +40,17 @@ pub(super) async fn dispatch(
 }
 
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
+    // Whoever asks names the key that opens the backup. On a system install that may be an agent of
+    // the operator's account, and no recovery key is bound to the principal yet (§7.9, §17.5).
+    #[cfg(target_os = "linux")]
+    if matches!(
+        context.custodian,
+        Some(crate::custody::CustodianPeer::Service(_))
+    ) {
+        return Err(Error::absent(
+            "a system install exports no backup to a key its caller names",
+        ));
+    }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
     let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE

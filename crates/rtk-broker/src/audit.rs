@@ -360,7 +360,7 @@ where
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::Overloaded))?;
                 // Neither other record is an accountability event of §9.3: the KT log is its own
                 // public history, and a status is its issuer's signed statement.
-                let Some((event, data)) = crate::journal::authority_event(entry.body())? else {
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
                 let at = data

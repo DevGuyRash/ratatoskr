@@ -637,7 +637,9 @@ pub struct BridgeAttachRequest {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
     /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
-    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It
+    /// needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
+    /// only NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 1048576))]
     pub relay_certificate: Option<String>,

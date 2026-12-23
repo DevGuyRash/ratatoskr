@@ -147,6 +147,19 @@ pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
     Ok(Scope::Org(OrgId::from_bytes(id)))
 }
 
+/// The entry the log holds for `principal`.
+pub(crate) async fn held<P, J>(
+    shared: &Shared<P, J>,
+    principal: PrincipalId,
+) -> BrokerResult<Option<KtEntry>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let kt = shared.kt.clone();
+    run_compute(shared, move || Ok(kt.entry(principal))).await
+}
+
 /// Which entry a publication may replace.
 #[derive(Clone, Copy)]
 pub(crate) enum Replaces {

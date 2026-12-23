@@ -297,7 +297,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let held = devices
                 .device(device)
                 .filter(|held| held.is_active())
@@ -313,7 +313,7 @@ impl Endpoint {
             let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
                 return Ok(false);
             };
-            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             Ok(devices.active_devices().next().is_some())
         })
         .await

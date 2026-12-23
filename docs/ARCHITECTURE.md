@@ -133,7 +133,7 @@ Traits use `async fn` (RPITIT) with `Send` futures; the broker is generic over `
 
 ## 6. Process model (§17.5)
 
-`rtkd run` is the endpoint and supervisor. On a user install it spawns `rtkd custodian` (and optionally `rtkd broker`, bridges, `rtkd ext-host`) as separate processes connected through `rtk-ipc` (peer credentials + per-client tokens); the classifier then reports SC-3 for unconfined same-user agents, and X2 only where the `rtkd sandbox` construction (unprivileged user namespaces + seccomp + Landlock) succeeds. A system install (`rtk install --system`) creates service-manager units under separate identities and earns SC-2 where the §17.5 table's construction exists. Platforms whose constructions are not built report `capability-absent`, never a weaker mechanism under a stronger name. A process fails closed when a required peer is missing; the supervisor restarts crashed children with backoff. The endpoint process never receives a secret value: `rtk secret put` streams the value from the CLI straight to the custodian ingest socket.
+`rtkd run` is the endpoint and supervisor. On a user install it spawns `rtkd custodian` (and optionally `rtkd broker`, bridges, `rtkd ext-host`) as separate processes connected through `rtk-ipc` (peer credentials + per-client tokens); the classifier then reports SC-3 for unconfined same-user agents, and X2 only where the `rtkd sandbox` construction (unprivileged user namespaces + seccomp + Landlock) succeeds. A system install (`rtk install --system`) creates service-manager units under separate identities, one custodian per service under the `rtk-custodian` user, and earns SC-2 while the §17.5 table's construction, a release-signed conformance record for the build and the KT-published statement digest are all in place. Platforms whose constructions are not built report `capability-absent`, never a weaker mechanism under a stronger name. A process fails closed when a required peer is missing; the supervisor restarts crashed children with backoff. The endpoint process never receives a secret value: `rtk secret put` streams the value from the CLI straight to the custodian ingest socket.
 
 ## 7. Testing strategy
 
@@ -143,7 +143,7 @@ Behavior first, through the interfaces users and callers use.
 3. **`rtk-harness`**: seeds in parallel over the pure machines; canonical scenario as a model run (`rehearsed`); trace checking of real-runtime traces.
 4. **Unit tests** only for pure functions with many edge cases (bounds, encodings, derivations, combination rules — one test per rule ID).
 5. **Property tests** for every untrusted-input parser.
-6. **PostgreSQL is required**: tests fail when PostgreSQL binaries are missing unless `RTK_ALLOW_SKIP_PG=1` is set, in which case the evidence manifest records the backend as `unproven in this build`.
+6. **PostgreSQL is required**: tests fail when PostgreSQL binaries are missing unless `RTK_ALLOW_SKIP_PG=1` is set, in which case the evidence manifest records the backend as `unproven in this build`. The Linux system install's proof (`rtk-e2e` `system_install`) likewise fails without KVM, QEMU and a readable kernel image unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 7. **Live model tests** (opt-in, `RTK_LIVE_MODELS=1`): real Claude and GPT agents drive Ratatoskr through the CLI and MCP surfaces.
 
 ## 8. Conventions
@@ -165,6 +165,7 @@ Behavior first, through the interfaces users and callers use.
 ## 10. Honest gaps (decided up front)
 
 - macOS and Windows SC-2/X2 constructions (dedicated role users, Virtualization framework VMs, Hyper-V) and platform keystores (Secure Enclave, TPM, DPAPI) are not built in this repository's first pass; those platforms report `capability-absent` for them. Linux user and system constructions are built.
+- A Windows user install starts at logon from the user's `Run` key. A Windows service needs an administrator, so it belongs to the Windows system install, which is not built. The macOS and Windows user services have not run on their platforms.
 - Pairing (D1) is unavailable in this build by decision, with its typed refusal.
 - **Flagged for the owner: passkeys use `passkey-auth`, not the `webauthn-rs` that §22.6 names.** `webauthn-rs` 0.5 needs OpenSSL, for which no license decision exists, and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free line is unreleased. `rtk-crypto`'s `webauthn` feature wraps the substitute (ES256 only, user verification always, a complete authenticator-data envelope) and the reasons, alternatives and attack surface are in docs/DEPENDENCIES.md. Neither has a §22.4 vetting record.
 - Real third-party platforms (Slack, GitHub, Discord, Telnyx, Twilio, Teams, APNs/FCM, S3) are exercised against conforming fakes; live use needs operator credentials.

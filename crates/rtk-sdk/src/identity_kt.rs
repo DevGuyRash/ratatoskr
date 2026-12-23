@@ -38,12 +38,13 @@ fn attribute(
 /// endpoint has not learned of yet (another device linked it, a recovery admitted it) stays
 /// listed: only a removal this endpoint verified takes a device out.
 fn active_devices(
+    tx: &crate::store::Tx<'_>,
     facts: &crate::PrincipalFacts,
     current: Option<&KtEntry>,
     now: rtk_types::Timestamp,
     trust: &crate::TrustAnchors,
 ) -> Result<Vec<rtk_proto::DeviceCertificate>> {
-    let set = facts.device_set_with_trust(now, trust)?;
+    let set = facts.device_set_with_trust(tx, now, trust)?;
     let mut devices: Vec<_> = facts
         .chain
         .iter()
@@ -192,8 +193,8 @@ impl Endpoint {
     /// device set this endpoint recorded for it (an enrollment it redeemed, a recovery it
     /// admitted, every change journaled since), the external-key role bindings the principal's
     /// journal installed and revoked, and the controller set its replay of that journal with
-    /// those bindings puts in force (§4.11), keeping the handles and custodian keys the log
-    /// carries. `None` when the log already says exactly this.
+    /// those bindings puts in force (§4.11), with the custodians its devices journaled, keeping
+    /// the handles and the other custodian keys the log carries. `None` when the log already says exactly this.
     pub async fn principal_kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
@@ -209,13 +210,13 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
+                    active_devices(ctx.tx, &facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             // The bindings its journal installed, renewed and revoked, applied before its
             // controller statements are evaluated with them.
             let state =
                 crate::receive::verdict(crate::identity_journal::settle_peer(ctx, principal))?.ok();
-            let entry = KtEntry {
+            let mut entry = KtEntry {
                 principal,
                 devices,
                 custodian_keys: current
@@ -240,6 +241,17 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
+            // The custodians its devices certified and journaled (§7.11, §25 F2).
+            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
+                .0
+                .custodians
+            {
+                crate::custodian_kt::publish(
+                    &mut entry,
+                    *device,
+                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+                );
+            }
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
         .await
@@ -248,7 +260,8 @@ impl Endpoint {
     /// The KT entry this principal's identity authority publishes now, given the entry the log
     /// holds (`current`) and the log's size: the principal's active devices, its credential,
     /// the controller set its identity journal put in force and its installed external-key role
-    /// bindings, keeping the handles and custodian keys the log carries. `None` when the log
+    /// bindings, this device's certified custodian ([`Self::certify_custodian`]), keeping the
+    /// handles and the other devices' custodian keys the log carries. `None` when the log
     /// already says exactly this.
     pub async fn kt_entry(&self, current: Option<KtEntry>, size: u64) -> Result<Option<KtEntry>> {
         self.run(move |ctx| {
@@ -262,7 +275,7 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
+                    active_devices(ctx.tx, &facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => {
@@ -276,7 +289,7 @@ impl Endpoint {
                 None => None,
             };
             let attributes = attributes(ctx, principal, current.as_ref(), size)?;
-            let entry = KtEntry {
+            let mut entry = KtEntry {
                 principal,
                 devices,
                 custodian_keys: current
@@ -287,6 +300,11 @@ impl Endpoint {
                 controller_set,
                 attributes,
             };
+            crate::custodian_kt::publish(
+                &mut entry,
+                ctx.inner.device,
+                crate::custodian_kt::own(ctx)?.as_ref(),
+            );
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
         .await

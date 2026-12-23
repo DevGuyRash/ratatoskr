@@ -173,7 +173,7 @@ impl Endpoint {
             }
             let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
             if !facts
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -222,7 +222,7 @@ impl Endpoint {
                     removal: removal.clone(),
                     signer: ctx.inner.keys().verifying_key(),
                 });
-                facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 ctx.tx
                     .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
                 crate::identity_journal::journal_device_set(
@@ -380,7 +380,7 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if !facts
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                 .active_devices()
                 .any(|id| id == device)
             {
@@ -404,7 +404,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let active: std::collections::BTreeSet<_> = set.active_devices().collect();
             Ok(facts
                 .chain

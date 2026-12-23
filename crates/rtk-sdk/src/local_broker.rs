@@ -374,7 +374,7 @@ pub(crate) fn initial_policy(
 
 /// How the space's sealed policy departs, now, from the broker roles every member starts with
 /// (§11.3, §12.2): named roles, grants for the whole space and authority revisions, over exactly
-/// the rights the broker enforces from the header. An expired role or grant departs no more, so
+/// the rights the broker enforces from the header or orders commits by. An expired role or grant departs no more, so
 /// the projection is derived afresh each time it is published.
 pub(crate) fn departures(
     ctx: &crate::endpoint::Ctx<'_>,
@@ -386,7 +386,7 @@ pub(crate) fn departures(
         let expected = crate::space::expected_rights(&record.policy, *principal);
         let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
         let mut departure = Departure::default();
-        for name in rights::ALL {
+        for name in rights::ALL.into_iter().chain(rights::TOLD) {
             // The header names the interrupt right by its wake level.
             let (names, level): (&[&str], _) = match name {
                 rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),

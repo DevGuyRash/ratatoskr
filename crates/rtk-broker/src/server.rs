@@ -1302,44 +1302,23 @@ where
     };
     if let Some((authority, device, entry)) = reply.admission {
         let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
+        let trust = crate::org_root::trust(&shared, org).await;
+        if !trust
+            .as_ref()
+            .ok()
+            .and_then(|trust| trust.current().ok())
+            .is_some_and(|(root, authorities)| {
+                authorities.contains(&authority) && authority.verify(root, shared.now()).is_ok()
+            })
+            || shared
+                .is_revoked(entry.principal, device)
+                .await
+                .unwrap_or(true)
             || shared.journals.mode() != crate::ServingMode::Serving
         {
             return not_found();
         }
-        // `None` requires absence. A racing retry may have published the very same admission
-        // before this attempt.
-        let publication = match crate::kt::publish(
-            shared,
-            crate::kt::Replaces::Exactly(org, None),
-            LookupIdentifier::Principal(entry.principal),
-            entry.clone(),
-            shared.now(),
-        )
-        .await
-        {
-            Err(BrokerError::Refused(Outcome::CasConflict)) => {
-                let kt = shared.kt.clone();
-                crate::space::run_compute(shared, move || {
-                    if kt.entry(entry.principal).as_ref() == Some(&entry) {
-                        Ok(())
-                    } else {
-                        Err(BrokerError::refused(Outcome::CasConflict))
-                    }
-                })
-                .await
-            }
-            result => result.map(|_| ()),
-        };
-        if let Err(error) = publication {
+        if let Err(error) = publish_admission(shared, org, entry).await {
             return enrollment_failure(error);
         }
     }
@@ -1348,6 +1327,44 @@ where
         "application/octet-stream",
         Bytes::from_owner(reply.body),
     )
+}
+
+/// Publish the entry an enrollment ended with.
+async fn publish_admission<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    org: rtk_types::OrgId,
+    entry: rtk_kt::KtEntry,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // An entry the authority changed since follows the one held; none held requires absence.
+    let held = crate::kt::held(shared, entry.principal).await?;
+    if held.as_ref() == Some(&entry) {
+        return Ok(());
+    }
+    let previous = held
+        .as_ref()
+        .map(crate::wire::kt_entry_digest)
+        .transpose()?;
+    let published = crate::kt::publish(
+        shared,
+        crate::kt::Replaces::Exactly(org, previous),
+        LookupIdentifier::Principal(entry.principal),
+        entry.clone(),
+        shared.now(),
+    )
+    .await;
+    match published {
+        // A racing retry may have published the very same entry before this attempt.
+        Err(BrokerError::Refused(Outcome::CasConflict))
+            if crate::kt::held(shared, entry.principal).await?.as_ref() == Some(&entry) =>
+        {
+            Ok(())
+        }
+        published => published.map(|_| ()),
+    }
 }
 
 async fn kt_lookup<P, J>(
