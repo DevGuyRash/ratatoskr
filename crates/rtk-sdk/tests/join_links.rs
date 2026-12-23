@@ -16,8 +16,10 @@ use common::{Member, WAIT, eventually};
 use parties::*;
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::{LinkCreate, LinkCredential};
-use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus};
-use rtk_types::{ConfidentialityLabel, DurationMs, LinkLevel, Outcome, SpaceId, ThreadId};
+use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption};
+use rtk_types::{
+    ConfidentialityLabel, DurationMs, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
+};
 use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -551,6 +553,37 @@ async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
     shutdown(world).await;
 }
 
+/// A device that belongs to nobody yet.
+async fn new_device(world: &World, seed: u64) -> Endpoint {
+    let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let store = rtk_store::EndpointStore::in_memory().unwrap();
+    Endpoint::create(store, world.pki.config(keystore, seed))
+        .await
+        .unwrap()
+}
+
+/// `device` redeems the enrollment link behind `url` for an agent: who it will be, and the code.
+async fn redeem_enrollment(
+    world: &World,
+    device: &Endpoint,
+    url: &str,
+) -> (PrincipalId, LinkRedemption) {
+    let network = world.holder();
+    let opened = device.open_enrollment_link(url, None, &network).await;
+    let (link, ticket) = opened.unwrap();
+    let principal = ticket.principal.unwrap();
+    let controllers = common::controllers(principal);
+    let presented = device
+        .present_enrollment_ticket(ticket, controllers, None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let seen = device.redeem_enrollment_link(link, *presentation).await;
+    (principal, seen.unwrap())
+}
+
 fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
     let mut input = request(world, space, &[], true);
     input.verb = rtk_links::LinkVerb::Enroll;
@@ -594,24 +627,10 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
         let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
         let url = credential.share_url().unwrap().to_string();
 
-        let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
-        let store = rtk_store::EndpointStore::in_memory().unwrap();
-        let device = Endpoint::create(store, world.pki.config(keystore, seed + 10))
-            .await
-            .unwrap();
+        let device = new_device(&world, seed + 10).await;
+        let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let opened = device.open_enrollment_link(&url, None, &network).await;
-        let ticket = opened.unwrap().1;
-        let principal = ticket.principal.unwrap();
-        let rtk_sdk::TicketPresented::Presentation(presentation) = device
-            .present_enrollment_ticket(ticket, common::controllers(principal), None, None, None)
-            .await
-            .unwrap()
-        else {
-            panic!("an agent needs no ceremony of its own")
-        };
-        let seen = device.redeem_enrollment_link(link, *presentation).await;
-        let request = seen.unwrap().request;
+        let request = seen.request;
         let answer = device.enrollment_link_answer(link, &network).await.unwrap();
         assert!(answer.is_none());
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
@@ -665,6 +684,55 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
     }
 }
 
+/// A claim that can never work is let go, and the creator sees why: here the device was enrolled
+/// already, by another link. The link is free for somebody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_cannot_work_is_let_go_and_shown() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let authority = &world.pki.authority;
+    let mut input = enrollment(&world, space);
+    input.enroll.as_mut().unwrap().approve_on_redeem = false;
+    let network = world.holder();
+    let device = new_device(&world, 441).await;
+    let (first, url) = create(&world, input.clone()).await;
+    redeem_enrollment(&world, &device, &url).await;
+    device
+        .enrollment_link_answer(first, &network)
+        .await
+        .unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    let made = alice.enroll_redeemer(&taken[0], authority.clone());
+    made.await.unwrap();
+
+    input.expiry = input.expiry.saturating_add(DurationMs::from_mins(1));
+    let (second, url) = create(&world, input).await;
+    redeem_enrollment(&world, &device, &url).await;
+    let answer = device.enrollment_link_answer(second, &network).await;
+    assert!(answer.unwrap().is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 1, "only the first is still to be answered");
+    let problem = alice.enrollment_link_problem(second).await.unwrap();
+    assert_eq!(problem, Some(Outcome::DeviceDuplicate));
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let answer = device.enrollment_link_answer(second, &network).await;
+    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+
+    let other = new_device(&world, 442).await;
+    redeem_enrollment(&world, &other, &url).await;
+    let answer = other.enrollment_link_answer(second, &network).await;
+    assert!(answer.unwrap().is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 2);
+    let problem = alice.enrollment_link_problem(second).await.unwrap();
+    assert_eq!(problem, None);
+    shutdown(world).await;
+}
+
 /// Revoking an enrollment link reaches whoever waited for it: its creator revokes it before their
 /// human answered, and an administrator does after they said yes, which the creator's device has
 /// not heard of. Nobody is enrolled from then on, and no principal was made (§13.8).
@@ -676,27 +744,9 @@ async fn a_revoked_enrollment_link_makes_nobody() {
     let alice = &world.alice.endpoint;
     for (seed, answered) in [(391, false), (392, true)] {
         let (link, url) = create(&world, enrollment(&world, space)).await;
-        let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
-        let store = rtk_store::EndpointStore::in_memory().unwrap();
-        let device = Endpoint::create(store, world.pki.config(keystore, seed))
-            .await
-            .unwrap();
+        let device = new_device(&world, seed).await;
+        let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let opened = device.open_enrollment_link(&url, None, &network).await;
-        let ticket = opened.unwrap().1;
-        let principal = ticket.principal.unwrap();
-        let controllers = common::controllers(principal);
-        let rtk_sdk::TicketPresented::Presentation(presentation) = device
-            .present_enrollment_ticket(ticket, controllers, None, None, None)
-            .await
-            .unwrap()
-        else {
-            panic!("an agent needs no ceremony of its own")
-        };
-        let seen = device
-            .redeem_enrollment_link(link, *presentation)
-            .await
-            .unwrap();
         let answer = device.enrollment_link_answer(link, &network).await.unwrap();
         assert!(answer.is_none());
         alice.drive_pending_joins(&world.client).await.unwrap();
@@ -766,26 +816,9 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
         );
     }
     // Somebody redeems it before Bob's endpoint is back.
-    let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
-    let store = rtk_store::EndpointStore::in_memory().unwrap();
-    let device = Endpoint::create(store, world.pki.config(keystore, 431))
-        .await
-        .unwrap();
+    let device = new_device(&world, 431).await;
+    redeem_enrollment(&world, &device, &url).await;
     let network = world.holder();
-    let opened = device.open_enrollment_link(&url, None, &network).await;
-    let ticket = opened.unwrap().1;
-    let principal = ticket.principal.unwrap();
-    let rtk_sdk::TicketPresented::Presentation(presentation) = device
-        .present_enrollment_ticket(ticket, common::controllers(principal), None, None, None)
-        .await
-        .unwrap()
-    else {
-        panic!("an agent needs no ceremony of its own")
-    };
-    device
-        .redeem_enrollment_link(link, *presentation)
-        .await
-        .unwrap();
     let answer = device.enrollment_link_answer(link, &network).await.unwrap();
     assert!(answer.is_none());
 

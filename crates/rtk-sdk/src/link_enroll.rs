@@ -47,6 +47,8 @@ const ORG_BEARER: &str = "enroll-link-org-bearer";
 const ISSUED: &str = "enroll-link-issued";
 /// Who redeemed an enrollment link this device created, by link.
 const WAITING: &str = "enroll-link-waiting";
+/// Why the last redeemer of a link this device created could not be enrolled, by link.
+const PROBLEM: &str = "enroll-link-problem";
 /// How long its creator has to compare codes.
 const PATIENCE: DurationMs = DurationMs::from_days(1);
 
@@ -494,6 +496,13 @@ impl Endpoint {
             .await
     }
 
+    /// Why the last redeemer of an enrollment link of this endpoint's is not enrolled, if something
+    /// is in the way: it was let go, or it waits for what is missing here.
+    pub async fn enrollment_link_problem(&self, link: LinkId) -> Result<Option<Outcome>> {
+        self.run(move |ctx| ctx.tx.get(PROBLEM, link.as_bytes()))
+            .await
+    }
+
     /// Who redeemed an enrollment link of this endpoint's and waits for its decision.
     pub async fn enrollment_link_redeemer(&self, link: LinkId) -> Result<Option<LinkRedemption>> {
         self.run(move |ctx| {
@@ -693,20 +702,36 @@ pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 /// Ask for the use of `link` for the redeemer its creator approved, once: with the org's `authority`
-/// saying whom it will enroll.
+/// saying whom it will enroll. `false` when its claim can never work: it is let go.
 fn ask_enrollment(
     ctx: &mut Ctx<'_>,
     link: LinkId,
     authority: &rtk_crypto::SigningKey,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(held) = undecided_use(ctx, link)? else {
-        return Ok(());
+        return Ok(true);
     };
     let Claim::Ticket(claim) = &held.claim else {
         return Err(Outcome::TargetMismatch.into());
     };
     let now = ctx.now;
-    let (ticket, ..) = crate::identity_ticket::enrollable(ctx, claim, now)?;
+    let judged = crate::identity_ticket::enrollable(ctx, claim, now);
+    let ticket = match crate::receive::verdict(judged)? {
+        Ok((ticket, ..)) => ticket,
+        Err(
+            outcome @ (Outcome::NotAdmitted
+            | Outcome::DeviceDuplicate
+            | Outcome::SignatureInvalid
+            | Outcome::PolicyDenied
+            | Outcome::Malformed),
+        ) => {
+            ctx.tx.put(PROBLEM, link.as_bytes(), &outcome)?;
+            settle(ctx, held, Decision::Refuse)?;
+            return Ok(false);
+        }
+        // Something is missing here, not there.
+        Err(outcome) => return Err(outcome.into()),
+    };
     let certificate = ctx.identity()?.authority;
     let redemption = &held.redemption.statement;
     let authorization = Signed::sign(
@@ -721,7 +746,7 @@ fn ask_enrollment(
             device_code_approved: held.approval.is_some(),
             approver: held.declaration.creator,
             issued_at: ctx.now,
-            expiry: held.declaration.expiry,
+            expiry: held.declaration.expiry.min(certificate.expiry),
         },
         authority,
     )?;
@@ -736,7 +761,8 @@ fn ask_enrollment(
         ctx.now,
     )
     .map_err(mapped)?;
-    ask_use(ctx, held, &grant, None)
+    ask_use(ctx, held, &grant, None)?;
+    Ok(true)
 }
 
 /// As [`ask_enrollment`], for the org's own ticket: its bearer secret goes with the use, sealed to
@@ -786,7 +812,9 @@ fn ask_use(
         reply,
         taken: false,
     });
-    ctx.tx.put(WAITING, held.declaration.link.as_bytes(), &held)
+    let link = held.declaration.link;
+    ctx.tx.delete(PROBLEM, link.as_bytes())?;
+    ctx.tx.put(WAITING, link.as_bytes(), &held)
 }
 
 /// Decide on the redeemer in the exchange `request`, if it is an enrollment link's.
@@ -836,18 +864,26 @@ impl BrokerClient {
                 .run_changed(move |ctx| ask_enrollment(ctx, link, &authority))
                 .await;
             let used = match asked {
-                Ok(()) => self.take_use(link).await,
+                Ok(true) => self.take_use(link).await,
+                Ok(false) => continue,
                 Err(error) => Err(error),
             };
             match used {
                 Ok(Some(enrollment)) => taken.push(enrollment),
                 Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%link, outcome = %error.outcome(), "link enrollment deferred");
-                }
+                Err(error) => self.note_problem(link, &error).await?,
             }
         }
         Ok(taken)
+    }
+
+    /// An approved redeemer of `link` waits, because of `error`: its creator is shown why.
+    async fn note_problem(&self, link: LinkId, error: &SdkError) -> Result<()> {
+        let outcome = error.outcome();
+        tracing::debug!(%link, %outcome, "link enrollment deferred");
+        self.endpoint
+            .run_changed(move |ctx| ctx.tx.put(PROBLEM, link.as_bytes(), &outcome))
+            .await
     }
 
     /// The links with an approved redeemer whose claim is `wanted`, while it can still end well.
@@ -952,7 +988,10 @@ impl BrokerClient {
                 .refuse_ticket(d.space, d.level, held.redemption.statement, bar)
                 .await
             {
-                Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+                Err(error) if error.outcome() != Outcome::NotFound => {
+                    tracing::debug!(link = %d.link, outcome = %error.outcome(), "refusal deferred");
+                    continue;
+                }
                 _ => {}
             }
             self.endpoint
@@ -968,10 +1007,18 @@ impl BrokerClient {
             .approved(|claim| matches!(claim, Claim::Handover(_)))
             .await?
         {
-            self.endpoint
+            let asked = self
+                .endpoint
                 .run_changed(move |ctx| ask_handover(ctx, link))
-                .await?;
-            self.take_use(link).await?;
+                .await;
+            let used = match asked {
+                Ok(()) => self.take_use(link).await,
+                Err(error) => Err(error),
+            };
+            // One link that is stuck holds up no other.
+            if let Err(error) = used {
+                self.note_problem(link, &error).await?;
+            }
         }
         Ok(())
     }
