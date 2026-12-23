@@ -132,7 +132,7 @@ async fn exercise_request(template: SpaceTemplate) {
         );
         publish(owner_rights).await;
     }
-    let rtk_sdk::JoinHandoff::Invitation(invitation) =
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
         panic!("approved invitation")
