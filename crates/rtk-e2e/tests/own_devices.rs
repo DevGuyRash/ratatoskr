@@ -54,7 +54,7 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         "space": space, "thread": null, "text": "for one pair of eyes",
         "idempotency_key": rtk_types::RequestId::from_bytes([1; 16]),
         "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-        "burn": ["view-once"],
+        "burn": {"triggers": ["view-once"]},
     })
     .to_string();
     let sent = reply(&alice, &["send", "--args", &message]).await;
