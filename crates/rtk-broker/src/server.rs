@@ -1462,7 +1462,11 @@ where
         };
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    let result = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        kt.lookup(identifier.clone())
+    })
+    .await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1676,6 +1680,7 @@ where
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
         let note = kt.checkpoint(keys.kt_log())?;
         if !member_operated {
             return Ok(note);
@@ -1716,7 +1721,11 @@ where
         size,
         root,
     };
-    match shared.kt.consistency(&old) {
+    match shared
+        .kt
+        .require_complete()
+        .and_then(|()| shared.kt.consistency(&old))
+    {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }

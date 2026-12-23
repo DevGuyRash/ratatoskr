@@ -164,13 +164,6 @@ impl PrimaryStore for SqlitePrimaryStore {
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         self.database
             .read(move |db| {
-                // Keep cutover and the register in one snapshot. In-memory reads
-                // already run inside the shard writer's transaction.
-                let _snapshot = db
-                    .is_autocommit()
-                    .then(|| db.unchecked_transaction())
-                    .transpose()
-                    .map_err(sqlite_error)?;
                 check_active_space(db, space)?;
                 db.query_row(
                     "SELECT value FROM registers WHERE space_id=?1 AND key=?2",

@@ -318,17 +318,20 @@ async fn scenario(mut env: Env) {
     )
     .await;
     let identity = member.endpoint.identity().await.unwrap();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(member.principal),
-        rtk_kt::KtEntry {
-            principal: member.principal,
-            devices: vec![identity.certificate.statement.clone()],
-            custodian_keys: Vec::new(),
-            credentials: vec![identity.credential.statement.clone()],
-            controller_set: identity.credential.statement.controller_set.clone(),
-            attributes: Vec::new(),
-        },
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            rtk_kt::KtEntry {
+                principal: member.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+        )
+        .await;
     let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
     // Delegate-owned fetch services below have unknown placement. This ordinary private
     // sealed group explicitly permits host exports; it does not claim host confidentiality.
@@ -370,17 +373,20 @@ async fn scenario(mut env: Env) {
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
     let sender_identity = sender.endpoint.identity().await.unwrap();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(sender.principal),
-        rtk_kt::KtEntry {
-            principal: sender.principal,
-            devices: vec![sender_identity.certificate.statement.clone()],
-            custodian_keys: Vec::new(),
-            credentials: vec![sender_identity.credential.statement.clone()],
-            controller_set: sender_identity.credential.statement.controller_set.clone(),
-            attributes: Vec::new(),
-        },
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(sender.principal),
+            rtk_kt::KtEntry {
+                principal: sender.principal,
+                devices: vec![sender_identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![sender_identity.credential.statement.clone()],
+                controller_set: sender_identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+        )
+        .await;
     sdk::introduce(&member, &sender).await;
     let sender_client = BrokerClient::start_gateway(sender.endpoint.clone(), connector());
     sender_client.connected(WAIT).await.unwrap();

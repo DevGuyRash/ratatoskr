@@ -515,6 +515,7 @@ impl Team {
                     },
                     pki.now(),
                 )
+                .await
                 .unwrap();
         }
         let port = broker.local_addr().port();

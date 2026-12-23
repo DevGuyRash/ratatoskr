@@ -992,6 +992,13 @@ fn entry() -> Result<()> {
                 }
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
+                    if announce_lan && config.server.client_ca.is_none() {
+                        // §5.1: a sequencer found on a local network is reached over mutual TLS.
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "--announce-lan needs server.client_ca",
+                        ));
+                    }
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     // A server directory put back from a copy says so until its broker served.
                     let restored =

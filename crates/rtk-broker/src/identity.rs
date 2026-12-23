@@ -756,16 +756,16 @@ where
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
     require_announced(shared, &publication.entry).await?;
-    let kt = shared.kt.clone();
-    let (head, digest) = crate::space::run_compute(shared, move || {
-        kt.publish(
-            publication.org,
-            publication.previous,
-            publication.entry.clone(),
-            now,
-        )
-    })
-    .await?;
+    let digest = crate::wire::kt_entry_digest(&publication.entry)?;
+    let head = crate::kt::publish(
+        shared,
+        crate::kt::Replaces::Exactly(publication.org, publication.previous),
+        rtk_kt::LookupIdentifier::Principal(principal),
+        publication.entry.clone(),
+        now,
+    )
+    .await?
+    .head;
     tracing::info!(%principal, size = head.size, "identity authority KT publication");
     Ok(KtPublished {
         size: head.size,

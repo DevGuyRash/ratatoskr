@@ -615,14 +615,17 @@ async fn device_authentication(env: Env) {
         Some(rtk_proto::Admitter::RecoverySigner(human)),
         &recovery,
     );
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&laptop.certificate, &phone.certificate, &spare.certificate],
-        ),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&laptop.certificate, &phone.certificate, &spare.certificate],
+            ),
+        )
+        .await;
     // The person signs the first agent certificate. Only the authority may
     // confirm that this key belonged to the active approving device.
     let mut agent = env.org.identity();
@@ -635,7 +638,10 @@ async fn device_authentication(env: Env) {
     );
     let mut entry = kt_entry_of(agent.principal, &agent.credential, &[&agent.certificate]);
     let identifier = rtk_kt::LookupIdentifier::Principal(agent.principal);
-    broker.running.kt_append(identifier.clone(), entry.clone());
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
             .await
@@ -655,7 +661,10 @@ async fn device_authentication(env: Env) {
         .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
             other_org.sign_as_authority(confirmation.clone()),
         )));
-    broker.running.kt_append(identifier.clone(), entry.clone());
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
             .await
@@ -673,7 +682,10 @@ async fn device_authentication(env: Env) {
         vec![approved.clone(), approved.clone()],
     ] {
         entry.attributes = invalid;
-        broker.running.kt_append(identifier.clone(), entry.clone());
+        broker
+            .running
+            .kt_append(identifier.clone(), entry.clone())
+            .await;
         assert_eq!(
             Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
                 .await
@@ -682,7 +694,7 @@ async fn device_authentication(env: Env) {
         );
     }
     entry.attributes = vec![approved];
-    broker.running.kt_append(identifier, entry);
+    broker.running.kt_append(identifier, entry).await;
     Client::connect(broker.addr, &env.ca, &agent)
         .await
         .close()
@@ -735,14 +747,17 @@ async fn device_authentication(env: Env) {
         key: rekeyed_key.clone(),
         ..laptop.clone()
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&rekeyed.certificate, &phone.certificate],
-        ),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&rekeyed.certificate, &phone.certificate],
+            ),
+        )
+        .await;
     let mut rekeyed_session = Client::connect(broker.addr, &env.ca, &rekeyed).await;
     let reply = rekeyed_session
         .call(&message(&rekeyed, human_space, 0, &Spec::text(), b"am I?"))

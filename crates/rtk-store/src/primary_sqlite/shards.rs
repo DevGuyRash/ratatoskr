@@ -452,17 +452,22 @@ impl SqlitePrimaryStore {
     }
     /// Recorded route after cutover. Source transactions remain permanently fenced.
     pub async fn relocated_to(&self, space: SpaceId) -> StoreResult<Option<PathBuf>> {
+        let own = self.file_path()?.to_owned();
         self.database
             .read(move |db| {
-                let path: Option<String> = db
+                let moved: Option<(String, String)> = db
                     .query_row(
-                        "SELECT target FROM space_moves WHERE space_id=?1 AND phase='retired'",
+                        "SELECT source,target FROM space_moves WHERE space_id=?1 AND phase='retired'",
                         [space.as_bytes()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sqlite_error)?;
-                Ok(path.map(PathBuf::from))
+                let Some((source, target)) = moved else {
+                    return Ok(None);
+                };
+                own_path(space, &own, &source, &target)?;
+                Ok(Some(PathBuf::from(target)))
             })
             .await
     }
@@ -471,15 +476,21 @@ impl SqlitePrimaryStore {
         let own = self.file_path()?.to_owned();
         self.database
             .read(move |db| {
-                let target: Option<String> = db
+                let moving: Option<(String, String)> = db
                     .query_row(
-                        "SELECT target FROM space_moves WHERE space_id=?1 AND phase='active'",
+                        "SELECT source,target FROM space_moves WHERE space_id=?1 AND phase='active'",
                         [space.as_bytes()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sqlite_error)?;
-                Ok(target.map(PathBuf::from).filter(|target| *target != own))
+                match moving {
+                    Some((source, target)) if Path::new(&target) != own => {
+                        own_path(space, &own, &source, &target)?;
+                        Ok(Some(PathBuf::from(target)))
+                    }
+                    _ => Ok(None),
+                }
             })
             .await
     }
@@ -595,6 +606,18 @@ impl SqlitePrimaryStore {
             Ok(())
         }).await
     }
+}
+
+/// Refuse to follow a move out of a copied database. A route is an absolute path, so in a copy of
+/// the databases it leads out of the copy, into the ones it was made from.
+fn own_path(space: SpaceId, own: &Path, source: &str, target: &str) -> StoreResult<()> {
+    if Path::new(source) == own {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "{space} was moved to {target} while this database was {source}: databases with moved \
+         spaces are restored to their own paths"
+    )))
 }
 
 fn purge_moved_space(db: &Connection, space: SpaceId) -> StoreResult<()> {
