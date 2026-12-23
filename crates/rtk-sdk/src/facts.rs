@@ -14,7 +14,7 @@ use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
     Signed, Statement, Tombstone,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
@@ -340,6 +340,8 @@ impl PrincipalFacts {
             .retain(|entry| entry.removal.statement.removed_at <= now);
         self.recovery_changes
             .retain(|entry| entry.rotation.statement.rotated_at <= now);
+        self.rotations
+            .retain(|entry| entry.rotation.rotated_at <= now);
         if self
             .recovery_binding
             .as_ref()
@@ -349,6 +351,23 @@ impl PrincipalFacts {
             self.recovery_key = None;
         }
         self.device_set_with_trust(now, trust)
+    }
+
+    /// Every key this principal's authenticated history ever certified for one of its devices.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &VerifyingKey> {
+        self.chain
+            .iter()
+            .map(|entry| &entry.certificate.statement.device_key)
+            .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
+    }
+
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -487,7 +506,7 @@ pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
     // A local grant revoke is an authority input immediately. It is also retained in the signed
     // revocation feed when one is available, so every endpoint-side boundary observes the revoke
     // without waiting for a feed round trip.
-    for (id, ()) in tx.scan::<()>(kind::GRANT_REVOKED, &[])? {
+    for (id, _) in tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
         marks.revoked.insert(id);
     }
     Ok(marks)
@@ -499,6 +518,22 @@ pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
 
 pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
     tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
 }
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
@@ -546,11 +581,7 @@ pub(crate) fn record(
             .as_ref()
             .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
         {
-            tx.put(
-                kind::SINGLETON,
-                crate::verification::KT_NOTE,
-                &proof.checkpoint,
-            )?;
+            crate::verification::keep_note(tx, &proof.checkpoint)?;
         }
     }
     if facts
@@ -693,6 +724,17 @@ pub(crate) fn device_key(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
+/// Whether `device` is an active device of `principal` now, as far as this endpoint knows (§4.7): a
+/// question about what an action may rely on here, never about the state members agree on.
+pub(crate) fn is_active(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    let key = device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device);
+    Ok(crate::receive::verdict(key)?.is_ok())
+}
+
 /// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
 /// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
 /// says nothing about the device, and is never "not certified".
@@ -733,18 +775,16 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     Ok(owners.get(&device).copied())
 }
 
-fn admission_key(
+fn admission_prefix(
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
 ) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(candidate.as_bytes());
     key.extend_from_slice(committer.as_bytes());
     key.extend_from_slice(&package.0);
-    key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -761,40 +801,41 @@ pub(crate) fn record_committer_admission(
         claim.committer,
     )?;
     let statement = admission.verify(&key)?;
-    let key = admission_key(
+    let mut key = admission_prefix(
         statement.space,
         statement.candidate_principal,
         statement.committer,
         statement.key_package_ref,
-        statement.policy_generation,
     );
+    key.extend_from_slice(&statement.policy_generation.to_be_bytes());
     ctx.tx.put(kind::ADMISSION, &key, &admission)
 }
 
+/// The committer's latest claim to admit `candidate` with `package`, among those made under a policy
+/// no newer than `generation`. A change sequenced between the claim and its commit voids no claim:
+/// whether the committer may still admit is asked of the policy itself.
 pub(crate) fn committer_admission(
     tx: &Tx<'_>,
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
+    generation: Generation,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    let admission: Option<Signed<CommitterAdmission>> = tx.get(
-        kind::ADMISSION,
-        &admission_key(space, candidate, committer, package, generation),
-    )?;
+    let claims = admission_prefix(space, candidate, committer, package);
+    let admission = tx
+        .scan::<Signed<CommitterAdmission>>(kind::ADMISSION, &claims)?
+        .into_iter()
+        .map(|(_, admission)| admission)
+        .rfind(|admission| admission.statement.policy_generation <= generation.0);
     if let Some(admission) = &admission {
         let facts = load(tx, admission.statement.committer_principal)?
             .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
-        let key = facts
-            .entry(committer)
-            .ok_or_else(|| crate::store::corrupt("committer admission device"))?
-            .certificate
-            .statement
-            .device_key;
-        admission
-            .verify(&key)
-            .map_err(|_| crate::store::corrupt("committer admission"))?;
+        // It was checked against the committer's key when it was recorded; the committer may have
+        // rotated its key before that (§4.5) or since.
+        if !facts.keys().any(|key| admission.verify(key).is_ok()) {
+            return Err(crate::store::corrupt("committer admission"));
+        }
     }
     Ok(admission)
 }
@@ -815,6 +856,26 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
 }
 
 pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, advance)
+}
+
+/// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
+/// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
+/// against a head over others; only its time may not go back.
+pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    apply_heads(ctx, signed, |old, new| {
+        if old.is_some_and(|(_, at)| new.1 < at) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    })
+}
+
+fn apply_heads(
+    ctx: &Ctx<'_>,
+    signed: Signed<AuthorityFeeds>,
+    advance: impl Fn(Option<(FeedHead, Timestamp)>, (FeedHead, Timestamp)) -> Result<()>,
+) -> Result<()> {
     let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
     if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
@@ -1020,7 +1081,7 @@ pub(crate) fn verify_tombstone_with(
             .policy
             .rights
             .keys()
-            .filter(|principal| record.policy.holds(**principal, "burn"))
+            .filter(|principal| record.policy.holds_at(**principal, "burn", ctx.now))
             .copied(),
     );
     if verified_generation.is_some()

@@ -1585,7 +1585,9 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                Ok(record.policy.holds(ctx.principal()?, "reconcile"))
+                Ok(record
+                    .policy
+                    .holds_at(ctx.principal()?, "reconcile", ctx.now))
             })
             .await?;
         if !allowed {
@@ -1727,7 +1729,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
     record.verify(&key)?;
     let held = space::load(ctx.tx, space)?;
-    if !held.policy.holds(principal, "reconcile") {
+    if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let mut storage = log_key(space, record.statement.request_id);
@@ -1987,7 +1989,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.attempts.push(attempt_id);
         self.runner.save(&mut log).await?;
         rtk_env::failpoint!("executor.pb1")?;
-        self.journal(log, machine, event).await
+        // As in `run`: each step's state stays off the poll stack of the one before it.
+        Box::pin(self.journal(log, machine, event)).await
     }
 
     /// An attempt logged before a crash whose append was not acknowledged: resend the same
@@ -2018,7 +2021,8 @@ impl<S: ExternalSystem> Run<'_, S> {
             &checks,
             self.endpoint().now(),
         )?;
-        self.journal(log, machine, event).await
+        // As in `run`: each step's state stays off the poll stack of the one before it.
+        Box::pin(self.journal(log, machine, event)).await
     }
 
     /// PB2: append the attempt (the same event on every resend), consume its approvals with the
@@ -2082,7 +2086,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             .await?;
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
-        self.call(log, machine).await
+        Box::pin(self.call(log, machine)).await
     }
 
     /// The sealed `attempt` control message in this executor's sender chain (§10.3).
@@ -2639,10 +2643,21 @@ fn verify_stored_attempt(ctx: &Ctx<'_>, record: &Signed<AttemptRecord>) -> Resul
     Ok(())
 }
 
+fn disclosure_key(space: SpaceId, ledger: rtk_proto::LedgerId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), ledger.as_bytes()].concat()
+}
+/// Whether this device's ledger for `space` holds the disclosure `ledger`.
+pub(crate) fn disclosed(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    ledger: rtk_proto::LedgerId,
+) -> Result<bool> {
+    tx.exists("disclosure-intent", &disclosure_key(space, ledger))
+}
 pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
     let tx = ctx.tx;
     let d = &signed.statement;
-    let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
+    let key = disclosure_key(d.space, d.ledger_id);
     if let Some(old) = ctx
         .tx
         .get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?

@@ -11,6 +11,7 @@
 //! next round or the daemon.
 use crate::{
     Error, Result,
+    bridge_callback::{Callback, Secrets, Taking, Transport, refused},
     notify_worker::{SecretUse, profile},
     ops::DispatchContext,
     process::BridgePlatform,
@@ -18,6 +19,8 @@ use crate::{
 };
 use rtk_bridges::{
     bridge::{Bridge, Provision},
+    callback::{Check, GithubSecret, Inbox},
+    ingest::Verifier,
     registration::Local,
     service::Service,
     store::BridgeStore,
@@ -25,7 +28,11 @@ use rtk_bridges::{
 };
 use rtk_env::Clock;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, SpaceId};
-use rtk_webhooks::workers::{WorkerLimits, Workers};
+use rtk_webhooks::{
+    ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
+    signing::TrustedKey,
+    workers::{WorkerLimits, Workers},
+};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +58,66 @@ pub struct BridgeConfig {
     /// GitHub only: the operator attests the repository is private.
     #[serde(default)]
     pub private_repository: bool,
+    /// Where GitHub, an SMS provider or the Bot Framework calls this bridge. The other platforms
+    /// are read over a connection the bridge opens, and take no such section.
+    #[serde(default)]
+    pub inbound: Option<InboundConfig>,
+}
+/// The bridge's own HTTPS endpoint for a platform's deliveries (PRD §17.3 I-1), and what
+/// authenticates them. Nothing here is secret.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundConfig {
+    pub listener: crate::inbound_https::ListenerConfig,
+    /// The exact URL configured at the platform, on a domain the operator controls and not one of
+    /// the broker's host, reached through a tunnel that does not end TLS.
+    pub url: String,
+    /// GitHub: the custodian handle of the webhook's secret, a credential of its own.
+    #[serde(default)]
+    pub signing_secret: Option<SecretHandleId>,
+    /// Telnyx: the account's public key, in base64 as its portal shows it. A Twilio account needs
+    /// none: its auth token, which is the bridge's credential, signs its requests.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// Teams: the bot's app ID, the audience of the Bot Framework's tokens.
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// Teams: where the Bot Framework publishes its signing keys, when that is not
+    /// `https://login.botframework.com`.
+    #[serde(default)]
+    pub connector_keys: Option<ConnectorKeys>,
+}
+/// A Bot Framework key service reached at an origin, and under a CA, the operator names.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorKeys {
+    pub origin: String,
+    /// A PEM CA certificate, for a service whose certificate no public CA issued.
+    #[serde(default)]
+    pub ca: Option<std::path::PathBuf>,
+    /// The addresses of a service inside the operator's own network.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
+}
+impl InboundConfig {
+    fn destination(&self) -> Result<rtk_net::Destination> {
+        let url = rtk_net::Destination::parse(&self.url)
+            .map_err(|_| Error::malformed("bridge callback URL"))?;
+        if url.protocol() != rtk_net::Protocol::Https {
+            return Err(Error::malformed("bridge callback URL"));
+        }
+        Ok(url)
+    }
+    /// The path of [`Self::url`], the only one served.
+    pub(crate) fn path(&self) -> Result<String> {
+        let url = url::Url::parse(self.destination()?.url())
+            .map_err(|_| Error::malformed("bridge callback URL"))?;
+        // A route pattern is not a path.
+        if url.path().contains(['{', '}', '*', ':']) {
+            return Err(Error::malformed("bridge callback path"));
+        }
+        Ok(url.path().to_owned())
+    }
 }
 impl BridgeConfig {
     pub fn load(path: &Path) -> Result<Self> {
@@ -85,8 +152,45 @@ impl Role {
             self.config.operator_party()?,
         ))
     }
-    /// The platform this process serves, or the exact refusal for one this build cannot.
+    /// The platform this process serves, or the exact refusal for one this build cannot or that its
+    /// provisioning does not suffice for.
     pub fn platform(&self) -> Result<rtk_bridges::Platform> {
+        let platform = self.served()?;
+        let called = matches!(
+            platform,
+            rtk_bridges::Platform::Github
+                | rtk_bridges::Platform::Sms
+                | rtk_bridges::Platform::Teams
+        );
+        match &self.config.inbound {
+            None if called => {
+                return Err(Error::malformed(
+                    "this platform calls the bridge: its provisioning needs an [inbound] section",
+                ));
+            }
+            Some(_) if !called => {
+                return Err(Error::malformed(
+                    "this platform is read over a connection the bridge opens: no [inbound] section",
+                ));
+            }
+            None => {}
+            Some(inbound) => {
+                inbound.path()?;
+                let missing = match platform {
+                    rtk_bridges::Platform::Github => inbound.signing_secret.is_none(),
+                    rtk_bridges::Platform::Teams => inbound.app_id.is_none(),
+                    _ => false,
+                };
+                if missing {
+                    return Err(Error::malformed(
+                        "bridge callback authentication (signing_secret or app_id)",
+                    ));
+                }
+            }
+        }
+        Ok(platform)
+    }
+    fn served(&self) -> Result<rtk_bridges::Platform> {
         Ok(match self.platform {
             BridgePlatform::Email => rtk_bridges::Platform::Email,
             BridgePlatform::Slack => rtk_bridges::Platform::Slack,
@@ -135,6 +239,13 @@ async fn run<G: Gate + 'static>(
     stop: CancellationToken,
 ) {
     let uses = Arc::new(SecretUse::new(context.clone(), gate));
+    let platform = match role.platform() {
+        Ok(platform) => platform,
+        Err(error) => {
+            tracing::error!(%error, "bridge provisioning");
+            return;
+        }
+    };
     let workers = match Workers::new(WorkerLimits {
         total: 16,
         per_sink: 1,
@@ -152,17 +263,204 @@ async fn run<G: Gate + 'static>(
     };
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut callback: Option<Callback<G>> = None;
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return,
+            _ = stop.cancelled() => break,
             _ = ticker.tick() => {}
         }
-        if let Err(error) = round(&context, &uses, &workers, &role).await {
+        if let Some(inbound) = &role.config.inbound {
+            if callback.as_ref().is_none_or(|callback| !callback.running()) {
+                match Callback::start(inbound, platform).await {
+                    Ok(listening) => callback = Some(listening),
+                    Err(error) => {
+                        tracing::error!(%error, "bridge callback listener");
+                    }
+                }
+            } else if let Some(Err(error)) = callback.as_ref().map(Callback::renew) {
+                tracing::warn!(%error, "bridge callback certificate not reloaded");
+            }
+        }
+        if let Err(error) = round(&context, &uses, &workers, &role, callback.as_ref()).await {
             // No endpoint, broker or credential yet is the normal state of a starting bridge.
             tracing::debug!(outcome = %error.outcome(), "bridge round skipped");
         }
     }
+    if let Some(callback) = callback {
+        callback.shutdown().await;
+    }
+}
+
+/// What judges the platform's deliveries for `bridge`, from the operator's provisioning.
+async fn receiver<G: Gate + 'static>(
+    context: &DispatchContext,
+    runtime: &crate::endpoint::EndpointRuntime,
+    uses: &Arc<SecretUse<G>>,
+    bridge: Arc<Bridge<Arc<Transport<G>>>>,
+    read: Arc<Transport<G>>,
+    role: &Role,
+) -> Result<Taking<G>> {
+    let platform = role.platform()?;
+    let inbound = role
+        .config
+        .inbound
+        .as_ref()
+        .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
+    let url = inbound.destination()?;
+    // The host could obtain a certificate for a name of its own, and so read what the platform
+    // sends (PRD §17.3 I-1).
+    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == url.host()) {
+        return Err(Error::denied("a bridge callback on the broker's host"));
+    }
+    let verifying = |handle| -> Result<Transport<G>> {
+        let (profile, origin) =
+            profile(&secret_state::load(&context.state_dir, handle)?, "verify")?;
+        Ok(rtk_bridges::transport::CustodianPlatform::with_gate(
+            uses.gate.clone(),
+            origin,
+            profile,
+            uses.clone(),
+        ))
+    };
+    let pool = Arc::new(
+        rtk_crypto::ComputePool::new(
+            1.try_into()
+                .map_err(|_| Error::malformed("bridge callback worker"))?,
+            32.try_into()
+                .map_err(|_| Error::malformed("bridge callback queue"))?,
+        )
+        .map_err(refused)?,
+    );
+    let source = format!("{}/{}", platform.name(), role.config.workspace);
+    let registration = |profile: rtk_webhooks::Result<VerifiedProfile>, key: TrustedKey| {
+        IngestRegistration::new(
+            IngestConfig {
+                // The bridge's own connection to its platform: attachments, not registrations of
+                // a space, say where an event goes.
+                id: rtk_types::RegistrationId::from_bytes([0; 16]),
+                registrant: runtime.principal(),
+                device: runtime.endpoint().device(),
+                space: role
+                    .config
+                    .spaces
+                    .first()
+                    .copied()
+                    .unwrap_or(SpaceId::from_bytes([0; 16])),
+                capability: rtk_proto::CapabilityRef(Vec::new()),
+                origin: url.origin().as_str().to_owned(),
+            },
+            profile.map_err(refused)?,
+            Placement::Member {
+                member_controlled_domain: true,
+                tls_passthrough: true,
+                host_holds_secret: false,
+            },
+            false,
+            Ok(()),
+            rtk_types::defaults::DEDUP_RETENTION,
+            vec![key],
+        )
+        .map(Box::new)
+        .map_err(refused)
+    };
+    let mut mac = Secrets::None(rtk_webhooks::signing::NoMac);
+    let check = match platform {
+        rtk_bridges::Platform::Github => {
+            let secret = inbound
+                .signing_secret
+                .ok_or_else(|| Error::malformed("GitHub webhook secret handle"))?;
+            mac = Secrets::Github(GithubSecret(verifying(secret)?));
+            Check::Signed(Verifier::Github {
+                registration: registration(
+                    VerifiedProfile::github(source),
+                    TrustedKey::CompatHmac(secret),
+                )?,
+            })
+        }
+        rtk_bridges::Platform::Sms => match &inbound.public_key {
+            Some(key) => {
+                let key: [u8; 32] = data_encoding::BASE64
+                    .decode(key.as_bytes())
+                    .ok()
+                    .and_then(|key| key.try_into().ok())
+                    .ok_or_else(|| Error::malformed("Telnyx public key"))?;
+                Check::Signed(Verifier::Telnyx {
+                    registration: registration(
+                        VerifiedProfile::telnyx(source),
+                        TrustedKey::Ed25519(
+                            rtk_webhooks::Ed25519VerifyingKey::from_bytes(&key).map_err(refused)?,
+                        ),
+                    )?,
+                })
+            }
+            None => Check::Twilio {
+                verify: verifying(role.config.credential)?,
+                read,
+                credential: role.config.credential,
+                url: inbound.url.clone(),
+            },
+        },
+        rtk_bridges::Platform::Teams => {
+            let app = inbound
+                .app_id
+                .clone()
+                .ok_or_else(|| Error::malformed("Teams app ID"))?;
+            let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+            let (origin, network) = match &inbound.connector_keys {
+                None => (
+                    "https://login.botframework.com".to_owned(),
+                    rtk_net::Network::https(&[], &[], &[], clock.clone()),
+                ),
+                Some(keys) => {
+                    let ca = match &keys.ca {
+                        Some(path) => {
+                            use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+                            vec![
+                                CertificateDer::from_pem_file(path)
+                                    .map_err(|_| Error::malformed("connector key service CA"))?
+                                    .to_vec(),
+                            ]
+                        }
+                        None => Vec::new(),
+                    };
+                    let internal = if keys.addresses.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(keys.origin.clone(), keys.addresses.clone())]
+                    };
+                    (
+                        keys.origin.clone(),
+                        rtk_net::Network::https(
+                            std::slice::from_ref(&keys.origin),
+                            &ca,
+                            &internal,
+                            clock.clone(),
+                        ),
+                    )
+                }
+            };
+            Check::Signed(Verifier::Teams(
+                rtk_bridges::ingest::TeamsKeys::discover(
+                    app,
+                    network.map_err(refused)?,
+                    rtk_net::Origin::parse(&origin).map_err(refused)?,
+                    clock.now(),
+                    &pool,
+                )
+                .await
+                .map_err(refused)?,
+            ))
+        }
+        _ => return Err(Error::malformed("bridge callback platform")),
+    };
+    Ok(Taking {
+        bridge,
+        check,
+        mac,
+        pool,
+    })
 }
 
 /// The store every attachment of this bridge lives in, one per state directory.
@@ -228,6 +526,7 @@ async fn round<G: Gate + 'static>(
     uses: &Arc<SecretUse<G>>,
     workers: &Workers,
     role: &Role,
+    callback: Option<&Callback<G>>,
 ) -> Result<()> {
     let platform = role.platform()?;
     let runtime = context.endpoint()?;
@@ -266,22 +565,56 @@ async fn round<G: Gate + 'static>(
         )
         .with_kt(runtime.kt_source().await),
     );
-    let service = Service {
-        bridge,
-        source: CustodianInbound {
-            transport: transport.clone(),
-            credential: handle,
-            store,
-            clock,
-        },
-        files: AuthenticatedFiles {
-            transport: &transport,
-            credential: handle,
-        },
-        spaces: role.config.spaces.clone(),
-        pair_template: runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
+    if let Some(callback) = callback
+        && !callback.taking()
+    {
+        match receiver(
+            context,
+            &runtime,
+            uses,
+            bridge.clone(),
+            transport.clone(),
+            role,
+        )
+        .await
+        {
+            Ok(receiver) => callback.take_with(receiver),
+            // The platform is asked to send again meanwhile, and mirroring outbound goes on.
+            Err(error) => tracing::warn!(%error, "bridge callback cannot judge deliveries yet"),
+        }
+    }
+    let files = AuthenticatedFiles {
+        transport: &transport,
+        credential: handle,
     };
-    let report = service.round().await;
+    let spaces = role.config.spaces.clone();
+    let pair_template = runtime.release_template(rtk_policy::SpaceTemplate::Team)?;
+    let report = if role.config.inbound.is_some() {
+        Service {
+            bridge,
+            source: Inbox { store },
+            files,
+            spaces,
+            pair_template,
+        }
+        .round()
+        .await
+    } else {
+        Service {
+            bridge,
+            source: CustodianInbound {
+                transport: transport.clone(),
+                credential: handle,
+                store,
+                clock,
+            },
+            files,
+            spaces,
+            pair_template,
+        }
+        .round()
+        .await
+    };
     for (space, handoff) in &report.handoffs {
         if let Err(error) = handoff {
             tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");
@@ -291,8 +624,14 @@ async fn round<G: Gate + 'static>(
         tracing::warn!(outcome = %error.0, "bridge adoption failed");
     }
     for attachment in &report.attachments {
-        if let Err(error) = &attachment.mirror {
-            tracing::warn!(registration = %attachment.registration, outcome = %error.0, "mirror pass failed");
+        match &attachment.mirror {
+            Err(error) => {
+                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "mirror pass failed");
+            }
+            Ok(mirror) if mirror.deferred.is_some() => {
+                tracing::info!(registration = %attachment.registration, outcome = ?mirror.deferred, "mirror pass deferred");
+            }
+            Ok(_) => {}
         }
         match &attachment.inbound {
             Err(error) => {

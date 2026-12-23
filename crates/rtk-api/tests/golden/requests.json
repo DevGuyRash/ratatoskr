@@ -11,11 +11,27 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
+  "admission.reattest": {
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "out_of_band_verified": true,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "airlock.decline": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "airlock.list": {},
   "andon": {
     "control": "pause-dispatch",
     "raised": false,
     "scope": "space",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "approval.propose": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
   },
   "approval.revoke": {
     "message": {
@@ -28,6 +44,14 @@
     "approval": null,
     "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "archive.read": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "after": null,
+    "limit": 16
+  },
+  "archive.rotate": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "attachment.read": {
     "index": 0,
     "length": 1,
@@ -37,6 +61,72 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "offset": 0
+  },
+  "authority.get": {
+    "operation": "call:start",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": null
+  },
+  "authority.set": {
+    "authority": {
+      "withheld_rights": [
+        "send"
+      ],
+      "withheld_operations": [
+        "call:start"
+      ],
+      "minimum_enforcement": [
+        {
+          "right": "read",
+          "enforcement": "X1"
+        }
+      ],
+      "host_exports": false,
+      "exports": [],
+      "contained_secret_uses": []
+    },
+    "if_generation": 2,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "availability.declare": {
+    "dormant_capable": true,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "quiet_hours": {
+      "from": 22,
+      "until": 7
+    }
+  },
+  "availability.list": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "backup.create": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "history": {
+      "kind": "messages",
+      "messages": [
+        {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 0,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "recovery_key": "0000000000000000000000000000000000000000000000000000000000000000",
+    "passphrase": null,
+    "expires": 5000
+  },
+  "backup.read": {
+    "after": null,
+    "limit": 16
+  },
+  "backup.restore": {
+    "backup": "00000000000000000000000000000000",
+    "key": {
+      "kind": "recovery",
+      "upload": "01010101010101010101010101010101"
+    }
   },
   "blob.read": {
     "length": 1,
@@ -121,6 +211,11 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
+  "call.list": {
+    "cursor": null,
+    "limit": 10,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "call.mute": {
     "announcement": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -148,7 +243,11 @@
   "call.start": {
     "hidden_speaking": false,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wake": "normal",
+    "wake_targets": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
   },
   "checkpoint": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -170,6 +269,10 @@
     "lease": 0,
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "config.get": {},
+  "config.set": {
+    "toml": "[loopback]\nenabled = false\n"
   },
   "confirm": {
     "confirmation": null,
@@ -259,6 +362,31 @@
   "device.rotate": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "directory.card": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.edit": {
+    "card": {
+      "description": "Reviews Rust",
+      "gateway": ""
+    },
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.list": {
+    "card": {
+      "accepted_operations": [
+        "review"
+      ],
+      "accepts_introductions": true,
+      "capabilities": [
+        "template.team"
+      ],
+      "gateway": "https://gw.example",
+      "handle": "ada@org.example",
+      "name": "Ada",
+      "wake_tier": "D"
+    }
+  },
   "directory.search": {
     "page": {
       "cursor": null,
@@ -267,12 +395,35 @@
     },
     "query": ""
   },
+  "directory.unlist": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "disclosure.detail": {
+    "ledger": "00000000000000000000000000000000",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "dm": {
     "new": false,
     "target": {
       "kind": "id",
       "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
+  },
+  "egress.acknowledge": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.prepare_join": {
+    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
+    "org_attestation": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.publish": {
+    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
+    "org_attestation": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.refresh": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "enroll": {
     "display_name": "",
@@ -300,7 +451,6 @@
     "delegable": false,
     "expiry": 0,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "request": null,
     "rights": [],
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
@@ -376,6 +526,14 @@
     "approve": false,
     "proposal": null,
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.get": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   },
   "key.bind": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw=",
@@ -591,6 +749,15 @@
     "scenario": "",
     "seed": 0
   },
+  "reminder.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "reminder.set": {
+    "at": 1000,
+    "note": "stand-up"
+  },
   "report": {
     "messages": [],
     "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -662,7 +829,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.edit": {
     "expires": null,
@@ -670,7 +840,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.get": {
     "role": "",
@@ -687,7 +860,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "run": {
     "command": [],
@@ -791,12 +967,28 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "use_name": ""
   },
+  "space.auto_admit": {
+    "if_generation": 3,
+    "label": "open-sealed",
+    "rule": {
+      "agent": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "agent_operator": "Example Org",
+      "orgs": [
+        {
+          "operator": "Example Org",
+          "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "space.create": {
     "archive_custodians": [],
     "confidentiality": "sealed",
     "discoverability": "listed",
     "history_policy": "none",
     "kt_max_staleness": null,
+    "verified_within": null,
     "name": "",
     "policy": null,
     "profile": "standard",
@@ -812,6 +1004,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",
@@ -825,8 +1018,16 @@
   "space.get": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "space.inventory": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "space.invite": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.labels.set": {
+    "if_generation": 1,
+    "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.leave": {
@@ -868,6 +1069,7 @@
     "history_policy": null,
     "if_generation": 0,
     "kt_max_staleness": null,
+    "verified_within": null,
     "policy": null,
     "profile": null,
     "required_capabilities": null,
@@ -913,6 +1115,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",
@@ -982,7 +1185,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "stance": {
       "class": "e3-at-most-once"
-    }
+    },
+    "include": [
+      "kind",
+      "wake-granted"
+    ],
+    "signing_handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "webhook.remove": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -997,51 +1205,5 @@
   },
   "webhook.verify": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "config.get": {},
-  "config.set": {
-    "toml": "[loopback]\nenabled = false\n"
-  },
-  "admission.reattest": {
-    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "out_of_band_verified": true,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "disclosure.detail": {
-    "ledger": "00000000000000000000000000000000",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.acknowledge": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.prepare_join": {
-    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
-    "org_attestation": null,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.publish": {
-    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
-    "org_attestation": null,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.refresh": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "space.inventory": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "space.labels.set": {
-    "if_generation": 1,
-    "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "reminder.set": {
-    "at": 1000,
-    "note": "stand-up"
-  },
-  "reminder.list": {
-    "cursor": null,
-    "limit": 1,
-    "space": null
   }
 }

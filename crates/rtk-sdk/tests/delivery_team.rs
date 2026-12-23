@@ -1660,6 +1660,50 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
             == RequestState::OperationallyClosed
     })
     .await;
+    // The executor derives a signal from the quarantine (§13.3), and the sender is shown it.
+    let quarantine = |views: Vec<rtk_sdk::ReputationView>| {
+        views
+            .into_iter()
+            .map(|view| {
+                assert!(!view.evidence_unavailable);
+                (view.signal.subject, view.signal.kind, view.signal.evidence)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(
+        team.alice.principal,
+        rtk_sdk::SignalKind::Quarantine,
+        message,
+    )];
+    assert_eq!(
+        quarantine(
+            team.bob
+                .endpoint
+                .reputation_observations(None)
+                .await
+                .unwrap()
+        ),
+        expected
+    );
+    eventually(&team.alice.endpoint, || async {
+        quarantine(
+            team.alice
+                .endpoint
+                .reputation_observations(None)
+                .await
+                .unwrap(),
+        ) == expected
+    })
+    .await;
+    assert!(
+        team.carol
+            .endpoint
+            .reputation_observations(None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nobody else is told"
+    );
     team.close().await;
 }
 
@@ -2012,6 +2056,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
             false,
         )

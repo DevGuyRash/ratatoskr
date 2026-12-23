@@ -59,7 +59,7 @@ async fn lifecycle(visibility: Discoverability) {
     let alice_upkeep = tokio::spawn(owner.context().run_admission());
     let a = alice.sequencer().await.unwrap();
     let c = carol.sequencer().await.unwrap();
-    let card = async || c.space_join_key(carol.endpoint(), space).await;
+    let card = async || c.space_join_key(carol.endpoint(), space, None).await;
 
     // A sequenced policy change lists the space for requests to join.
     let info = alice.endpoint().space_info(space).await.unwrap();
@@ -81,16 +81,21 @@ async fn lifecycle(visibility: Discoverability) {
                 archive_custodians: None,
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     );
 
     // The owner's upkeep publishes its receiving key, shares the first key and lists its card.
     let first = eventually(async || card().await.ok()).await;
-    assert_eq!(first.generation, rtk_types::Generation(1));
     assert_eq!(
-        alice.endpoint().admission_public_key(space).await.unwrap(),
-        first
+        alice
+            .endpoint()
+            .admission_public_key(space)
+            .await
+            .unwrap()
+            .public,
+        first.public
     );
     let pending = api::completed(
         requester
@@ -162,7 +167,13 @@ async fn lifecycle(visibility: Discoverability) {
     .await;
     assert_ne!(second.public, first.public);
     eventually(async || {
-        (bob.endpoint().admission_public_key(space).await.ok()? == second).then_some(())
+        (bob.endpoint()
+            .admission_public_key(space)
+            .await
+            .ok()?
+            .public
+            == second.public)
+            .then_some(())
     })
     .await;
     let request = carol

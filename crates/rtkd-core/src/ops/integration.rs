@@ -21,21 +21,27 @@ pub(super) async fn dispatch(
         }
         Request::WebhookList(input) => {
             let runtime = context.endpoint()?;
-            crate::api::completed(operation, super::webhook::list(&runtime, &input).await?)
+            crate::api::completed(
+                operation,
+                super::webhook::list(&context, &runtime, &input).await?,
+            )
         }
         Request::WebhookRemove(input) => crate::api::completed(
             operation,
             super::webhook::remove(&context, input.registration).await?,
         ),
         Request::WebhookRegister(input) => {
-            crate::api::completed(operation, super::webhook::register(&context, input).await?)
+            super::webhook::register(operation, &context, input).await
         }
         Request::WebhookVerify(input) => crate::api::completed(
             operation,
             super::webhook::verify(&context, input.registration).await?,
         ),
-        Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
-            unavailable(operation, "webhook registration service assembly")
+        Request::WebhookRotate(input) => {
+            crate::api::completed(operation, super::webhook::rotate(&context, input).await?)
+        }
+        Request::WebhookRedrive(input) => {
+            crate::api::completed(operation, super::webhook::redrive(&context, input).await?)
         }
         request @ (Request::BridgeAttach(_)
         | Request::BridgeDetach(_)
@@ -89,36 +95,123 @@ async fn directory(
         Arc::new(rtk_env::SystemClock),
     )
     .map_err(domain)?;
-    let response = match fetcher
-        .send(
-            rtk_net::HttpRequest::new(
-                http::Method::GET,
-                destination,
-                zeroize::Zeroizing::new(Vec::new()),
-            ),
-            rtk_net::Limits::default(),
-            |notice| {
-                if input.direct_fetch_disclosed {
-                    Ok(notice.displayed())
-                } else {
-                    Err(rtk_net::Error::new(
-                        rtk_net::ErrorKind::DirectFetchDisclosureRequired,
-                    ))
+    let disclosed = input.direct_fetch_disclosed;
+    let body = match public_read(
+        &fetcher,
+        http::Method::GET,
+        destination,
+        Vec::new(),
+        disclosed,
+    )
+    .await?
+    {
+        Ok(body) => body,
+        Err(reason) => {
+            return crate::api::reported(operation, Outcome::PolicyDenied, None, Some(reason));
+        }
+    };
+    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+        rtk_codec::from_slice(&body).map_err(|_| Error::malformed("directory cards"))?;
+    let cards = cards
+        .into_iter()
+        .filter(|card| {
+            input
+                .page
+                .space
+                .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+        })
+        .collect::<Vec<_>>();
+    // Only the page asked for is verified: a card of a stranger costs a KT lookup.
+    let page = super::thread::page(cards, &input.page)?;
+    let mut items = Vec::new();
+    let mut unresolved = 0;
+    for card in page.items {
+        let endpoint = endpoint.endpoint();
+        let found = match endpoint.verify_directory_cards(vec![card.clone()]).await {
+            Ok(cards) => Ok(cards.into_iter().next()),
+            Err(error) if error.outcome() == Outcome::TargetUnavailable => {
+                match stranger_lookup(&fetcher, &origin, card.statement.owner, disclosed).await {
+                    Ok(Some(proof)) => endpoint.verify_strangers_card(card, proof).await,
+                    Ok(None) => Err(error),
+                    Err(error) => {
+                        tracing::debug!(outcome = %error.outcome(), "directory owner not resolved");
+                        unresolved += 1;
+                        continue;
+                    }
                 }
+            }
+            Err(error) => Err(error),
+        };
+        match found {
+            Ok(Some(card)) => items.push(rtk_api::dto::CardResult {
+                card: rtk_api::dto::Rce::new(&card)
+                    .map_err(|_| Error::malformed("directory card"))?,
+            }),
+            Ok(None) => {}
+            // KT is not there, or not fresh and witnessed: the card is not shown unproven.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::TargetUnavailable
+                        | Outcome::PolicyInputStale
+                        | Outcome::VerificationStale
+                        | Outcome::SignatureInvalid
+                ) =>
+            {
+                unresolved += 1;
+            }
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    let page = rtk_api::dto::Page {
+        items,
+        next_cursor: page.next_cursor,
+    };
+    if unresolved != 0 {
+        // Preserve verified cards and report incomplete resolution to the caller.
+        return serde_json::to_value(rtk_api::dto::Response {
+            operation,
+            schema: operation.spec().schema_id(),
+            reply: rtk_api::dto::Reply::Reported {
+                outcome: Outcome::TargetUnavailable,
+                result: Some(page),
+                proposal_id: None,
+                retry_after: None,
+                reason: Some(format!("{unresolved} directory cards skipped: authenticated owner/device resolution unavailable")),
             },
-        )
+        }).map_err(|_| Error::malformed("directory partial response"));
+    }
+    crate::api::completed(operation, page)
+}
+
+/// One unauthenticated read of the broker's public surface, through the oblivious relay when
+/// one is configured (§5); `Err` is the disclosure a direct fetch needs first.
+async fn public_read(
+    fetcher: &rtk_sdk::public_fetch::PublicFetcher,
+    method: http::Method,
+    destination: rtk_net::Destination,
+    body: Vec<u8>,
+    disclosed: bool,
+) -> Result<std::result::Result<Vec<u8>, &'static str>> {
+    let limits = rtk_net::Limits::default();
+    let request = rtk_net::HttpRequest::new(method, destination, zeroize::Zeroizing::new(body));
+    let response = match fetcher
+        .send(request, limits, |notice| {
+            if disclosed {
+                Ok(notice.displayed())
+            } else {
+                Err(rtk_net::Error::new(
+                    rtk_net::ErrorKind::DirectFetchDisclosureRequired,
+                ))
+            }
+        })
         .await
     {
         Ok(result) => result.response,
         Err(rtk_sdk::SdkError::Net(net))
             if net.kind == rtk_net::ErrorKind::DirectFetchDisclosureRequired =>
         {
-            return crate::api::reported(
-                operation,
-                Outcome::PolicyDenied,
-                None,
-                Some(rtk_net::fetch::DIRECT_FETCH_DISCLOSURE),
-            );
+            return Ok(Err(rtk_net::fetch::DIRECT_FETCH_DISCLOSURE));
         }
         Err(error) => return Err(domain(error)),
     };
@@ -135,48 +228,24 @@ async fn directory(
             "directory broker response",
         ));
     }
-    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
-        rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("directory cards"))?;
-    let mut verified = Vec::new();
-    let mut unresolved = 0;
-    for card in cards.into_iter().filter(|card| {
-        input
-            .page
-            .space
-            .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
-    }) {
-        match endpoint.endpoint().verify_directory_cards(vec![card]).await {
-            Ok(cards) => verified.extend(cards),
-            Err(error) if error.outcome() == Outcome::TargetUnavailable => {
-                unresolved += 1;
-            }
-            Err(error) => return Err(domain(error)),
-        }
-    }
-    let items = verified
-        .into_iter()
-        .map(|card| {
-            Ok(rtk_api::dto::CardResult {
-                card: rtk_api::dto::Rce::new(&card)
-                    .map_err(|_| Error::malformed("directory card"))?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let page = super::thread::page(items, &input.page)?;
-    if unresolved != 0 {
-        // Preserve verified cards and report incomplete resolution to the caller. Until
-        // non-member KT lookup is assembled, this also describes an outsider's empty page.
-        return serde_json::to_value(rtk_api::dto::Response {
-            operation,
-            schema: operation.spec().schema_id(),
-            reply: rtk_api::dto::Reply::Reported {
-                outcome: Outcome::TargetUnavailable,
-                result: Some(page),
-                proposal_id: None,
-                retry_after: None,
-                reason: Some(format!("{unresolved} directory cards skipped: authenticated owner/device resolution unavailable")),
-            },
-        }).map_err(|_| Error::malformed("directory partial response"));
-    }
-    crate::api::completed(operation, page)
+    Ok(Ok(response.body.to_vec()))
+}
+
+/// The KT entry of a card's owner this endpoint never met, read the way the card was.
+async fn stranger_lookup(
+    fetcher: &rtk_sdk::public_fetch::PublicFetcher,
+    origin: &str,
+    owner: rtk_types::PrincipalId,
+    disclosed: bool,
+) -> Result<Option<rtk_sdk::KtProof>> {
+    let at = |path: &str| rtk_net::Destination::parse(&format!("{origin}{path}")).map_err(domain);
+    let read = async |method, path, body| {
+        public_read(fetcher, method, at(path)?, body, disclosed)
+            .await?
+            .map_err(|_| Error::refused(Outcome::PolicyDenied, "directory owner lookup"))
+    };
+    let request = rtk_sdk::kt_lookup_request(owner).map_err(domain)?;
+    let lookup = read(http::Method::POST, rtk_sdk::KT_LOOKUP_PATH, request).await?;
+    let checkpoint = read(http::Method::GET, rtk_sdk::KT_CHECKPOINT_PATH, Vec::new()).await?;
+    rtk_sdk::kt_lookup_proof(&lookup, checkpoint).map_err(domain)
 }

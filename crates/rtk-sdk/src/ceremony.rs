@@ -34,6 +34,9 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedDecision {
+    /// A declared, ledgered recording of a call at the confirming principal's endpoint (§6.14).
+    #[cfg(feature = "calls")]
+    CallRecording(crate::calls::CallRecordingDecision),
     /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
     EgressExpansion {
         space: SpaceId,
@@ -119,6 +122,8 @@ impl<'de> Deserialize<'de> for RecoverySetupDecision {
 impl TypedDecision {
     fn class(&self) -> CeremonyClass {
         match self {
+            #[cfg(feature = "calls")]
+            TypedDecision::CallRecording(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::OutgoingInvitation { .. } => CeremonyClass::AirlockAsk,
             TypedDecision::SpaceFork { .. } => CeremonyClass::HumanApproval,
             TypedDecision::Identity(decision) => decision.class(),
@@ -263,6 +268,10 @@ fn render_key(key: &rtk_proto::KeyMaterial) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        #[cfg(feature = "calls")]
+        TypedDecision::CallRecording(value) => {
+            text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
+        }
         TypedDecision::EgressExpansion {
             space,
             sequence,
@@ -549,9 +558,23 @@ pub fn complete(
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     confirmation.verify(&device.current_key())?;
+    if devices.principal() != proposal.principal {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    decided(proposal, confirmed, separation, now)
+}
+
+/// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves:
+/// it confirms exactly this proposal, in time, over a channel that `separation` accepts. Whose
+/// device signed it is not among them.
+pub(crate) fn decided(
+    proposal: &Proposal,
+    confirmed: &CeremonyConfirmation,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
     let rendered = render(proposal)?;
-    if devices.principal() != proposal.principal
-        || confirmed.proposal != proposal.id
+    if confirmed.proposal != proposal.id
         || confirmed.class != proposal.class
         || confirmed.rendered != rendered.digest
     {
@@ -593,7 +616,15 @@ impl Endpoint {
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
-            let proposal = pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // A send that a growth pauses leaves nothing behind, so its proposal is made again from
+            // the growth itself; that also asks anew once the last time to confirm it lapsed.
+            let proposal = match crate::space::pending_growth(ctx, id)? {
+                Some(proposal) => {
+                    keep(ctx.tx, &proposal)?;
+                    proposal
+                }
+                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+            };
             render(&proposal)
         })
         .await
@@ -682,6 +713,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
             &value.args,
         )?
         .render(value.approval.space_id)),
+        crate::bridge_approval::EGRESS_OP => {
+            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
+                .render(value.approval.space_id))
+        }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

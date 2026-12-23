@@ -74,6 +74,13 @@ pub struct DaemonStatus {
     /// nothing is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
+    /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
+    /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
+    /// given up with `space.leave`; its members may invite the device again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SpaceId>>")]
+    pub rejoining: Vec<SpaceId>,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
@@ -692,6 +699,11 @@ pub struct RoleRequest {
 }
 
 /// Role changes are sequenced against a generation; right strings are validated by rtk-policy.
+/// The write names the role's complete next state: its rights, the restrictions its holders act
+/// under, the members that hold it, and the mandatory reason recorded with the editor and the
+/// diff (§12.2). A replacement-authority
+/// write may name in-flight requests to stop at their next safe point; every other in-flight
+/// request continues under its original limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleWriteRequest {
@@ -702,12 +714,23 @@ pub struct RoleWriteRequest {
     pub if_generation: Generation,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    /// Restrictions on everything a holder does in the space. Leaving one out of an edit removes
+    /// it.
+    #[schemars(with = "Vec<Via<rtk_policy::Constraint>>")]
+    pub constraints: Vec<rtk_policy::Constraint>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub holders: Vec<PrincipalId>,
     pub parents: Vec<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires: Option<Timestamp>,
+    pub reason: String,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<RequestId>>")]
+    pub stop: Vec<RequestId>,
 }
 
-/// Effective role document and version.
+/// Effective role document and version, with who holds it, the audited edit record and the
+/// authority generation of that version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RoleView {
     #[schemars(with = "Via<SpaceId>")]
@@ -717,7 +740,204 @@ pub struct RoleView {
     pub version: Generation,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Vec<Via<rtk_policy::Constraint>>")]
+    pub constraints: Vec<rtk_policy::Constraint>,
     pub parents: Vec<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires: Option<Timestamp>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub holders: Vec<PrincipalId>,
+    #[schemars(
+        description = "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version."
+    )]
+    pub edit: Option<Rce<rtk_policy::RoleEditRecord>>,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+}
+
+/// Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),
+/// replacing any earlier selection; an empty selection removes it. Rules are named by their
+/// position in the current manifest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConsentRequest {
+    pub rules: Vec<u32>,
+    pub rate_limit: Option<BrokerConsentRate>,
+}
+
+/// A rate limit the broker counts for the opted-in actions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConsentRate {
+    pub maximum: u64,
+    #[schemars(with = "Via<DurationMs>")]
+    pub window: DurationMs,
+}
+
+/// What the broker now enforces and therefore knows: every listed rule is disclosed to host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrokerConsentView {
+    pub version: u64,
+    pub manifest_version: u64,
+    #[schemars(description = "Canonical RCE artifacts: RuleRef, each a rule disclosed to host.")]
+    pub disclosed_to_host: Vec<Rce<rtk_policy::RuleRef>>,
+    pub rate_limit: Option<BrokerConsentRate>,
+}
+
+/// Apply a release signer's signed withdrawal of a broken mechanism (§23.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityWithdrawRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+    )]
+    pub statement: Rce<rtk_proto::Signed<rtk_policy::CapabilityWithdrawal>>,
+}
+
+/// The mechanism a withdrawal names, and whether it was not withdrawn here before. Either way it
+/// is refused from now on, with `capability-withdrawn:<id>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityWithdrawView {
+    #[schemars(with = "Via<CapabilityId>")]
+    pub capability: CapabilityId,
+    pub newly_withdrawn: bool,
+}
+
+/// Read a member's effective authority in a space now, optionally with the decision for one
+/// registry operation, in the space or in one thread of it (§12.1, §12.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+}
+
+/// A member's effective authority now (§12.1): its rights through member rights and held roles,
+/// the role versions and authority generation governing it (§12.2), the scoped grants that count
+/// (§12.3), and for a named operation the evaluator's decision. Never a capability token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthorityView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub policy_generation: Generation,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    pub roles: Vec<HeldRoleView>,
+    pub grants: Vec<ScopedGrantView>,
+    pub decision: Option<AuthorityDecisionView>,
+    /// What `authority.set` states about the member now.
+    pub stated: MemberAuthority,
+}
+
+/// What the space's policy issuer states about one member (§12.1, §12.2). Each write names all of
+/// it: what is left out is withdrawn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemberAuthority {
+    /// Rights the member does not have here, whatever its roles and grants confer.
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub withheld_rights: Vec<rtk_policy::Right>,
+    /// Operations the member may not carry out, by name.
+    pub withheld_operations: Vec<String>,
+    /// The enforcement class the member needs to use a right (§12.6).
+    pub minimum_enforcement: Vec<RightMinimum>,
+    /// Whether the member may disclose the space's content over paths the host can read (§3.5). A
+    /// host-confidential space refuses it.
+    pub host_exports: bool,
+    /// What the member may take out of the space, and to whom (§7.9).
+    pub exports: Vec<ExportPermission>,
+    /// The contained secret uses the member may be handed, where the space names them (§7.11).
+    pub contained_secret_uses: Vec<String>,
+}
+
+/// The enforcement class one right needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RightMinimum {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+}
+
+/// Leave to take content of one space, or of one thread of it, into another for exactly this
+/// audience: `project` for a selection, `declassify` where the destination protects it less. It
+/// lasts as long as a capability token at most.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPermission {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<SpaceId>")]
+    pub destination: SpaceId,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub audience: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+/// State one member's authority at the policy generation `authority.get` shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoritySetRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    pub authority: MemberAuthority,
+}
+
+/// A named role a member holds and the version in force.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HeldRoleView {
+    pub role: String,
+    #[schemars(with = "Via<Generation>")]
+    pub version: Generation,
+}
+
+/// One scoped grant that counts for a member now; its credential is never shown here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScopedGrantView {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    pub operation: Option<String>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub issued_at: Timestamp,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Via<Generation>")]
+    pub authority_generation: Generation,
+}
+
+/// The effective-authority decision for one operation at a dispatch boundary now: allowed, or
+/// the typed denial.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthorityDecisionView {
+    pub operation: String,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    pub allowed: bool,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
 }
 
 /// Issue a scoped grant; returned tokens use the credential channel and never JSON.
@@ -735,8 +955,6 @@ pub struct GrantRequest {
     pub delegable: bool,
     #[schemars(with = "Option<Via<ThreadId>>")]
     pub thread: Option<ThreadId>,
-    #[schemars(with = "Option<Via<RequestId>>")]
-    pub request: Option<RequestId>,
 }
 
 /// Revoke an identified grant reference, not an exposed bearer value.

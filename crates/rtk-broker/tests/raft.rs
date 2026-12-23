@@ -92,6 +92,29 @@ impl Drop for Gate {
     }
 }
 
+fn private_space(creator: &Identity) -> SpaceCreate {
+    SpaceCreate {
+        space: SpaceId::from_bytes(random16()),
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(creator.principal),
+    }
+}
+
+/// Create a space as the SDK's `publish_space` does: a cluster that is electing a leader refuses
+/// with `fenced` before it writes anything, and the same request is sent again until it leads.
+async fn create_when_led(client: &mut Client, create: &SpaceCreate, expect: &str) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let reply = client.call(create).await;
+        if reply.open::<SpaceCreated>().is_ok() {
+            return;
+        }
+        assert_eq!(refused(&reply), Outcome::Fenced);
+        assert!(tokio::time::Instant::now() < deadline, "{expect}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn cluster(env: Env) {
     let ca = PeerCa::new();
     let mut sites = Vec::new();
@@ -160,22 +183,9 @@ async fn cluster(env: Env) {
     let space = SpaceId::from_bytes(random16());
     let create = SpaceCreate {
         space,
-        epoch: 0,
-        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
+        ..private_space(&owner)
     };
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let reply = first.call(&create).await;
-        if reply.open::<SpaceCreated>().is_ok() {
-            break;
-        }
-        assert_eq!(refused(&reply), Outcome::Fenced);
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Raft establishes a majority"
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    create_when_led(&mut first, &create, "Raft establishes a majority").await;
     add_members(&mut first, space, 0, &[&successor]).await;
     let mut before = send_text(&mut first, space, 1, b"before partition").await;
     first_gate.partition();
@@ -234,7 +244,8 @@ async fn cluster(env: Env) {
     // Advance beyond the configured Raft snapshot threshold while the first node is absent.
     // Its return must support future quorum commits, including snapshot catch-up.
     for _ in 0..160 {
-        create_space(&mut next).await;
+        let create = private_space(&owner);
+        create_when_led(&mut next, &create, "the majority keeps its lease").await;
     }
     first_gate.heal();
     second_gate.heal();
@@ -258,24 +269,13 @@ async fn cluster(env: Env) {
         Outcome::Fenced
     );
     brokers.pop().unwrap().stop().await;
-    let new_space = SpaceCreate {
-        space: SpaceId::from_bytes(random16()),
-        epoch: 0,
-        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
-    };
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let reply = next.call(&new_space).await;
-        if reply.open::<SpaceCreated>().is_ok() {
-            break;
-        }
-        assert_eq!(refused(&reply), Outcome::Fenced);
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the restarted member rejoins the quorum"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let create = private_space(&owner);
+    create_when_led(
+        &mut next,
+        &create,
+        "the restarted member rejoins the quorum",
+    )
+    .await;
     let last = send_text(&mut next, space, 1, b"majority continues").await;
     assert_eq!(
         last.annotation.statement.seq.0,

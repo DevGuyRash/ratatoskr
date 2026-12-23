@@ -1,0 +1,420 @@
+//! Introductions between principals that share no space (PRD §12.9, §13.3): the sender leaves a
+//! sealed invitation for one principal, and the two answer each other through it until the direct
+//! space is live. The broker sees who writes to whom and when, and nothing else.
+//!
+//! An introduction is kept in its recipient's authority scope, whose lock serializes every step.
+//! It lapses with the airlock window (14 days), and an ended one keeps only its tombstone until
+//! then, so a refused introduction cannot be sent again within the window.
+use crate::context::{Caller, Shared};
+use crate::wire::{
+    Accepted, IntroductionCards, IntroductionContent, IntroductionStep, IntroductionSummary,
+    Introductions, decode, ops, state_key,
+};
+use crate::{BrokerError, BrokerResult};
+use rtk_proto::{DedupKey, Frame, Scope};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const WINDOW: DurationMs = DurationMs::from_days(14);
+/// Introductions one principal's airlock holds, as its endpoint does (§15.2).
+const MAX_HELD: usize = 128;
+/// Introductions one principal's scope keeps, tombstones included.
+const MAX_KEPT: usize = 1024;
+/// How many of those places one sender, and one org, may take: waiting, and in all (§13.3). No
+/// stranger, and no single org, closes a principal to everyone else.
+const SENDER_SHARE: (usize, usize) = (8, 32);
+const ORG_SHARE: (usize, usize) = (32, 256);
+/// Devices of one principal whose cards are kept.
+const MAX_CARDS: usize = 64;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Introduction {
+    sender: PrincipalId,
+    expires: Timestamp,
+    introduction: Option<ByteBuf>,
+    answer: Option<ByteBuf>,
+    welcome: Option<ByteBuf>,
+    ended: bool,
+    /// The digest of the Welcome that was handed over: repeating it stays accepted after the end.
+    welcomed: Option<[u8; 32]>,
+}
+
+type Index = BTreeMap<SpaceId, IntroductionEntry>;
+/// What the index says of an introduction, so a list reads no content.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct IntroductionEntry {
+    summary: IntroductionSummary,
+    expires: Timestamp,
+    org: rtk_types::OrgId,
+}
+
+fn index_key() -> DedupKey {
+    state_key("introduction-index", &[])
+}
+fn introduction_key(space: SpaceId) -> DedupKey {
+    state_key("introduction", space.as_bytes())
+}
+fn cards_key() -> DedupKey {
+    state_key("introduction-cards", &[])
+}
+fn card_key(device: DeviceId) -> DedupKey {
+    state_key("introduction-card", device.as_bytes())
+}
+
+async fn read<T: serde::de::DeserializeOwned + Serialize, X: ApplyTxn>(
+    txn: &mut X,
+    key: DedupKey,
+) -> BrokerResult<Option<T>> {
+    txn.get(key).await?.map(|bytes| decode(&bytes)).transpose()
+}
+
+pub(crate) async fn handle<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    frame: &Frame,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    if shared.is_revoked(caller.principal, caller.device).await? {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let accepted = Accepted {
+        seq: None,
+        data: None,
+    };
+    Ok(match frame.op.as_str() {
+        ops::INTRODUCTION_PUBLISH => {
+            publish(shared, caller, frame.open()?).await?;
+            Frame::wrap(0, &accepted)?
+        }
+        ops::INTRODUCTION_CARD_READ => {
+            let request: crate::wire::IntroductionCardRead = frame.open()?;
+            Frame::wrap(0, &cards(shared, caller, request.principal).await?)?
+        }
+        ops::INTRODUCTION_SUBMIT => {
+            submit(shared, caller, frame.open()?).await?;
+            Frame::wrap(0, &accepted)?
+        }
+        ops::INTRODUCTION_LIST => Frame::wrap(0, &list(shared, caller).await?)?,
+        _ => {
+            let request: crate::wire::IntroductionRead = frame.open()?;
+            Frame::wrap(0, &content(shared, caller, request).await?)?
+        }
+    })
+}
+
+async fn publish<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+    request: crate::wire::IntroductionCardPublish,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if request.card.is_empty() || request.card.len() > shared.limits.max_frame_bytes / 4 {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    let scope = Scope::Principal(caller.principal);
+    let lock = shared.scope_lock(scope);
+    let _guard = lock.lock().await;
+    let mut txn = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await?;
+    let mut devices: Vec<DeviceId> = read(&mut txn, cards_key()).await?.unwrap_or_default();
+    if !devices.contains(&caller.device) {
+        let mut kept = Vec::new();
+        for device in devices {
+            if shared.is_revoked(caller.principal, device).await? {
+                txn.delete(card_key(device)).await?;
+            } else {
+                kept.push(device);
+            }
+        }
+        devices = kept;
+        if devices.len() >= MAX_CARDS {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        devices.push(caller.device);
+        txn.put(cards_key(), rtk_codec::to_vec(&devices)?).await?;
+    }
+    txn.put(card_key(caller.device), request.card).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn cards<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+    principal: PrincipalId,
+) -> BrokerResult<IntroductionCards>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if !shared.limiter.allow_identity(
+        "introduction-cards",
+        caller,
+        shared.rates.lookups,
+        &shared.rates,
+        shared.now(),
+    ) {
+        return Err(BrokerError::Overloaded {
+            retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
+        });
+    }
+    let scope = Scope::Principal(principal);
+    let state = async |key| shared.journals.authority_state(scope, key).await;
+    let devices: Vec<DeviceId> = match state(cards_key()).await? {
+        Some(bytes) => decode(&bytes)?,
+        None => Vec::new(),
+    };
+    let mut cards = Vec::new();
+    let mut size = 0;
+    for device in devices {
+        if shared.is_revoked(principal, device).await? {
+            continue;
+        }
+        if let Some(card) = state(card_key(device)).await? {
+            size += card.len();
+            if size > shared.limits.max_frame_bytes / 2 {
+                break;
+            }
+            cards.push((device, ByteBuf::from(card)));
+        }
+    }
+    if cards.is_empty() {
+        return Err(BrokerError::not_found());
+    }
+    Ok(IntroductionCards { cards })
+}
+
+async fn submit<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+    request: crate::wire::IntroductionSubmit,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let bytes = match &request.step {
+        IntroductionStep::Introduce(bytes)
+        | IntroductionStep::Answer(bytes)
+        | IntroductionStep::Welcome(bytes) => Some(bytes),
+        IntroductionStep::End => None,
+    };
+    if bytes.is_some_and(|b| b.is_empty() || b.len() > shared.limits.max_frame_bytes / 2) {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    if matches!(request.step, IntroductionStep::Introduce(_)) {
+        // A probationary identity introduces itself to nobody (§13.3).
+        if caller.probationary || request.recipient == caller.principal {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if shared
+            .consent_filter(request.recipient)
+            .await?
+            .is_some_and(|filter| filter.closed_to_introductions)
+        {
+            return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+        }
+    }
+    let now = shared.now();
+    let scope = Scope::Principal(request.recipient);
+    let lock = shared.scope_lock(scope);
+    let _guard = lock.lock().await;
+    let mut txn = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await?;
+    let mut index: Index = read(&mut txn, index_key()).await?.unwrap_or_default();
+    let lapsed: Vec<SpaceId> = index
+        .iter()
+        .filter(|(_, entry)| entry.expires <= now)
+        .map(|(space, _)| *space)
+        .collect();
+    for space in lapsed {
+        index.remove(&space);
+        txn.delete(introduction_key(space)).await?;
+    }
+    let key = introduction_key(request.space);
+    let held = if index.contains_key(&request.space) {
+        read::<Introduction, _>(&mut txn, key).await?
+    } else {
+        None
+    };
+    let introduction = match (held, request.step) {
+        (Some(held), IntroductionStep::Introduce(bytes)) => {
+            if held.sender != caller.principal {
+                return Err(BrokerError::not_found());
+            }
+            if held.ended || held.introduction.as_ref() != Some(&bytes) {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+            return Ok(());
+        }
+        (None, IntroductionStep::Introduce(bytes)) => {
+            // A principal that publishes no card here cannot be reached here (§13.9: uniform).
+            if read::<Vec<DeviceId>, _>(&mut txn, cards_key())
+                .await?
+                .is_none_or(|devices| devices.is_empty())
+            {
+                return Err(BrokerError::not_found());
+            }
+            if !shared.limiter.allow_identity(
+                "introduction",
+                caller,
+                shared.rates.introductions,
+                &shared.rates,
+                now,
+            ) {
+                return Err(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(shared.rates.introductions.per_ms),
+                });
+            }
+            let full = |share: (usize, usize), of: &dyn Fn(&IntroductionEntry) -> bool| {
+                let kept = index.values().filter(|entry| of(entry));
+                let waiting = kept.clone().filter(|entry| !entry.summary.ended).count();
+                waiting >= share.0 || kept.count() >= share.1
+            };
+            if full(SENDER_SHARE, &|entry| {
+                entry.summary.sender == caller.principal
+            }) || full(ORG_SHARE, &|entry| entry.org == caller.org)
+                || full((MAX_HELD, MAX_KEPT), &|_| true)
+            {
+                return Err(BrokerError::refused(Outcome::Overloaded));
+            }
+            Introduction {
+                sender: caller.principal,
+                expires: now.saturating_add(WINDOW),
+                introduction: Some(bytes),
+                answer: None,
+                welcome: None,
+                ended: false,
+                welcomed: None,
+            }
+        }
+        (None, _) => return Err(BrokerError::not_found()),
+        (Some(mut held), step) => {
+            let recipient = caller.principal == request.recipient;
+            if !recipient && caller.principal != held.sender {
+                return Err(BrokerError::not_found());
+            }
+            match step {
+                IntroductionStep::Answer(bytes) if recipient && !held.ended => {
+                    if held.welcome.is_some() && held.answer.as_ref() != Some(&bytes) {
+                        return Err(BrokerError::refused(Outcome::CasConflict));
+                    }
+                    held.answer = Some(bytes);
+                }
+                IntroductionStep::Welcome(bytes)
+                    if !recipient && held.welcomed == Some(rtk_crypto::sha256(&bytes)) =>
+                {
+                    return Ok(());
+                }
+                IntroductionStep::Welcome(bytes)
+                    if !recipient && !held.ended && held.answer.is_some() =>
+                {
+                    if held.welcome.as_ref().is_some_and(|old| *old != bytes) {
+                        return Err(BrokerError::refused(Outcome::CasConflict));
+                    }
+                    held.welcomed = Some(rtk_crypto::sha256(&bytes));
+                    held.welcome = Some(bytes);
+                }
+                IntroductionStep::End => {
+                    held.introduction = None;
+                    held.answer = None;
+                    held.welcome = None;
+                    held.ended = true;
+                }
+                _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+            }
+            held
+        }
+    };
+    let org = index
+        .get(&request.space)
+        .map_or(caller.org, |entry| entry.org);
+    index.insert(
+        request.space,
+        IntroductionEntry {
+            summary: IntroductionSummary {
+                space: request.space,
+                sender: introduction.sender,
+                answered: introduction.answer.is_some(),
+                welcomed: introduction.welcome.is_some(),
+                ended: introduction.ended,
+            },
+            expires: introduction.expires,
+            org,
+        },
+    );
+    txn.put(key, rtk_codec::to_vec(&introduction)?).await?;
+    txn.put(index_key(), rtk_codec::to_vec(&index)?).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn list<P, J>(shared: &Shared<P, J>, caller: &Caller) -> BrokerResult<Introductions>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let now = shared.now();
+    let index: Index = shared
+        .journals
+        .authority_state(Scope::Principal(caller.principal), index_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Introductions {
+        introductions: index
+            .into_values()
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.summary)
+            .collect(),
+    })
+}
+
+async fn content<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+    request: crate::wire::IntroductionRead,
+) -> BrokerResult<IntroductionContent>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let held: Introduction = shared
+        .journals
+        .authority_state(
+            Scope::Principal(request.recipient),
+            introduction_key(request.space),
+        )
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .ok_or_else(BrokerError::not_found)?;
+    let recipient = caller.principal == request.recipient;
+    if held.expires <= shared.now() || (!recipient && caller.principal != held.sender) {
+        return Err(BrokerError::not_found());
+    }
+    Ok(IntroductionContent {
+        introduction: held.introduction.filter(|_| recipient),
+        answer: held.answer.filter(|_| !recipient),
+        welcome: held.welcome.filter(|_| recipient),
+        ended: held.ended,
+    })
+}

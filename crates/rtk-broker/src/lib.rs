@@ -70,6 +70,8 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+mod ingest_hook;
+mod introduction;
 mod journal;
 mod keys;
 mod kt;
@@ -84,6 +86,7 @@ pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod ping_hook;
 pub mod policy;
 mod pool;
 mod push;
@@ -107,7 +110,10 @@ pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
-pub use launch::{launch, launch_with_enrollment, launch_with_metadata, operator_statement};
+pub use launch::{
+    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
+    operator_statement,
+};
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use peer_trust::PeerKt;

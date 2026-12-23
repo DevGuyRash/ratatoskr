@@ -125,12 +125,15 @@ impl ExporterSecret {
 pub enum ExporterPurpose {
     Locator,
     SFrame,
+    /// The sealed space state a committer hands a newcomer in its Welcome.
+    StateHandoff,
 }
 impl ExporterPurpose {
     fn label(self) -> &'static str {
         match self {
             Self::Locator => "ratatoskr.locator.v1",
             Self::SFrame => "ratatoskr.sframe.v1",
+            Self::StateHandoff => "ratatoskr.state-handoff.v1",
         }
     }
 }
@@ -408,6 +411,33 @@ impl Group {
         v: &Validation<'_>,
         admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
     ) -> Result<AddMessages, Error> {
+        self.admit(p, signer, header, consent, v, false, admit)
+    }
+    /// Replace the leaf of a member device with the fresh one it consented to, in one commit
+    /// (PRD §4.6 step 4), with the checks of [`add_member`](Self::add_member). `not-found` for a
+    /// device without a leaf.
+    pub fn replace_member<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        consent: &VerifiedJoinConsent,
+        v: &Validation<'_>,
+        admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
+    ) -> Result<AddMessages, Error> {
+        self.admit(p, signer, header, consent, v, true, admit)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn admit<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        consent: &VerifiedJoinConsent,
+        v: &Validation<'_>,
+        replace: bool,
+        admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
+    ) -> Result<AddMessages, Error> {
         let mut group = self.operational(p, v)?;
         let policy = self.validate_policy(&group, v)?;
         let own = self.own(&group, signer, v)?;
@@ -418,17 +448,35 @@ impl Group {
             return Err(Error::JoinConsent);
         }
         policy.membership.check(&cert)?;
+        let mut old = None;
         for member in group.members() {
             let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
-            if existing.device == cert.device || existing.device_key == cert.device_key {
+            if replace && existing.device == cert.device && existing.principal == cert.principal {
+                old = Some(member.index);
+            } else if existing.device == cert.device || existing.device_key == cert.device_key {
                 return Err(Error::Credential);
             }
         }
+        if replace && (old.is_none() || cert.device == own.device) {
+            return Err(Error::Refused(Outcome::NotFound));
+        }
         admit(&cert)?;
         group.set_aad(self.header(header, &own)?);
-        let (commit, welcome, _group_info) = group
-            .add_members(p, signer, std::slice::from_ref(&kp.inner))
-            .map_err(|_| Error::Protocol("add member"))?;
+        let package = std::slice::from_ref(&kp.inner);
+        let (commit, welcome) = match old {
+            Some(old) => {
+                let messages = group
+                    .swap_members(p, signer, &[old], package)
+                    .map_err(|_| Error::Protocol("replace member"))?;
+                (messages.commit, messages.welcome)
+            }
+            None => {
+                let (commit, welcome, _group_info) = group
+                    .add_members(p, signer, package)
+                    .map_err(|_| Error::Protocol("add member"))?;
+                (commit, welcome)
+            }
+        };
         Ok(AddMessages {
             consent: consent.signed.clone(),
             commit: commit.to_bytes().map_err(|_| Error::Malformed)?,

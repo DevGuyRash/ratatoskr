@@ -187,6 +187,18 @@ fn applied_only(kind: &Kind) -> bool {
     )
 }
 
+/// Whether a control is one that members are told of (§6.14): a call that starts, which may wake
+/// them, and a recording of one.
+fn announced(payload: &Payload) -> bool {
+    #[cfg(feature = "calls")]
+    return crate::calls::announcement(payload).is_some();
+    #[cfg(not(feature = "calls"))]
+    {
+        let _ = payload;
+        false
+    }
+}
+
 /// Kinds that carry no wake (§6.9): an inbox entry only.
 fn never_wakes(kind: &Kind) -> bool {
     matches!(kind, Kind::Reaction | Kind::Progress)
@@ -214,7 +226,7 @@ pub(crate) fn enqueue(
     history_only: bool,
 ) -> Result<()> {
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) {
+    if applied_only(&header.kind) && !announced(&validated.body().payload) {
         return Ok(());
     }
     let me = ctx.principal()?;
@@ -364,8 +376,8 @@ fn mention_flag(
                 &rtk_wake::MentionRequest {
                     target,
                     recipients: std::slice::from_ref(&recipient),
-                    mention_all_right: record.policy.holds(sender, "mention:all"),
-                    multicast_right: record.policy.holds(sender, "wake:multicast"),
+                    mention_all_right: record.policy.holds_at(sender, "mention:all", ctx.now),
+                    multicast_right: record.policy.holds_at(sender, "wake:multicast", ctx.now),
                     wake: &wake,
                     claimant: None,
                 },
@@ -468,6 +480,9 @@ pub(crate) fn revalidate_execution(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
+        return Ok(Err(outcome));
+    }
     // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
     if !crate::coordination::wait_gate(ctx, message)? {
         return Ok(Err(Outcome::DependencyMissing));
@@ -603,19 +618,23 @@ pub(crate) fn retention_gate(
     }
 }
 
-/// The sender's verified wake rights, from its role rights in the space (§11.2).
-fn wake_rights(record: &SpaceRecord, sender: PrincipalId) -> WakeRights {
-    let ceiling = if record.policy.holds(sender, "wake:urgent") {
+/// The sender's verified wake rights, from its role rights in the space (§11.2). What its roles
+/// restrict caps what they grant (§12.2).
+pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> WakeRights {
+    let ceiling = crate::authority::wake_restriction(record, sender, ctx.now);
+    let holds = |right| record.policy.holds_at(sender, right, ctx.now);
+    let held = if holds("wake:urgent") {
         WakeLevel::Urgent
-    } else if record.policy.holds(sender, "wake:normal") {
+    } else if holds("wake:normal") {
         WakeLevel::Normal
     } else {
         WakeLevel::None
     };
     WakeRights {
-        ceiling,
-        interrupt: record.policy.holds(sender, "interrupt"),
-        multicast: record.policy.holds(sender, "wake:multicast"),
+        ceiling: held.min(ceiling),
+        interrupt: ceiling == WakeLevel::Interrupt
+            && (holds("interrupt") || holds("wake:interrupt")),
+        multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
         valid_from: None,
         valid_until: None,
@@ -707,6 +726,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             // Authority or consent that held at delivery no longer holds at dispatch: the
             // message is not injected, and its sender is told why (§6.4).
             receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
+            crate::reputation::bounced(ctx, entry.message, &outcome)?;
             return Ok(Gate::Settled(InboxState::Held(outcome)));
         }
     };
@@ -762,9 +782,11 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     // verified role rights, with this endpoint's lasting wake state: message-ID deduplication,
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
-    let rights = wake_rights(&record, entry.sender);
+    let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
-    if !record.policy.holds(entry.sender, "wake:multicast")
+    if !record
+        .policy
+        .holds_at(entry.sender, "wake:multicast", ctx.now)
         && validated
             .body()
             .mentions
@@ -853,6 +875,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    let mut looped = false;
     if level != WakeLevel::None && !handling_retry {
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
@@ -867,9 +890,13 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         {
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
+            looped = true;
         }
     }
     drop(wake);
+    if looped {
+        crate::reputation::quarantined(ctx, message)?;
+    }
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         return Ok(Gate::Settled(InboxState::InboxOnly));
@@ -1053,6 +1080,7 @@ enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
     loop {
@@ -1130,6 +1158,7 @@ pub(crate) fn component(
     part: u64,
 ) -> Result<std::result::Result<Dispatched, Outcome>> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::withdrawal::require_mandatory(ctx.tx)?;
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     // An agent reading a message is automation: a warning in the space pauses it
     // (§20), and nothing is consumed meanwhile.

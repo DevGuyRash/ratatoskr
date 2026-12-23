@@ -113,7 +113,7 @@ fn cache_key(message: MessageRef, attachment: usize) -> Result<Vec<u8>> {
 
 fn read_gate(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<std::result::Result<(), Outcome>> {
     let space = crate::space::load(ctx.tx, message.space)?;
-    if !space.policy.holds(ctx.principal()?, "read") {
+    if !space.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(Err(Outcome::NotVisible));
     }
     crate::dispatch::retention_gate(ctx, message)

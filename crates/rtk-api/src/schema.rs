@@ -91,6 +91,7 @@ enums!(
     ControllerSeparation,
     DelegateClass,
     WakeTier,
+    ClientClass,
     ReachClass,
     LinkLevel,
     MraClass,
@@ -107,6 +108,12 @@ impl WireSchema for CapabilityId {
     const NAME: &'static str = "CapabilityId";
     fn schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$"})
+    }
+}
+impl WireSchema for OperatingParty {
+    const NAME: &'static str = "OperatingParty";
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type":"string", "minLength":1, "maxLength":128})
     }
 }
 impl WireSchema for Outcome {
@@ -559,6 +566,31 @@ impl WireSchema for rtk_policy::TemplatePolicy {
     const NAME: &'static str = "TemplatePolicy";
     fn schema(g: &mut SchemaGenerator) -> Schema {
         TemplatePolicySchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "Constraint")]
+enum ConstraintSchema {
+    Space(Via<SpaceId>),
+    Thread(Via<SpaceId>, Via<ThreadId>),
+    Operation(String),
+    Target(Via<PrincipalId>),
+    WakeCeiling(Via<WakeLevel>),
+    RateLimit {
+        maximum: u64,
+        window: Via<DurationMs>,
+    },
+    MinimumEnforcement(Via<EnforcementClass>),
+    MinimumControllerSeparation(Via<ControllerSeparation>),
+    NoExternalEffects,
+    Named(String),
+}
+impl WireSchema for rtk_policy::Constraint {
+    const NAME: &'static str = "Constraint";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ConstraintSchema::json_schema(g)
     }
 }
 

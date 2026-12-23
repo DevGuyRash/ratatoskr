@@ -53,6 +53,11 @@ pub struct JoinRequestData {
     pub client_class: rtk_types::ClientClass,
     pub note: String,
     pub expires: Timestamp,
+    /// Where the requester's device would send what it reads there, as it declares (§7.5): its
+    /// approver sees a gateway or another plaintext service before letting it in.
+    pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+    /// Who the requester is, for an approver that never met it.
+    pub card: Option<crate::IdentityCard>,
 }
 impl Statement for JoinRequestData {
     fn statement_class(&self) -> StatementClass {
@@ -72,14 +77,16 @@ fn receiver_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 fn key_name(space: SpaceId) -> String {
     format!("rtk-sdk.admission-receiver.{space}")
 }
-fn holds(record: &crate::space::SpaceRecord, principal: PrincipalId) -> bool {
-    record.policy.holds(principal, "admit") || record.policy.holds(principal, "invite")
+fn holds(ctx: &Ctx<'_>, record: &crate::space::SpaceRecord, principal: PrincipalId) -> bool {
+    ["admit", "invite"]
+        .iter()
+        .any(|right| record.policy.holds_at(principal, right, ctx.now))
 }
 fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, PrincipalId>> {
     let record = crate::space::load(ctx.tx, space)?;
     Ok(crate::space::roster(ctx, space)?
         .into_iter()
-        .filter(|m| holds(&record, m.principal))
+        .filter(|m| holds(ctx, &record, m.principal))
         .map(|m| (m.device, m.principal))
         .collect())
 }
@@ -97,7 +104,7 @@ pub(crate) fn apply(
     bytes: &[u8],
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, sender) {
+    if !holds(ctx, &record, sender) {
         return Err(Outcome::PolicyDenied.into());
     }
     if name == RECEIVER_CONTROL {
@@ -206,7 +213,7 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
 fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
     }
     let name = key_name(space);
@@ -244,7 +251,7 @@ fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
 fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
     }
     let owners = holders(ctx, space)?;
@@ -375,7 +382,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
             Step::Idle
         });
     }
-    let holder = holds(&record, me);
+    let holder = holds(ctx, &record, me);
     if !holder && !publisher {
         return Ok(Step::Idle);
     }
@@ -393,10 +400,10 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     if let Some(key) = current_key(ctx, space)? {
         if publisher
             && (broker.visibility != visibility
-                || !broker
-                    .card
-                    .as_ref()
-                    .is_some_and(|card| crate::join::card_current(card, &record, &key)))
+                || match &broker.card {
+                    Some(card) => !crate::join::card_current(ctx, card, &record, &key)?,
+                    None => true,
+                })
         {
             return Ok(Step::Card);
         }
@@ -522,10 +529,11 @@ pub(crate) fn open_join_request_ctx(
 ) -> Result<JoinRequestData> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, request.key.space)?;
-    if !holds(&record, ctx.principal()?) {
+    if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::NotAdmitted.into());
     }
-    if current(ctx, request.key.space)? != request.key {
+    // A requester names the key by the card it read it from; the key itself decides.
+    if current(ctx, request.key.space)?.public != request.key.public {
         return Err(Outcome::NotAdmitted.into());
     }
     let seed = ctx
@@ -541,6 +549,11 @@ pub(crate) fn open_join_request_ctx(
         &request.envelope,
     )?;
     let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
+    if let Some(card) = value.statement.card.clone()
+        && card.principal() == request.requester
+    {
+        card.take(ctx)?;
+    }
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -549,6 +562,21 @@ pub(crate) fn open_join_request_ctx(
         request.device,
     )?)?;
     let data = value.statement;
+    if let Some(declared) = &data.egress {
+        let named = &declared.statement;
+        if (named.member, named.device, named.space) != (data.requester, data.device, data.space)
+            || named.destinations.len() > 256
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        declared.verify(&crate::facts::device_key(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            data.requester,
+            data.device,
+        )?)?;
+    }
     if data.space != request.key.space
         || data.requester != request.requester
         || data.device != request.device
@@ -579,6 +607,8 @@ pub(crate) fn seal_join_request_ctx(
             client_class: identity.certificate.statement.client_class,
             note,
             expires: ctx.now.saturating_add(DurationMs::from_days(14)),
+            egress: ctx.tx.get("prepared-join-egress", key.space.as_bytes())?,
+            card: crate::IdentityCard::of(ctx, requester)?,
         },
         ctx.inner.keys().signing(),
     )?;

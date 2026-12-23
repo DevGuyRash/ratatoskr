@@ -9,33 +9,38 @@ pub(super) async fn dispatch(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {
-        (OperationId::SubscriptionRequest, Request::SubscriptionRequest(input)) => queued(
-            operation,
-            endpoint
-                .offer_subscription(input.space, input.thread, input.principal)
-                .await,
-            &context,
-        ),
+        (OperationId::SubscriptionRequest, Request::SubscriptionRequest(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .offer_subscription(input.space, input.thread, input.principal)
+                    .await,
+                &context,
+            )
+            .await
+        }
         (OperationId::ReputationInspect, Request::ReputationInspect(input)) => {
             let signals = endpoint
                 .reputation_observations(input.space)
                 .await
                 .map_err(domain)?;
             let mut items = Vec::new();
-            for view in signals.into_iter().filter(|view| {
-                input
-                    .space
-                    .is_none_or(|space| view.signal.evidence.space == space)
-            }) {
-                let observation = match view.signal.kind {
-                    rtk_sdk::SignalKind::ObservedMessage => "observed-message",
-                    rtk_sdk::SignalKind::DefectReport => "defect-report",
-                    rtk_sdk::SignalKind::DeniedDelivery => "denied-delivery",
-                    rtk_sdk::SignalKind::Report => "report",
-                };
+            for view in signals {
+                use rtk_api::dto::ReputationObservation as Observation;
                 items.push(rtk_api::dto::ReputationInput {
+                    subject: view.signal.subject,
+                    observer: view.signal.observer,
                     evidence: view.signal.evidence,
-                    observation: observation.into(),
+                    observation: match view.signal.kind {
+                        rtk_sdk::SignalKind::Bounce => Observation::Bounce,
+                        rtk_sdk::SignalKind::DefectReport => Observation::DefectReport,
+                        rtk_sdk::SignalKind::Quarantine => Observation::Quarantine,
+                        rtk_sdk::SignalKind::VerifiedReport => Observation::VerifiedReport,
+                    },
+                    observed_at: view.signal.observed_at,
+                    weight_permille: 1000u16
+                        .checked_shr(u32::try_from(view.half_lives).unwrap_or(u32::MAX))
+                        .unwrap_or(0),
                     evidence_available: !view.evidence_unavailable,
                     response: endpoint
                         .reputation_response_ref(view.signal.evidence)
@@ -76,6 +81,7 @@ pub(super) async fn dispatch(
                 },
                 &context,
             )
+            .await
         }
         (OperationId::NoticeList, Request::NoticeList(input)) => {
             let spaces = match input.space {
@@ -95,13 +101,16 @@ pub(super) async fn dispatch(
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
-        (OperationId::ReputationRespond, Request::ReputationRespond(input)) => queued(
-            operation,
-            endpoint
-                .respond_reputation_evidence(input.evidence, input.response)
-                .await,
-            &context,
-        ),
+        (OperationId::ReputationRespond, Request::ReputationRespond(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .respond_reputation_evidence(input.evidence, input.response)
+                    .await,
+                &context,
+            )
+            .await
+        }
         _ => Err(Error::malformed("notification operation mismatch")),
     }
 }

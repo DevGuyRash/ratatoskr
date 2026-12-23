@@ -535,6 +535,13 @@ impl SpaceMinimums {
             .or_insert(class);
     }
 
+    /// Each right with a minimum, and that class.
+    pub fn requirements(&self) -> impl Iterator<Item = (&Right, EnforcementClass)> {
+        self.requirements
+            .iter()
+            .map(|(right, class)| (right, *class))
+    }
+
     /// Check a declaration against all requirements it tries to exercise.
     pub fn permits(&self, rights: &BTreeSet<Right>, member: &MemberDeclaration) -> bool {
         rights.iter().all(|right| {
@@ -567,16 +574,22 @@ pub struct MandatoryRestrictions {
 }
 
 impl MandatoryRestrictions {
+    /// Whether these restrictions stop `op` whatever rights it needs: an andon in force, or the
+    /// operation denied by name.
+    pub fn stops(&self, op: &str) -> bool {
+        self.pause_dispatch || self.stop_execution || self.denied_operations.contains(op)
+    }
+
+    /// Whether `right` overlaps one denied here: neither it nor a part of it is left to use or
+    /// to confer.
+    pub fn denies(&self, right: &Right) -> bool {
+        self.denied_rights
+            .iter()
+            .any(|denied| denied.covers(right) || right.covers(denied))
+    }
+
     fn permits(&self, operation: &OperationRequest, required: &BTreeSet<Right>) -> bool {
-        !self.pause_dispatch
-            && !self.stop_execution
-            && !self.denied_operations.contains(&operation.op)
-            && required.iter().all(|right| {
-                !self
-                    .denied_rights
-                    .iter()
-                    .any(|denied| denied.covers(right) || right.covers(denied))
-            })
+        !self.stops(&operation.op) && !required.iter().any(|right| self.denies(right))
     }
 }
 

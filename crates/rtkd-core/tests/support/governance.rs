@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "static_kt.rs"]
+pub mod static_kt;
 use rtk_crypto::{
     FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, SeededRng, SigningKey, Unlock,
 };
@@ -131,6 +133,8 @@ impl Clock for PausableClock {
     }
 }
 
+const TEAM: rtk_policy::SpaceTemplate = rtk_policy::SpaceTemplate::Team;
+
 impl Fixture {
     pub async fn new() -> Self {
         Self::with_members(3).await
@@ -139,8 +143,32 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
+    pub async fn community() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[], Arc::new(SystemClock), false, template).await
+    }
+    /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
+    /// Every other member is an agent.
+    pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
+        Self::build(count, humans, Arc::new(SystemClock), false, TEAM).await
+    }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::build(count, &[], clock, false, TEAM).await
+    }
+    /// The fixture whose last member the others never met: no identity facts of it are held
+    /// anywhere but at itself, and it holds none of theirs.
+    pub async fn with_stranger(count: usize) -> Self {
+        Self::build(count, &[], Arc::new(SystemClock), true, TEAM).await
+    }
+    async fn build(
+        count: usize,
+        humans: &[usize],
+        clock: Arc<dyn Clock>,
+        stranger: bool,
+        template: rtk_policy::SpaceTemplate,
+    ) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -174,6 +202,12 @@ impl Fixture {
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
         };
+        std::fs::write(
+            dirs[0].path().join("remote-broker.rce"),
+            rtk_codec::to_vec(&provision).unwrap(),
+        )
+        .unwrap();
+        static_kt::pin(dirs[0].path());
         let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
             let store = keys(dir.path()).await;
@@ -187,11 +221,25 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
+            static_kt::pin(dir.path());
             drop(open_runtime(dir.path()).await);
             let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
             drop(store);
             members.push(Arc::new(open_runtime(dir.path()).await));
+        }
+        let authority = &shared_keys
+            .iter()
+            .find(|(name, _)| *name == "daemon-identity-authority")
+            .unwrap()
+            .1;
+        for human in humans {
+            let endpoint = members[*human].endpoint();
+            let mut identity = endpoint.identity().await.unwrap();
+            let mut credential = identity.credential.statement;
+            credential.kind = rtk_proto::PrincipalKind::Human;
+            identity.credential = Signed::sign(credential, authority).unwrap();
+            endpoint.install_identity(identity).await.unwrap();
         }
         let seed = zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
@@ -336,8 +384,11 @@ impl Fixture {
             )),
             ..Default::default()
         };
-        for member in &members {
-            for (facts, posture) in facts.iter().zip(&postures) {
+        for (index, member) in members.iter().enumerate() {
+            for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
+                if stranger && (index == count - 1) != (other == count - 1) {
+                    continue;
+                }
                 member
                     .endpoint()
                     .record_principal(facts.clone())
@@ -409,9 +460,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0]
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                members[0].release_template(template).unwrap(),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
@@ -516,13 +565,25 @@ impl Fixture {
         client.wait_accepted(id, WAIT).await.unwrap();
         let id = endpoint.rotate_admission_key(self.space).await.unwrap();
         client.wait_accepted(id, WAIT).await.unwrap();
-        endpoint
-            .publish_admission_card(
-                &client,
+        let base = endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let (id, _) = endpoint
+            .change_space_policy(
                 self.space,
-                "governance join tests".into(),
-                "public HPKE key".into(),
+                base,
+                rtk_sdk::space_management::PolicyChange {
+                    discoverability: Some(rtk_types::Discoverability::Listed),
+                    ..Default::default()
+                },
             )
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        endpoint
+            .publish_managed_policy(&client, self.space)
             .await
             .unwrap();
     }

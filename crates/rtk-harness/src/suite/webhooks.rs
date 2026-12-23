@@ -123,6 +123,7 @@ pub(super) async fn run(
                 message: message(),
                 ledger: LedgerId([3; 16]),
                 provenance: "member",
+                kind: &rtk_types::Kind::Text,
                 content,
                 attachment_handles: &[],
                 burn: &BurnClass::none(),
@@ -156,7 +157,7 @@ pub(super) async fn run(
             space: "room".into(),
             cursor: Some(1),
             kind: None,
-            wake_granted: Some(true),
+            wake_granted: Some(rtk_types::WakeLevel::Normal),
         },
         false,
     )?;
@@ -169,7 +170,6 @@ pub(super) async fn run(
         ping.bytes(),
         &NoMac,
         pool,
-        None,
     )
     .await?;
     let verify_ping = |keys| {
@@ -219,7 +219,6 @@ pub(super) async fn run(
         frozen.bytes(),
         &NoMac,
         pool,
-        None,
     )
     .await?
     .insert_into(&mut headers)?;

@@ -31,7 +31,7 @@ impl Endpoint {
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let mut shared = false;
                     for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
-                        if record.policy.holds(me, "read")
+                        if record.policy.holds_at(me, "read", ctx.now)
                             && crate::space::info(ctx, record.space)?
                                 .members
                                 .contains(&principal)
@@ -136,7 +136,7 @@ impl Endpoint {
                 Target::Consent(principal) => {
                     let mut selected = None;
                     for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
-                        if !record.policy.holds(me, "read")
+                        if !record.policy.holds_at(me, "read", ctx.now)
                             || !crate::space::info(ctx, record.space)?
                                 .members
                                 .contains(&principal)
@@ -188,8 +188,8 @@ impl Endpoint {
                             continue;
                         }
                         let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds(me, "read")
-                            && !record.policy.holds(me, "inspect:disclosure")
+                        if !record.policy.holds_at(me, "read", ctx.now)
+                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
                         {
                             return Err(Outcome::NotFound.into());
                         }
@@ -290,7 +290,7 @@ impl Endpoint {
     )> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let held = crate::request::require(ctx.tx, space, request)?;
@@ -340,7 +340,7 @@ impl Endpoint {
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, reference.space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
@@ -470,7 +470,7 @@ impl Endpoint {
                     continue;
                 }
                 let record = crate::space::load(ctx.tx, held.space)?;
-                if !record.policy.holds(ctx.principal()?, "read") {
+                if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                     continue;
                 }
                 if found.is_some() {
@@ -500,7 +500,7 @@ impl Endpoint {
                 .tx
                 .scan::<crate::space::SpaceRecord>(crate::store::kind::SPACE, &[])?
             {
-                if !record.policy.holds(me, "read") {
+                if !record.policy.holds_at(me, "read", ctx.now) {
                     continue;
                 }
                 for (_, held) in ctx.tx.scan::<crate::receive::MessageRecord>(
@@ -552,7 +552,7 @@ impl Endpoint {
     ) -> Result<Option<(String, rtk_broker::budget::Settlement)>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let notice: Option<rtk_broker::wire::NoticeDeliver> = ctx
@@ -594,7 +594,7 @@ impl Endpoint {
     ) -> Result<Vec<RequestLineage>> {
         self.run(move |ctx| {
             let policy = crate::space::load(ctx.tx, space)?;
-            if !policy.policy.holds(ctx.principal()?, "read") {
+            if !policy.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let mut held = crate::request::require(ctx.tx, space, request)?;

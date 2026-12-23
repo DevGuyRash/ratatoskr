@@ -231,6 +231,7 @@ pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result
     }
     if let Some(denial) = &report.denial {
         queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+        crate::reputation::bounced(ctx, denial.message, &denial.outcome)?;
     }
     Ok(())
 }
@@ -310,13 +311,25 @@ fn validate_steps(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, Rejection> {
+    // A control of the space's own state is judged where it is applied, by the control and the
+    // sequence alone. What the steps below read of this endpoint's own history, identity facts,
+    // delegations or consents differs between members, and must not decide it.
+    if crate::state_control::of(&opened.body().payload).is_some() {
+        let admission = AdmissionChecked::attest(&opened);
+        let honesty = HeaderHonest::check(&opened, None, false).map_err(|e| (3, e.outcome()))?;
+        let request = RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?;
+        let consent = ConsentApplied::attest(&opened);
+        return ValidatedMessage::new(opened, admission, honesty, request, consent)
+            .map_err(|e| Rejection::Step(5, e.outcome()));
+    }
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
     // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
     // cannot revoke an acceptance already observed by another member.
     let certificate_at = if matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
+            if name == crate::request_lifecycle::CONTROL
+                || name == crate::acceptance::CONTROL)
     {
         opened.annotation().statement.delivered_at
     } else {
@@ -350,21 +363,17 @@ fn validate_steps(
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
     // fence.
     if let Some(right) = space::post_right(&header.kind)
-        && !record.policy.holds(sender.principal, right)
+        && !record.policy.holds_at(sender.principal, right, ctx.now)
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
-        && name == crate::authority::CONTROL
-    {
-        crate::authority::check_update(ctx, record, body).map_err(at_step(4))?;
-    }
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
-        &opened.body().payload
         && name == space::ADMISSION_CONTROL
     {
-        space::check_admission_data(ctx, record.space, sender.device, body).map_err(at_step(4))?;
+        let at = opened.annotation().statement.delivered_at;
+        space::check_admission_data(ctx, record.space, sender.device, at, body)
+            .map_err(at_step(4))?;
     }
     let attribution = crate::delegate::recorded_attribution(
         ctx,
@@ -415,8 +424,8 @@ fn validate_steps(
         Payload::Request(payload) => {
             let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
                 .map_err(at_step(5))?;
-            if !result.is_allow() {
-                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
+            if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
+                return Err(Rejection::Step(5, outcome));
             }
         }
         Payload::Secret(secret) => {
@@ -514,7 +523,8 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
     Ok(())
 }
 
-fn dispatch_consent(
+/// This principal's consent to execute `op` for `sender`.
+pub(crate) fn dispatch_consent(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
@@ -522,29 +532,36 @@ fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     let descriptor = ctx.inner.registry.resolve(op);
-    let world = rtk_policy::ConsentWorld {
+    let mut world = rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread: Some(header.thread),
         operation: Some(op.to_owned()),
         operation_effect_class: Some(descriptor.effect_class),
         shared_space: true,
-        sender_rights: record.policy.rights_of(sender),
+        sender_rights: record.policy.rights_at(sender, ctx.now),
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
-    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
-    // principal's own that denies it still does.
-    if sender == ctx.principal()? && crate::links::is_creation(op) {
-        policy
-            .get_or_insert_with(Default::default)
-            .operation_allow_list
-            .insert(op.to_owned());
+    // Creating, shortening and unshortening a link are the creator's own acts on its own
+    // endpoint, which is also the executor: the operator's allow-list for dispatch (§12.9)
+    // includes them, while a published rule of the principal's own that denies them still does.
+    if sender == ctx.principal()?
+        && (crate::links::is_creation(op)
+            || matches!(op, crate::links::SHORTEN | crate::links::UNSHORTEN))
+    {
+        // The principal is its own org, whether or not an agent policy names one: an
+        // external (E3) act of its own is not another org's.
+        let own = identity.credential.statement.org;
+        let policy = policy.get_or_insert_with(Default::default);
+        policy.operation_allow_list.insert(op.to_owned());
+        policy.own_org = Some(own);
+        world.sender_org = Some(own);
     }
     Ok(rtk_policy::evaluate_private_consent(
         ctx.now,
@@ -582,7 +599,9 @@ fn check_request(
                 .ok_or(Outcome::DependencyMissing)?,
         ),
     };
-    let root_authorized = record.policy.holds(sender.principal, "request:root");
+    let root_authorized = record
+        .policy
+        .holds_at(sender.principal, "request:root", ctx.now);
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
     crate::budget::check(ctx, record, header)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
@@ -676,6 +695,7 @@ pub(crate) fn authority(
         attribution.as_ref().map_or(sender.device_key, |a| a.holder),
         boundary,
         attribution.is_some(),
+        request_id,
     )
     .and_then(|(rights, inherited)| {
         let _ = rights;
@@ -710,6 +730,7 @@ pub(crate) fn operation_authority(
         holder,
         boundary,
         intersect_member,
+        None,
     )
     .map(|(rights, _)| rights)
 }
@@ -724,6 +745,7 @@ pub(crate) fn operation_authority_constraints(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
+    request: Option<rtk_types::RequestId>,
 ) -> Result<(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
@@ -763,13 +785,14 @@ pub(crate) fn operation_authority_constraints(
             }
         }
     }
+    let issuer = crate::capability::issuer(ctx, record, &token)?;
     let mut verification = None;
     let mut last_error = None;
     for candidate in holders {
         match verify_capability(
             registry,
             &token,
-            record.policy.capability_root,
+            issuer.root,
             ctx.now,
             operation,
             &audience,
@@ -789,13 +812,9 @@ pub(crate) fn operation_authority_constraints(
             .map(|error| error.outcome())
             .unwrap_or(Outcome::PolicyDenied)
     })?;
-    let role_rights = record.policy.rights_of(sender.principal);
-    let defaults = crate::authority::AuthorityRules::default();
-    let rules = record
-        .policy
-        .authority
-        .get(&sender.principal)
-        .map_or(&defaults, |s| &s.statement.rules);
+    crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
+    let role_rights = record.policy.rights_at(sender.principal, ctx.now);
+    let rules = record.policy.rules(sender.principal).unwrap_or_default();
     let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
         .filter(|p| p.principal == sender.principal)
         .map(|p| p.declaration);
@@ -806,28 +825,38 @@ pub(crate) fn operation_authority_constraints(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let mut restrictions = rules.restrictions.clone();
-    restrictions.authority_generation = record.policy.generation;
-    let andon = crate::andon::in_force(ctx.tx, record.space, sender.principal)?;
-    restrictions.pause_dispatch |= andon.pause_dispatch;
-    restrictions.stop_execution |= andon.stop_execution;
-    if matches!(
+    crate::capability::check_issuer(
+        ctx,
+        record,
+        issuer,
+        &token,
+        (sender.principal, declared.as_ref()),
+        &verification.rights,
+        operation,
         boundary,
-        Boundary::ToolCall
-            | Boundary::ExternalCall
-            | Boundary::AttemptJournal
-            | Boundary::EgressDelivery
-    ) {
-        restrictions.pause_dispatch = false;
-    }
+    )?;
+    let restrictions = crate::authority::restrictions_on(ctx, record, sender.principal, boundary)?;
+    let grants = crate::authority::grants_for(
+        ctx,
+        record,
+        sender.principal,
+        operation,
+        boundary,
+        declared.as_ref(),
+    )?;
+    let inherited = rtk_policy::InheritedConstraints::new(crate::authority::constraints_on(
+        record,
+        sender.principal,
+        ctx.now,
+    ));
     let mut input = rtk_policy::AuthorityInput {
         registry,
         principal: sender.principal,
         operation,
         role_rights: &role_rights,
-        grants: &rules.grants,
+        grants: &grants,
         token: Some(&verification),
-        inherited: &rules.inherited,
+        inherited: &inherited,
         restrictions: &restrictions,
         member: declared.as_ref(),
         space_minimums: Some(&rules.minimums),
@@ -851,9 +880,18 @@ pub(crate) fn operation_authority_constraints(
         .tx
         .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())?
     {
-        let broker_rights = policy.rights_of(sender.principal);
+        // For a right enforced at both places the stricter result governs (§4.10). The
+        // sequencer enforces only the rights a header shows; the rest are this endpoint's alone.
+        let mut both = policy.rights_of(sender.principal);
+        both.extend(
+            role_rights
+                .iter()
+                .chain(&verification.rights)
+                .filter(|right| !rtk_broker::policy::enforces(right))
+                .cloned(),
+        );
         input.token = None;
-        input.role_rights = &broker_rights;
+        input.role_rights = &both;
         input.grants = &[];
         let checked = rtk_policy::effective_authority(&input);
         if !checked.allowed {
@@ -862,7 +900,7 @@ pub(crate) fn operation_authority_constraints(
     }
     Ok((
         verification.rights,
-        rules.inherited.attenuate(verification.constraints),
+        inherited.attenuate(verification.constraints),
     ))
 }
 
@@ -1176,6 +1214,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 .flatten();
             let history_only = freshness == Some(Outcome::BundleStale);
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
+            ctx.unjudged.set(false);
             let report = match process_delivery(ctx, *deliver, history_only) {
                 Ok(Processed::Done(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
@@ -1218,6 +1257,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     return Err(error);
                 }
             };
+            if ctx.unjudged.take() {
+                crate::newcomer::missed(ctx, message.space, message.seq)?;
+            }
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before)?;
@@ -1232,6 +1274,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
     crate::label_state::advance(ctx, statement.space)?;
+    crate::newcomer::after_item(ctx, statement.space)?;
+    crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 
@@ -1261,6 +1305,24 @@ fn sender_signed(
         None => crate::device_rotation::leaf_key(ctx, header.statement.space, device)?,
     };
     Ok(key.is_some_and(|key| header.verify(&key).is_ok()))
+}
+
+/// This device goes on without having read what `header` announces. If that may have been a control
+/// for it, it may have been one of the space's own state, which others hold ([`Ctx::unjudged`]): its
+/// name is sealed, so any control counts. A header its sender did not sign says nothing reliable.
+fn unread(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<()> {
+    let device = header.statement.sender_device;
+    let sender = facts::principal_of(ctx.tx, device)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
+    let for_me = match &header.statement.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => named.contains(&ctx.principal()?),
+    };
+    if !sender_signed(ctx, header, sender, device, None)?
+        || (header.statement.kind == rtk_types::Kind::Control && for_me)
+    {
+        ctx.unjudged.set(true);
+    }
+    Ok(())
 }
 
 /// Follow the sender chain of another device across an item whose header is authentic: signed
@@ -1368,6 +1430,11 @@ fn header_only(
     if header.statement.op_class == OpClass::Membership {
         return Ok(Processed::Wait);
     }
+    // The space's state is sent without a burn trigger, so what carries one and burned was none.
+    let burned = facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some();
+    if !burned || header.statement.burn_class == rtk_proto::HeaderBurnClass::default() {
+        unread(ctx, header)?;
+    }
     let device = header.statement.sender_device;
     let sender =
         facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -1376,7 +1443,7 @@ fn header_only(
         return Err(Outcome::SignatureInvalid.into());
     }
     let me = ctx.principal()?;
-    let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
+    let status = if burned {
         MessageStatus::Burned
     } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
         MessageStatus::NotAddressed
@@ -1635,16 +1702,18 @@ pub(crate) fn accept_entry(
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
                 let record = space::load(ctx.tx, entry.space)?;
-                let outcome = crate::ops::apply_sequenced(
-                    ctx,
-                    &record,
-                    &annotation,
-                    &header,
-                    identity.certificate.statement.principal,
-                    &body,
-                    true,
-                    false,
-                )?;
+                let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
+                    crate::ops::apply_sequenced(
+                        ctx,
+                        &record,
+                        &annotation,
+                        &header,
+                        identity.certificate.statement.principal,
+                        &body,
+                        true,
+                        false,
+                    )
+                })?;
                 if let Some(outcome) = outcome {
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
@@ -1670,6 +1739,24 @@ pub(crate) fn accept_entry(
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
     Ok(())
+}
+
+/// Run `apply` for a sequenced message. A control of the space's own state is judged at the time
+/// the sequencer gave it, at every member and whenever it reaches one, so that a clock or a late
+/// arrival never decides what the state is (§12.2).
+fn at_sequenced_time<T>(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    body: &SealedBody,
+    apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+) -> Result<T> {
+    if crate::state_control::of(&body.payload).is_none() {
+        return apply(ctx);
+    }
+    let local_now = std::mem::replace(&mut ctx.now, annotation.statement.delivered_at);
+    let result = apply(ctx);
+    ctx.now = local_now;
+    result
 }
 
 /// Decrypt inside a savepoint; on any MLS failure undo its state writes.
@@ -1735,16 +1822,18 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
+                    let at = annotation.statement.delivered_at;
                     let consents = space::process_commit(
                         tx,
-                        now,
+                        (now, at),
                         &inner.trust,
                         record,
                         header.statement.policy_generation,
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
+                    let v = rtk_mls::Validation { now: at, ..*v };
+                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }
@@ -1800,6 +1889,9 @@ fn foreign_delivery(
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
                 space::contradict_with(ctx, space_id, "invalid-commit")?;
             }
+            if !commit {
+                unread(ctx, &header)?;
+            }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
             let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
@@ -1829,6 +1921,12 @@ fn foreign_delivery(
     ) {
         Ok(opened) => opened,
         Err(error) => {
+            // A body its sender sealed under this header and that does not decode does so nowhere.
+            if header.verify(&sender.device_key).is_err()
+                || header.aad().is_ok_and(|expected| expected != aad)
+            {
+                ctx.unjudged.set(true);
+            }
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
@@ -1847,7 +1945,8 @@ fn foreign_delivery(
         message,
     )?];
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
@@ -1900,16 +1999,19 @@ fn foreign_delivery(
         },
         Some(&plaintext),
     )?;
-    if let Some(outcome) = crate::ops::apply_sequenced(
-        ctx,
-        record,
-        &annotation,
-        &header,
-        sender.principal,
-        validated.body(),
-        false,
-        history_only,
-    )? {
+    let refused = at_sequenced_time(ctx, &annotation, validated.body(), |ctx| {
+        crate::ops::apply_sequenced(
+            ctx,
+            record,
+            &annotation,
+            &header,
+            sender.principal,
+            validated.body(),
+            false,
+            history_only,
+        )
+    })?;
+    if let Some(outcome) = refused {
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
@@ -1925,6 +2027,7 @@ fn foreign_delivery(
         )?));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
+    ctx.unjudged.set(false);
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
     Ok(Processed::Done(DeliveryReport {
@@ -2016,14 +2119,15 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     {
         burn_copy(ctx, notice.space, notice.seq)?;
     }
-    crate::burn::redact_quotes_of(
-        ctx.tx,
-        MessageRef {
-            space: notice.space,
-            seq: notice.seq,
-            header_digest: notice.header_digest,
-        },
-    )
+    let message = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    // An archived copy of a message sent before this endpoint joined has no row of its own.
+    crate::archive::burn(ctx.tx, message)?;
+    crate::backup::burn(ctx.tx, message)?;
+    crate::burn::redact_quotes_of(ctx.tx, message)
 }
 
 /// How a held message stands in this endpoint's history.

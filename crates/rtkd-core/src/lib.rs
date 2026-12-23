@@ -8,12 +8,18 @@
 
 #[cfg(any(unix, windows))]
 pub mod api;
+#[cfg(any(unix, windows))]
+pub(crate) mod bound_use;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+mod bridge_callback;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_role;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
+#[cfg(any(unix, windows))]
+pub mod consent;
 #[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(target_os = "linux")]
@@ -29,8 +35,12 @@ pub mod frontend;
 pub mod identity;
 #[cfg(any(unix, windows))]
 mod identity_authority;
+#[cfg(any(unix, windows))]
+pub mod inbound_https;
 #[cfg(feature = "lan")]
 pub mod lan;
+#[cfg(any(unix, windows))]
+pub mod link_duties;
 #[cfg(any(unix, windows))]
 pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]
@@ -54,6 +64,8 @@ pub(crate) mod secret_run;
 pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod webhooks;
 pub use error::{Error, Result};
 
 #[cfg(any(unix, windows))]
@@ -64,6 +76,8 @@ mod label_runtime;
 #[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
 
+#[cfg(all(unix, feature = "calls"))]
+pub mod calls;
 /// Read and validate independently installed KT pins (§7.6) for native clients and daemons.
 pub fn read_trust_bundle(
     path: &std::path::Path,

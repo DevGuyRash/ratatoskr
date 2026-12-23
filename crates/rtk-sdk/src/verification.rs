@@ -1,17 +1,190 @@
-//! Authenticated peer comparisons and preserved fork evidence (§7.7, §9.1, §18.5).
+//! Authenticated peer comparisons and preserved fork evidence (§7.7, §9.1, §18.5), and the rule
+//! `verified-within T`: in a space that requires it, content leaves only within `T` of the last
+//! comparison that agreed.
+//!
+//! * **What is compared.** The epoch authenticator, every sender chain at one position of the
+//!   space's sequence, and the KT head. A peer's view names a position and an epoch this device
+//!   has passed by the time it reads it, so each device can still say what it held there. A peer's
+//!   KT head counts when it is one this device accepted, or was proved a prefix of one.
+//! * **What is held.** A message is queued as always (§5.1: an endpoint whose marks are stale may
+//!   queue sends), stays unsealed, and says `verification-stale`. What decides who is in the space
+//!   and what they may do, what stops work, and the comparison itself still leave: otherwise
+//!   nothing could lift the block, and an administrator could not withdraw the requirement.
+//! * **What lifts it.** One peer's view that agrees. A device that needs one asks, and its question
+//!   carries its own view, which serves everyone who reads it.
+//! * **What it is not.** A newcomer's unconfirmed state ([`crate::newcomer`]) keeps the space
+//!   `unchecked` in what is shown and holds nothing by itself: §7.7 lets work go on, and the
+//!   members' agreement on epoch, chains and KT is what `verified-within` asks for.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind};
+use crate::outbox::EntryState;
+use crate::space::SpaceRecord;
+use crate::store::{Tx, kind, seq_key};
 use crate::{OutboxId, Result, SdkError};
 use rtk_kt::{ComparisonArtifacts, VerificationState};
 use rtk_proto::{Checkpoint, DeviceCertificate, Signed};
-use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const CONTROL: &str = "rtk-sdk.comparison";
+pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
 const PEER: &str = "peer-checkpoint";
 const VIEW: &str = "verification-view";
 const OWN: &str = "own-checkpoint";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
+/// KT checkpoints this device accepted, or proved a prefix of one it accepted, by tree size.
+const KT_NOTES: &str = "known-kt-checkpoints";
+/// The most witnesses this device ever counted on a KT head.
+const WITNESSED: &[u8] = b"kt-witnesses-seen";
+/// Where the comparisons of a space stand here.
+const EXCHANGE: &str = "comparison-exchange";
+/// A peer's view that could not be judged yet, because its KT head is unknown here.
+const UNJUDGED: &str = "comparison-unjudged";
+/// This device's epoch authenticators, by space and epoch.
+const AUTHENTICATORS: &str = "epoch-authenticators";
+
+/// How many KT heads, and how many epochs, a device can still compare.
+const KEPT: usize = 64;
+/// The least time between two questions; it grows fourfold while nobody answers, to at most
+/// [`LONGEST_GAP`].
+const GAP: DurationMs = DurationMs::from_mins(1);
+const LONGEST_GAP: DurationMs = DurationMs::from_mins(30);
+/// How many principals answer a first question. Each repetition reaches four times as many.
+const ANSWERING: usize = 3;
+
+/// How recently a member must have verified the space with another before it sends content
+/// (§7.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifiedWithin {
+    /// Within the space's `kt-max-staleness` in a host-confidential space, and no requirement in
+    /// any other. A space is host-confidential here when its policy aims at that label and this
+    /// device has seen a KT head its witnesses signed: without independent witnesses no space
+    /// earns the label (§7.6), and no comparison could ever succeed.
+    #[default]
+    ByLabel,
+    /// No requirement.
+    Off,
+    /// Within this time, whatever the label.
+    Within(DurationMs),
+}
+impl VerifiedWithin {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    /// A shorter time than one question and its answer take could never be met.
+    pub(crate) fn check(self) -> Result<()> {
+        match self {
+            Self::Within(within) if within < GAP => Err(Outcome::Malformed.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What a comparison control carries.
+#[derive(Serialize, Deserialize)]
+struct Comparison {
+    view: ComparisonArtifacts,
+    /// Set when the sender needs a peer's view too: how often it asked before.
+    asks: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Exchange {
+    /// Whether another principal is in the group: nobody else, nothing to compare.
+    others: bool,
+    /// When the last comparison that agreed was sequenced.
+    verified: Option<Timestamp>,
+    asked: u32,
+    asked_at: Option<Timestamp>,
+    /// This device's latest comparison control.
+    sent: Option<OutboxId>,
+}
+
+fn exchange(tx: &Tx<'_>, space: SpaceId) -> Result<Exchange> {
+    Ok(tx.get(EXCHANGE, space.as_bytes())?.unwrap_or_default())
+}
+fn put_exchange(tx: &Tx<'_>, space: SpaceId, exchange: &Exchange) -> Result<()> {
+    tx.put(EXCHANGE, space.as_bytes(), exchange)
+}
+
+/// A KT checkpoint this device accepted.
+pub(crate) fn keep_note(tx: &Tx<'_>, note: &rtk_kt::CheckpointNote) -> Result<()> {
+    tx.put(kind::SINGLETON, KT_NOTE, note)?;
+    keep_prefix(tx, note)
+}
+fn keep_prefix(tx: &Tx<'_>, note: &rtk_kt::CheckpointNote) -> Result<()> {
+    tx.put(KT_NOTES, &note.head().size.to_be_bytes(), note)?;
+    let kept = tx.scan::<rtk_kt::CheckpointNote>(KT_NOTES, &[])?;
+    for (key, _) in kept.iter().take(kept.len().saturating_sub(KEPT)) {
+        tx.delete(KT_NOTES, key)?;
+    }
+    Ok(())
+}
+/// A KT head was found signed by `counted` independent witnesses.
+pub(crate) fn witnessed(tx: &Tx<'_>, counted: u64) -> Result<()> {
+    if counted > witnesses_seen(tx)? {
+        tx.put(kind::SINGLETON, WITNESSED, &counted)?;
+    }
+    Ok(())
+}
+fn witnesses_seen(tx: &Tx<'_>) -> Result<u64> {
+    Ok(tx.get(kind::SINGLETON, WITNESSED)?.unwrap_or(0))
+}
+
+/// A commit was applied, or this device joined: remember what it can be asked about this epoch.
+pub(crate) fn epoch_started(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    members: &[DeviceCertificate],
+) -> Result<()> {
+    let authenticator = crate::chain::authenticator(ctx, space)?;
+    ctx.tx
+        .put(AUTHENTICATORS, &seq_key(space, Seq(epoch)), &authenticator)?;
+    if let Some(old) = epoch.checked_sub(KEPT as u64) {
+        ctx.tx.delete(AUTHENTICATORS, &seq_key(space, Seq(old)))?;
+    }
+    let me = ctx.principal()?;
+    let mut exchange = exchange(ctx.tx, space)?;
+    exchange.others = members.iter().any(|member| member.principal != me);
+    put_exchange(ctx.tx, space, &exchange)
+}
+
+/// This device joined `space`: what it compared in an earlier stay says nothing about this group.
+pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete(EXCHANGE, space.as_bytes())?;
+    tx.delete(VIEW, space.as_bytes())
+}
+
+/// The time within which this device must have verified `record`'s space to send content there.
+pub(crate) fn required(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<DurationMs>> {
+    if !exchange(tx, record.space)?.others {
+        return Ok(None);
+    }
+    Ok(match record.policy.verified_within {
+        VerifiedWithin::Off => None,
+        VerifiedWithin::Within(within) => Some(within),
+        VerifiedWithin::ByLabel => (record.policy.policy.min_label
+            == rtk_types::ConfidentialityLabel::HostConfidential
+            && witnesses_seen(tx)? >= record.policy.witness_k)
+            .then_some(record.policy.kt_max_staleness),
+    })
+}
+
+/// Why content must wait in the space, if it must. The age of the last comparison decides, not
+/// the epoch it was made in: a commit asks for a new comparison and does not silence the space
+/// until there is one.
+pub(crate) fn hold(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<Outcome>> {
+    let Some(within) = required(ctx.tx, record)? else {
+        return Ok(None);
+    };
+    let state = match exchange(ctx.tx, record.space)?.verified {
+        Some(at) => VerificationState::Verified { at },
+        None => VerificationState::Unchecked,
+    };
+    Ok(rtk_kt::gate_send(&state, ctx.now, Some(within))
+        .err()
+        .map(|error| error.outcome()))
+}
 
 /// Admission proofs and explicit checkpoint refreshes share one monotonic log anchor (§7.6).
 pub(crate) fn known_kt_head(tx: &Tx<'_>) -> Result<Option<rtk_kt::CheckpointNote>> {
@@ -90,6 +263,27 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
     )?)
 }
 pub(crate) fn state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
+    let compared = compared_state(ctx, space)?;
+    // A comparison agrees on epochs, chains and KT. What a newcomer was told of the space's own
+    // state is not among them: until another holder confirms it, the space is unchecked here.
+    if !matches!(compared, VerificationState::Contradicted { .. })
+        && crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed
+    {
+        return Ok(VerificationState::Unchecked);
+    }
+    Ok(compared)
+}
+fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
+    // A later view that could not be judged takes nothing from the last one that agreed.
+    let last = exchange(ctx.tx, space)?.verified;
+    Ok(match (judged_state(ctx, space)?, last) {
+        (VerificationState::Stale { .. }, Some(at)) => VerificationState::Stale {
+            last_verified: Some(at),
+        },
+        (state, _) => state,
+    })
+}
+fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
             let state = compare(ctx, &pair, pair.at)?;
@@ -117,24 +311,38 @@ pub(crate) fn note(tx: &Tx<'_>) -> Result<rtk_kt::CheckpointNote> {
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
 }
 fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
-    let record = crate::space::load(ctx.tx, space)?;
-    let head = crate::chain::load(ctx.tx, space, ctx.inner.device)?;
-    let checkpoint = crate::chain::checkpoint(
-        ctx,
-        space,
-        record.cursor,
-        rtk_proto::ChainHead {
-            sender: ctx.inner.device,
-            position: head.map_or(0, |head| head.position),
-            link: head.map_or(rtk_proto::ChainLink::GENESIS, |head| head.link),
-        },
-    )?;
-    ctx.tx.put(
-        OWN,
-        &crate::store::seq_key(space, record.cursor),
-        &checkpoint,
-    )?;
+    let position = crate::space::load(ctx.tx, space)?.cursor;
+    let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
+    })?;
+    let authenticator = crate::chain::authenticator(ctx, space)?;
+    let checkpoint = sign_checkpoint(ctx, space, position, (epoch, authenticator))?
+        .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))?;
+    ctx.tx.put(OWN, &seq_key(space, position), &checkpoint)?;
     Ok(checkpoint)
+}
+/// What this device held at `position`, as every device that applied the same log would sign it.
+/// `None` when it no longer knows, or was not there.
+fn sign_checkpoint(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    position: Seq,
+    (epoch, epoch_authenticator): (u64, [u8; 32]),
+) -> Result<Option<Signed<Checkpoint>>> {
+    let Some(chain_heads) = crate::chain::heads_at(ctx.tx, space, position)? else {
+        return Ok(None);
+    };
+    Ok(Some(Signed::sign(
+        Checkpoint {
+            space,
+            position,
+            chain_heads,
+            epoch,
+            epoch_authenticator,
+            signer: ctx.inner.device,
+        },
+        ctx.inner.keys().signing(),
+    )?))
 }
 fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
     Ok(ComparisonArtifacts {
@@ -142,14 +350,75 @@ fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
         kt_checkpoint: note(ctx.tx)?,
     })
 }
+/// This device's side of a comparison with `remote`: its view at the position and epoch that view
+/// names, and the KT head it holds at that head's size. Equal heads are one statement, so the
+/// peer's copy, whose witness signatures are checked like any other's, may stand for both.
+fn own_against(ctx: &Ctx<'_>, remote: &ComparisonArtifacts) -> Result<Option<ComparisonArtifacts>> {
+    let theirs = &remote.checkpoint.statement;
+    let space = theirs.space;
+    let Some(authenticator) = ctx
+        .tx
+        .get::<[u8; 32]>(AUTHENTICATORS, &seq_key(space, Seq(theirs.epoch)))?
+    else {
+        return Ok(None);
+    };
+    let head = remote.kt_checkpoint.head();
+    let Some(known) = ctx
+        .tx
+        .get::<rtk_kt::CheckpointNote>(KT_NOTES, &head.size.to_be_bytes())?
+    else {
+        return Ok(None);
+    };
+    let checkpoint = sign_checkpoint(ctx, space, theirs.position, (theirs.epoch, authenticator))?;
+    Ok(checkpoint.map(|checkpoint| ComparisonArtifacts {
+        checkpoint,
+        kt_checkpoint: if known.head() == head {
+            remote.kt_checkpoint.clone()
+        } else {
+            known
+        },
+    }))
+}
 
-pub(crate) fn observe(ctx: &mut Ctx<'_>, remote: ComparisonArtifacts) -> Result<VerificationState> {
+/// A sequenced comparison from `device` of `sender`.
+pub(crate) fn receive(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (sender, device): (PrincipalId, DeviceId),
+    (seq, at): (Seq, Timestamp),
+    bytes: &[u8],
+) -> Result<()> {
+    if device == ctx.inner.device {
+        return Ok(());
+    }
+    let Comparison { view, asks } = rtk_codec::from_slice(bytes)?;
+    let statement = &view.checkpoint.statement;
+    if statement.space != space || statement.signer != device {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    observe(ctx, view, Some(at))?;
+    if let Some(round) = asks
+        && answers(ctx, space, seq, sender, round)?
+    {
+        send(ctx, space, None)?;
+    }
+    Ok(())
+}
+
+/// Judge a peer's view that was made at `at`. Without an authenticated time, as from a backup, it
+/// can only contradict: that it agrees says nothing of now.
+pub(crate) fn observe(
+    ctx: &mut Ctx<'_>,
+    remote: ComparisonArtifacts,
+    at: Option<Timestamp>,
+) -> Result<VerificationState> {
     let space = remote.checkpoint.statement.space;
     let previous = state(ctx, space)?;
-    if matches!(previous, VerificationState::Contradicted { .. }) {
+    let device = remote.checkpoint.statement.signer;
+    // A device's agreement with itself says nothing.
+    if matches!(previous, VerificationState::Contradicted { .. }) || device == ctx.inner.device {
         return Ok(previous);
     }
-    let device = remote.checkpoint.statement.signer;
     let roster = crate::space::roster(ctx, space)?;
     let certificate = roster
         .iter()
@@ -157,43 +426,175 @@ pub(crate) fn observe(ctx: &mut Ctx<'_>, remote: ComparisonArtifacts) -> Result<
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .clone();
     remote.checkpoint.verify(&certificate.device_key)?;
-    let prior: Option<ComparisonArtifacts> = ctx.tx.get(PEER, &key(space, device))?;
     // Compare two claims from the same signer first: this can attribute equivocation, unlike
     // a mere mismatch between independent peers.
-    let pair = match prior {
-        Some(left) => Compared {
+    let repeated = ctx
+        .tx
+        .get::<ComparisonArtifacts>(PEER, &key(space, device))?
+        .map(|left| Compared {
             at: ctx.now,
             left,
             right: remote.clone(),
             left_device: certificate.clone(),
             right_device: certificate.clone(),
-        },
-        None => Compared {
-            at: ctx.now,
-            left: own(ctx, space)?,
-            right: remote.clone(),
-            left_device: ctx.identity()?.certificate.statement,
-            right_device: certificate.clone(),
-        },
-    };
-    let mut result = compare(ctx, &pair, ctx.now)?;
-    let mut compared = pair;
-    if !matches!(result, VerificationState::Contradicted { .. }) {
-        compared = Compared {
-            at: ctx.now,
-            left: own(ctx, space)?,
-            right: remote.clone(),
-            left_device: ctx.identity()?.certificate.statement,
-            right_device: certificate,
-        };
-        result = compare(ctx, &compared, ctx.now)?;
-    }
-    ctx.tx.put(VIEW, space.as_bytes(), &compared)?;
+        });
     ctx.tx.put(PEER, &key(space, device), &remote)?;
-    if matches!(result, VerificationState::Contradicted { .. }) {
+    if let Some(pair) = repeated
+        && let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
+    {
+        ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
+        return Ok(result);
+    }
+    let Some(left) = own_against(ctx, &remote)? else {
+        // Perhaps once this device learns more of the KT log.
+        ctx.tx.put(UNJUDGED, space.as_bytes(), &(remote, at))?;
+        return state(ctx, space);
+    };
+    ctx.tx.delete(UNJUDGED, space.as_bytes())?;
+    let pair = Compared {
+        at: ctx.now,
+        left,
+        right: remote,
+        left_device: ctx.identity()?.certificate.statement,
+        right_device: certificate,
+    };
+    let result = compare(ctx, &pair, ctx.now)?;
+    if at.is_none() && !matches!(result, VerificationState::Contradicted { .. }) {
+        return state(ctx, space);
+    }
+    ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
+    match result {
+        VerificationState::Contradicted { .. } => {
+            crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
+        }
+        VerificationState::Verified { .. } => {
+            let mut exchange = exchange(ctx.tx, space)?;
+            exchange.verified = exchange.verified.max(at.map(|at| at.min(ctx.now)));
+            exchange.asked = 0;
+            put_exchange(ctx.tx, space, &exchange)?;
+        }
+        _ => {}
     }
     Ok(result)
+}
+
+/// The KT log is known further: judge the peers' views that waited for it.
+pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (_, (view, at)) in ctx
+        .tx
+        .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
+    {
+        crate::receive::verdict(observe(ctx, view, at))?.ok();
+    }
+    Ok(())
+}
+
+/// Whether this device is among those that answer the question sequenced at `seq`: the principals
+/// that rank first by a digest everyone computes alike, more of them each time it is repeated.
+/// One that has a view of its own on the way has answered already.
+fn answers(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    asker: PrincipalId,
+    round: u32,
+) -> Result<bool> {
+    let me = ctx.principal()?;
+    if me == asker || on_its_way(ctx.tx, &exchange(ctx.tx, space)?)? {
+        return Ok(false);
+    }
+    let rank = |principal: PrincipalId| {
+        rtk_proto::tagged_digest(
+            "ratatoskr.sdk.comparison-answering",
+            &(space, seq, principal),
+        )
+    };
+    let own = rank(me)?;
+    let mut before = 0usize;
+    let others: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+        .into_iter()
+        .map(|member| member.principal)
+        .filter(|principal| *principal != asker && *principal != me)
+        .collect();
+    for other in others {
+        before += usize::from(rank(other)? < own);
+    }
+    Ok(before < ANSWERING.saturating_mul(4usize.saturating_pow(round)))
+}
+
+fn on_its_way(tx: &Tx<'_>, exchange: &Exchange) -> Result<bool> {
+    let Some(id) = exchange.sent else {
+        return Ok(false);
+    };
+    Ok(crate::outbox::load(tx, id)?.is_some_and(|entry| {
+        matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        )
+    }))
+}
+
+/// Queue this device's view. Without a KT checkpoint it has none to give.
+fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<OutboxId>> {
+    let record = crate::space::load(ctx.tx, space)?;
+    if !record.is_operational()
+        || ctx
+            .tx
+            .get::<rtk_kt::CheckpointNote>(kind::SINGLETON, KT_NOTE)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let view = own(ctx, space)?;
+    let id = crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: CONTROL.into(),
+                body: rtk_codec::to_vec(&Comparison { view, asks })?,
+            }),
+        ),
+    )?;
+    let mut exchange = exchange(ctx.tx, space)?;
+    exchange.sent = Some(id);
+    if asks.is_some() {
+        exchange.asked = exchange.asked.saturating_add(1);
+        exchange.asked_at = Some(ctx.now);
+    }
+    put_exchange(ctx.tx, space, &exchange)?;
+    Ok(Some(id))
+}
+
+/// Ask the members for a view, unless a question is on its way or was asked too recently.
+fn ask(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let exchange = exchange(ctx.tx, space)?;
+    let gap = DurationMs::from_millis(
+        GAP.as_millis()
+            .saturating_mul(4u64.saturating_pow(exchange.asked.saturating_sub(1))),
+    )
+    .min(LONGEST_GAP);
+    if on_its_way(ctx.tx, &exchange)?
+        || exchange
+            .asked_at
+            .is_some_and(|last| ctx.now < last.saturating_add(gap))
+    {
+        return Ok(None);
+    }
+    send(ctx, space, Some(exchange.asked))
+}
+
+/// After an item of `space` was applied: a device whose content waits asks at once.
+pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if let Some(record) = crate::space::find(ctx.tx, space)?
+        && record.is_operational()
+        && hold(ctx, &record)?.is_some()
+    {
+        ask(ctx, space)?;
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -215,24 +616,99 @@ impl Endpoint {
     /// Compare a peer's signed view. Cryptographic contradictions are retained and stop the
     /// space; a later matching view never clears them.
     pub async fn compare_peer(&self, remote: ComparisonArtifacts) -> Result<VerificationState> {
-        self.run_changed(move |ctx| observe(ctx, remote)).await
+        self.run_changed(move |ctx| {
+            let now = ctx.now;
+            observe(ctx, remote, Some(now))
+        })
+        .await
     }
     /// Publish the comparison as a sealed protocol control, never model input.
     pub async fn send_checkpoint(&self, space: SpaceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let view = own(ctx, space)?;
+            send(ctx, space, None)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+        })
+        .await
+    }
+    /// Keep every space's comparisons fresh (§7.7): ask wherever the last one is older than half
+    /// the time the space allows. A driver calls this periodically. In a deployment without
+    /// witnessed KT no comparison can succeed, so only a space that demands one asks there.
+    pub async fn exchange_comparisons(&self) -> Result<Vec<OutboxId>> {
+        self.run_changed(|ctx| {
+            let mut asked = Vec::new();
+            for record in crate::space::all(ctx.tx)? {
+                if !record.is_operational() || !exchange(ctx.tx, record.space)?.others {
+                    continue;
+                }
+                let within = match required(ctx.tx, &record)? {
+                    Some(within) => within,
+                    None if witnesses_seen(ctx.tx)? >= record.policy.witness_k => {
+                        record.policy.kt_max_staleness
+                    }
+                    None => continue,
+                };
+                let half = DurationMs::from_millis(within.as_millis() / 2);
+                let due = exchange(ctx.tx, record.space)?
+                    .verified
+                    .is_none_or(|at| ctx.now >= at.saturating_add(half));
+                if due {
+                    asked.extend(ask(ctx, record.space)?);
+                }
+            }
+            Ok(asked)
+        })
+        .await
+    }
+    /// The KT heads of peers' views that wait to be judged and lie behind this device's own head:
+    /// a driver fetches the proof that each is a prefix of it.
+    pub(crate) async fn unproved_kt_heads(&self) -> Result<Vec<rtk_kt::LogHead>> {
+        self.run(|ctx| {
+            let Some(known) = known_kt_head(ctx.tx)? else {
+                return Ok(Vec::new());
+            };
+            let mut heads = Vec::new();
+            for (_, (view, _)) in ctx
+                .tx
+                .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
+            {
+                let head = view.kt_checkpoint.head();
+                if head.size < known.head().size
+                    && !ctx.tx.exists(KT_NOTES, &head.size.to_be_bytes())?
+                    && !heads.contains(head)
+                {
+                    heads.push(head.clone());
+                }
+            }
+            heads.truncate(8);
+            Ok(heads)
+        })
+        .await
+    }
+    /// Record that a waiting peer's KT head is a prefix of this device's, by `proof`, and judge
+    /// that view.
+    pub(crate) async fn prove_kt_head(&self, head: rtk_kt::LogHead, proof: Vec<u8>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let known = note(ctx.tx)?;
+            rtk_kt::verify_consistency(&head, known.head(), &proof)?;
+            for (_, (view, _)) in ctx
+                .tx
+                .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
+            {
+                if view.kt_checkpoint.head() == &head {
+                    view.kt_checkpoint
+                        .verify_log_signature(&ctx.inner.trust.kt.log_key)?;
+                    keep_prefix(ctx.tx, &view.kt_checkpoint)?;
+                }
+            }
+            judge_waiting(ctx)
+        })
+        .await
+    }
+    /// Whether this device must have verified `space` recently to send content there, and whether
+    /// content waits for that now.
+    pub async fn verified_within(&self, space: SpaceId) -> Result<(Option<DurationMs>, bool)> {
+        self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&view)?,
-                    }),
-                ),
-            )
+            Ok((required(ctx.tx, &record)?, hold(ctx, &record)?.is_some()))
         })
         .await
     }

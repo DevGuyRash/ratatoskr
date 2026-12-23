@@ -112,6 +112,7 @@ pub(super) async fn dispatch(
                 retention: input.retention,
                 group: (group != current).then_some(group),
                 kt_max_staleness: input.kt_max_staleness,
+                verified_within: input.verified_within.map(verified_within),
                 witness_k,
                 ..Default::default()
             };
@@ -123,6 +124,9 @@ pub(super) async fn dispatch(
                 &endpoint,
             )
             .await
+        }
+        (OperationId::SpaceAutoAdmit, Request::SpaceAutoAdmit(input)) => {
+            auto_admit(operation, input, &endpoint).await
         }
         (OperationId::SpacePolicySetEnvelope, Request::SpacePolicySetEnvelope(input)) => {
             endpoint
@@ -255,7 +259,7 @@ pub(super) async fn dispatch(
                         .open_direct_from_bridged(from_bridged, template)
                         .await
                 }
-                DmRequest::Direct { target, new } => {
+                DmRequest::Direct { target, new, note } => {
                     let peer = match target {
                         PrincipalTarget::Id { principal } => principal,
                         PrincipalTarget::Handle { handle } => endpoint
@@ -266,7 +270,7 @@ pub(super) async fn dispatch(
                     };
                     endpoint
                         .endpoint()
-                        .open_direct(template, peer, new, None)
+                        .open_direct(template, peer, new, note)
                         .await
                 }
             }
@@ -282,7 +286,19 @@ pub(super) async fn dispatch(
                             .map_err(domain)?,
                     ),
                 ),
-                rtk_sdk::DirectSpace::Proposed { invitation, .. } => {
+                rtk_sdk::DirectSpace::Proposed { space, invitation } => {
+                    // The daemon seals it to the peer's devices and opens the space when the
+                    // peer's controller accepts; the proposal carries the same invitation for a
+                    // peer that is reached another way.
+                    endpoint
+                        .endpoint()
+                        .introduce((*invitation).clone())
+                        .await
+                        .map_err(domain)?;
+                    let peer = invitation.statement.invitee;
+                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
+                        return crate::api::completed(operation, space_view(&info));
+                    }
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)
@@ -471,6 +487,33 @@ pub(super) async fn commit_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    let committed = apply_policy(operation, space, base, change, endpoint).await?;
+    if matches!(
+        operation,
+        OperationId::SpaceUpdate | OperationId::SpaceAutoAdmit
+    ) {
+        crate::api::completed(
+            operation,
+            space_view(
+                &endpoint
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?,
+            ),
+        )
+    } else {
+        crate::api::completed(operation, committed)
+    }
+}
+/// Sequence one policy change of a space and bring the broker in line with it.
+pub(super) async fn apply_policy(
+    operation: OperationId,
+    space: rtk_types::SpaceId,
+    base: rtk_types::Generation,
+    change: rtk_sdk::space_management::PolicyChange,
+    endpoint: &EndpointRuntime,
+) -> Result<rtk_api::dto::Committed> {
     endpoint
         .endpoint()
         .check_space_administration(space)
@@ -493,20 +536,68 @@ pub(super) async fn commit_policy(
         .publish_managed_policy(&client, space)
         .await
         .map_err(domain)?;
-    if operation == OperationId::SpaceUpdate {
-        crate::api::completed(
-            operation,
-            space_view(
-                &endpoint
-                    .endpoint()
-                    .space_info(space)
-                    .await
-                    .map_err(domain)?,
-            ),
-        )
+    Ok(rtk_api::dto::Committed { generation, seq })
+}
+/// Set or end a space's auto-admission (PRD §13.2). The label the rule produces is computed here
+/// and stated back: a caller that does not repeat it has not seen it, whatever surface it used.
+async fn auto_admit(
+    operation: OperationId,
+    input: rtk_api::dto::AutoAdmitRequest,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let mut change = rtk_sdk::space_management::PolicyChange::default();
+    if let Some(rule) = input.rule {
+        let rule = rtk_sdk::AutoAdmitRule {
+            agent: rule.agent,
+            agent_operator: rule.agent_operator,
+            orgs: rule
+                .orgs
+                .into_iter()
+                .map(|accepted| (accepted.org, accepted.operator))
+                .collect(),
+        };
+        endpoint
+            .endpoint()
+            .check_space_administration(input.space)
+            .await
+            .map_err(domain)?;
+        let (label, meaning) = endpoint
+            .endpoint()
+            .auto_admit_label(input.space, rule.clone())
+            .await
+            .map_err(domain)?;
+        if input.label != Some(label) {
+            return crate::api::reported(
+                operation,
+                Outcome::PolicyDenied,
+                None,
+                Some(&format!(
+                    "PRD §13.2: with this admission rule the space is {label}. {meaning} To choose it, repeat the change with \"label\": \"{label}\"."
+                )),
+            );
+        }
+        change.auto_admit = Some((rule, label));
     } else {
-        crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
+        let mut policy = endpoint
+            .endpoint()
+            .managed_policy(input.space)
+            .await
+            .map_err(domain)?
+            .policy;
+        if policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
+            return Err(Error::refused(Outcome::NotFound, "no auto-admit rule"));
+        }
+        policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+        change.policy = Some(policy);
     }
+    commit_policy(
+        operation,
+        input.space,
+        input.if_generation,
+        change,
+        endpoint,
+    )
+    .await
 }
 async fn remove(
     operation: OperationId,
@@ -521,6 +612,21 @@ async fn remove(
             .await
             .map_err(domain)?;
         if info.state == rtk_sdk::SpaceState::Removed {
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            );
+        }
+        if info.state == rtk_sdk::SpaceState::Rejoining {
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
+            endpoint
+                .endpoint()
+                .abandon_rejoin(space)
+                .await
+                .map_err(domain)?;
             return crate::api::completed(
                 operation,
                 rtk_api::dto::Committed {
@@ -646,7 +752,17 @@ async fn creation_options(
         group,
         witness_k,
         kt_max_staleness: input.kt_max_staleness,
+        verified_within: input.verified_within.map(verified_within),
     })
+}
+
+fn verified_within(policy: rtk_api::dto::VerifiedWithinPolicy) -> rtk_sdk::VerifiedWithin {
+    use rtk_api::dto::VerifiedWithinPolicy as Policy;
+    match policy {
+        Policy::ByLabel => rtk_sdk::VerifiedWithin::ByLabel,
+        Policy::Off => rtk_sdk::VerifiedWithin::Off,
+        Policy::Within(within) => rtk_sdk::VerifiedWithin::Within(within),
+    }
 }
 
 impl DispatchContext {
@@ -663,6 +779,8 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                // An admission agent answers requests whether or not anybody calls it (§13.2).
+                self.resume_joins_of(runtime.clone()).await;
                 if let Ok(client) = runtime.sequencer().await {
                     tokio::select! {
                         () = stop.cancelled() => return,
@@ -672,6 +790,42 @@ impl DispatchContext {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Drive safe rejoin and readmission (§4.6) for the owner and managed agents: a restored
+    /// endpoint asks to be readmitted with fresh leaves and then resynchronizes, and an `invite`
+    /// holder readmits the restored devices that asked it. This has its own task, because a
+    /// readmission waits for its commits.
+    pub async fn run_readmission(self: Arc<Self>) {
+        let stop = &self.lifecycle.shutdown;
+        let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let pass = async |runtime: &crate::endpoint::EndpointRuntime| {
+            let Ok(client) = runtime.sequencer().await else {
+                return;
+            };
+            if let Err(error) = runtime.endpoint().drive_rejoin(&client).await {
+                tracing::warn!(outcome = %error.outcome(), "safe rejoin continues at the next pass");
+            }
+            if let Err(error) = runtime.endpoint().drive_readmissions(&client).await {
+                tracing::warn!(outcome = %error.outcome(), "readmission continues at the next pass");
+            }
+        };
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = beat.tick() => {}
+            }
+            let agents = self.agents.endpoints().await;
+            for runtime in self.endpoint.iter().chain(&agents) {
+                // A stop ends a pass midway: every step it interrupts is committed or not.
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = pass(runtime) => {}
                 }
             }
         }

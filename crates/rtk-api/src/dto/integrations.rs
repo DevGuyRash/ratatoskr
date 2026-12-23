@@ -35,6 +35,40 @@ pub struct LinkCreateRequest {
     pub gateway: Option<PrincipalId>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For an L3 link: where the named gateway serves, and who operates it (§13.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_endpoint: Option<LinkGatewayInput>,
+    /// For a secret drop box (`verb = post`): the handle and use policy each deposit is imported
+    /// under (§13.5, §7.11). Its origin is `import` and it names no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_intake: Option<Box<crate::dto::SecretMetadataInput>>,
+}
+
+/// The gateway an L3 link is served through, as the creator declares it. An operator and
+/// infrastructure independent of the host are what keep it from being host-operated (§13.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayInput {
+    /// The gateway's HTTPS origin.
+    pub origin: String,
+    pub operator: Option<String>,
+    pub infrastructure: Option<String>,
+    /// Whether the operator and infrastructure are independent of the space's host.
+    pub host_independent: bool,
+}
+
+/// What the gateway operator needs to serve a new L3 link: the creator-signed creation, and
+/// the reader's generated credential, which the creator also hands to its readers. It is
+/// delivered only in the caller's own staging namespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayHandoff {
+    /// The URL readers fetch with the credential.
+    pub public_url: String,
+    /// The `Authorization` header value, `Bearer …`.
+    pub authorization: String,
+    /// The signed creation the gateway imports, as its configuration file holds it.
+    pub creation: serde_json::Value,
 }
 
 /// Address a link by its public non-credential ID.
@@ -108,6 +142,14 @@ pub struct LinkView {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub credential_proposal: Option<ProposalId>,
     pub revoked: bool,
+    /// The short URL a shortener released for the link (§13.7). The key is appended to it as
+    /// its fragment, which the shortener never sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_url: Option<String>,
+    /// Why a requested short URL is missing: the link itself is live without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub shortener_outcome: Option<rtk_types::Outcome>,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.
@@ -419,10 +461,50 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
+    /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub signing_handle: Option<SecretHandleId>,
+    /// What a ping adds to the bare fact of activity, which its sink then holds as metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PingField>,
     pub ingest: Option<IngestProfile>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
     pub age_recipient: Option<String>,
+}
+
+/// One webhook event that did not reach its sink, or may not have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookUndelivered {
+    /// The `webhook-id` every attempt of it carries.
+    pub event: String,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub message: Option<MessageRef>,
+    pub state: WebhookUndeliveredState,
+    /// The typed outcome that put it in this state.
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub reason: Option<rtk_types::Outcome>,
+    /// The effect's request, which `reconcile` names for an unknown outcome.
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookUndeliveredState {
+    /// Waiting for its next attempt.
+    Retrying,
+    /// The sink may have acted. Not sent again until someone reconciles it.
+    OutcomeUnknown,
+    /// The sink, or a gate at the moment of sending, refused it for good.
+    Rejected,
+    /// Never sent: a gate withheld the message from this sink.
+    Skipped,
+    /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
+    DeadLettered,
 }
 
 /// Published verifier profile reference and custodian-held signing secret handle.
@@ -434,10 +516,23 @@ pub struct IngestProfile {
     pub placement: IngestPlacement,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub verification_handle: Option<SecretHandleId>,
+    /// The provider's published verification key, for a scheme that signs asymmetrically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WebhookPublicKey>,
     pub domain: String,
 }
 
-/// Public registration state, without signing secrets.
+/// Metadata a registrant can add to its pings (§17.3 "Ping webhook").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PingField {
+    /// The kind of the last message it stands for. Never sent about burn-classed messages.
+    Kind,
+    /// The highest wake level the broker granted for what it stands for.
+    WakeGranted,
+}
+
+/// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
     #[schemars(with = "Via<RegistrationId>")]
@@ -457,6 +552,24 @@ pub struct WebhookView {
     pub internal_exception: Option<String>,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
+    /// The keys deliveries are signed with, for the sink to pin: the one in force first, then
+    /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signing_keys: Vec<WebhookPublicKey>,
+    /// A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the
+    /// provider of a host-terminated ingest. Both sides can forge with it. It is shown here once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Where an ingest provider posts to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
+    /// What this registration discloses and who could forge what it carries, in the words its
+    /// registrant and approvers are shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// The registrant's own record of what did not arrive, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<WebhookUndelivered>,
 }
 
 /// Serve the signed token verbatim at the HTTPS well-known URL (§17.3).
@@ -664,6 +777,24 @@ pub struct CallStartRequest {
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     pub hidden_speaking: bool,
+    /// The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's
+    /// own policy decide what is granted.
+    #[serde(default)]
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    /// Whom to wake; empty asks for everyone else in the space.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+}
+
+/// A started call, and the separately reported wake result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallStarted {
+    pub call: CallView,
+    /// Why the wake was not granted as asked; absent when it was, or none was asked for.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub wake_outcome: Option<Outcome>,
 }
 
 /// The call announcement identifies the call without duplicating a tier-3 CallId.
@@ -674,13 +805,24 @@ pub struct CallRequest {
     pub announcement: MessageRef,
 }
 
-/// Public call state, not media keys.
+/// A call as the space's members hold it, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallView {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    /// The device that started the call; its daemon runs the forwarder.
+    #[schemars(with = "Via<DeviceId>")]
+    pub starter: DeviceId,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
+    /// Participants that muted themselves or were muted.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub muted: Vec<DeviceId>,
+    /// Participants recording the call, each to a declared and ledgered plaintext destination.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub recorders: Vec<DeviceId>,
     pub active: bool,
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display
@@ -688,6 +830,10 @@ pub struct CallView {
     #[serde(with = "call_assurance")]
     #[schemars(schema_with = "call_assurance::schema")]
     pub assurance: EvidenceStatus,
+    /// Set while this device has left, muted itself or stopped serving the call and the others
+    /// have not been told: why not yet. The device's own media has stopped or gone silent already.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub awaiting: Option<Outcome>,
 }
 
 mod call_assurance {

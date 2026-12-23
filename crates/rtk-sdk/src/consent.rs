@@ -33,7 +33,7 @@ impl crate::Endpoint {
             if !record.policy.policy.notify_allowed {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let mut world = world(ctx, &record, ctx.principal()?, None)?;
@@ -176,14 +176,15 @@ pub(crate) fn world(
     sender: PrincipalId,
     thread: Option<ThreadId>,
 ) -> Result<rtk_policy::ConsentWorld> {
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     Ok(rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread,
         shared_space: true,
-        sender_rights: record.policy.rights_of(sender),
+        sender_rights: record.policy.rights_at(sender, ctx.now),
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     })

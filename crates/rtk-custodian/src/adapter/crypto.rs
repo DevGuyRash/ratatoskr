@@ -297,20 +297,23 @@ struct Webhook {
     version: &'static str,
 }
 struct Delivery {
+    operation: &'static str,
     path: String,
     msg_id: String,
     timestamp: i64,
     payload: Vec<u8>,
+    content_type: &'static str,
 }
 impl Webhook {
     fn delivery(&self, input: &PlanInput<'_>) -> Result<Delivery> {
-        if input.content.is_some() {
-            return Err(outside());
-        }
-        let d = if self.version == "v1a" {
+        let d = if let Some(payload) = input.content {
+            event(input, payload)?
+        } else if self.version == "v1a" {
             let webhook_v1a::Operation::Deliver(p) =
                 webhook_v1a::Operation::parse(input.operation.name, input.params)?;
             Delivery {
+                operation: "deliver",
+                content_type: "application/json",
                 path: p.path,
                 msg_id: p.msg_id,
                 timestamp: p.timestamp,
@@ -321,8 +324,13 @@ impl Webhook {
             }
         } else {
             let webhook_v1::Operation::Deliver(p) =
-                webhook_v1::Operation::parse(input.operation.name, input.params)?;
+                webhook_v1::Operation::parse(input.operation.name, input.params)?
+            else {
+                return Err(outside());
+            };
             Delivery {
+                operation: "deliver",
+                content_type: "application/json",
                 path: p.path,
                 msg_id: p.msg_id,
                 timestamp: p.timestamp,
@@ -338,6 +346,29 @@ impl Webhook {
         }
         Ok(d)
     }
+}
+/// A complete egress event (§17.3): the payload is exactly what `rtk-webhooks` writes for this event
+/// ID, and the attempt's time is the gate's own, so a caller can neither describe another object nor
+/// date one.
+fn event(input: &PlanInput<'_>, payload: &[u8]) -> Result<Delivery> {
+    let (operation, path, msg_id) =
+        match webhook_v1::Operation::parse(input.operation.name, input.params)? {
+            webhook_v1::Operation::DeliverEvent(p) => ("deliver_event", p.path, p.msg_id),
+            webhook_v1::Operation::DeliverKeyedEvent(p) => {
+                ("deliver_keyed_event", p.path, p.msg_id)
+            }
+            webhook_v1::Operation::Deliver(_) => return Err(outside()),
+        };
+    let content_type =
+        rtk_webhooks::event::check_egress(&msg_id, payload).map_err(|_| outside())?;
+    Ok(Delivery {
+        operation,
+        path,
+        msg_id,
+        timestamp: i64::try_from(input.now.as_millis() / 1000).map_err(|_| outside())?,
+        payload: payload.to_vec(),
+        content_type,
+    })
 }
 fn signed_content(msg_id: &str, timestamp: i64, payload: &[u8]) -> Vec<u8> {
     let mut message = format!("{msg_id}.{timestamp}.").into_bytes();
@@ -367,7 +398,7 @@ impl BoundAdapter for Webhook {
                     headers: vec![
                         (
                             header::CONTENT_TYPE,
-                            HeaderValue::from_static("application/json"),
+                            HeaderValue::from_static(d.content_type),
                         ),
                         (HeaderName::from_static("webhook-id"), value(&d.msg_id)?),
                         (
@@ -388,7 +419,7 @@ impl BoundAdapter for Webhook {
                 }))
             }
             StepResult::Http { status, .. } => Ok(output(
-                "deliver",
+                self.delivery(input)?.operation,
                 "status",
                 ProjectedValue::Integer(i64::from(status)),
             )),

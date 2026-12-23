@@ -103,6 +103,8 @@ fn cached_inputs(
     );
     let facts =
         crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -208,7 +210,8 @@ fn provenance(
         certificate.admitted_by,
         rtk_proto::Admitter::OrgEnrollment(_)
     );
-    let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
+    let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
+        == AdmissionPolicy::HostIndependent
         && !ctx
             .tx
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
@@ -234,13 +237,6 @@ pub(crate) fn record_creator(
     certificate: &DeviceCertificate,
 ) -> Result<()> {
     record_admission(ctx, record, certificate, 0, "creator", ctx.now)
-}
-fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
-    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        AdmissionPolicy::Open
-    } else {
-        policy.labels.admission
-    }
 }
 // PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
 // sequenced publications. A rejoin snapshot can add observations, never retract local ones.
@@ -375,7 +371,7 @@ pub(crate) fn inputs(
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
         broker_readable: policy.policy.confidentiality == rtk_types::Confidentiality::Transparent,
-        admission: admission_policy(policy),
+        admission: crate::auto_admit::admission(policy, &host_parties),
         join_links,
         roster,
         plaintext_services,
@@ -383,8 +379,9 @@ pub(crate) fn inputs(
         standing_host_readable_paths,
         host_readable_exports_enabled: policy
             .authority
-            .values()
-            .any(|s| s.statement.rules.host_exports && !s.statement.rules.revoked),
+            .keys()
+            .filter_map(|principal| policy.rules(*principal))
+            .any(|rules| rules.host_exports && !rules.revoked),
         kt: rtk_labels::labels::KtStatus {
             head_at: marks.kt_at,
             max_staleness: policy.kt_max_staleness,
