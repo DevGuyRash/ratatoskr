@@ -460,6 +460,15 @@ impl Team {
         who: rtk_types::PrincipalId,
         changes: &[(&str, bool)],
     ) -> rtk_types::Seq {
+        let id = self.queue_rights(who, changes).await;
+        self.ac.wait_accepted(id, WAIT).await.unwrap()
+    }
+    /// The same, without waiting for the sequencer.
+    pub async fn queue_rights(
+        &self,
+        who: rtk_types::PrincipalId,
+        changes: &[(&str, bool)],
+    ) -> rtk_sdk::OutboxId {
         let mut rights = self
             .a
             .endpoint
@@ -475,8 +484,7 @@ impl Team {
                 rights.remove(&right);
             }
         }
-        let id = self
-            .a
+        self.a
             .endpoint
             .publish_authority(
                 self.space,
@@ -487,8 +495,7 @@ impl Team {
                 },
             )
             .await
-            .unwrap();
-        self.ac.wait_accepted(id, WAIT).await.unwrap()
+            .unwrap()
     }
     pub async fn start(&self) -> MessageRef {
         let id = self

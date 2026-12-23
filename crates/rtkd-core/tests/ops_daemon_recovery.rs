@@ -81,7 +81,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api_call() {
-    let fixture = governance::Fixture::new().await;
+    let fixture = governance::Fixture::community().await;
     fixture.publish_card().await;
     let governance::Fixture {
         dirs,
