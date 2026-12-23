@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 
 use crate::Result;
 use crate::endpoint::Ctx;
+use crate::outbox::OutboxId;
 use crate::receive::verdict;
 use crate::space::{self, CommitPurpose, Invitation, InvitationDigest, SpaceRecord};
 
@@ -41,9 +42,9 @@ struct Permission {
     exchange: Option<Exchange>,
     /// The space's admission agent gave it, so it rests on the rule (§13.2).
     by_rule: bool,
-    /// A device this yes was given to replace: its giver takes it out first, and that removal is no
-    /// ending of what the giver decided together with it.
-    replaces: Option<DeviceId>,
+    /// The one commit this yes ordered itself: it takes out a device of theirs that was admitted
+    /// and never joined, and does not end what was decided together with it.
+    ordered: Option<OutboxId>,
 }
 
 fn of_person(space: SpaceId, person: PrincipalId) -> Vec<u8> {
@@ -69,7 +70,6 @@ pub(crate) fn give(
     invitation: &Signed<Invitation>,
     exchange: Option<Exchange>,
     by_rule: bool,
-    replaces: Option<DeviceId>,
 ) -> Result<()> {
     let statement = &invitation.statement;
     let (space, person) = (statement.space, statement.invitee);
@@ -85,10 +85,28 @@ pub(crate) fn give(
         until: exchange.map_or(statement.expires, |of| of.until.min(statement.expires)),
         exchange,
         by_rule,
-        replaces,
+        ordered: None,
     };
     let key = key(space, person, &space::invitation_digest(invitation)?);
     ctx.tx.put(PERMISSION, &key, &permission)
+}
+
+/// `commit` is the step the yes that is `invitation` takes before anybody can answer it. Every other
+/// removal of this person ends that yes, one by this device as well.
+pub(crate) fn order(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    invitation: &InvitationDigest,
+    commit: OutboxId,
+) -> Result<()> {
+    let key = key(space, person, invitation);
+    let Some(held) = ctx.tx.get::<Permission>(PERMISSION, &key)? else {
+        return Ok(());
+    };
+    let ordered = Some(commit);
+    ctx.tx
+        .put(PERMISSION, &key, &Permission { ordered, ..held })
 }
 
 /// Whether this device could give the yes now, by what the space is and by what it knows: asked
@@ -322,39 +340,37 @@ pub(crate) fn apply_ended(
     Ok(())
 }
 
-/// A commit of `committer` was applied that took out the leaves in `removes`. Nobody whose device
-/// was taken out comes back by a yes from before, and a yes the new state no longer allows ends.
+/// This device's disk is older than what it did since, so nothing it permitted counts any more.
+pub(crate) fn forget(tx: &crate::store::Tx<'_>) -> Result<()> {
+    tx.delete_prefix(PERMISSION, &[])
+}
+
+/// A commit was applied that took out the leaves in `removes`; `own` names it if this device made
+/// it. Nobody whose device was taken out comes back by a yes from before, and a yes the new state no
+/// longer allows ends.
 pub(crate) fn follow_roster(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    committer: DeviceId,
+    own: Option<OutboxId>,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
-    let gone: Vec<_> = removes
+    let gone: BTreeSet<_> = removes
         .iter()
         .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .map(|removed| removed.principal)
         .collect();
-    let people: BTreeSet<_> = gone.iter().map(|removed| removed.principal).collect();
-    for person in people {
-        // The giver of a yes takes out the device it replaces.
-        let mut kept = Vec::new();
-        if committer == ctx.inner.device
-            && let [removed] = gone.as_slice()
-        {
-            for (key, held) in ctx
-                .tx
-                .scan::<Permission>(PERMISSION, &of_person(space, person))?
-            {
-                if held.replaces == Some(removed.device) {
-                    let replaces = None;
-                    kept.push((key, Permission { replaces, ..held }));
-                }
-            }
-        }
+    for person in gone {
+        let held = ctx
+            .tx
+            .scan::<Permission>(PERMISSION, &of_person(space, person))?;
         ended_for(ctx, space, Some(person))?;
-        for (key, held) in kept {
-            ctx.tx.put(PERMISSION, &key, &held)?;
+        for (key, held) in held {
+            if own.is_some() && held.ordered == own {
+                let ordered = None;
+                ctx.tx
+                    .put(PERMISSION, &key, &Permission { ordered, ..held })?;
+            }
         }
     }
     follow(ctx, space)

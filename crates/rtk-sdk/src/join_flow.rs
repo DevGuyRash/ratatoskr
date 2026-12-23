@@ -83,6 +83,9 @@ struct Flow {
     /// Whether the approver's invitation may have left this device.
     #[serde(default)]
     sent: bool,
+    /// Whether the other approvers were told that this device's approval ended.
+    #[serde(default)]
+    told: bool,
 }
 /// How often an Add is made again for that. Each time takes another commit in between.
 const MAX_RETRIES: u8 = 16;
@@ -203,7 +206,11 @@ pub(crate) fn apply_decision(
     let notice: DecisionNotice = rtk_codec::from_slice(bytes)?;
     let record = space::load(ctx.tx, space)?;
     let held = elsewhere(ctx, space, notice.request)?;
-    if !may_decide(ctx, &record, principal) || held.is_some_and(|held| held.device != device) {
+    // Whoever lost the right to decide still says that its own approval ended.
+    let ends_own = !notice.approved && held.as_ref().is_some_and(|held| held.device == device);
+    if !ends_own && !may_decide(ctx, &record, principal)
+        || held.is_some_and(|held| held.device != device)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     if crate::join::find(ctx, Some(space), notice.request)?.is_none() {
@@ -240,6 +247,7 @@ fn settle(ctx: &Ctx<'_>, asked: &crate::join::PendingJoinRequest) -> Result<()> 
         link: None,
         retries: 0,
         sent: false,
+        told: false,
     };
     ctx.tx.put(
         SUBJECT,
@@ -321,16 +329,24 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
 /// Take an approval back. A requester that may hold the invitation is refused with its offer.
 fn take_back(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     permission::end(ctx, space, permission::Which::Exchange(request))?;
-    announce(ctx, space, request, false)?;
-    decline_unsent(ctx, request)
+    follow_ending(ctx, request)
 }
-/// A yes that ended before its invitation left this device: the other side is declined instead of
-/// invited.
-fn decline_unsent(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+/// Where this device's yes ended before anybody came in by it, whatever ended it: the other
+/// approvers are told, and an asker whose invitation has not left this device is declined instead.
+fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
         return Ok(());
     };
-    if flow.sent || !yes_ended(ctx, &flow)? {
+    if !yes_ended(ctx, &flow)? {
+        return Ok(());
+    }
+    if flow.link.is_none() && !flow.told {
+        // Best said, and nothing rests on it: this device may not be able to say anything there.
+        crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?.ok();
+        flow.told = true;
+        store(ctx, &flow)?;
+    }
+    if flow.sent {
         return Ok(());
     }
     if flow.link.is_some() {
@@ -448,6 +464,7 @@ fn start(
         link: Some(link),
         retries: 0,
         sent: false,
+        told: false,
     };
     store(ctx, &flow)?;
     Ok(flow.progress)
@@ -553,6 +570,7 @@ impl Endpoint {
                 link: None,
                 retries: 0,
                 sent: false,
+                told: false,
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -637,6 +655,7 @@ impl Endpoint {
                     link: None,
                     retries: 0,
                     sent: false,
+                    told: false,
                 },
             )
         })
@@ -822,29 +841,27 @@ impl Endpoint {
         }
         let space = flow.progress.space;
         let request = flow.progress.request;
-        let invites = matches!(
-            flow.phase,
-            Phase::Send {
-                next: AfterSend::Offer,
-                ..
-            }
-        );
-        if invites && !flow.sent {
+        if flow.invites() {
+            let sending = !flow.sent;
             flow.sent = true;
-            let sending = flow.clone();
+            let going = flow.clone();
             let stands = self
                 .run(move |ctx| {
-                    let stands = decision(ctx, space, request)? == Decision::Approved;
-                    if stands {
-                        store(ctx, &sending)?;
+                    let stands = !yes_ended(ctx, &going)?;
+                    if stands && sending {
+                        store(ctx, &going)?;
                     }
                     Ok(stands)
                 })
                 .await?;
-            if !stands {
-                return self
-                    .run_changed(move |ctx| decline_unsent(ctx, request))
-                    .await;
+            if !stands && (sending || !flow.told) {
+                self.run_changed(move |ctx| follow_ending(ctx, request))
+                    .await?;
+                flow.told = true;
+            }
+            // Whoever may hold the invitation is refused with its answer.
+            if !stands && sending {
+                return Ok(());
             }
         }
         match &flow.phase {

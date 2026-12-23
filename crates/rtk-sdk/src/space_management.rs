@@ -1193,20 +1193,36 @@ pub(crate) fn commit_applied(
 pub(crate) fn native_commit(tx: &crate::store::Tx<'_>, id: OutboxId) -> Result<bool> {
     tx.exists(NATIVE_COMMIT, &id.0)
 }
+/// Queue the removal of `device`, or find the one that is under way.
+pub(crate) fn queue_removal(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<OutboxId> {
+    let record = space::load(ctx.tx, space)?;
+    if let Some(id) = record.pending_commit
+        && native_commit(ctx.tx, id)?
+    {
+        let entry = crate::outbox::load(ctx.tx, id)?
+            .ok_or_else(|| crate::store::missing("pending commit entry"))?;
+        if let crate::outbox::EntryKind::Commit(purpose) = entry.kind
+            && matches!(*purpose, space::CommitPurpose::Remove { device: target } if target == device)
+        {
+            return Ok(id);
+        }
+    }
+    let id = space::remove_device(ctx, space, device)?;
+    ctx.tx
+        .put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
+    Ok(id)
+}
+
 impl Endpoint {
     /// Queue a native broker removal atomically with its wire-binding marker. The generic
     /// outbox driver cannot send this commit as an ordinary application message.
     pub async fn queue_native_removal(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            if let Some(id) = record.pending_commit && native_commit(ctx.tx, id)? {
-                let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
-                if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
-            }
-            let id = space::remove_device(ctx, space, device)?;
-            ctx.tx.put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
-            Ok(id)
-        }).await
+        self.run_changed(move |ctx| queue_removal(ctx, space, device))
+            .await
     }
     /// Send a managed membership or GroupContext commit over the existing authenticated
     /// control channel. A lost acknowledgment preserves its frozen idempotency key for retry.
