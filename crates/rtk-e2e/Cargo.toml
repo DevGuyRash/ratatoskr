@@ -24,6 +24,7 @@ rtk-api.workspace = true
 rtk-ipc.workspace = true
 rtkd-core = { workspace = true, features = ["notify"] }
 rtk-gateway.workspace = true
+rtk-ffi.workspace = true
 rtk-calls.workspace = true
 rtk-custodian.workspace = true
 rtk-webhooks.workspace = true

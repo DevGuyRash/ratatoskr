@@ -19,9 +19,13 @@ pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
 #[cfg(any(unix, windows))]
+pub mod connection;
+#[cfg(any(unix, windows))]
 pub mod consent;
 #[cfg(any(unix, windows))]
 pub mod custody;
+#[cfg(any(unix, windows))]
+pub mod delegates;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
@@ -29,6 +33,8 @@ pub mod endpoint;
 mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
+#[cfg(any(unix, windows))]
+pub mod first_device;
 pub mod forms;
 pub mod frontend;
 #[cfg(any(unix, windows))]
@@ -37,7 +43,6 @@ pub mod identity;
 mod identity_authority;
 #[cfg(any(unix, windows))]
 pub mod inbound_https;
-#[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod link_duties;
@@ -62,11 +67,14 @@ pub(crate) mod secret_proxy;
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
+#[cfg(any(unix, windows))]
+pub mod server;
 pub mod service;
 pub mod supervisor;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;
 pub use error::{Error, Result};
+pub use rtk_sdk::provision::Connection;
 
 #[cfg(any(unix, windows))]
 pub mod ingest_http;
@@ -102,10 +110,14 @@ pub fn read_trust_bundle(
     let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
     rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
     rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
-    trust
-        .witnesses
-        .validate_pins()
-        .map_err(|_| Outcome::PolicyDenied)?;
+    // An operator's log that nobody else watches is pinned on purpose: the person who connected
+    // was told that it has no independent witness (`rtk connect`, §7.6).
+    if trust.witnesses.is_member_operated() {
+        trust.witnesses.validate_log()
+    } else {
+        trust.witnesses.validate_pins()
+    }
+    .map_err(|_| Outcome::PolicyDenied)?;
     if trust
         .witnesses
         .witnesses

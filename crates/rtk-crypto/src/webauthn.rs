@@ -32,6 +32,9 @@ const ES256_PREFIX: [u8; 10] = [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 
 const ES256_Y: [u8; 3] = [0x22, 0x58, 0x20];
 const ES256_LEN: usize = ES256_PREFIX.len() + 32 + ES256_Y.len() + 32;
 
+/// ES256 as COSE names it.
+const ES256: i64 = -7;
+
 /// Upper bound on any assertion input this wrapper passes on.
 const MAX_INPUT: usize = 64 * 1024;
 
@@ -62,6 +65,15 @@ impl std::fmt::Debug for WebAuthnRelyingParty {
             .finish()
     }
 }
+
+/// The options of a browser's `navigator.credentials.create()` call.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct PasskeyOptions(passkey_auth::RegistrationChallenge);
+
+/// A passkey being made: the challenge its answer has to carry.
+#[derive(Debug)]
+pub struct PasskeyRegistration(passkey_auth::RegistrationState);
 
 impl WebAuthnRelyingParty {
     /// The relying party `rp_id`, a domain name, whose ceremonies run on `origin`. Refused as
@@ -100,6 +112,7 @@ impl WebAuthnRelyingParty {
             origin: origin.to_owned(),
             verifier: passkey_auth::Webauthn::new(rp_id, rp_id, origin)
                 .require_user_verification(true)
+                .authenticator_attachment(passkey_auth::Attachment::Any)
                 .strict_base64(true),
         })
     }
@@ -112,6 +125,54 @@ impl WebAuthnRelyingParty {
     /// The origin its ceremonies run on.
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Begin making a passkey for a person: the options for the browser's
+    /// `navigator.credentials.create()`, with binary fields in unpadded base64url, and what
+    /// [`Self::finish_registration`] checks the answer against. Platform authenticators and
+    /// security keys both qualify, with an ES256 key only.
+    pub fn start_registration(
+        &self,
+        user: &[u8],
+        name: &str,
+    ) -> (PasskeyOptions, PasskeyRegistration) {
+        let (mut options, state) = self.verifier.start_registration(user, name, name, &[]);
+        options.pub_key_cred_params.retain(|kind| kind.alg == ES256);
+        (PasskeyOptions(options), PasskeyRegistration(state))
+    }
+
+    /// The credential ID and COSE key of the passkey a browser made, from its attestation object
+    /// and client data in unpadded base64url. Who made the authenticator is not established
+    /// (§4.11): the attestation is not asked for.
+    pub fn finish_registration(
+        &self,
+        registration: &PasskeyRegistration,
+        credential_id: &str,
+        attestation_object: &str,
+        client_data_json: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        if [credential_id, attestation_object, client_data_json]
+            .iter()
+            .any(|input| input.is_empty() || input.len() > MAX_INPUT)
+        {
+            return Err(CryptoError::Malformed);
+        }
+        let made = self
+            .verifier
+            .finish_registration(
+                &registration.0,
+                &passkey_auth::RegistrationResponse {
+                    id: credential_id.to_owned(),
+                    transports: Vec::new(),
+                    attestation_object: attestation_object.to_owned(),
+                    client_data_json: client_data_json.to_owned(),
+                },
+            )
+            .map_err(|_| CryptoError::VerificationFailed)?;
+        if !es256(made.public_key_cose.as_bytes()) {
+            return Err(CryptoError::UnsupportedAlgorithm);
+        }
+        Ok((made.id.0, made.public_key_cose.0))
     }
 
     /// Verify an assertion of the passkey `credential_id` with the COSE public key `cose_key`

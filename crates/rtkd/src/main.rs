@@ -6,14 +6,44 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
+#[cfg(all(any(unix, windows), feature = "broker"))]
+mod server;
+
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+#[cfg(any(unix, windows))]
+#[derive(Subcommand)]
+enum DeviceStep {
+    /// Enroll this computer as your first device in an organization whose operator invited you.
+    /// Run `rtk connect` for the same state directory first, and only on a computer of your own
+    /// where no agent runs.
+    Enroll {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// A file holding the invitation. Whoever has it can use it once, so delete it afterwards.
+        #[arg(long)]
+        invitation: PathBuf,
+    },
+}
 #[derive(Subcommand)]
 enum Command {
+    /// A person's own device.
+    #[cfg(any(unix, windows))]
+    Device {
+        #[command(subcommand)]
+        step: DeviceStep,
+    },
+    /// Set up and run a server for an organization: a broker, its transparency log and its
+    /// identity authority.
+    #[cfg(all(any(unix, windows), feature = "broker"))]
+    Server {
+        #[command(subcommand)]
+        step: server::Step,
+    },
     /// Render and explicitly confirm an import, or a reveal, on an independently enrolled device.
     #[cfg(any(unix, windows))]
     SecretConfirm {
@@ -64,8 +94,11 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Announce over mDNS that a sequencer is present on this network and how to reach it.
+        #[arg(long)]
+        announce_lan: bool,
         /// Internal authenticated enrollment broker role.
-        #[arg(long, hide = true, conflicts_with_all = ["config", "restored"])]
+        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "announce_lan"])]
         enrollment_child: bool,
         /// Internal lifetime binding for the daemon's embedded broker child.
         #[cfg(target_os = "linux")]
@@ -282,6 +315,19 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(all(any(unix, windows), feature = "broker"))]
+        Command::Server { step } => runtime()?.block_on(server::run(step)),
+        #[cfg(any(unix, windows))]
+        Command::Device {
+            step:
+                DeviceStep::Enroll {
+                    state_dir,
+                    invitation,
+                },
+        } => {
+            let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
+            runtime()?.block_on(rtkd_core::first_device::enroll(&state_dir, &invitation))
+        }
         #[cfg(any(unix, windows))]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
@@ -531,18 +577,48 @@ fn entry() -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            announce_lan,
             #[cfg(not(target_os = "linux"))]
             parent_stdin,
             ..
         } => {
             #[cfg(feature = "broker")]
             {
+                if announce_lan && !cfg!(feature = "lan") {
+                    return Err(Error::refused(
+                        Outcome::CapabilityAbsent,
+                        "lan feature is disabled",
+                    ));
+                }
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    // A server directory put back from a copy says so until its broker served.
+                    let restored = restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
-                        .map_err(service_error)?;
+                        .map_err(|error| {
+                            eprintln!("the broker does not start: {error}");
+                            service_error(error)
+                        })?;
+                    if restored {
+                        eprintln!("{}", server::restored(&broker.report));
+                        if broker.mode() == rtk_broker::ServingMode::Serving {
+                            rtkd_core::server::Layout::accept_restore(&config.state.dir)?;
+                        }
+                    }
+                    #[cfg(feature = "lan")]
+                    let announced = if announce_lan {
+                        match rtkd_core::lan::Announced::start(broker.local_addr.port()) {
+                            Ok(announced) => Some(announced),
+                            Err(error) => {
+                                broker.shutdown().await;
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     #[cfg(target_os = "linux")]
                     let stopped = shutdown_signal().await;
                     #[cfg(not(target_os = "linux"))]
@@ -550,13 +626,19 @@ fn entry() -> Result<()> {
                         signal = shutdown_signal() => signal,
                         closed = rtk_broker::parent_closed(), if parent_stdin => closed,
                     };
+                    #[cfg(feature = "lan")]
+                    if let Some(announced) = announced
+                        && let Err(error) = announced.withdraw().await
+                    {
+                        tracing::warn!(outcome = %error.outcome(), "the LAN announcement was not withdrawn");
+                    }
                     broker.shutdown().await;
                     stopped.map_err(Error::from)
                 })
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored);
+                let _ = (config, restored, announce_lan);
                 #[cfg(not(target_os = "linux"))]
                 let _ = parent_stdin;
                 Err(Error::refused(
@@ -842,6 +924,9 @@ impl rtkd_core::api::ApiExecutor for Control {
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.context.changes.subscribe()
     }
+    fn delegates(&self) -> Option<&rtkd_core::delegates::Delegates> {
+        Some(&self.context.delegates)
+    }
 }
 #[cfg(any(unix, windows))]
 async fn run(
@@ -1052,8 +1137,23 @@ async fn run(
         } else {
             false
         };
+        // A machine that joined somebody else's broker attaches at every start. One that waits
+        // for its identity attaches once it has one, and one that cannot reach the broker now
+        // keeps trying below.
+        let attached = match config.broker_endpoint() {
+            Some(broker) if endpoint.endpoint().identity().await.is_ok() => {
+                match endpoint.start_remote_broker(broker).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(outcome = %error.outcome(), "remote broker unavailable, endpoint remains offline");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
         // Only a one-command session must see its broker accept a send before it ends.
-        let embedded_broker = resumed && resume_embedded;
+        let embedded_broker = (resumed || attached) && resume_embedded;
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -1066,6 +1166,7 @@ async fn run(
             state_dir: state_dir.clone(),
             embedded_broker,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
@@ -1083,6 +1184,7 @@ async fn run(
             .agents
             .configure_operational_defaults(config.operational())
             .await?;
+        context.delegates.open(&context).await?;
         context.agents.apply_consent(config.consent()).await?;
         context.agents.attach().await;
         context.resume_joins().await;
@@ -1118,6 +1220,27 @@ async fn run(
         };
         #[cfg(not(feature = "notify"))]
         drop(custodian_peer);
+        let reattach = config
+            .broker_endpoint()
+            .filter(|_| !attached)
+            .map(str::to_owned)
+            .zip(context.endpoint.clone())
+            .map(|(broker, runtime)| {
+                let stop = context.lifecycle.shutdown.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        }
+                        if runtime.endpoint().identity().await.is_ok()
+                            && runtime.start_remote_broker(&broker).await.is_ok()
+                        {
+                            return;
+                        }
+                    }
+                })
+            });
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -1126,6 +1249,16 @@ async fn run(
                 context.lifecycle.shutdown.clone(),
             ))
         });
+        let enrollment = context
+            .endpoint
+            .clone()
+            .filter(|_| config.broker_endpoint().is_some())
+            .map(|runtime| {
+                tokio::spawn(rtkd_core::identity::serve_enrollment(
+                    runtime,
+                    context.lifecycle.shutdown.clone(),
+                ))
+            });
         let executor = Arc::new(Control {
             context: context.clone(),
             authority_refusal: authority.err(),
@@ -1219,6 +1352,7 @@ async fn run(
                 service.shutdown().await;
             }
         }
+        context.delegates.shutdown().await;
         context.close_joins().await;
         context.lifecycle.shutdown.cancel();
         let _ = admission.await;
@@ -1228,6 +1362,9 @@ async fn run(
         let _ = reminders.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
+        }
+        for task in [reattach, enrollment].into_iter().flatten() {
+            let _ = task.await;
         }
         context.gateway.shutdown().await;
         operator_runtime.stop_monitoring().await;

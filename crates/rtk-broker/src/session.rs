@@ -2065,13 +2065,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2393,7 +2398,10 @@ where
             // who holds `bridge:attach` need not administer the space, and an administrator
             // without it cannot attach. Admission of the bridge has its own checks.
             let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH) {
+            // A probationary identity attaches none, whatever its role says (§13.3).
+            if caller.probationary
+                || !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH)
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let authority = crate::context::authority(shared);
@@ -2587,6 +2595,14 @@ where
             })
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
+        }
+        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+            let exchange: wire::EnrollmentExchange = frame.open()?;
+            crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
+            let requests = shared
+                .enrollment_relay
+                .exchange(exchange.access.authority.org, exchange.answers)?;
+            Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;

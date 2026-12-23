@@ -201,10 +201,13 @@ pub fn exchange(
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),
+        Request::GatewayInstall(args) => Box::pin(unary::<ops::GatewayInstall>(client, args)),
+        Request::GatewayExamine(args) => Box::pin(unary::<ops::GatewayExamine>(client, args)),
         Request::GatewayStart(args) => Box::pin(unary::<ops::GatewayStart>(client, args)),
         Request::GatewayStatus(args) => Box::pin(unary::<ops::GatewayStatus>(client, args)),
         Request::GatewayStop(args) => Box::pin(unary::<ops::GatewayStop>(client, args)),
         Request::DelegateCreate(args) => Box::pin(unary::<ops::DelegateCreate>(client, args)),
+        Request::DelegateList(args) => Box::pin(unary::<ops::DelegateList>(client, args)),
         Request::DelegateRevoke(args) => Box::pin(unary::<ops::DelegateRevoke>(client, args)),
         Request::CallList(args) => Box::pin(unary::<ops::CallList>(client, args)),
         Request::CallStart(args) => Box::pin(unary::<ops::CallStart>(client, args)),
@@ -240,6 +243,13 @@ pub fn exchange(
         Request::Recover(args) => Box::pin(unary::<ops::Recover>(client, args)),
         Request::Report(args) => Box::pin(unary::<ops::Report>(client, args)),
         Request::IntroductionSend(args) => Box::pin(unary::<ops::IntroductionSend>(client, args)),
+        Request::JoinList(args) => Box::pin(unary::<ops::JoinList>(client, args)),
+        Request::JoinGet(args) => Box::pin(unary::<ops::JoinGet>(client, args)),
+        Request::SpaceAutoAdmit(args) => Box::pin(unary::<ops::SpaceAutoAdmit>(client, args)),
+        Request::AvailabilityDeclare(args) => {
+            Box::pin(unary::<ops::AvailabilityDeclare>(client, args))
+        }
+        Request::AvailabilityList(args) => Box::pin(unary::<ops::AvailabilityList>(client, args)),
         Request::DirectoryCard(args) => Box::pin(unary::<ops::DirectoryCard>(client, args)),
         Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
         Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),

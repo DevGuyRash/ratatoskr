@@ -259,6 +259,16 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
+    /// On the enrolling device: send the ticket's claim to the org's identity authority through
+    /// the broker this device is provisioned for, and take on the identity it approves. When the
+    /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
+    /// claim can be carried by hand instead.
+    SubmitClaim {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
+    },
     /// On the new device: take on the identity the approval admits this device to, from a
     /// linking device or from a redeemed enrollment ticket.
     Install {
@@ -387,13 +397,16 @@ pub enum EnrollLink {
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TicketPrincipal {
     /// An agent: its device generates its key and two controller keys.
     Agent,
     /// A human's first device, which also sets up the recovery signer.
     Human,
+    /// A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every
+    /// member of its spaces sees the operator.
+    Service { operator: String },
 }
 
 /// Public reference to a pending headless enrollment. Polling requires the device key.

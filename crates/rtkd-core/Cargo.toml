@@ -100,6 +100,9 @@ toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 zeroize.workspace = true
 tempfile.workspace = true
+time.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
 url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
@@ -115,7 +118,6 @@ rustix.workspace = true
 [dev-dependencies]
 rtk-custodian = { workspace = true, features = ["remote-custodian"] }
 rtk-net.workspace = true
-rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
@@ -132,8 +134,6 @@ deadpool-postgres.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true
-# A software ES256 authenticator for passkey assertions in the enrollment tests.
-rcgen.workspace = true
 # An SSH key signing `sshsig` attestations in the identity tests.
 ssh-key.workspace = true
 

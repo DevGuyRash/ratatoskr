@@ -36,7 +36,7 @@ const LAND_WAIT: Duration = Duration::from_secs(30);
 const MAX_POSTERS: usize = 1024;
 const MAX_DEPOSIT_POSTERS: usize = 8;
 /// The most ciphertext a deposit carries (one broker frame, with room for the envelope).
-const MAX_CIPHERTEXT: usize = 700 * 1024;
+pub(crate) const MAX_CIPHERTEXT: usize = 700 * 1024;
 
 /// The posters waiting to be told what became of their deposits.
 #[derive(Default)]

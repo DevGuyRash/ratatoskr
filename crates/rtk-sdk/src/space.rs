@@ -254,6 +254,10 @@ pub struct SpacePolicy {
     pub departed: crate::governance::Departed,
     /// The keys member devices certified to issue capabilities under (§4.10), by device.
     pub issuers: BTreeMap<DeviceId, Signed<crate::capability::IssuerKey>>,
+    /// What the space's directory card says beside what follows from its state (§13.1).
+    pub card: crate::directory::SpaceCard,
+    /// Who admits by rule, and whom (§13.2), in the auto-admit mode only.
+    pub auto_admit: Option<crate::AutoAdmitRule>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -319,6 +323,10 @@ struct SpacePolicyFieldsV2 {
     unsequenced: BTreeMap<PrincipalId, BTreeMap<Vec<u8>, Timestamp>>,
     #[serde(default, skip_serializing_if = "crate::governance::Departed::is_empty")]
     departed: crate::governance::Departed,
+    #[serde(default, skip_serializing_if = "crate::directory::SpaceCard::is_empty")]
+    card: crate::directory::SpaceCard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_admit: Option<crate::AutoAdmitRule>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -411,6 +419,14 @@ impl SpacePolicy {
         requested: bool,
         now: Timestamp,
     ) -> Result<AdmissionRight> {
+        // What the space's admission agent approves, it approves by the space's rule (§13.2).
+        if requested && crate::auto_admit::is_agent(self, principal) {
+            return if self.holds_at(principal, "admit", now) {
+                Ok(AdmissionRight::AutoAdmit)
+            } else {
+                Err(Outcome::PolicyDenied.into())
+            };
+        }
         if (!requested || self.template != SpaceTemplate::Community)
             && self.holds_at(principal, "invite", now)
         {
@@ -541,6 +557,7 @@ pub(crate) const OWNER_RIGHTS: &[&str] = &[
     "invite",
     "admit",
     "space:admin",
+    "list",
     "grant:issue",
     "declassify",
     "role:create",
@@ -1877,6 +1894,45 @@ impl Endpoint {
         .await
     }
 
+    /// Mint what this device lets a delegate of its own do (§12.5, §17.4): held by this device,
+    /// for these threads alone and with rights its principal exercises now. It is worth nothing
+    /// to anybody else, so it needs no right to issue to others.
+    pub async fn delegate_capability(
+        &self,
+        space: SpaceId,
+        threads: BTreeSet<ThreadId>,
+        rights: BTreeSet<Right>,
+        expires: Timestamp,
+    ) -> Result<rtk_proto::CapabilityRef> {
+        if threads.is_empty() {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            for thread in &threads {
+                if *thread != record.main_thread
+                    && !ctx.tx.exists(kind::THREAD, &thread_key(space, *thread))?
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
+            let holder = ctx.inner.keys().verifying_key();
+            let (token, _) = crate::capability::mint(
+                ctx,
+                &record,
+                crate::capability::Mint {
+                    holder,
+                    rights,
+                    expires,
+                    threads,
+                    constraints: BTreeSet::new(),
+                },
+            )?;
+            Ok(rtk_proto::CapabilityRef(token.to_bytes()))
+        })
+        .await
+    }
+
     /// Authorize this device's own request in a space. This does not issue authority to another
     /// principal: the token is limited to rights this requester already holds and remains subject
     /// to the receiver's current authority intersection.
@@ -1931,7 +1987,7 @@ fn mint_capability(
             holder,
             rights,
             expires,
-            thread: None,
+            threads: BTreeSet::new(),
             constraints: BTreeSet::new(),
         },
     )?;
@@ -2173,7 +2229,8 @@ pub(crate) fn plan_space(
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
     }
     if template.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
+        // Never a default: it names a member of the space, so it is chosen once there are some.
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // A content audit is declared before anyone joins (§8.9); only a general space has one.
     if (template.policy.incident_auditor && auditor.is_none())
@@ -2214,6 +2271,8 @@ pub(crate) fn plan_space(
         rights: BTreeMap::new(),
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         verified_within: crate::VerifiedWithin::default(),
+        card: Default::default(),
+        auto_admit: None,
         witness_k: rtk_types::defaults::KT_WITNESS_K,
         creator: me,
         approval_threshold: 1,
@@ -2654,7 +2713,7 @@ fn verify_invitation_signature(
         .policy
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
-    if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
+    if !crate::join::publisher_may_list(ctx, statement.space, &statement.policy)? {
         return Err(Outcome::PolicyDenied.into());
     }
     if let Some(intent) = &statement.join_intent {
@@ -2805,6 +2864,23 @@ fn admission_consent(
         policy.as_ref(),
     );
     let introduction = direct && !shares_a_space;
+    // A service asks to join when its operator has it ask (§13.9), and no agent can make it: the
+    // invitation that answers its own live request is not put to the operator a second time.
+    let own_request = identity.credential.statement.kind == rtk_proto::PrincipalKind::Service
+        && match &invitation.join_intent {
+            Some(intent) if intent.statement.device == ctx.inner.device => {
+                crate::receive::verdict(crate::join::verify_intent(
+                    ctx.tx,
+                    ctx.now,
+                    &ctx.inner.trust,
+                    intent,
+                    invitation.space,
+                    identity.certificate.statement.principal,
+                ))?
+                .is_ok()
+            }
+            _ => false,
+        };
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
@@ -2814,6 +2890,9 @@ fn admission_consent(
                 if !introduction
                     || crate::consent_review::controller_allows(ctx, action, &world)? =>
             {
+                rtk_proto::ConsentDecision::Allow
+            }
+            rtk_policy::ConsentResult::Ask if own_request && !introduction => {
                 rtk_proto::ConsentDecision::Allow
             }
             _ => rtk_proto::ConsentDecision::Ask,
@@ -2925,10 +3004,17 @@ fn join_offer(
     let keys = ctx.inner.keys();
     let signer = keys.mls();
     let cert = identity.certificate.statement.clone();
-    let key_package = with_mls(ctx, |p, v| {
-        let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
-        Ok((kp.encode()?, kp.reference()))
-    })?;
+    let requested = match &invitation.statement.join_intent {
+        Some(intent) => crate::join::requested_package(ctx, intent.statement.request)?,
+        None => None,
+    };
+    let key_package = match requested {
+        Some(package) => package,
+        None => with_mls(ctx, |p, v| {
+            let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+            Ok((kp.encode()?, kp.reference()))
+        })?,
+    };
     let consent = JoinConsent {
         space: invitation.statement.space,
         key_package_ref: key_package.1,
@@ -2943,16 +3029,19 @@ fn join_offer(
         accepted_in_ceremony,
     };
     ctx.tx.put(kind::JOIN, &key_package.1.0, &pending)?;
-    let egress = ctx.tx.get(
-        "prepared-join-egress",
-        invitation.statement.space.as_bytes(),
-    )?;
+    let egress = crate::egress::prepared_for(ctx, &invitation.statement)?;
     crate::egress::check_join_declaration(
         egress.as_ref(),
         &cert,
         invitation.statement.space,
         &invitation.statement.policy,
         ctx.now,
+    )?;
+    crate::egress::check_host_operated(
+        ctx,
+        egress.as_ref(),
+        invitation.statement.space,
+        &invitation.statement.policy,
     )?;
     let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
@@ -2971,10 +3060,7 @@ fn offer_of(ctx: &Ctx<'_>, pending: PendingJoin) -> Result<Option<JoinOffer>> {
         return Ok(None);
     };
     Ok(Some(JoinOffer {
-        egress: ctx.tx.get(
-            "prepared-join-egress",
-            invitation.statement.space.as_bytes(),
-        )?,
+        egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
         permission: journal_permission(ctx, &invitation, &pending.consent)?,
         invitation,
         key_package: pending.key_package,
@@ -3234,7 +3320,7 @@ pub(crate) fn check_admission(
         AdmissionRight::Admit => Some(("admit", &policy.admit_holders)),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
-        AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
+        AdmissionRight::AutoAdmit => Some(("admit", &policy.admit_holders)),
     };
     if right.is_some_and(|(_, holders)| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
@@ -3325,9 +3411,22 @@ pub(crate) fn check_admission(
         crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
         if intent.statement.device != candidate.device
             || (record.policy.template == SpaceTemplate::Community
-                && request.committer.statement.right != AdmissionRight::Admit)
+                && request.committer.statement.right == AdmissionRight::Invite)
+            // The admission agent answers requests by the rule, and in no other way.
+            || (crate::auto_admit::is_agent(&record.policy, committer.principal)
+                && request.committer.statement.right != AdmissionRight::AutoAdmit)
         {
             return Err(Outcome::PolicyDenied.into());
+        }
+        // The rule answers requests only, so it is applied where there is one.
+        if crate::auto_admit::permits(
+            &record.policy,
+            committer.principal,
+            candidate_facts.credential.statement.org,
+        ) {
+            policy
+                .auto_admit
+                .insert((committer.device, candidate.principal, key_package_ref.0));
         }
         policy
             .approved_joins
@@ -3470,6 +3569,7 @@ fn admit_device(
         &record.policy,
         ctx.now,
     )?;
+    crate::egress::check_host_operated(ctx, offer.egress.as_ref(), space, &record.policy)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",
@@ -3868,6 +3968,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::label_state::advance(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
+    crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
@@ -4042,6 +4143,7 @@ pub(crate) fn commit_accepted(
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
+        crate::availability::pass_on(ctx, space)?;
     }
     Ok(())
 }

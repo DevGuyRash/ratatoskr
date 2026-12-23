@@ -726,6 +726,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             // Authority or consent that held at delivery no longer holds at dispatch: the
             // message is not injected, and its sender is told why (§6.4).
             receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
+            crate::reputation::bounced(ctx, entry.message, &outcome)?;
             return Ok(Gate::Settled(InboxState::Held(outcome)));
         }
     };
@@ -874,6 +875,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    let mut looped = false;
     if level != WakeLevel::None && !handling_retry {
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
@@ -888,9 +890,13 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         {
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
+            looped = true;
         }
     }
     drop(wake);
+    if looped {
+        crate::reputation::quarantined(ctx, message)?;
+    }
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         return Ok(Gate::Settled(InboxState::InboxOnly));
@@ -1368,37 +1374,44 @@ impl Endpoint {
     /// decision in force now is applied first: a trigger that elapsed burns the copy here, and
     /// that burn is committed before the refusal.
     pub async fn body(&self, message: MessageRef) -> Result<SealedBodyView> {
-        self.run_changed(move |ctx| {
-            if let Err(outcome) = retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            if matches!(
-                held.status,
-                MessageStatus::Burned | MessageStatus::Denied(_)
-            ) {
-                return Ok(Err(Outcome::NotVisible));
-            }
-            let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
-                Ok(body) => body,
-                Err(outcome) => return Ok(Err(outcome)),
-            };
-            if held.header.statement.burn_class.is_per_principal() {
-                return Ok(Err(Outcome::NotVisible));
-            }
-            let (reply, reply_meta) = match body.reply_to {
-                Some(_) => (
-                    Some(crate::ops::reply_state(ctx, message)?),
-                    Some(crate::ops::reply_meta(ctx.tx, message, &body)?),
-                ),
-                None => (None, None),
-            };
-            Ok(Ok(SealedBodyView::of(&body, reply, reply_meta)))
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| local_body(ctx, message))
+            .await?
+            .map_err(SdkError::Outcome)
     }
+}
+
+/// [`Endpoint::body`] inside a transaction. A burn the retention decision makes is kept only when
+/// the caller commits, so a refusal is returned as a value.
+pub(crate) fn local_body(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<SealedBodyView, Outcome>> {
+    if let Err(outcome) = retention_gate(ctx, message)? {
+        return Ok(Err(outcome));
+    }
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    if matches!(
+        held.status,
+        MessageStatus::Burned | MessageStatus::Denied(_)
+    ) {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let body = match receive::verdict(receive::held_body(ctx.tx, &held))? {
+        Ok(body) => body,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    if held.header.statement.burn_class.is_per_principal() {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let (reply, reply_meta) = match body.reply_to {
+        Some(_) => (
+            Some(crate::ops::reply_state(ctx, message)?),
+            Some(crate::ops::reply_meta(ctx.tx, message, &body)?),
+        ),
+        None => (None, None),
+    };
+    Ok(Ok(SealedBodyView::of(&body, reply, reply_meta)))
 }
 
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.

@@ -48,6 +48,7 @@
 pub mod calls;
 
 pub mod public_fetch;
+mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
 pub use rtk_retention::derivatives::excerpt_digest;
 
@@ -86,6 +87,10 @@ mod andon;
 mod approval;
 mod archive;
 mod attachment;
+mod auto_admit;
+pub use auto_admit::AutoAdmitRule;
+mod availability;
+pub use availability::{MemberAvailability, QuietHours};
 mod authority;
 mod backup;
 mod bridge_approval;
@@ -114,7 +119,7 @@ pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod directory;
-pub use directory::{CardEdit, Listing};
+pub use directory::{CardEdit, Listing, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -126,13 +131,14 @@ pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
+pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::GatewayInventory;
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -161,10 +167,12 @@ mod lineage;
 pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
+mod local_delegate;
 mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod provision;
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;
@@ -184,7 +192,7 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
+pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
 mod broker_consent;
 mod reinitialize;
@@ -272,6 +280,7 @@ pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
+pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
@@ -281,6 +290,7 @@ pub use ops::{
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
+pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
@@ -295,8 +305,8 @@ pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
 pub use reputation::{
-    REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
-    SignalKind,
+    REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
+    ReputationView, SignalId, SignalKind,
 };
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{

@@ -10,6 +10,7 @@ use rtk_proto::{
 };
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
@@ -96,22 +97,12 @@ impl DelegatedEndpoint {
             })
             .await
     }
-    /// Bounded reference page within an already authorized thread. Content still goes through
-    /// prepare_read, including a new durable disclosure at the moment it is released.
+    /// Bounded reference page over the delegate's threads, each authorized. Content still goes
+    /// through prepare_read, including a new durable disclosure at the moment it is released.
     pub async fn read_page(
         &self,
         space: SpaceId,
-        thread: rtk_types::ThreadId,
-        after: rtk_types::Seq,
-        limit: usize,
-    ) -> Result<(Vec<MessageRef>, rtk_types::Seq)> {
-        self.read_page_filtered(space, thread, after, limit, false, false)
-            .await
-    }
-    pub async fn read_page_filtered(
-        &self,
-        space: SpaceId,
-        thread: rtk_types::ThreadId,
+        threads: BTreeSet<rtk_types::ThreadId>,
         after: rtk_types::Seq,
         limit: usize,
         mentioned: bool,
@@ -122,14 +113,16 @@ impl DelegatedEndpoint {
         }
         self.endpoint
             .run(move |ctx| {
-                crate::delegate::require(
-                    ctx,
-                    &OperationRequest {
-                        space: Some(space),
-                        thread: Some(thread),
-                        ..OperationRequest::new(GATEWAY_READ, Vec::new())
-                    },
-                )?;
+                for thread in &threads {
+                    crate::delegate::require(
+                        ctx,
+                        &OperationRequest {
+                            space: Some(space),
+                            thread: Some(*thread),
+                            ..OperationRequest::new(GATEWAY_READ, Vec::new())
+                        },
+                    )?;
+                }
                 let mut references = Vec::new();
                 let mut cursor = after;
                 for (_, entry) in ctx.tx.scan_after::<crate::InboxEntry>(
@@ -139,7 +132,7 @@ impl DelegatedEndpoint {
                     limit,
                 )? {
                     cursor = cursor.max(entry.message.seq);
-                    if entry.thread == thread
+                    if threads.contains(&entry.thread)
                         && (!mentioned || entry.mentioned)
                         && (!replied_to || entry.replied_to)
                     {
@@ -511,6 +504,29 @@ impl crate::BrokerClient {
                     .map_err(|_| SdkError::from(Outcome::Malformed))?,
                 "gateway.read".into(),
                 request,
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(&response.body)?)
+    }
+
+    /// Queue a deposit this gateway sealed for the receiver of a drop box it serves (§13.5), and
+    /// wait for the receiver to take it. The claim is stable across retries.
+    pub async fn gateway_post(
+        &self,
+        claim: rtk_links::gateway::PostRequest,
+        deposit: rtk_links::dropbox::Deposit,
+    ) -> Result<Signed<rtk_links::gateway::PostPermit>> {
+        let claim = self
+            .endpoint
+            .run(move |ctx| Ok(Signed::sign(claim, ctx.inner.keys().signing())?))
+            .await?;
+        let response = self
+            .domain_request(
+                "link.l3"
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                rtk_broker::gateway::POST.into(),
+                rtk_broker::gateway::GatewayPost { claim, deposit },
             )
             .await?;
         Ok(rtk_codec::from_slice(&response.body)?)

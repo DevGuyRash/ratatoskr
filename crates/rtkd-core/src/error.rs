@@ -32,7 +32,7 @@ impl Error {
     pub(crate) fn denied(context: &'static str) -> Self {
         Self::refused(Outcome::PolicyDenied, context)
     }
-    pub(crate) fn context(&self) -> Option<&'static str> {
+    pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
             Self::Ceremony(_) | Self::Io(_) | Self::Ipc(_) => None,

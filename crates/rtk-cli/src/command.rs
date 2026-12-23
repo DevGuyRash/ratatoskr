@@ -1,8 +1,7 @@
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
-    authorization_from_environment, daemon_state_for_socket, expected_uid_from_environment,
-    json_arguments, read_secret_value_with_capacity, render, reported, response_exit_code,
-    socket_from_environment,
+    daemon_state_for_socket, expected_uid_from_environment, json_arguments,
+    read_secret_value_with_capacity, render, reported, response_exit_code, socket_from_environment,
 };
 use bytes::Bytes;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -76,6 +75,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Up(UpArgs),
+    /// Join this machine to somebody else's server with the connection file its operator gave
+    /// you. Compare the fingerprint with the operator over another channel first.
+    Connect(ConnectArgs),
     Install(InstallArgs),
     Send(SendArgs),
     Ack(JsonArgs),
@@ -207,9 +209,10 @@ pub enum Command {
         #[command(subcommand)]
         command: EgressCommand,
     },
+    /// Hand a subagent threads and rights of your own, isolated from you where that is possible.
     Delegate {
         #[command(subcommand)]
-        command: DelegateCommand,
+        command: crate::delegate::DelegateCommand,
     },
     Blob {
         #[command(subcommand)]
@@ -228,6 +231,12 @@ pub enum Command {
     Explain(ExplainArgs),
     Preflight(JsonArgs),
     Rehearse(RehearseArgs),
+    /// What members of shared spaces see of declared availability.
+    Availability {
+        #[command(subcommand)]
+        command: AvailabilityCommand,
+    },
+    /// The public directory, and one's own listings in it.
     Directory {
         #[command(subcommand)]
         command: DirectoryCommand,
@@ -410,13 +419,39 @@ pub struct EnrollArgs {
     /// With `--issue-ticket`: the ticket enrolls a human's first device.
     #[arg(long, requires = "issue_ticket")]
     pub human: bool,
+    /// With `--issue-ticket`: the ticket enrolls a service, such as a gateway, whose device keys
+    /// OPERATOR holds. Every member of its spaces sees that name.
+    #[arg(
+        long,
+        value_name = "OPERATOR",
+        requires = "issue_ticket",
+        conflicts_with = "human"
+    )]
+    pub operated_by: Option<String>,
     /// Present a handed-over enrollment ticket (`@FILE` reads it) as this device's new
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// On the operator's daemon: redeem a claim that was carried here (`@FILE` reads it), and
+    /// print the approval to carry back.
+    #[arg(long, value_name = "CLAIM", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub redeem: Option<String>,
+    /// On the enrolling machine: take on the identity a carried approval grants (`@FILE` reads it).
+    #[arg(long, value_name = "APPROVAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "redeem", "args"])]
+    pub accept: Option<String>,
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// The operator's connection file.
+    pub file: PathBuf,
+    /// The fingerprint the operator told you, over a channel that did not carry the file. Without
+    /// it this only shows what the file says.
+    #[arg(long)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -593,7 +628,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -624,17 +659,18 @@ simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, L
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
-simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
+simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
-simple_group!(JoinCommand { Approve => JoinApprove });
+simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
 simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
 simple_group!(DirectoryCommand { Search => DirectorySearch, Card => DirectoryCard, List => DirectoryList, Edit => DirectoryEdit, Unlist => DirectoryUnlist });
+simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => AvailabilityList });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
@@ -657,7 +693,6 @@ simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
 simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
-simple_group!(DelegateCommand { Create => DelegateCreate, Revoke => DelegateRevoke });
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
@@ -925,6 +960,25 @@ fn generated_request_id() -> RequestId {
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    let carried = [
+        (&args.redeem, "redeem-ticket", "claim"),
+        (&args.accept, "install", "approval"),
+    ];
+    for (text, step, field) in carried {
+        let Some(text) = text else { continue };
+        let artifact = match text.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
+            None => text.clone(),
+        };
+        let request = serde_json::json!({
+            "display_name": "",
+            "link": { "step": step, field: artifact.trim() },
+        });
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            request.to_string().into_bytes(),
+        ));
+    }
     let bytes = json_arguments(args.args.as_deref())?;
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
@@ -954,7 +1008,14 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let object = value.as_object_mut().ok_or(SurfaceError::Malformed)?;
     let mut pending = None;
     if args.issue_ticket {
-        let (link, ticket) = crate::ticket::issue(args.human, object.remove("lifetime"));
+        let principal = match &args.operated_by {
+            Some(operator) => TicketPrincipal::Service {
+                operator: operator.clone(),
+            },
+            None if args.human => TicketPrincipal::Human,
+            None => TicketPrincipal::Agent,
+        };
+        let (link, ticket) = crate::ticket::issue(&principal, object.remove("lifetime"));
         object.insert("link".into(), link);
         pending = Some(ticket);
     } else if let Some(handoff) = &args.ticket {
@@ -1367,6 +1428,10 @@ fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
         Outcome::PolicyInputStale => Outcome::TargetUnavailable,
         other => other,
     })?;
+    // Only a connection file, whose reader is told so, pins a log without independent witnesses.
+    pins.witnesses
+        .validate_pins()
+        .map_err(|_| Outcome::PolicyDenied)?;
     let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
     rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::Failed)?;
     let path = state.join("kt-trust.rce");
@@ -1420,13 +1485,19 @@ fn native_public_network(
             if provisioned.origin() != pinned.origin() {
                 return Err(Outcome::PolicyDenied);
             }
-            policy
-                .internal_destinations
-                .push(rtk_net::InternalDestination {
-                    origin: pinned.origin().clone(),
-                    addresses: provision.addresses.into_iter().collect(),
-                });
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            if !provision.addresses.is_empty() {
+                policy
+                    .internal_destinations
+                    .push(rtk_net::InternalDestination {
+                        origin: pinned.origin().clone(),
+                        addresses: provision.addresses.into_iter().collect(),
+                    });
+            }
+            if provision.ca.is_empty() {
+                rtk_net::tls::TrustRoots::Public
+            } else {
+                rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => rtk_net::tls::TrustRoots::Public,
         Ok(_) | Err(_) => return Err(Outcome::Malformed),
@@ -1769,7 +1840,7 @@ fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, Sur
 /// Convert the complete command grammar to one typed operation request.
 pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
     let operation = match &command {
-        Command::Completion(_) | Command::Rehearse(_) => return Ok(None),
+        Command::Completion(_) | Command::Rehearse(_) | Command::Connect(_) => return Ok(None),
         _ => operation_hint(&command),
     };
     let result = match command {
@@ -1837,7 +1908,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Disclosure { command } => generic(operation, command.request().1).map(Some),
         Command::Admission { command } => generic(operation, command.request().1).map(Some),
         Command::Egress { command } => generic(operation, command.request().1).map(Some),
-        Command::Delegate { command } => generic(operation, command.request().1).map(Some),
+        Command::Delegate { command } => command.invocation().map(Some),
         Command::Blob { command } => generic(operation, command.request().1).map(Some),
         Command::Evidence(args) => generic(operation, &args).map(Some),
         Command::Summarize(args) => generic(operation, &args).map(Some),
@@ -1863,6 +1934,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
+        Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => generic(operation, command.request().1).map(Some),
         Command::Template { command } => generic(operation, command.request().1).map(Some),
@@ -1958,7 +2030,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         .map(Some),
         Command::Run(args) => run_invocation(&args).map(Some),
-        Command::Rehearse(_) | Command::Completion(_) => unreachable!(),
+        Command::Rehearse(_) | Command::Completion(_) | Command::Connect(_) => unreachable!(),
     };
     result.map_err(|error| (operation, error))
 }
@@ -1966,7 +2038,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
 fn operation_hint(command: &Command) -> OperationId {
     match command {
         Command::Up(_) => OperationId::Up,
-        Command::Install(_) => OperationId::Install,
+        Command::Connect(_) | Command::Install(_) => OperationId::Install,
         Command::Send(_) => OperationId::MessageSend,
         Command::Ack(_) => OperationId::Ack,
         Command::Claim { command, .. } => command
@@ -2009,7 +2081,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Disclosure { command } => command.request().0,
         Command::Admission { command } => command.request().0,
         Command::Egress { command } => command.request().0,
-        Command::Delegate { command } => command.request().0,
+        Command::Delegate { command } => command.operation(),
         Command::Blob { command } => command.request().0,
         Command::Evidence(_) => OperationId::Evidence,
         Command::Summarize(_) => OperationId::Summarize,
@@ -2023,6 +2095,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Explain(_) => OperationId::Explain,
         Command::Preflight(_) => OperationId::Preflight,
         Command::Rehearse(_) => OperationId::Rehearse,
+        Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => command.request().0,
         Command::Template { command } => command.request().0,
@@ -2738,6 +2811,15 @@ where
     {
         return run_daemon(&cli).await;
     }
+    if let Command::Connect(args) = &cli.command {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        let (text, code) = crate::connect::run(args, &state, cli.json);
+        emit_line(text);
+        return code;
+    }
     let person = matches!(&cli.command, Command::Up(args) if args.person);
     if person && cli.agent.is_some() {
         let value = reported(
@@ -2909,25 +2991,33 @@ where
             }
         }
     } else {
-        authorization_from_environment()
+        None
+    };
+    let configured = match &authorization {
+        Some(authorization) => SurfaceClient::with_token(&socket, authorization).map(Some),
+        None => SurfaceClient::from_environment(&socket),
+    };
+    let configured = match configured {
+        Ok(client) => client,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some("local API credential"));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
     };
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let client = if let Some(authorization) = authorization {
+    let client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let value = reported(
                 operation,
                 Outcome::Malformed,
-                Some("RTK_API_TOKEN already names the agent this command acts as"),
+                Some("the configured credential already names whom this command acts as"),
             );
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
-        SurfaceClient::new(
-            socket,
-            expected_uid_from_environment(),
-            authorization.as_str().to_owned(),
-        )
+        client
     } else if operation.spec().build_refusal().is_some() {
         SurfaceClient::new(socket, expected_uid_from_environment(), "")
     } else {
@@ -3071,6 +3161,24 @@ where
     };
     let mut exit_code = 0;
     for body in bodies {
+        if let Some(program) = invocation.delegate_program.take()
+            && let Ok(rtk_api::dto::Response {
+                reply: Reply::Completed { result },
+                ..
+            }) = serde_json::from_slice(&body)
+        {
+            let (answer, code) =
+                crate::delegate::attend(&client, result, &program, cli.json, call_timeout).await;
+            match answer["reply"]["result"]["output"].as_str() {
+                Some(output) if !cli.json => print!("{output}"),
+                None if !cli.json && answer["reply"]["status"] == "completed" => {}
+                _ => emit_line(render(&answer, cli.json)),
+            }
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return code;
+        }
         let mut value: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => {
@@ -3182,6 +3290,12 @@ where
         }
         if operation == OperationId::Enroll
             && value["reply"]["status"] == "completed"
+            && value["reply"]["result"]["claim"].is_string()
+        {
+            submit_claim(&client, &mut value).await;
+        }
+        if operation == OperationId::Enroll
+            && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
             && let Some(cwd) = cwd.as_deref()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
@@ -3204,6 +3318,49 @@ where
         lease.shutdown().await;
     }
     exit_code
+}
+
+/// Send a ticket's claim to the organization's identity authority through the broker this machine
+/// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
+/// keeps the claim and says why.
+async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
+    let claim = value["reply"]["result"]["claim"].clone();
+    let request = serde_json::json!({
+        "display_name": "",
+        "link": { "step": "submit-claim", "claim": claim },
+    });
+    let answer = client
+        .call(
+            OperationId::Enroll.spec(),
+            request.to_string().as_bytes(),
+            Duration::from_secs(60),
+        )
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let carried = match answer {
+        Some(answer) => {
+            // No authority was reached, or this machine is connected to none.
+            let unsent = ["target-unavailable", "policy-input-stale"]
+                .iter()
+                .any(|outcome| answer["reply"]["outcome"] == *outcome);
+            if !unsent {
+                *value = answer;
+                return;
+            }
+            answer["reply"]["reason"].clone()
+        }
+        None => Value::Null,
+    };
+    let result = &mut value["reply"]["result"];
+    result["not_sent"] = if carried.is_null() {
+        Value::String("the daemon did not answer".into())
+    } else {
+        carried
+    };
+    result["next"] = Value::String(
+        "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+    );
 }
 
 /// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it

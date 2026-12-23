@@ -61,6 +61,7 @@ mod e1;
 pub mod endpoint_evidence;
 pub mod endpoint_feeds;
 pub mod endpoint_state;
+mod enrollment_relay;
 mod error;
 pub mod federation;
 mod feed;
@@ -83,6 +84,7 @@ mod links;
 mod member_hook;
 pub mod metadata;
 pub mod mls;
+mod object_store;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;

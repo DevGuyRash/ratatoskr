@@ -107,7 +107,7 @@ struct Extras {
 }
 
 /// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
-/// PRD offers that is not built here (join and enrollment tickets, the gateway's L3) is
+/// PRD offers that is not built here (join and enrollment tickets) is
 /// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
 /// machine's typed verdict (§13.5), so that the refusal is the policy's own.
 fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
@@ -119,13 +119,18 @@ fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
         return Err(Outcome::CapabilityAbsent.into());
     }
     // An L3 link is served by the gateway its creator names, and only an L3 link is (§13.8).
-    // A gateway drop box takes its deposits through the gateway, which holds no receiver key
-    // of this endpoint's, so it is made with the gateway's own descriptor.
     if (input.level == LinkLevel::L3) != gateway {
         return Err(Outcome::PolicyDenied.into());
     }
-    if input.level == LinkLevel::L3 && input.verb != LinkVerb::View {
-        return Err(Outcome::CapabilityAbsent.into());
+    // A gateway reads what is posted through it before it seals it to the receiver, and a secret
+    // is for its custodian alone (§7.11).
+    if input.level == LinkLevel::L3
+        && input
+            .drop
+            .as_ref()
+            .is_some_and(|drop| drop.secret_receiver.is_some())
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let plain =
         input.messages.is_empty() && !input.paste && input.mode == RetrievalMode::Repeatable;

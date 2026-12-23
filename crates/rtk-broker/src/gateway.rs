@@ -1,7 +1,7 @@
 //! Authenticated L3 handlers installed by the normal broker launcher. LinkStore owns
 //! serving, consumption, fencing and replay decisions; the broker supplies live authority.
 use crate::context::Shared;
-use crate::links::deposits::{Posted, Posters};
+use crate::links::deposits::{MAX_CIPHERTEXT, Posted, Posters};
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_links::{
@@ -230,6 +230,9 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let facts = facts(&shared, row.declaration()).await?;
+                if package.deposit.ciphertext.len() > MAX_CIPHERTEXT {
+                    return Err(BrokerError::not_found());
+                }
                 let claim = package.claim.statement.clone();
                 let (id, _) = store
                     .post_through_gateway(
