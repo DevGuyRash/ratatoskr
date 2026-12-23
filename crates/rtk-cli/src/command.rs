@@ -842,6 +842,24 @@ pub struct OpenArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct LinkPostArgs {
+    /// The drop box's URL with its key. The deposit is read from stdin and sealed here to the
+    /// box's receiver, so a secret reaches the receiver's custodian and nobody before it.
+    #[arg(
+        value_parser = |text: &str| Ok::<_, String>(Zeroizing::new(text.to_owned())),
+        required_unless_present = "args",
+        conflicts_with = "args"
+    )]
+    pub url: Option<Zeroizing<String>>,
+    /// Read the passphrase of an L2 drop box from a local file.
+    #[arg(long, requires = "url")]
+    pub passphrase_file: Option<PathBuf>,
+    /// The request as JSON, for a deposit that is sealed already.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     #[arg(long = "secret", value_name = "NAME=HANDLE[@DESTINATION]")]
     pub secrets: Vec<String>,
@@ -1466,7 +1484,7 @@ pub enum LinkCommand {
     List(JsonArgs),
     Open(OpenArgs),
     Redeem(JsonArgs),
-    Post(JsonArgs),
+    Post(LinkPostArgs),
     Revoke(JsonArgs),
 }
 
@@ -2243,6 +2261,102 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     Ok(invocation)
 }
 
+/// The most content of one deposit: its ciphertext has to fit one broker frame.
+const MAX_DEPOSIT: usize = 690 * 1024;
+
+/// `rtk link post URL < content` (§13.5).
+fn link_post_invocation(args: &LinkPostArgs) -> Result<Invocation, SurfaceError> {
+    let Some(url) = &args.url else {
+        return Ok(Invocation::new(
+            OperationId::LinkPost,
+            json_arguments(args.args.as_deref())?,
+        ));
+    };
+    rtk_links::urls::OpenUrl::parse(url).map_err(|_| SurfaceError::Malformed)?;
+    let passphrase = args
+        .passphrase_file
+        .as_deref()
+        .map(|file| -> Result<_, SurfaceError> {
+            let mut bytes = read_secret_value_with_capacity(Some(file), Some(4096))?;
+            let end = bytes.trim_ascii_end().len();
+            bytes.truncate(end);
+            Ok(bytes)
+        })
+        .transpose()?;
+    // Sized once, so that no smaller copy of a secret stays behind.
+    let mut content = Zeroizing::new(Vec::with_capacity(MAX_DEPOSIT + 1));
+    io::Read::read_to_end(
+        &mut io::Read::take(io::stdin(), MAX_DEPOSIT as u64 + 1),
+        &mut content,
+    )
+    .map_err(|_| SurfaceError::Malformed)?;
+    if content.is_empty() || content.len() > MAX_DEPOSIT {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut invocation = Invocation::new(OperationId::LinkPost, b"{}".to_vec());
+    invocation.deposit = Some(crate::Deposit {
+        url: url.clone(),
+        passphrase,
+        content,
+    });
+    Ok(invocation)
+}
+
+/// Open the box, seal the deposit to its receiver and hand the daemon the ciphertext, with the
+/// box's URL and passphrase as private transfers.
+async fn seal_deposit(
+    invocation: &mut Invocation,
+    deposit: crate::Deposit,
+    state_dir: Option<&Path>,
+) -> Result<(), (Outcome, String)> {
+    let malformed = |what: &str| (Outcome::Malformed, what.to_owned());
+    let passphrase = deposit
+        .passphrase
+        .as_ref()
+        .map(|bytes| std::str::from_utf8(bytes).map(|text| text.to_owned()))
+        .transpose()
+        .map_err(|_| malformed("link passphrase"))?
+        .map(rtk_crypto::Passphrase::new);
+    let opened = native_open(
+        NativeOpen {
+            url: rtk_links::urls::OpenUrl::parse(&deposit.url)
+                .map_err(|error| (error.outcome(), "link URL".to_owned()))?,
+            redeem: false,
+            passphrase,
+        },
+        state_dir,
+    )
+    .await?;
+    let descriptor = rtk_links::dropbox::OpenedDropBox::from_verified(opened).map_err(|_| {
+        (
+            Outcome::TargetMismatch,
+            "the link is no drop box".to_owned(),
+        )
+    })?;
+    let ciphertext = descriptor
+        .seal(&deposit.content)
+        .map_err(|error| (error.outcome(), "deposit".to_owned()))?;
+    let mut stage = |bytes: Zeroizing<Vec<u8>>| {
+        let id = crate::transfer::transfer_id();
+        invocation.uploads.push(crate::transfer::Upload {
+            id,
+            source: crate::transfer::Source::Bytes(bytes),
+        });
+        id
+    };
+    let mut key = [0; 16];
+    rand_core::OsRng.fill_bytes(&mut key);
+    let request = LinkPostRequest {
+        credential_transfer: Some(stage(Zeroizing::new(deposit.url.as_bytes().to_vec()))),
+        passphrase_transfer: deposit.passphrase.map(stage),
+        link: descriptor.provenance.statement.link,
+        ciphertext,
+        idempotency_key: RequestId::from_bytes(key),
+    };
+    invocation.arguments = serde_json::to_vec(&request).map_err(|_| malformed("deposit"))?;
+    Ok(())
+}
+
 fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
     let parsed = match rtk_links::urls::OpenUrl::parse(&args.url) {
         Ok(parsed) => parsed,
@@ -2998,7 +3112,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 },
             ),
             LinkCommand::Redeem(a) => generic(OperationId::LinkRedeem, &a),
-            LinkCommand::Post(a) => generic(OperationId::LinkPost, &a),
+            LinkCommand::Post(a) => link_post_invocation(&a),
             LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
         }
         .map(Some),
@@ -4286,6 +4400,14 @@ where
             }
         };
     }
+    if let Some(deposit) = invocation.deposit.take()
+        && let Err((outcome, reason)) =
+            seal_deposit(&mut invocation, deposit, cli.state_dir.as_deref()).await
+    {
+        let value = reported(operation, outcome, Some(&reason));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, cli.state_dir.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
@@ -4440,7 +4562,13 @@ where
         }
         return exit_code;
     }
-    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(1));
+    // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
+    let least = if operation == OperationId::LinkPost {
+        70
+    } else {
+        1
+    };
+    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {
@@ -4463,11 +4591,7 @@ where
     let bodies = loop {
         let result = match await_with_daemon_shutdown(
             &mut lease,
-            client.call(
-                operation.spec(),
-                &invocation.arguments,
-                Duration::from_secs(cli.timeout_seconds.max(1)),
-            ),
+            client.call(operation.spec(), &invocation.arguments, call_timeout),
         )
         .await
         {

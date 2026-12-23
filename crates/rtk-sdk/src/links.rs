@@ -126,22 +126,27 @@ struct Extras {
     admission_key: Option<rtk_crypto::X25519Public>,
 }
 
-/// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
-/// PRD offers that is not built here (the gateway's L3 drop box) is `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
-/// machine's typed verdict (§13.5), so that the refusal is the policy's own.
+/// Whether the form asked for is well formed. Whether a level offers a verb at all (post on L0,
+/// say) is left to the link machine's typed verdict (§13.5), so that the refusal is the policy's
+/// own.
 fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     // A ticket is never shortened (§13.7).
     if let Some(shortener) = &input.shortener {
         shortener.check(input.level, input.verb)?;
     }
     // An L3 link is served by the gateway its creator names, and only an L3 link is (§13.8).
-    // A gateway drop box takes its deposits through the gateway, which holds no receiver key
-    // of this endpoint's, so it is made with the gateway's own descriptor.
     if (input.level == LinkLevel::L3) != gateway {
         return Err(Outcome::PolicyDenied.into());
     }
-    if input.level == LinkLevel::L3 && input.verb != LinkVerb::View {
-        return Err(Outcome::CapabilityAbsent.into());
+    // A gateway reads what is posted through it before it seals it to the receiver, and a secret
+    // is for its custodian alone (§7.11).
+    if input.level == LinkLevel::L3
+        && input
+            .drop
+            .as_ref()
+            .is_some_and(|drop| drop.secret_receiver.is_some())
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let bare = input.messages.is_empty() && !input.paste;
     let plain = bare && input.mode == RetrievalMode::Repeatable;

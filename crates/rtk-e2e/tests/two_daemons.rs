@@ -467,6 +467,185 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     pair.bob_reads("while bob is away").await;
 }
 
+/// A secret drop box in the pair's space for `creator`, by its URL.
+async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> String {
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let mut metadata = golden["secret.put"]["metadata"].clone();
+    metadata["space"] = serde_json::json!(pair.space);
+    metadata["recipients"] = serde_json::json!([creator]);
+    metadata["display_name"] = "deposited credential".into();
+    metadata["origin"] = "import".into();
+    metadata["value_len"] = 0.into();
+    metadata["declared_entropy_bits"] = 256.into();
+    metadata["policy"]["budget"] = serde_json::json!({
+        "mode": "partitioned", "uses": 2, "slices": [{"recipient": creator, "size": 2}],
+    });
+    metadata["policy"]["expiry"] = serde_json::json!(now.saturating_add(DurationMs::from_hours(1)));
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: Some(2),
+        shortener: None,
+        space: pair.space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::Post,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![],
+        expiry: now.saturating_add(DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: None,
+        approval: None,
+        gateway_endpoint: None,
+        secret_intake: Some(Box::new(serde_json::from_value(metadata).unwrap())),
+        join: None,
+        enroll: None,
+    };
+    let arguments = serde_json::to_string(&request).unwrap();
+    let (status, created) = daemon
+        .cli(&["link", "create", "--args", &arguments], None)
+        .await;
+    assert!(status.success(), "{created}");
+    let url = created["reply"]["result"]["share_url"].as_str().unwrap();
+    url.to_owned()
+}
+
+/// The deposited secrets that `daemon` keeps its creator's authority over.
+fn deposited(daemon: &Daemon) -> Vec<rtk_types::SecretHandleId> {
+    let Ok(records) = std::fs::read_dir(daemon.state.path().join("secret-policies")) else {
+        return Vec::new();
+    };
+    records
+        .filter_map(|record| {
+            let path = record.unwrap().path();
+            path.file_stem()?.to_str()?.parse().ok()
+        })
+        .collect()
+}
+
+/// What the custodian of the stopped daemon in `state` recorded of `handle`, by its own ledger.
+async fn custodian_ledger(
+    state: &std::path::Path,
+    handle: rtk_types::SecretHandleId,
+) -> Vec<rtk_custodian::LedgerEvent> {
+    use rtk_crypto::{FileKeyStore, MachineId, MachineKey, Unlock};
+    let directory = state.join("custodian");
+    let machine = MachineId::detect().unwrap();
+    let key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&key),
+        &machine,
+    )
+    .unwrap();
+    let custodian = rtk_custodian::Custodian::open(rtk_custodian::CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: rtk_custodian::StoreConfig::Sqlite(directory.join("custodian.db")),
+        key_store: std::sync::Arc::new(keys),
+        clock: std::sync::Arc::new(rtk_env::SystemClock),
+        network: None,
+        compute: std::sync::Arc::new(
+            rtk_crypto::ComputePool::new(
+                std::num::NonZeroUsize::MIN,
+                std::num::NonZeroUsize::new(16).unwrap(),
+            )
+            .unwrap(),
+        ),
+        conformance: rtk_custodian::ConformanceInput {
+            issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            facts: rtk_secrets::custody::Conformance {
+                claimed: rtk_types::CustodianClass::Sc3,
+                signed_build_statement: false,
+                kt_digest_bound: false,
+                every_construction_listed: false,
+                reproducible_harness_pass: false,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec!["the stopped daemon's custodian, opened to read its ledger".into()],
+        },
+        cells: rtk_custodian::CellBackend::Unavailable,
+        rng: Box::new(rand_core::OsRng),
+        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap();
+    let entries = custodian.ledger(handle, 0).await.unwrap();
+    entries
+        .into_iter()
+        .map(|entry| entry.statement.event)
+        .collect()
+}
+
+/// §13.5, §4.3: a member is removed while its custodian imports what somebody deposited for it. It
+/// is told of the secret in no space, so its custodian does not keep it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    let (bob, _) = pair.people[1];
+    let role = serde_json::json!({
+        "space": pair.space,
+        "role": "boxes",
+        "if_generation": 0,
+        "rights": ["link:create:L1", "secret:create"],
+        "constraints": [],
+        "holders": [bob],
+        "parents": [],
+        "expires": null,
+        "reason": "takes deposits for the team",
+    })
+    .to_string();
+    let (status, reply) = pair
+        .alice
+        .cli(&["role", "create", "--args", &role], None)
+        .await;
+    assert_eq!(status.code(), Some(8), "{reply}");
+    until("Bob may create secrets", || {
+        pair.may(bob, "secret:create", &pair.bob)
+    })
+    .await;
+    // His custodian holds an import for a while before it says so.
+    pair.bob
+        .restart_with_failpoints("custodian.ingest.after_register=sleep(20000)")
+        .await;
+    up(&pair.bob, &pair.remote).await;
+    let url = secret_box(&pair, &pair.bob, bob).await;
+
+    let secret = b"a credential for Bob".as_slice();
+    let post = pair.alice.cli(&["link", "post", &url], Some(secret));
+    let removal = async {
+        until("Bob's custodian is given the secret", || async {
+            !deposited(&pair.bob).is_empty()
+        })
+        .await;
+        let handle = deposited(&pair.bob)[0];
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let target = MemberRequest {
+            space: pair.space,
+            principal: bob,
+        };
+        completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
+        until("Bob's daemon gives the secret up", || async {
+            deposited(&pair.bob).is_empty()
+        })
+        .await;
+        handle
+    };
+    let ((_, answer), handle) = tokio::join!(post, removal);
+    assert_ne!(answer["reply"]["status"], "completed", "{answer}");
+    drop(pair.bob.process.take());
+    let events = custodian_ledger(pair.bob.state.path(), handle).await;
+    assert!(
+        matches!(events.last(), Some(rtk_custodian::LedgerEvent::Burn)),
+        "{events:?}"
+    );
+}
+
 /// Everything an installation keeps, without the sockets and what its last run captured.
 fn copy_state(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();

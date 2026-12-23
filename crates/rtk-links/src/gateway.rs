@@ -89,21 +89,23 @@ impl GatewayStore {
             broker_key,
         })
     }
-    /// Authenticate an R1 post locally, then send the signed claim and encrypted deposit
-    /// to `LinkStore::deposit_gateway`. Keep `id` stable on retries; it is consumed once.
+    /// Authenticate an R1 post locally, seal its content to the box's receiver, and have
+    /// `authorize` send the signed claim and the deposit to the broker
+    /// ([`LinkStore::post_through_gateway`]). Keep `id` stable on retries: a repeated request is
+    /// the redemption it already had.
     #[allow(clippy::too_many_arguments)]
     pub async fn deposit<F, Fut>(
         &self,
         request: ServeRequest<'_>,
         id: rtk_types::RequestId,
-        deposit: &crate::dropbox::Deposit,
+        content: Zeroizing<Vec<u8>>,
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         clock: &dyn rtk_env::Clock,
         compute: &ComputePool,
         authorize: F,
     ) -> Result<u32>
     where
-        F: FnOnce(PostRequest) -> Fut,
+        F: FnOnce(PostRequest, crate::dropbox::Deposit) -> Fut,
         Fut: std::future::Future<Output = Result<Signed<PostPermit>>>,
     {
         uniform(async {
@@ -119,11 +121,11 @@ impl GatewayStore {
             self.row
                 .authorize_header(request.authorization, Some(self.principal))?;
             let declaration = d.clone();
-            let deposit = deposit.clone();
-            let digest = compute
+            let (deposit, digest) = compute
                 .submit(move || {
-                    deposit.check(&declaration)?;
-                    deposit.digest()
+                    let deposit = crate::dropbox::Deposit::seal_external(&declaration, &content)?;
+                    let digest = deposit.digest()?;
+                    Ok::<_, Error>((deposit, digest))
                 })?
                 .await??;
             let claim = PostRequest {
@@ -134,7 +136,7 @@ impl GatewayStore {
                 expiry: d.expiry,
                 ip: request.ip,
             };
-            let permit = authorize(claim.clone()).await?;
+            let permit = authorize(claim.clone(), deposit).await?;
             let key = self.broker_key;
             compute
                 .submit(move || {
@@ -177,8 +179,10 @@ impl GatewayStore {
                 return Err(Error::hidden());
             }
             self.row.check(&facts, now)?;
+            // A drop box has nothing to read: whoever asks is told how to post (§13.5).
             if request.method == Method::Get
-                && self.row.declaration().mode == crate::RetrievalMode::Once
+                && (self.row.declaration().mode == crate::RetrievalMode::Once
+                    || self.row.declaration().verb == crate::LinkVerb::Post)
             {
                 return Ok(instructions(&self.row, &facts));
             }
