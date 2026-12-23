@@ -720,8 +720,8 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     let mut typed = replace.stdin.take().unwrap();
     for line in BufReader::new(replace.stdout.take().unwrap()).lines() {
         let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        if let Some(digest) = line["digest"].as_str() {
-            writeln!(typed, "CONFIRM {digest}").unwrap();
+        if let Some(code) = line["code"].as_str() {
+            writeln!(typed, "CONFIRM {code}").unwrap();
         }
     }
     assert!(replace.wait().unwrap().success());
