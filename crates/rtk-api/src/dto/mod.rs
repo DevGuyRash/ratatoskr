@@ -3,6 +3,7 @@
 mod common;
 mod content;
 mod diagnostics;
+mod directory;
 mod extensions;
 mod governance;
 mod history;
@@ -11,6 +12,7 @@ mod messaging;
 pub use common::*;
 pub use content::*;
 pub use diagnostics::*;
+pub use directory::*;
 pub use extensions::*;
 pub use governance::*;
 pub use history::*;

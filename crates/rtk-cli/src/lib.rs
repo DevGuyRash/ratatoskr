@@ -1123,7 +1123,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: rtk_api::dto::ValueView::Unvalidated { value: "ready".into() },
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -1181,7 +1183,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: rtk_api::dto::ValueView::Unvalidated { value: "live".into() },
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();
