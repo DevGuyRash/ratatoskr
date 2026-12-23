@@ -28,10 +28,9 @@ const MANIFEST: &str = "projection-manifest";
 /// The control that tells the members of a transparent space where a copy in it came from: the
 /// signed statement the copy itself only gives without its source. Controls stay sealed there.
 pub(crate) const PROVENANCE_CONTROL: &str = "rtk-sdk.copy-provenance";
-/// The full statement of a copy that gives it without its source, by the digest of the latter.
+/// The full statement of a copy this device is about to send without its source, by the digest of
+/// what it sends. It ends with the draft.
 const PROVENANCE: &str = "copy-provenance";
-/// The copy that gave the statement with this digest.
-const UNNAMED: &str = "copy-without-source";
 pub(crate) const FORK_ATTACHMENTS: &str = "fork-attachments-pending";
 
 pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
@@ -482,7 +481,7 @@ pub(crate) fn seed_fork(
         )?;
         let burn = manifest.burn.clone();
         let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
-        let mut compose = Compose::new(destination, thread, Payload::External(copy.clone()));
+        let mut compose = Compose::new(destination, thread, Payload::External(copy));
         compose.derived_from.extend(plan.sources.iter().copied());
         compose.burn = Some(burn);
         let id = crate::outbox::queue(ctx, compose)?;
@@ -491,8 +490,6 @@ pub(crate) fn seed_fork(
             // exist in the destination. This hold survives publication and process restart.
             ctx.tx
                 .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
-        } else {
-            tell_members(ctx, &copy)?;
         }
         if let Some(carrier) = carrier {
             ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
@@ -561,51 +558,102 @@ fn full_statement(ctx: &Ctx<'_>, content: &DerivedContent) -> Result<Signed<Proj
         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))
 }
 
-/// Queue what the members are told about the copy in `payload` that is not in it.
-fn tell_members(ctx: &mut Ctx<'_>, payload: &ExternalPayload) -> Result<()> {
-    let content = DerivedContent::decode(&payload.content)?;
-    if !content.manifest.statement.is_without_source() {
+/// Forget the source of a copy this device will not send.
+pub(crate) fn forget_draft(tx: &crate::store::Tx<'_>, body: &SealedBody) -> Result<()> {
+    let Some(content) = unnamed(body)? else {
         return Ok(());
-    }
-    let full = full_statement(ctx, &content)?;
-    let selection = &full.statement.selection;
-    let compose = Compose::new(
-        selection.destination,
-        selection.thread,
-        Payload::Control(ControlPayload::Domain {
-            name: PROVENANCE_CONTROL.into(),
-            body: rtk_codec::to_vec(&full)?,
-        }),
-    );
-    crate::outbox::queue(ctx, compose)?;
-    Ok(())
+    };
+    let statement = &content.manifest.statement;
+    tx.delete(
+        PROVENANCE,
+        &unnamed_key(statement.selection.destination, statement)?,
+    )
 }
 
-/// Take what a member says about the source of its copy, before or after the copy itself.
+/// The content of a copy that does not say where it came from.
+fn unnamed(body: &SealedBody) -> Result<Option<DerivedContent>> {
+    match &body.payload {
+        Payload::External(value) if value.source == rtk_delivery::UNNAMED_SOURCE => {
+            Ok(Some(DerivedContent::decode(&value.content)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the members are told about a copy that is not in it.
+#[derive(Serialize, Deserialize)]
+struct Provenance {
+    copy: MessageRef,
+    statement: Signed<ProjectionManifest>,
+}
+
+/// This device's copy was sequenced: tell the members what it does not say itself. The note is
+/// queued only now, so there is none about a copy that was never sent, and it ends with the copy
+/// at the latest: it carries the same limits, and burns with it at everyone who holds it
+/// ([`receive_provenance`]).
+pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Result<()> {
+    let Some(content) = unnamed(body)? else {
+        return Ok(());
+    };
+    let key = unnamed_key(copy.space, &content.manifest.statement)?;
+    let Some(statement) = ctx.tx.get::<Signed<ProjectionManifest>>(PROVENANCE, &key)? else {
+        return Ok(());
+    };
+    ctx.tx.delete(PROVENANCE, &key)?;
+    attribute(ctx, copy, &statement)?;
+    let held = crate::receive::held(ctx.tx, copy)?;
+    let record = crate::space::load(ctx.tx, copy.space)?;
+    let (burn, retention) = crate::ops::limits_of(ctx, &record, &held)?;
+    let thread = statement.statement.selection.thread;
+    let mut compose = Compose::new(
+        copy.space,
+        thread,
+        Payload::Control(ControlPayload::Domain {
+            name: PROVENANCE_CONTROL.into(),
+            body: rtk_codec::to_vec(&Provenance { copy, statement })?,
+        }),
+    );
+    compose.burn = Some(burn);
+    compose.retention = Some(retention);
+    let id = crate::outbox::queue(ctx, compose)?;
+    let mut key = seq_key(copy.space, copy.seq);
+    key.extend_from_slice(&id.0);
+    ctx.tx.put(SOURCE, &key, &id)
+}
+
+/// Take what a member says, in `note`, about the source of its copy. A copy that burned has no
+/// source any more, and the note is refused with it.
 pub(crate) fn receive_provenance(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    note: MessageRef,
     sender: PrincipalId,
     bytes: &[u8],
 ) -> Result<()> {
-    let full: Signed<ProjectionManifest> = rtk_codec::from_slice(bytes)?;
-    check_selection(&full.statement.selection)?;
-    let projector = full.statement.projector;
-    full.verify(&crate::facts::device_key(
+    let Provenance { copy, statement } = rtk_codec::from_slice(bytes)?;
+    let full = &statement.statement;
+    check_selection(&full.selection)?;
+    statement.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
         &ctx.inner.trust,
         sender,
-        projector,
+        full.projector,
     )?)?;
-    if full.statement.selection.destination != space {
+    if copy.space != note.space || full.selection.destination != note.space {
         return Err(Outcome::TargetMismatch.into());
     }
-    let key = unnamed_key(space, &full.statement.without_source())?;
-    match ctx.tx.get::<MessageRef>(UNNAMED, &key)? {
-        Some(copy) => attribute(ctx, copy, &full),
-        None => ctx.tx.put(PROVENANCE, &key, &full),
+    let held = crate::receive::message(ctx.tx, copy.space, copy.seq)?
+        .filter(|held| held.reference() == copy)
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    if !held.has_content() || crate::facts::burn_notice(ctx.tx, copy.space, copy.seq)?.is_some() {
+        return Err(Outcome::TargetBurned.into());
     }
+    let shown = unnamed(&crate::receive::held_body(ctx.tx, &held)?)?;
+    if shown.is_none_or(|shown| shown.manifest.statement != full.without_source()) {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    attribute(ctx, copy, &statement)?;
+    record_copy(ctx, copy, note)
 }
 
 /// Record where the copy at `reference` came from.
@@ -926,11 +974,8 @@ impl ExternalSystem for ExportSystem {
                 let burn = manifest.burn.clone();
                 let event = permit.effect.to_string();
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
-                let mut compose = Compose::new(
-                    plan.destination,
-                    plan.thread,
-                    Payload::External(copy.clone()),
-                );
+                let mut compose =
+                    Compose::new(plan.destination, plan.thread, Payload::External(copy));
                 compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
                 compose.retention = Some(retained);
@@ -948,7 +993,6 @@ impl ExternalSystem for ExportSystem {
                     burn.triggers = rtk_types::BurnClass::new(triggers);
                 }
                 let id = crate::outbox::queue(ctx, compose)?;
-                tell_members(ctx, &copy)?;
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
                     let mut key = seq_key(source.space, source.seq);
@@ -1027,14 +1071,6 @@ pub(crate) fn record(
             != rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &content.payloads)?
     {
         return Err(Outcome::TargetMismatch.into());
-    }
-    if unnamed {
-        let key = unnamed_key(reference.space, manifest)?;
-        ctx.tx.put(UNNAMED, &key, &reference)?;
-        if let Some(full) = ctx.tx.get(PROVENANCE, &key)? {
-            ctx.tx.delete(PROVENANCE, &key)?;
-            return attribute(ctx, reference, &full);
-        }
     }
     attribute(ctx, reference, &content.manifest)
 }
@@ -1210,11 +1246,9 @@ impl Endpoint {
             let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
             let event = value.event_id.clone();
             *value = carry(ctx, manifest, content.payloads, source, event)?;
-            let copy = value.clone();
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
-            tell_members(ctx, &copy)?;
             ctx.tx.delete("fork-copy-retry", &id.0)?;
             ctx.tx.delete(FORK_ATTACHMENTS, &key)
         })

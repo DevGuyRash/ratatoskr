@@ -379,6 +379,9 @@ pub(crate) fn apply_sequenced(
     let at = annotation.statement.delivered_at;
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    if own && !history_only {
+        crate::derivation::tell_members(ctx, message, body)?;
+    }
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -492,7 +495,7 @@ pub(crate) fn apply_sequenced(
             }
             crate::derivation::PROVENANCE_CONTROL => {
                 if let Err(error) =
-                    crate::derivation::receive_provenance(ctx, record.space, sender, bytes)
+                    crate::derivation::receive_provenance(ctx, message, sender, bytes)
                 {
                     return Ok(Some(void(error)?));
                 }

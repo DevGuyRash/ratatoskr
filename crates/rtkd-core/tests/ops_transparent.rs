@@ -219,7 +219,10 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     .await;
 
     // Bob moderates once he holds `burn`, and nothing more.
-    let burn = BurnRequest { message: spam };
+    let burn = BurnRequest {
+        message: spam,
+        preserve_for_report: None,
+    };
     assert!(matches!(
         b.call::<ops::Burn>(&burn).await.reply,
         Reply::Reported {
@@ -272,7 +275,13 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     })
     .await;
     let own = search(&c, forum, "sorry", PostOrderView::Newest).await[0].message;
-    completed(c.call::<ops::Burn>(&BurnRequest { message: own }).await);
+    completed(
+        c.call::<ops::Burn>(&BurnRequest {
+            message: own,
+            preserve_for_report: None,
+        })
+        .await,
+    );
     assert!(
         search(&a, forum, "sorry", PostOrderView::Newest)
             .await

@@ -280,7 +280,15 @@ async fn a_forum_works_through_the_shipped_programs_and_says_who_reads_it() {
     );
 
     // Its administrator moderates: the post is gone here, in search and in the feed.
-    rtk(&daemon, &["burn"], &BurnRequest { message: question }).await;
+    rtk(
+        &daemon,
+        &["burn"],
+        &BurnRequest {
+            message: question,
+            preserve_for_report: None,
+        },
+    )
+    .await;
     assert!(forum.search("mondays", "newest").await.is_empty());
     assert_eq!(forum.fed().await, ["Welcome to the parser forum"]);
     // Nobody but the operator's moderators hides a post from the public only.

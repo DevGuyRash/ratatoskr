@@ -318,6 +318,11 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     ) {
         tx.put(kind::OUTBOX_OPEN, &key, &())
     } else {
+        if matches!(entry.state, EntryState::Failed(_))
+            && let Some(bytes) = body(tx, entry)?
+        {
+            crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
+        }
         crate::transmission::clear(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
@@ -1836,6 +1841,9 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         EntryState::Accepted { .. } | EntryState::Failed(_)
     ) {
         return Ok(());
+    }
+    if let Some(bytes) = body(ctx.tx, &entry)? {
+        crate::derivation::forget_draft(ctx.tx, &crate::store::stored_body(&bytes)?)?;
     }
     forget_body(ctx.tx, id.key())?;
     if matches!(entry.state, EntryState::Queued) {

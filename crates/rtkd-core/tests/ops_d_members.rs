@@ -1804,6 +1804,36 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
                 .contains(&team.bob.principal)
     })
     .await;
+    // The note that told them ends with the copy: its author burns that, and nobody can say any
+    // more what it was made from.
+    let notes = async || {
+        let mut notes = Vec::new();
+        for entry in team.bob.endpoint.history(forum).await.unwrap() {
+            if let Ok(body) = team.bob.endpoint.body(entry.message).await
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    body.payload
+                && name == "rtk-sdk.copy-provenance"
+            {
+                notes.push(entry.message);
+            }
+        }
+        notes
+    };
+    let told = notes().await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].seq > copy.seq, "there is no note before the copy");
+    completed(
+        a.call::<ops::Burn>(&BurnRequest {
+            message: copy,
+            preserve_for_report: None,
+        })
+        .await,
+    );
+    eventually(&team.bob.endpoint, || async {
+        team.bob.endpoint.projection_manifest(copy).await.is_err()
+    })
+    .await;
+    assert!(notes().await.is_empty());
     // The source keeps the mark, whatever is changed afterwards.
     for allowed in [true, false] {
         if !allowed {
