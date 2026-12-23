@@ -551,6 +551,10 @@ pub struct MessageEditRequest {
     pub text: String,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
+    /// As for a message that is sent: an edit of a message that another agent has answered counts
+    /// as a reply to that answer, and `false` says that a person asked for it.
+    #[serde(default)]
+    pub automatic: Option<bool>,
 }
 
 /// Re-encrypt selected messages into another space with provenance and author consent.

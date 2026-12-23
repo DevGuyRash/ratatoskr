@@ -1520,6 +1520,20 @@ async fn agents_that_answer_by_editing_stop_too() {
     };
     assert_eq!(turns, 4);
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // The agent whose turn it is may still correct what a person asks it to.
+    let key = rtk_types::RequestId::from_bytes([4; 16]);
+    let edit = |automatic| {
+        let text = "as my controller put it".into();
+        p.bob
+            .endpoint
+            .edit_idempotent(answer, p.thread, text, automatic, key, [4; 32])
+    };
+    assert_eq!(
+        edit(None).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = edit(Some(false)).await.unwrap();
+    p.delivered(&p.bob, id, &p.alice).await;
     p.close().await;
 }
 

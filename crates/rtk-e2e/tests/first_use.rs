@@ -424,6 +424,19 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
             // What a person asked for still goes out.
             machine.done(from, &[&args[..], &["--directed"]].concat());
             machine.receives(to, &answer);
+            // The other agent does not go on by editing what was answered, unless a person asks.
+            let target: Value = serde_json::from_str(&target).unwrap();
+            let mut edit = json!({"message": target, "text": "corrected",
+                "idempotency_key": rtk_types::RequestId::from_bytes([8; 16])});
+            let run =
+                |edit: &Value| machine.rtk(to, &["message", "edit", "--args", &edit.to_string()]);
+            let refused = run(&edit);
+            assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+            assert!(text(&refused, "reason").contains("rtk message edit"));
+            edit["automatic"] = json!(false);
+            let edited = run(&edit);
+            assert_eq!(edited["outcome"], "durably-queued", "{edited}");
+            machine.receives(from, "corrected");
             break;
         }
         turns += 1;

@@ -624,7 +624,10 @@ pub async fn dispatch_with_caller(
     joins.resume_joins().await;
     // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
     if let Some(principal) = activated
-        && operation == OperationId::MessageSend
+        && matches!(
+            operation,
+            OperationId::MessageSend | OperationId::MessageEdit
+        )
         && let Ok(answer) = &result
         && answer["reply"]["reason"] == message::REPLIES_STOPPED
     {
