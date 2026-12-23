@@ -485,6 +485,20 @@ pub(crate) mod enabled {
                 .check_notify_registration(destination.space, platform.name().into())
                 .await
                 .map_err(domain)?;
+            // The space is told of the registration by a message, which waits like any other until
+            // this person has confirmed who joined (PRD §4.3). Asked before anything is recorded.
+            let joined = endpoint
+                .membership_changes(destination.space)
+                .await
+                .map_err(domain)?;
+            if let Some(proposal) = joined.proposal {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal.id),
+                    Some("confirm who joined this space, then register again"),
+                );
+            }
         }
         let mut records = records(&context.state_dir).await?;
         if records

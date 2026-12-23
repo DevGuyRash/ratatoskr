@@ -2379,6 +2379,20 @@ async fn notices(terms: &'static Terms) {
             .unwrap();
         client.wait_accepted(sent, sdk::WAIT).await.unwrap();
     };
+    // Carol joined after Bob, and he has not confirmed that yet: his registration would wait unsent.
+    let asked = bob.call::<ops::NotifyAdd>(&add(false)).await.reply;
+    assert!(
+        matches!(
+            asked,
+            Reply::Reported {
+                outcome: Outcome::CeremonyRequired,
+                proposal_id: Some(_),
+                ..
+            }
+        ),
+        "{asked:?}"
+    );
+    world::acknowledge_pending(&base.bob, base.space).await;
     // Not opted in: a notice says that something happened, and not who did it.
     let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
     tells(&base.alice, &base.a, "the words themselves").await;
