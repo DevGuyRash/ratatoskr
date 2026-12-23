@@ -76,13 +76,25 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
     ctx.tx.delete_prefix(kind::RECOVERY_REQUESTED, &[])
 }
 
-/// The journal record that announces `admission`, and the recovery signer in force in `facts`, which
-/// must have signed it: a spent code signs for nobody any more.
+/// An admission that was tried on the principal's device set and holds.
+struct Checked {
+    /// The journal record that announces it.
+    announced: IdentityRecord,
+    /// The recovery signer that made it.
+    signer: rtk_crypto::VerifyingKey,
+    /// The principal's facts with the device admitted and the next code in force.
+    facts: PrincipalFacts,
+}
+
+/// Check `admission` against `facts`: the recovery signer in force must have signed it, because a
+/// spent code signs for nobody any more. The device and the next code are tried together, before
+/// anything of it is journaled: a device let in while the change of the code fails would leave the
+/// person with a new code that is worthless and the used one in force.
 fn checked(
     ctx: &Ctx<'_>,
     facts: &PrincipalFacts,
     admission: &RecoveryAdmission,
-) -> Result<(IdentityRecord, rtk_crypto::VerifyingKey)> {
+) -> Result<Checked> {
     let announced = admission.announced(ctx.now)?;
     let certificate = &admission.certificate.statement;
     let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -105,7 +117,27 @@ fn checked(
     if set.device(certificate.device).is_some() {
         return Err(Outcome::DeviceDuplicate.into());
     }
-    Ok((announced, signer))
+    let mut facts = facts.clone();
+    facts.chain.push(ChainEntry {
+        certificate: admission.certificate.clone(),
+        signer,
+    });
+    facts.recovery_changes.push(RecoveryChange {
+        after_certificates: facts.chain.len(),
+        signer: certificate.device_key,
+        rotation: admission.rotation.clone(),
+        device_signature: admission.device_signature,
+    });
+    let tried =
+        crate::receive::verdict(facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust))?;
+    if tried.ok().and_then(|set| set.recovery_key()) != Some(admission.rotation.statement.new_key) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(Checked {
+        announced,
+        signer,
+        facts,
+    })
 }
 
 /// The admission and the recovery signer's rotation go to the principal's journal too, in that
@@ -274,7 +306,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let certificate = &admission.certificate.statement;
             let principal = certificate.principal;
-            let mut facts = crate::facts::load(ctx.tx, principal)?
+            let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if facts.authority.key != authority {
                 return Err(Outcome::PolicyDenied.into());
@@ -287,17 +319,11 @@ impl Endpoint {
             {
                 return approval(&facts, entry.certificate.clone(), entry.signer);
             }
-            let (announced, signer) = checked(ctx, &facts, &admission)?;
-            facts.chain.push(ChainEntry {
-                certificate: admission.certificate.clone(),
+            let Checked {
+                announced,
                 signer,
-            });
-            facts.recovery_changes.push(RecoveryChange {
-                after_certificates: facts.chain.len(),
-                signer: certificate.device_key,
-                rotation: admission.rotation.clone(),
-                device_signature: admission.device_signature,
-            });
+                facts,
+            } = checked(ctx, &facts, &admission)?;
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
             let mut waiting: Vec<IdentityRecord> = ctx
                 .tx
@@ -397,7 +423,8 @@ impl Endpoint {
                     .map(|entry| entry.signer);
                 match known {
                     Some(signer) => Ok((carried.announced(ctx.now)?, signer)),
-                    None => checked(ctx, &facts, &carried),
+                    None => checked(ctx, &facts, &carried)
+                        .map(|checked| (checked.announced, checked.signer)),
                 }
             })
             .await?;
