@@ -128,7 +128,7 @@ mod evidence;
 mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
-pub use link_enroll::{EnrollSpec, LinkEnrollment};
+pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;

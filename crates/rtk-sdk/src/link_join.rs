@@ -47,9 +47,10 @@ pub(crate) enum TicketContent {
         creator: Box<IdentityCard>,
         declaration: Box<Declaration>,
         ticket: Box<rtk_identity::EnrollmentTicket>,
-        token: crate::link_enroll::BoxedToken,
+        /// What opens the ticket. An agent's that the org manages comes later (`link_enroll`).
+        token: Option<crate::link_enroll::BoxedToken>,
         /// What the token is sealed to on its way back.
-        claim_key: rtk_crypto::X25519Public,
+        claim_key: Option<rtk_crypto::X25519Public>,
     },
 }
 impl TicketContent {
@@ -581,7 +582,8 @@ impl BrokerClient {
                 }
             }
         }
-        self.refuse_enrollments().await
+        self.refuse_enrollments().await?;
+        self.hand_over_org_tickets().await
     }
 
     /// Every redeemer in `space` that waits for this device.
