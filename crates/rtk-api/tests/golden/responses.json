@@ -128,11 +128,80 @@
             "version": 1
           }
         ],
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stated": {
+          "contained_secret_uses": [],
+          "exports": [],
+          "host_exports": false,
+          "minimum_enforcement": [
+            {
+              "enforcement": "X1",
+              "right": "read"
+            }
+          ],
+          "withheld_operations": [
+            "call:start"
+          ],
+          "withheld_rights": [
+            "send"
+          ]
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.authority.get/1"
+    "schema": "cli.json.authority.get/2"
+  },
+  "authority.set": {
+    "operation": "authority.set",
+    "reply": {
+      "result": {
+        "authority_generation": 1,
+        "decision": null,
+        "grants": [
+          {
+            "authority_generation": 1,
+            "expiry": 5000,
+            "issued_at": 1000,
+            "operation": null,
+            "right": "send",
+            "thread": null
+          }
+        ],
+        "policy_generation": 2,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rights": [
+          "call:join",
+          "call:start",
+          "read"
+        ],
+        "roles": [
+          {
+            "role": "caller",
+            "version": 1
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stated": {
+          "contained_secret_uses": [],
+          "exports": [],
+          "host_exports": false,
+          "minimum_enforcement": [
+            {
+              "enforcement": "X1",
+              "right": "read"
+            }
+          ],
+          "withheld_operations": [
+            "call:start"
+          ],
+          "withheld_rights": [
+            "send"
+          ]
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.authority.set/1"
   },
   "blob.read": {
     "operation": "blob.read",
@@ -809,6 +878,165 @@
     },
     "schema": "cli.json.device.rotate/4"
   },
+  "availability.declare": {
+    "operation": "availability.declare",
+    "reply": {
+      "result": {
+        "declared_at": 1000,
+        "dormant_capable": true,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "quiet_hours": {
+          "from": 22,
+          "until": 7
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.availability.declare/1"
+  },
+  "availability.list": {
+    "operation": "availability.list",
+    "reply": {
+      "result": [
+        {
+          "declared_at": 1000,
+          "dormant_capable": true,
+          "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "quiet_hours": {
+            "from": 22,
+            "until": 7
+          }
+        }
+      ],
+      "status": "completed"
+    },
+    "schema": "cli.json.availability.list/1"
+  },
+  "join.get": {
+    "operation": "join.get",
+    "reply": {
+      "result": {
+        "client_class": "native",
+        "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires": 5000,
+        "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "principal_kind": "service",
+        "key_custody": "operated-by Example Org",
+        "destinations": [
+          {
+            "destination": "gateway",
+            "endpoint_local": false,
+            "host_operated": false,
+            "operator": "Example Org",
+            "infrastructure": "Example Cloud"
+          }
+        ],
+        "untrusted_note": "Please admit me"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.join.get/1"
+  },
+  "join.list": {
+    "operation": "join.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "client_class": "native",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires": 5000,
+            "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "principal_kind": "service",
+            "key_custody": "operated-by Example Org",
+            "destinations": [
+              {
+                "destination": "gateway",
+                "endpoint_local": false,
+                "host_operated": false,
+                "operator": "Example Org",
+                "infrastructure": "Example Cloud"
+              }
+            ],
+            "untrusted_note": "Please admit me"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.join.list/1"
+  },
+  "space.auto_admit": {
+    "operation": "space.auto_admit",
+    "reply": {
+      "result": {
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "label": "sealed",
+        "name": "team",
+        "policy_generation": 3,
+        "required_capabilities": [
+          "template.team"
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.auto_admit/1"
+  },
+  "directory.card": {
+    "operation": "directory.card",
+    "reply": {
+      "result": {
+        "availability_editable_at": null,
+        "card": null,
+        "visibility": "private"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.card/1"
+  },
+  "directory.edit": {
+    "operation": "directory.edit",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "listed"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.edit/1"
+  },
+  "directory.list": {
+    "operation": "directory.list",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "listed"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.list/1"
+  },
   "directory.search": {
     "operation": "directory.search",
     "reply": {
@@ -823,6 +1051,18 @@
       "status": "completed"
     },
     "schema": "cli.json.directory.search/3"
+  },
+  "directory.unlist": {
+    "operation": "directory.unlist",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "unlisted"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.unlist/1"
   },
   "disclosure.detail": {
     "operation": "disclosure.detail",
@@ -860,7 +1100,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/6"
+    "schema": "cli.json.dm/7"
   },
   "egress.acknowledge": {
     "operation": "egress.acknowledge",
@@ -8223,7 +8463,11 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "evidence_available": true,
-            "observation": "accepted contribution",
+            "observation": "defect-report",
+            "observed_at": 1000,
+            "observer": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "subject": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "weight_permille": 500,
             "response": {
               "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "seq": 7,
@@ -8235,7 +8479,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.reputation.inspect/2"
+    "schema": "cli.json.reputation.inspect/3"
   },
   "reputation.respond": {
     "operation": "reputation.respond",

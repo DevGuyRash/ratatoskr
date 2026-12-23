@@ -51,12 +51,12 @@ use std::time::Duration;
 
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
-    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, Card,
-    CardAvailability, ClientHello, Cursor, CursorEnd, CursorRead, Deliver, Denial, EgressSummary,
-    EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
-    SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
+    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, ClientHello, Cursor,
+    CursorEnd, CursorRead, Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport,
+    Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
+    SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, WakeTier};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -606,94 +606,6 @@ impl BrokerClient {
         Ok(annotation)
     }
 
-    /// Publish the caller's display name as a signed principal directory card. The broker owns
-    /// the listing journal; retrying the same version and card is idempotent.
-    pub async fn publish_display_name(
-        &self,
-        display_name: String,
-    ) -> Result<rtk_broker::wire::CardAck> {
-        if display_name.trim().is_empty()
-            || display_name.len() > 256
-            || display_name.chars().any(char::is_control)
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        let card = self
-            .endpoint
-            .run(move |ctx| {
-                let identity = ctx.identity()?;
-                let principal = identity.credential.statement.principal_id;
-                // A linked device still publishes the enrollment of the principal's first device.
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let first = facts
-                    .chain
-                    .first()
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let description = match first.certificate.statement.admitted_by {
-                    by @ rtk_proto::Admitter::OrgEnrollment(_) => {
-                        format!(
-                            "Ratatoskr native endpoint, {}",
-                            rtk_labels::labels::enrollment_disclosure(by)
-                        )
-                    }
-                    _ => "Ratatoskr native endpoint".into(),
-                };
-                let previous: Option<Signed<Card>> =
-                    ctx.tx.get(kind::SINGLETON, b"principal-card")?;
-                if let Some(previous) = &previous {
-                    previous
-                        .verify(&crate::evidence::historical_signer(
-                            ctx,
-                            ctx.inner.device,
-                            previous,
-                        )?)
-                        .map_err(|_| crate::store::corrupt("principal card"))?;
-                }
-                if let Some(previous) = &previous
-                    && previous.statement.name == display_name
-                    && previous.statement.description == description
-                {
-                    return Ok(previous.clone());
-                }
-                let version = previous
-                    .as_ref()
-                    .map_or(0, |card| card.statement.version)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                let card = Card {
-                    subject: rtk_proto::CardSubject::Principal(principal),
-                    version,
-                    name: display_name,
-                    description,
-                    capabilities: Vec::new(),
-                    accepted_operations: Vec::new(),
-                    join_mode: None,
-                    admission_key: None,
-                    label: ConfidentialityLabel::Sealed,
-                    label_history: "initial publication".into(),
-                    owner: principal,
-                    egress: EgressSummary::default(),
-                    availability: Some(CardAvailability {
-                        accepts_introductions: false,
-                        wake_tier: WakeTier::A,
-                    }),
-                    gateway: None,
-                    handle: None,
-                    issued_at: ctx.now,
-                };
-                let signed = Signed::sign(card, ctx.inner.keys().signing())?;
-                ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
-                Ok(signed)
-            })
-            .await?;
-        self.request(
-            &rtk_broker::wire::CardPublish { card },
-            Duration::from_secs(10),
-        )
-        .await
-    }
-
     /// Whether the broker was found regressed.
     pub fn regressed(&self) -> bool {
         matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })
@@ -1191,8 +1103,8 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
     catching_up: BTreeMap<SpaceId, Seq>,
-    /// Spaces this session resumed.
-    subscribed: BTreeSet<SpaceId>,
+    /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
+    subscribed: BTreeMap<SpaceId, Seq>,
     /// Spaces already present before this connection's handshake. New locally-created native
     /// spaces wait for their publication acknowledgment before either resume or outbox send.
     initial_spaces: BTreeSet<SpaceId>,
@@ -1424,7 +1336,7 @@ async fn resume<T: FrameTransport>(
                 if !matches!(
                     record.state,
                     SpaceState::Active | SpaceState::Contradicted | SpaceState::Leaving
-                ) || subscribed.contains(&record.space)
+                ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
@@ -1439,10 +1351,13 @@ async fn resume<T: FrameTransport>(
                 {
                     continue;
                 }
-                cursors.push(Cursor {
-                    space: record.space,
-                    after: record.cursor,
-                });
+                cursors.push((
+                    Cursor {
+                        space: record.space,
+                        after: record.cursor,
+                    },
+                    record.joined_at,
+                ));
             }
             Ok(cursors)
         })
@@ -1451,14 +1366,15 @@ async fn resume<T: FrameTransport>(
         return Ok(());
     }
     inflight.resumed = true;
-    for cursor in &cursors {
+    for (cursor, joined_at) in &cursors {
         inflight.catching_up.insert(cursor.space, cursor.after);
-        inflight.subscribed.insert(cursor.space);
+        inflight.subscribed.insert(cursor.space, *joined_at);
         if inflight.explicit_cursor_reads {
             inflight.read_after.insert(cursor.space, cursor.after);
             inflight.read_next.insert(cursor.space, cursor.after);
         }
     }
+    let cursors: Vec<_> = cursors.into_iter().map(|(cursor, _)| cursor).collect();
     let corr = session.corr();
     let mut frames = vec![Frame::wrap(
         corr,
@@ -1512,7 +1428,7 @@ async fn flush<T: FrameTransport>(
             SEND_WINDOW,
             inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
-            native.then(|| inflight.subscribed.clone()),
+            native.then(|| inflight.subscribed.keys().copied().collect()),
         )
         .await
     {
