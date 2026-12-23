@@ -79,6 +79,31 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, false)
+    }
+
+    /// [`Self::open`] for a copy whose holder took the quoted excerpt out because the quoted
+    /// message burned (§8.5). What is left opens the commitment no more: the holder checked that
+    /// when the message arrived, and vouches for its own storage since. Never for a copy from
+    /// anybody else. A copy that still quotes is refused.
+    pub fn open_redacted(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, true)
+    }
+
+    fn opened(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+        redacted: bool,
+    ) -> Result<Opened, ProtoError> {
         let annotation = self.annotation.verify(sequencer_key)?;
         let header = self.header.verify(sender_key)?;
         header.validate()?;
@@ -90,13 +115,19 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
-        rtk_crypto::verify_opening(
-            &header.content_commitment,
-            &body.franking_key,
-            &header.commitment_input()?,
-            rtk_codec::read_bytes(&mut &plaintext[..])?,
-        )
-        .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+        if redacted {
+            if body.quote.is_some() {
+                return Err(ProtoError::Invalid("a redacted copy that still quotes"));
+            }
+        } else {
+            rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                rtk_codec::read_bytes(&mut &plaintext[..])?,
+            )
+            .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+        }
         Ok(Opened {
             message: self,
             digest,
