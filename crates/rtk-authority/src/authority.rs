@@ -1065,7 +1065,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let principal = record.enrollment.credential.statement.principal_id;
         rtk_identity::verify_principal_credential(
             &record.enrollment.credential,
-            &record.authority_certificate,
+            self.root.certified(&record.authority_certificate),
             &self.root,
             self.clock.now(),
         )?;
@@ -1144,7 +1144,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
                 first.clone(),
-                &record.authority_certificate,
+                self.root.certified(&record.authority_certificate),
                 &self.root,
                 first.statement.issued_at,
                 record.enrollment.credential.statement.kind,
@@ -1160,7 +1160,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_identity::DeviceSet::from_sponsored(
                     first.clone(),
                     proof,
-                    &record.authority_certificate,
+                    self.root.certified(&record.authority_certificate),
                     &self.root,
                     record.enrollment.credential.statement.issued_at,
                     record.enrollment.credential.statement.kind,

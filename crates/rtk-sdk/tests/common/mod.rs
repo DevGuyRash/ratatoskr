@@ -157,10 +157,17 @@ impl Pki {
         self.clock.now()
     }
 
+    /// Who has to agree before this org's root changes hands.
+    pub fn signers(&self) -> rtk_identity::OrgSigners {
+        rtk_identity::OrgSigners::new(vec![self.authority.verifying_key()], 1).unwrap()
+    }
+
     pub fn trust(&self) -> TrustAnchors {
         // The org's domain is pinned under its root, so a handle `name@test.example` resolves to
         // a principal of this org and of no other (F4).
-        let mut org = OrgRoot::new(self.org, self.root.verifying_key());
+        let mut org = OrgRoot::new(self.org, self.root.verifying_key())
+            .pinned(0, Some(self.signers()))
+            .unwrap();
         org.pin_namespace(
             &Signed::sign(
                 rtk_identity::OrgNamespace {

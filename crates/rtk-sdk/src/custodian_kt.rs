@@ -129,6 +129,31 @@ impl Endpoint {
         .await
     }
 
+    /// This device's certificates of its custodian's present key and of the `next` one: what a
+    /// custodian needs before it rotates to that key (§4.5). They publish nothing.
+    pub async fn certify_rotation(
+        &self,
+        present: X25519Public,
+        next: X25519Public,
+        class: CustodianClass,
+    ) -> Result<[Signed<CustodianKeyCertificate>; 2]> {
+        self.run(move |ctx| {
+            let certify = |custodian_key| {
+                Signed::sign(
+                    CustodianKeyCertificate {
+                        device: ctx.inner.device,
+                        custodian_key,
+                        custodian_class: class,
+                        issued_at: ctx.now,
+                    },
+                    ctx.inner.keys().signing(),
+                )
+            };
+            Ok([certify(present)?, certify(next)?])
+        })
+        .await
+    }
+
     /// Whether `entry`, the principal's current KT entry, publishes the custodian this device
     /// certified last, its class and its conformance digest.
     pub async fn custodian_published(&self, entry: KtEntry) -> Result<bool> {

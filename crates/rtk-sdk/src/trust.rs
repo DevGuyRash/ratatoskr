@@ -13,17 +13,17 @@
 //! member may relay them: [`Endpoint::relay_org_root`] applies one and seals it into every
 //! space this endpoint belongs to, and members apply it on receipt.
 
+use rtk_broker::wire::{AuthorityAck, OrgRootRead, OrgRootSubmit, OrgRoots};
 use rtk_crypto::VerifyingKey;
-use rtk_identity::{
-    IdentityAuthorityKeyCertificate, OrgRoot, RootCompromiseStatement, SignedOrgRootRotation,
-};
+pub use rtk_identity::OrgRootStatement;
+use rtk_identity::{IdentityAuthorityKeyCertificate, OrgRoot};
 use rtk_proto::Signed;
-use rtk_types::{OrgId, Outcome, Timestamp};
+use rtk_types::{HasOutcome, OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
 use crate::store::{Tx, kind};
-use crate::{Endpoint, Result, SdkError};
+use crate::{BrokerClient, Endpoint, Result, SdkError};
 
 /// The domain control name of a relayed org-root statement.
 pub(crate) const ORG_ROOT_CONTROL: &str = "rtk-sdk.org-root";
@@ -33,32 +33,7 @@ const ROOT_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_seq_len: 64,
 };
 
-/// A self-authenticating change to an org's pinned root.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
-pub enum OrgRootStatement {
-    /// A rotation signed by the old root and a threshold of the org's signers, with the
-    /// root-certified authority certificates of those signers.
-    Rotation {
-        /// The rotation.
-        rotation: SignedOrgRootRotation,
-        /// The signers' identity-authority certificates under the old root.
-        signers: Vec<IdentityAuthorityKeyCertificate>,
-        /// The org's online keys re-certified under the new root.
-        authorities: Vec<IdentityAuthorityKeyCertificate>,
-    },
-    /// A compromise declaration signed by the root itself.
-    Compromise(Signed<RootCompromiseStatement>),
-}
-
-impl OrgRootStatement {
-    fn org(&self) -> OrgId {
-        match self {
-            Self::Rotation { rotation, .. } => rotation.org,
-            Self::Compromise(statement) => statement.statement.org,
-        }
-    }
-}
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The live state of a pinned root and the installed key it was derived from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,12 +76,11 @@ pub(crate) fn verify_credential(
     now: Timestamp,
 ) -> Result<rtk_proto::PrincipalCredential> {
     let root = root_in(tx, trust, credential.statement.org)?;
-    let authority = root
-        .authority(&authority.key)
-        .cloned()
-        .unwrap_or_else(|| authority.clone());
     Ok(rtk_identity::verify_principal_credential(
-        credential, &authority, &root, now,
+        credential,
+        root.certified(authority),
+        &root,
+        now,
     )?)
 }
 
@@ -115,33 +89,7 @@ fn apply(ctx: &Ctx<'_>, statement: &OrgRootStatement) -> Result<bool> {
     let org = statement.org();
     let installed_key = installed(&ctx.inner.trust, org)?.key();
     let mut live = root(ctx, org)?;
-    let before = live.clone();
-    match statement {
-        OrgRootStatement::Rotation {
-            rotation,
-            signers,
-            authorities,
-        } => {
-            if signers.len() > 32 || authorities.len() > 32 {
-                return Err(Outcome::Malformed.into());
-            }
-            if rotation.generation <= live.generation() {
-                // Already applied, or older than the state held here.
-                return Ok(false);
-            }
-            for signer in signers {
-                live.pin_identity_authority(signer.clone(), ctx.now)?;
-            }
-            live.apply_rotation(rotation, ctx.now)?;
-            for authority in authorities {
-                live.pin_identity_authority(authority.clone(), ctx.now)?;
-            }
-        }
-        OrgRootStatement::Compromise(compromise) => {
-            live.apply_compromise(compromise)?;
-        }
-    }
-    if live == before {
+    if !live.apply(statement, ctx.now)? {
         return Ok(false);
     }
     tracing::warn!(target: "rtk_sdk", %org, compromised = live.is_compromised(), "org root changed");
@@ -185,6 +133,60 @@ impl Endpoint {
             Ok(changed)
         })
         .await
+    }
+
+    /// Bring a statement about an org's root to the broker, which gives it to every device of the
+    /// org that asks, and then to this endpoint and its spaces. Repeating it changes nothing.
+    pub async fn publish_org_root(
+        &self,
+        client: &BrokerClient,
+        statement: OrgRootStatement,
+    ) -> Result<bool> {
+        // Nothing this endpoint would not follow itself goes further.
+        let checked = statement.clone();
+        self.run(move |ctx| {
+            root(ctx, checked.org())?.apply(&checked, ctx.now)?;
+            Ok(())
+        })
+        .await?;
+        let _: AuthorityAck = client
+            .request(
+                &OrgRootSubmit {
+                    statement: statement.clone(),
+                },
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        self.relay_org_root(statement).await
+    }
+
+    /// Follow what the broker holds about the roots pinned here. Each statement proves itself;
+    /// one that does not apply to a root as it is pinned here is passed over.
+    pub async fn sync_org_roots(&self, client: &BrokerClient) -> Result<()> {
+        let orgs: Vec<OrgId> = self
+            .inner
+            .trust
+            .org_roots
+            .iter()
+            .map(OrgRoot::org)
+            .collect();
+        for org in orgs {
+            let held: OrgRoots = match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
+                Ok(held) => held,
+                // Another broker's org.
+                Err(SdkError::Outcome(Outcome::NotAdmitted)) => continue,
+                Err(error) => return Err(error),
+            };
+            for statement in held.statements {
+                if statement.org() != org {
+                    continue;
+                }
+                if let Err(error) = self.relay_org_root(statement).await {
+                    tracing::debug!(target: "rtk_sdk", outcome = %error.outcome(), %org, "passed over an org-root statement");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The live pinned root of `org`: its key, generation and whether it is compromised.
