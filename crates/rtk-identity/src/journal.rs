@@ -83,19 +83,18 @@ impl Statement for Expulsion {
 }
 
 impl Expulsion {
-    /// Verify that an authority key which `root` certified when `signed` was journaled signed it.
+    /// Verify that the key which `authority` names signed it, and that `root` certifies that key at
+    /// `now`: a Remove cannot be taken back, so no key counts that the org gave up since.
     pub fn verify(
         signed: &Signed<Self>,
         authority: &IdentityAuthorityKeyCertificate,
         root: &OrgRoot,
-        sequenced_at: Timestamp,
+        now: Timestamp,
     ) -> Result<(), IdentityError> {
-        let authority = root.certified(authority);
         if signed.statement.org != root.org() || authority.org != root.org() {
             return Err(IdentityError::PolicyDenied);
         }
-        // A certificate the root gave the same key again later counts from the start.
-        authority.verify(root, sequenced_at.max(authority.issued_at))?;
+        authority.verify(root, now)?;
         signed
             .verify(&authority.key)
             .map(|_| ())

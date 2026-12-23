@@ -1952,7 +1952,7 @@ fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
 }
 
 /// An expulsion takes a member out of every space, so only an identity authority that the org's
-/// root certified at that time makes one (§4.7).
+/// root certifies now makes one (§4.7).
 #[test]
 fn only_a_certified_authority_of_the_org_expels() {
     let p = Principal::new();
@@ -1998,9 +1998,14 @@ fn only_a_certified_authority_of_the_org_expels() {
         verify(&foreign, &certificate(other, at(10_000 * HOUR))),
         Err(IdentityError::PolicyDenied)
     );
-    // The certificate had run out when the expulsion was journaled.
+    // The certificate ran out since, or the root was given up.
     assert_eq!(
         Expulsion::verify(&expulsion, &p.certificate, &p.root, at(10_000 * HOUR)),
         Err(IdentityError::NotAdmitted)
+    );
+    let replaced = OrgRoot::new(p.org, own_root.verifying_key());
+    assert_eq!(
+        Expulsion::verify(&expulsion, &p.certificate, &replaced, at(5 * HOUR)),
+        Err(IdentityError::SignatureInvalid)
     );
 }

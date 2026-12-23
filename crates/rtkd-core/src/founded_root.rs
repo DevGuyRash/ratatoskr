@@ -133,8 +133,8 @@ fn kind(kind: PrincipalKind) -> &'static str {
 }
 
 /// Give the org this stopped daemon founded a new root and a new authority key, and sign again the
-/// credentials the daemon issued, except those of `without`. A person reads the list first: a
-/// thief who reached the daemon may have had it issue one.
+/// credentials the daemon issued, except those of `without` and of whoever was expelled. A person
+/// reads the list first: a thief who reached the daemon may have had it issue one.
 pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     let (runtime, _root, present) = founder(state).await?;
     let endpoint = runtime.endpoint();
@@ -154,6 +154,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         records
             .issued
             .iter()
+            .chain(&records.expelled)
             .all(|held| held.credential.principal_id != *principal)
     }) {
         return Err(Error::refused(
@@ -202,6 +203,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             .collect()
     };
     let members = listed(&kept);
+    let expelled = listed(&records.expelled);
     let outside: Vec<_> = listed(&left_out)
         .into_iter()
         .chain(records.strangers.iter().map(|held| {
@@ -234,22 +236,29 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             signers: None,
         },
         credentials,
+        expulsions: records
+            .expulsions
+            .into_iter()
+            .map(|expulsion| Signed::sign(expulsion, &authority).map_err(domain))
+            .collect::<Result<Vec<_>>>()?,
     };
     org_root::print(&serde_json::json!({
         "members": members,
         "left_out": outside,
-        "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names.",
+        "expelled": expelled,
+        "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names. Everyone under `expelled` was expelled before and stays out. If you did not expel one of them, a thief did: that cannot be taken back, so enroll them again as somebody new.",
     }))?;
     let mut input = DeviceInput::stdin();
     org_root::confirmed(
         &mut input,
         format!(
-            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out.\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
+            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out, {} stay expelled.\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
             present.org,
             org_root::fingerprint(&present.root),
             org_root::fingerprint(&reissue.anchor.root),
             reissue.credentials.len(),
             outside.len(),
+            expelled.len(),
         ),
     )
     .await?;
@@ -277,7 +286,11 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
         return Ok(());
     }
     endpoint
-        .take_on_reissued(reissue.authority()?.clone(), reissue.credentials.clone())
+        .take_on_reissued(
+            reissue.authority()?.clone(),
+            reissue.credentials.clone(),
+            reissue.expulsions.clone(),
+        )
         .await
         .map_err(domain)
 }

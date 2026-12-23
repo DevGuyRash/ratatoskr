@@ -5,7 +5,7 @@ use crate::endpoint::IDENTITY;
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::VerifyingKey;
-use rtk_identity::{IdentityAuthorityKeyCertificate, LinkApproval};
+use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, LinkApproval};
 use rtk_proto::{PrincipalCredential, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
 
@@ -33,6 +33,10 @@ pub struct OrgCredentials {
     pub issued: Vec<IssuedCredential>,
     /// Those signed with the same authority key that it did not issue.
     pub strangers: Vec<IssuedCredential>,
+    /// Those of either whose principal that key expelled since (§4.7).
+    pub expelled: Vec<IssuedCredential>,
+    /// Every expulsion the key signed.
+    pub expulsions: Vec<Expulsion>,
 }
 
 /// Whether `seen` is `issued` or a renewal of it.
@@ -60,7 +64,7 @@ impl Endpoint {
                     credential: own.credential.statement,
                     altered: false,
                 }],
-                strangers: Vec::new(),
+                ..Default::default()
             };
             for (_, (_, approval)) in ctx
                 .tx
@@ -107,19 +111,33 @@ impl Endpoint {
                     });
                 }
             }
+            let expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
+            for held in [&mut credentials.issued, &mut credentials.strangers] {
+                let (expelled, kept) =
+                    std::mem::take(held)
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|held| {
+                            expulsions.contains_key(&held.credential.principal_id)
+                        });
+                *held = kept;
+                credentials.expelled.extend(expelled);
+            }
+            credentials.expulsions = expulsions.into_values().collect();
             Ok(credentials)
         })
         .await
     }
 
-    /// Take on `credentials`, signed again with the key `authority` certifies under the root now
-    /// pinned here: this endpoint's own, and those of the principals it knows. A ticket nobody
-    /// redeemed yet was made under the old key and ends. An endpoint that this key certifies already
-    /// took them on, or was enrolled since: nothing changes, and a credential renewed since stays.
+    /// Take on `credentials` and `expulsions`, signed again with the key `authority` certifies under
+    /// the root now pinned here: this endpoint's own credential, those of the principals it knows,
+    /// and who stays expelled (§4.7). A ticket nobody redeemed yet was made under the old key and
+    /// ends. An endpoint that this key certifies already took them on, or was enrolled since:
+    /// nothing changes, and a credential renewed since stays.
     pub async fn take_on_reissued(
         &self,
         authority: IdentityAuthorityKeyCertificate,
         credentials: Vec<Signed<PrincipalCredential>>,
+        expulsions: Vec<Signed<Expulsion>>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let mut identity = ctx.identity()?;
@@ -155,6 +173,9 @@ impl Endpoint {
                 facts.credential = credential;
                 facts.authority = authority.clone();
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            }
+            for expulsion in expulsions {
+                crate::departure::take_on_reissued(ctx, &authority, expulsion)?;
             }
             identity.credential = own;
             identity.authority = authority;
