@@ -519,6 +519,8 @@ async fn a_commit_overtaking_a_message_costs_nobody_the_message() {
     let carol = Member::enroll(&forum.pki, 7609, PrincipalKind::Human).await;
     introduce(&forum.alice, &carol).await;
     introduce(&forum.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), forum.broker.connector());
+    c.connected(WAIT).await.unwrap();
     join(&forum.pki, &forum.alice, &forum.a, &carol, forum.space).await;
     let b = BrokerClient::start(forum.bob.endpoint.clone(), forum.broker.connector());
     b.connected(WAIT).await.unwrap();
@@ -529,6 +531,7 @@ async fn a_commit_overtaking_a_message_costs_nobody_the_message() {
     let body = forum.alice.endpoint.body(sent).await.unwrap();
     assert_eq!(body.payload, text("written offline"));
     b.close().await;
+    c.close().await;
 
     let (_, status) = forum.deliver(old.0, old.1).await;
     assert_eq!(status, Status::Refused(Outcome::EpochStale));
