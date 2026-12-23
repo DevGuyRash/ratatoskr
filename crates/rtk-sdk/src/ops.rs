@@ -1031,7 +1031,6 @@ pub(crate) fn apply_sequenced(
         }
         _ => {}
     }
-    crate::request_close::record(ctx.tx, annotation, header)?;
     Ok(None)
 }
 

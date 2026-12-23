@@ -333,6 +333,7 @@ pub(crate) fn close(
         ResultStatus::Failed(outcome) => outcome.clone(),
     })?;
     tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
+    crate::request_close::changed(tx, held.space, held.request_id())?;
     held.result = Some((payload.status.clone(), message));
     store(tx, &held)
 }

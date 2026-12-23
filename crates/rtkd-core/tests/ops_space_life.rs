@@ -159,6 +159,7 @@ impl Life {
                     allowed_triggers: vec![
                         BurnTriggerKind::AfterAck,
                         BurnTriggerKind::OnOperationalClose,
+                        BurnTriggerKind::OnDisputeClose,
                         BurnTriggerKind::OnSpaceClose,
                     ],
                     default_burn,
@@ -413,6 +414,197 @@ async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
     }
     until(async || life.host(gone).await.is_none()).await;
     assert!(life.host(kept).await.is_some());
+    life.close().await;
+}
+
+impl Life {
+    /// The first member asks something of `target`, or of everybody.
+    async fn ask(&self, byte: u8, target: Option<PrincipalId>) -> RequestId {
+        let request = RequestId::from_bytes([byte; 16]);
+        completed(
+            self.api[0]
+                .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    independently_reproducible_evidence: false,
+                    space: self.space(),
+                    thread: self.thread().await,
+                    request,
+                    operation: "send".into(),
+                    args: serde_json::json!({"input": byte}),
+                    capability_ref: None,
+                    parent_request: None,
+                    deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                        .saturating_add(DurationMs::from_hours(1)),
+                    wake: WakeLevel::None,
+                    targets: target.into_iter().collect(),
+                    idempotency_key: request,
+                })
+                .await,
+        );
+        request
+    }
+    async fn thread(&self) -> rtk_types::ThreadId {
+        let info = self.f.members[0].endpoint().space_info(self.space()).await;
+        info.unwrap().main_thread
+    }
+    /// `member` queued `id`: what the sequencer made of it, once every reader applied it.
+    async fn accepted(&self, member: usize, id: rtk_sdk::OutboxId) -> MessageRef {
+        let sender = &self.f.members[member];
+        let client = sender.sequencer().await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let message = sender.endpoint().sent_ref(id).await.unwrap();
+        for reader in &self.f.members {
+            let Ok(info) = reader.endpoint().space_info(self.space()).await else {
+                continue;
+            };
+            if info.members.contains(&reader.principal()) {
+                until(async || {
+                    let info = reader.endpoint().space_info(self.space()).await.unwrap();
+                    info.cursor >= message.seq
+                })
+                .await;
+            }
+        }
+        message
+    }
+    /// The second member claims the request and answers it.
+    async fn answer(&self, request: RequestId, output: &[u8]) -> MessageRef {
+        let worker = self.f.members[1].endpoint();
+        let (space, thread) = (self.space(), self.thread().await);
+        until(async || worker.request_result(space, request).await.is_ok()).await;
+        let claim = worker
+            .claim(space, thread, request, rtk_types::Generation(1))
+            .await
+            .unwrap();
+        self.accepted(1, claim).await;
+        let result = worker
+            .send_result(
+                space,
+                thread,
+                request,
+                rtk_proto::ResultStatus::Completed,
+                output.to_vec(),
+            )
+            .await
+            .unwrap();
+        self.accepted(1, result).await
+    }
+    /// A message of `member` that belongs to `request`.
+    async fn about(
+        &self,
+        member: usize,
+        request: RequestId,
+        text: &str,
+        burn: Option<BurnTrigger>,
+        change: Option<rtk_proto::StateChange>,
+    ) -> MessageRef {
+        let mut compose = rtk_sdk::Compose::new(
+            self.space(),
+            self.thread().await,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.burn = burn.map(|trigger| rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        compose.request = Some(rtk_sdk::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Inform,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        compose.state_change = change.map(|change| (change, rtk_types::Generation(0)));
+        let id = self.f.members[member]
+            .endpoint()
+            .send(compose)
+            .await
+            .unwrap();
+        self.accepted(member, id).await
+    }
+}
+
+/// PRD §8.6, §12.4: evidence that waits for a dispute to end is not everybody's to end. The
+/// worker is no party that may resolve one, and the third member knows the request by its header
+/// alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_party_closes_a_request_for_the_others() {
+    let life = Life::new().await;
+    life.admit_newcomer().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(211, Some(life.f.members[1].principal())).await;
+    life.answer(request, b"done").await;
+    let trigger = Some(BurnTrigger::OnDisputeClose);
+    let evidence = life.about(0, request, "evidence", trigger, None).await;
+    assert!(life.read(2, evidence).await.is_ok());
+    for change in [
+        rtk_proto::StateChange::Dispute,
+        rtk_proto::StateChange::ResolveDispute,
+    ] {
+        life.about(1, request, "closing it for you", None, Some(change))
+            .await;
+    }
+    for member in 0..3 {
+        assert!(life.read(member, evidence).await.is_ok(), "member {member}");
+    }
+    assert!(life.host(evidence).await.is_some());
+    // The requester's word ends it.
+    life.about(
+        0,
+        request,
+        "settled",
+        None,
+        Some(rtk_proto::StateChange::ResolveDispute),
+    )
+    .await;
+    life.gone(2, evidence).await;
+    until(async || life.host(evidence).await.is_none()).await;
+    life.close().await;
+}
+
+/// PRD §8.1, §8.4: `on-operational-close` is for what goes into a request, not for what comes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_outlives_the_close_that_burns_its_inputs() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
+    let request = life.ask(212, None).await;
+    let trigger = Some(BurnTrigger::OnOperationalClose);
+    let input = life.about(0, request, "an input", trigger, None).await;
+    let result = life.answer(request, b"the answer").await;
+    for member in 0..2 {
+        life.gone(member, input).await;
+        assert!(life.read(member, result).await.is_ok(), "member {member}");
+    }
+    until(async || life.host(input).await.is_none()).await;
+    assert!(life.host(result).await.is_some());
+    life.close().await;
+}
+
+/// PRD §8.1: a closure the sequencer cannot burn by deletes at the members when it happens,
+/// whether or not anybody reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(213, None).await;
+    let trigger = Some(BurnTrigger::OnOperationalClose);
+    let input = life.about(0, request, "an input", trigger, None).await;
+    completed(
+        life.api[0]
+            .call::<ops::RequestForceClose>(&RequestRef {
+                space: life.space(),
+                request,
+            })
+            .await,
+    );
+    for member in &life.f.members[..2] {
+        until(async || member.endpoint().erasure(input).await.unwrap() != rtk_sdk::Erasure::Held)
+            .await;
+    }
     life.close().await;
 }
 
