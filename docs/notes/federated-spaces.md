@@ -16,7 +16,7 @@ Brokers of different orgs peer over mutually authenticated TLS, with each other'
 
 The first column is read from the code at `e03d2123`, not from a run.
 
-A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9). The answer to `rtk dm` covers a stranger and a person at another broker alike, because the broker cannot tell them apart. It still names the proposal that carries the invitation another way. With the shipped programs the third case does not occur, because of gap 2.
+A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9). The answer to `rtk dm` covers a stranger and a person at another broker alike, because the broker cannot tell them apart. It still names the proposal that carries the invitation another way. With the shipped programs the third case does not occur, because of gap 2. A join link made at another broker is refused with `target-mismatch` before anything is exchanged (`rtkd-core/src/ops/link.rs`).
 
 `rtk-e2e/tests/across_brokers.rs` tests the first two with shipped daemons and two peering brokers. `rtk-e2e/tests/federated_space.rs` tests the third, beside a control in which members of two orgs share a space at one broker.
 
