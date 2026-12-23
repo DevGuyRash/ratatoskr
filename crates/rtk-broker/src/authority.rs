@@ -18,8 +18,7 @@ use crate::error::{BrokerError, BrokerResult};
 use crate::journal::{card_key, visibility_key};
 use crate::session::Sessions;
 use crate::wire::{
-    AuthorityAck, CardAck, CardPublish, CardUnlist, ConsentFilterSubmit, RevokeSubmit, decode,
-    encode,
+    AuthorityAck, CardAck, CardState, CardUnlist, ConsentFilterSubmit, RevokeSubmit, decode, encode,
 };
 
 /// This broker's lease on a non-space scope, acquiring it (and fencing the authority journal) on
@@ -643,7 +642,29 @@ where
         .set(CardSubject::Principal(principal), card);
 }
 
-/// Publish or update the caller's own card. A first publication (or one after unlisting) lists
+/// The caller's own listing, whether or not the directory shows it.
+pub(crate) async fn card_state<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+) -> BrokerResult<CardState>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (visibility, stored) = principal_listing(shared, caller.principal).await?;
+    Ok(CardState {
+        listed: visibility == Discoverability::Listed,
+        availability_editable_at: stored.as_ref().map(|stored| {
+            stored
+                .availability_changed_at
+                .saturating_add(AVAILABILITY_CHANGE)
+        }),
+        card: stored.map(|stored| stored.card),
+    })
+}
+
+/// Publish the caller's own card, or with `list` unset only edit the card of a listed principal,
+/// which never lists it. A first publication (or one after unlisting) lists
 /// the principal: not for a probationary identity (§13.3), within the card-creation rate per
 /// identity and org, as a visibility change committed journal-first together with the card and its availability history.
 /// Every publication needs a higher version than the last (an identical resubmission is a
@@ -652,14 +673,14 @@ where
 pub(crate) async fn publish_card<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
-    submit: CardPublish,
+    card: rtk_proto::Signed<rtk_proto::Card>,
+    list: bool,
 ) -> BrokerResult<CardAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let card = submit.card;
     let statement = &card.statement;
     if statement.subject != CardSubject::Principal(caller.principal)
         || statement.owner != caller.principal
@@ -678,6 +699,9 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let (visibility, stored) = principal_listing(shared, caller.principal).await?;
+    if !list && visibility != Discoverability::Listed {
+        return Err(BrokerError::not_found());
+    }
     let retry = stored.as_ref().is_some_and(|stored| stored.card == card);
     let availability_changed_at = match &stored {
         Some(stored) if retry => stored.availability_changed_at,
