@@ -684,7 +684,7 @@ fn record(
         return Err(Outcome::PolicyDenied.into());
     }
     let facts = crate::facts::load(ctx.tx, sender)?.ok_or(Outcome::NotAdmitted)?;
-    let devices = facts.device_set_with_trust(at, &ctx.inner.trust)?;
+    let devices = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proof.proposal,
         &proof.confirmation,

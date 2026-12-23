@@ -751,16 +751,17 @@ async fn base(report: &mut Report) {
     broker.arg(&config).env_clear();
     let broker = Process::spawn(broker, &env.path("captures"), "broker");
     let address = listening(&broker);
-    // A later part finds it at the same address.
-    let settings = fs::read_to_string(&config).unwrap();
-    fs::write(
-        &config,
-        settings.replace(
-            "listen = \"127.0.0.1:0\"",
-            &format!("listen = \"{address}\""),
-        ),
-    )
-    .unwrap();
+    // A later part finds it at the same address, with the principals it already knows.
+    let settings: String = fs::read_to_string(&config)
+        .unwrap()
+        .lines()
+        .map(|line| match line.split(" = ").next() {
+            Some("listen") => format!("listen = \"{address}\"\n"),
+            Some("bootstrap_kt") => "bootstrap_kt = []\n".into(),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    fs::write(&config, settings).unwrap();
     let mut brokers = Vec::new();
     for (service, member) in ["endpoint", "bridge-slack"].iter().zip(&members) {
         let path = env.path(&format!("{service}.broker"));
