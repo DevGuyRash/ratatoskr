@@ -351,6 +351,24 @@ impl PrincipalFacts {
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| &proof.lookup.entry.attributes)
+            .filter_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::Handle(binding)
+                    if binding.principal == self.principal()
+                        && binding.status == rtk_kt::HandleStatus::Active =>
+                {
+                    Some(binding.handle.as_str())
+                }
+                _ => None,
+            })
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
