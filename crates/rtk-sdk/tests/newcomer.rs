@@ -704,6 +704,46 @@ async fn a_newcomer_counts_a_role_whose_editor_left_since() {
     t.close(vec![c, e]).await;
 }
 
+/// Carol met the editor before it had the device that wrote the role, and it left since. What she
+/// holds of it grows by what the others know (§4.3), and the role counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_from_a_device_its_editor_added_since() {
+    let t = team(10_141).await;
+    let (mut editor, e) = person(&t, 10_144, &[&t.alice, &t.bob]).await;
+    t.admit(&editor).await;
+    let known = editor.facts.clone();
+    let tablet = editor.link_device(&t.pki, 10_145).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &tablet).await;
+    }
+    let tc = BrokerClient::start(tablet.endpoint.clone(), t.broker.connector());
+    tc.connected(WAIT).await.unwrap();
+    t.admit(&tablet).await;
+    let all = [&t.alice, &t.bob, &editor, &tablet];
+    let editors = write("editors", 0, &["role:create"], &[editor.principal]);
+    t.role(RoleMutation::Create, editors, &all).await;
+    common::confirm_growth(&tablet, t.space).await;
+    let caller = write("caller", 0, &["call:start"], &[t.bob.principal]);
+    let id = tablet
+        .endpoint
+        .write_role(t.space, caller, RoleMutation::Create)
+        .await
+        .unwrap();
+    tc.wait_accepted(id, WAIT).await.unwrap();
+    t.caught_up(&all).await;
+    for device in [tablet.device, editor.device] {
+        let removal = t.alice.endpoint.remove_device(t.space, device).await;
+        t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    }
+    let (carol, c) = carol_of(&t, 10_143).await;
+    carol.endpoint.record_principal(known).await.unwrap();
+    t.admit(&carol).await;
+    assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
+    t.confirmed(&carol).await;
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
+    t.close(vec![c, e, tc]).await;
+}
+
 /// The policy bundle in force may be the work of a member that no longer administers the space.
 /// Its signature shows who wrote it; that it could then is what the members' log showed them, so
 /// it keeps nobody out who is admitted later.
@@ -1257,6 +1297,26 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
         )
         .await;
     assert_eq!(refused, Err(Outcome::HeaderMismatch));
+    // The sequencer orders commits by what the header says, so a change says that it is one.
+    let role = new_role(&t, "unannounced", &t.bob, &t.bob);
+    let refused = t
+        .bob_sends(
+            ROLE,
+            role,
+            |draft| {
+                draft.request = Some(rtk_sdk::RequestHeader {
+                    request_id: rtk_types::RequestId::from_bytes([8; 16]),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Inform,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            },
+            |_| {},
+        )
+        .await;
+    assert_eq!(refused, Err(Outcome::HeaderMismatch));
     t.agree(&everyone).await;
     assert_eq!(
         t.alice.endpoint.role_records(t.space).await.unwrap().len(),
@@ -1626,12 +1686,17 @@ async fn an_expelled_member_returns_without_what_it_held() {
     t.close(vec![c, e]).await;
 }
 
-/// The host hands Carol a control without its content. She may be behind, says so, and vouches for
-/// nothing. If it was a role, the next anchor stops her and nobody else; if it was nothing of the
+/// The host hands Carol a control without its content, or damaged. She may be behind, says so, and
+/// vouches for nothing. If it was a role, the next anchor stops her and nobody else; if it was nothing of the
 /// state, that anchor settles it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_kept_from_a_control_blames_nobody() {
-    for (seed, role) in [(10_061, true), (10_071, false)] {
+    for (seed, role, damaged) in [
+        (10_061, true, false),
+        (10_071, false, false),
+        (10_151, true, true),
+        (10_161, false, true),
+    ] {
         let t = team(seed).await;
         let (carol, c) = carol_of(&t, seed + 2).await;
         t.with_an_editor(&carol).await;
@@ -1656,7 +1721,10 @@ async fn a_member_kept_from_a_control_blames_nobody() {
         for mut item in t.broker.log(t.space).await {
             if item.annotation.statement.seq > from {
                 if item.annotation.statement.seq == withheld {
-                    item.mls.clear();
+                    match item.mls.last_mut() {
+                        Some(byte) if damaged => *byte ^= 1,
+                        _ => item.mls.clear(),
+                    }
                 }
                 carol.endpoint.process_delivery(item).await.unwrap();
             }
@@ -2105,4 +2173,756 @@ async fn a_newcomer_that_asks_reaches_the_holders_that_were_not_expected_to_answ
     q.close().await;
     t.b = None;
     t.close(vec![c]).await;
+}
+
+/// The org's root changes hands: the statement that says so, the key the org re-certified under the
+/// new root, and that root.
+fn rotated_root(
+    pki: &Pki,
+    seed: u64,
+) -> (
+    rtk_sdk::OrgRootStatement,
+    rtk_identity::IdentityAuthorityKeyCertificate,
+    rtk_crypto::SigningKey,
+) {
+    rotated_root_since(pki, seed, pki.authority_cert.issued_at)
+}
+
+/// [`rotated_root`], where the authority's certificate under the new root begins at `since`.
+fn rotated_root_since(
+    pki: &Pki,
+    seed: u64,
+    since: rtk_types::Timestamp,
+) -> (
+    rtk_sdk::OrgRootStatement,
+    rtk_identity::IdentityAuthorityKeyCertificate,
+    rtk_crypto::SigningKey,
+) {
+    let now = pki.now();
+    let root = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(seed),
+        rtk_crypto::KeyClass::OrgRoot,
+    );
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        since,
+        now.saturating_add(DurationMs::from_days(30)),
+        &root,
+    )
+    .unwrap();
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+            authorities: vec![authority.clone()],
+        },
+        &pki.root,
+        &root,
+    )
+    .unwrap();
+    rotation.add_signer(&pki.authority).unwrap();
+    let statement = rtk_sdk::OrgRootStatement::Rotation { rotation };
+    (statement, authority, root)
+}
+
+/// `member`'s posture as it is, signed anew under `root`.
+async fn posture_under(
+    member: &Member,
+    root: &rtk_crypto::SigningKey,
+) -> Signed<rtk_sdk::MemberPosture> {
+    let signed = member.endpoint.posture(member.device).await.unwrap();
+    let mut posture = signed.unwrap().statement;
+    posture.generation = Generation(posture.generation.0 + 1);
+    Signed::sign(posture, root).unwrap()
+}
+
+/// Members learn that an org's root rotated at different times (§18.6). Bob hears of it in another
+/// space. What Alice confers under the posture the old root signed counts at both, and so does what
+/// Bob confers under one the new root signed, because he tells the space of the new root first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_rotation_only_some_have_heard_of_parts_nobody() {
+    let t = team(10_101).await;
+    let (statement, _, root) = rotated_root(&t.pki, 10_109);
+    let (erin, e) = person(&t, 10_104, &[&t.bob]).await;
+    let elsewhere = erin
+        .endpoint
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&t.pki, &erin, &e, &t.bob, elsewhere).await;
+    erin.endpoint.relay_org_root(statement).await.unwrap();
+    let live = async |member: &Member| {
+        let root = member.endpoint.org_root(t.pki.org).await.unwrap();
+        root.generation()
+    };
+    eventually(&t.bob.endpoint, || async { live(&t.bob).await == 1 }).await;
+    assert_eq!(live(&t.alice).await, 0);
+
+    let both = [&t.alice, &t.bob];
+    let editors = write(
+        "editors",
+        0,
+        &["role:create", "role:edit"],
+        &[t.bob.principal],
+    );
+    t.role(RoleMutation::Create, editors, &both).await;
+    t.agree(&both).await;
+
+    // Bob has no posture of hers under the root he knows until the org signs one.
+    let confer = async || {
+        let write = write("deputies", 0, &["role:edit"], &[t.alice.principal]);
+        t.bob
+            .endpoint
+            .write_role(t.space, write, RoleMutation::Create)
+            .await
+    };
+    assert_eq!(
+        confer().await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    let posture = posture_under(&t.alice, &root).await;
+    t.bob.endpoint.record_posture(posture).await.unwrap();
+    let id = confer().await.unwrap();
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    t.agree(&both).await;
+    assert_eq!(live(&t.alice).await, 1);
+    let deputies = t.alice.endpoint.role_record(t.space, "deputies".into());
+    assert_eq!(deputies.await.unwrap().version, Generation(1));
+    for member in both {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+        assert!(t.is_confirmed(member).await);
+    }
+    t.close(vec![e]).await;
+}
+
+/// Carol was installed after the rotation and knows only the new root. A posture the old one signed
+/// is one she cannot judge, and the others can: she says that she may be behind, and stops alone
+/// when that turns out to be so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_cannot_judge_a_posture_blames_nobody() {
+    let mut t = team(10_111).await;
+    let (statement, authority, root) = rotated_root(&t.pki, 10_119);
+    let before = t.bob.endpoint.posture(t.bob.device).await.unwrap().unwrap();
+    t.alice.endpoint.relay_org_root(statement).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.pki.root = root;
+    t.pki.authority_cert = authority.clone();
+    for member in [&mut t.alice, &mut t.bob] {
+        let posture = posture_under(member, &t.pki.root).await;
+        member.endpoint.record_posture(posture).await.unwrap();
+        member.facts.authority = authority.clone();
+    }
+    introduce(&t.alice, &t.bob).await;
+    let (carol, c) = carol_of(&t, 10_113).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+
+    #[derive(serde::Serialize)]
+    struct Conferral<T, P> {
+        statement: T,
+        postures: Vec<P>,
+    }
+    let edit = RoleEdit {
+        space: t.space,
+        editor: t.alice.principal,
+        issuer: t.alice.device,
+        issued_at: t.alice.endpoint.now(),
+        role: "editors".into(),
+        version: Generation(1),
+        rights: rights(&["role:edit"]),
+        constraints: BTreeSet::new(),
+        holders: BTreeSet::from([t.bob.principal]),
+        parents: Vec::new(),
+        expires: None,
+        mutation: RoleMutation::Create,
+        reason: "under the posture from before".into(),
+        authority_generation: Generation(1),
+        stop: BTreeSet::new(),
+    };
+    let body = rtk_codec::to_vec(&Conferral {
+        statement: Signed::sign(edit, &device_key(&t.alice)).unwrap(),
+        postures: vec![before],
+    })
+    .unwrap();
+    let id = t.send_raw(&t.alice, ROLE, body).await;
+    let seq = t.a.wait_accepted(id, WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    t.agree(&[&t.alice, &t.bob]).await;
+    assert_eq!(
+        carol.endpoint.state_confirmation(t.space).await.unwrap(),
+        StateConfirmation::Unchecked {
+            source: carol.principal,
+            since: seq
+        }
+    );
+    let (dave, d) = person(&t, 10_114, &[&t.alice, &t.bob, &carol]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    t.contradicted(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &dave]).await;
+    for member in [&t.alice, &t.bob, &dave] {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![c, d]).await;
+}
+
+/// Carol is removed and invited again (§4.3). The device she had joins as a new member does: with
+/// default rights, no trace of what it had queued for the members of that time, and a sender chain
+/// everybody can follow. The Welcome from before her removal admits her to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_device_joins_the_same_space_again() {
+    let t = team(10_121).await;
+    let (carol, c) = carol_of(&t, 10_123).await;
+    let invitation = t.invitation(&carol).await;
+    let (_, first) = t.welcome(&carol, invitation).await;
+    carol.endpoint.accept_welcome(first.clone()).await.unwrap();
+    t.confirmed(&carol).await;
+    let everyone = [&t.alice, &t.bob, &carol];
+    common::confirm_growth(&t.bob, t.space).await;
+    let role = write("editors", 0, &["role:create"], &[carol.principal]);
+    t.role(RoleMutation::Create, role, &everyone).await;
+    let thread = carol
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let say = async |text: &str| {
+        carol
+            .endpoint
+            .send_text(t.space, thread, text.into())
+            .await
+            .unwrap()
+    };
+    let said = say("before").await;
+    c.wait_accepted(said, WAIT).await.unwrap();
+
+    c.close().await;
+    let unsent = say("never sent").await;
+    let removal = t.alice.endpoint.remove_device(t.space, carol.device).await;
+    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    let from = t.info_cursor(&carol).await;
+    for item in t.broker.log(t.space).await {
+        if item.annotation.statement.seq > from {
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(t.state(&carol).await, SpaceState::Removed);
+    assert!(carol.endpoint.accept_welcome(first).await.is_err());
+
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.agree(&everyone).await;
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    let view = t.bob.endpoint.authority_view(t.space, carol.principal);
+    assert!(view.await.unwrap().roles.is_empty());
+    assert_eq!(
+        carol.endpoint.outbox_status(unsent).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted)
+    );
+    let said = say("after").await;
+    c.wait_accepted(said, WAIT).await.unwrap();
+    let message = carol.endpoint.sent_ref(said).await.unwrap();
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.body(message).await.is_ok()
+        })
+        .await;
+    }
+    // The members compare sender chains too, and hers is the same at everybody.
+    let (_dave, d) = t.digests_agree(10_124, &everyone).await;
+    for member in everyone {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![c, d]).await;
+}
+
+/// Carol knows who Alice is, and never got the org's word on where Alice keeps her keys. Alice's
+/// right to invite needs it (§25 F1), so her admission of Dave presents it: Carol follows a commit
+/// everybody else accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_without_the_admitters_posture_follows_its_admissions() {
+    let t = team(10_131).await;
+    let (carol, c) = person(&t, 10_133, &[]).await;
+    for member in [&t.alice, &t.bob] {
+        let facts = member.facts.clone();
+        carol.endpoint.record_principal(facts).await.unwrap();
+        let facts = carol.facts.clone();
+        member.endpoint.record_principal(facts).await.unwrap();
+    }
+    assert_eq!(carol.endpoint.posture(t.alice.device).await.unwrap(), None);
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+
+    let (dave, d) = person(&t, 10_134, &[&t.alice, &t.bob]).await;
+    let facts = dave.facts.clone();
+    carol.endpoint.record_principal(facts).await.unwrap();
+    dave.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol, &dave]).await;
+    for member in [&t.alice, &t.bob, &carol, &dave] {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    let info = carol.endpoint.space_info(t.space).await.unwrap();
+    assert!(info.devices.contains(&dave.device));
+    t.close(vec![c, d]).await;
+}
+
+/// The host keeps one control of Alice's from Bob and one of Bob's from Alice, so nobody is left who
+/// missed nothing. They hold the same state all the same: each confirms whom the other admits, and
+/// once they tell each other what they miss both are sure again. If one of the two was a role, they
+/// hold different states and cannot know who is behind: they stay unsure, and nobody is accused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_that_each_missed_a_control_settle_it_between_them() {
+    for (seed, role) in [(10_171, false), (10_181, true)] {
+        let clock = clock_at(0);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        t.away().await;
+        let hers = if role {
+            let write = write("unheard", 0, &["send"], &[t.alice.principal]);
+            t.role(RoleMutation::Create, write, &[&t.alice]).await;
+            t.info_cursor(&t.alice).await
+        } else {
+            aside(&t, &t.alice).await
+        };
+        let spare = t.alice_away(seed + 5).await;
+        deliver_altered(&t, &t.bob, &[hers], withhold).await;
+        t.back().await;
+        let his = aside(&t, &t.bob).await;
+        t.away().await;
+        deliver_altered(&t, &t.alice, &[his], withhold).await;
+        t.alice_back(spare).await;
+        t.back().await;
+        for member in [&t.alice, &t.bob] {
+            assert!(!t.is_confirmed(member).await);
+        }
+
+        let (carol, c) = carol_of(&t, seed + 3).await;
+        t.admit(&carol).await;
+        if !role {
+            t.confirmed(&carol).await;
+        }
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        clock.advance(DurationMs::from_mins(6));
+        t.ask(&[(&t.alice, &t.a), (&t.bob, t.b.as_ref().unwrap())])
+            .await;
+        if role {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+            assert!(!t.is_confirmed(&t.bob).await);
+            assert!(!t.is_confirmed(&carol).await);
+        } else {
+            for member in [&t.alice, &t.bob, &carol] {
+                t.confirmed(member).await;
+            }
+        }
+        for member in [&t.alice, &t.bob, &carol] {
+            assert_eq!(t.state(member).await, SpaceState::Active);
+        }
+        t.close(vec![c]).await;
+    }
+}
+
+/// Mallory, who may only send, seals a control so that it opens for nobody, and is removed. The
+/// members cannot tell that from one the host damaged. It costs them nothing: whoever joins next is
+/// confirmed, they are sure of each other once they compared, and they stop asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_that_opens_for_nobody_stops_no_vouching() {
+    let clock = clock_at(0);
+    let mut t = team_on(Pki::new(clock.clone()), 10_191).await;
+    let (mallory, m) = person(&t, 10_194, &[&t.alice, &t.bob]).await;
+    t.admit(&mallory).await;
+    t.confirmed(&mallory).await;
+    t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+    t.away().await;
+    let spare = t.alice_away(10_196).await;
+    let garbage = aside(&t, &mallory).await;
+    for member in [&t.alice, &t.bob] {
+        deliver_altered(&t, member, &[garbage], damage).await;
+    }
+    t.alice_back(spare).await;
+    t.back().await;
+    let removal = t.alice.endpoint.remove_device(t.space, mallory.device);
+    t.a.wait_accepted(removal.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    assert!(!t.is_confirmed(&t.bob).await);
+
+    let (carol, c) = carol_of(&t, 10_193).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    clock.advance(DurationMs::from_mins(6));
+    let clients = [(&t.alice, &t.a), (&t.bob, t.b.as_ref().unwrap())];
+    t.ask(&clients).await;
+    for member in [&t.alice, &t.bob, &carol] {
+        t.confirmed(member).await;
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    clock.advance(DurationMs::from_mins(60));
+    for (member, _) in clients {
+        let again = member.endpoint.request_state_confirmations().await;
+        assert!(again.unwrap().is_empty());
+    }
+    t.close(vec![c, m]).await;
+}
+
+/// Bob never got a role of Alice's and admits Dave, whom he hands the state he has. When Alice
+/// says what the state is, both stop, and neither holds anything against anybody: Dave was told what
+/// Bob missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_admitter_missed_is_no_lie_of_its() {
+    let mut t = team(10_201).await;
+    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob])
+        .await;
+    t.away().await;
+    let write = write("unheard", 0, &["send"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, write, &[&t.alice]).await;
+    let missing = t.info_cursor(&t.alice).await;
+    deliver_altered(&t, &t.bob, &[missing], withhold).await;
+    t.back().await;
+    let (dave, d) = person(&t, 10_204, &[&t.alice, &t.bob]).await;
+    let invitation = t.bob.endpoint.invite(t.space, dave.principal).await;
+    let JoinDecision::Offer(offer) = dave
+        .endpoint
+        .consider_invitation(invitation.unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("Dave's manifest allows the join");
+    };
+    let pending = t.bob.endpoint.admit(*offer).await.unwrap();
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = t.bob.endpoint.welcome(pending).await.unwrap();
+    dave.endpoint.accept_welcome(welcome).await.unwrap();
+    for member in [&t.bob, &dave] {
+        t.contradicted(member).await;
+        let reasons = member.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["missing-control"]);
+    }
+    assert_eq!(t.state(&t.alice).await, SpaceState::Active);
+    t.close(vec![d]).await;
+}
+
+/// The host keeps the admission data of an Add from Carol. She cannot judge the commit that rests on
+/// it, and that is no fault of whoever made it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_whose_inputs_were_withheld_is_not_called_invalid() {
+    let t = team(10_211).await;
+    let (carol, c) = carol_of(&t, 10_213).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+    let (dave, d) = person(&t, 10_214, &[&t.alice, &t.bob, &carol]).await;
+    let from = t.info_cursor(&carol).await;
+    let added = t.admit(&dave).await;
+    let before: Vec<_> = (from.0 + 1..added.0).map(Seq).collect();
+    deliver_altered(&t, &carol, &before, withhold).await;
+    assert_eq!(t.state(&carol).await, SpaceState::Contradicted);
+    let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+    assert_eq!(reasons, ["missing-control"]);
+    t.confirmed(&dave).await;
+    t.close(vec![d]).await;
+}
+
+/// Bob gives up the role that lets him invite and admits somebody before anybody heard of either.
+/// Everybody else would judge the admission after the change, so his endpoint does not make it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_its_holder_is_giving_up_admits_nobody() {
+    let mut t = team(10_221).await;
+    let both = [&t.alice, &t.bob];
+    let hire = write("hire", 0, &["invite", "role:edit"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &both).await;
+    let (carol, c) = carol_of(&t, 10_223).await;
+    let invitation = t.bob.endpoint.invite(t.space, carol.principal).await;
+    let decision = carol.endpoint.consider_invitation(invitation.unwrap());
+    let JoinDecision::Offer(offer) = decision.await.unwrap() else {
+        panic!("Carol's manifest allows the join");
+    };
+    t.away().await;
+    let less = write("hire", 1, &["role:edit"], &[t.bob.principal]);
+    t.bob
+        .endpoint
+        .write_role(t.space, less, RoleMutation::Edit)
+        .await
+        .unwrap();
+    let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    t.back().await;
+    t.agree(&[&t.alice, &t.bob]).await;
+    let (_dave, d) = t.digests_agree(10_224, &[&t.alice, &t.bob]).await;
+    t.close(vec![c, d]).await;
+}
+
+/// Bob may invite through a grant, and replaces the authority of the space, which ends every grant
+/// from before (§12.2). Until that is sequenced his endpoint makes no admission that rests on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_its_holder_is_ending_admits_nobody() {
+    let mut t = team(10_271).await;
+    let both = [&t.alice, &t.bob];
+    let editors = write("editors", 0, &["role:edit"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, editors, &both).await;
+    let until = t.alice.endpoint.now();
+    let until = until.saturating_add(DurationMs::from_mins(30));
+    t.alice
+        .endpoint
+        .issue_grant(
+            t.space,
+            t.bob.principal,
+            t.bob.endpoint.device_key(),
+            rights(&["invite"]),
+            until,
+            None,
+        )
+        .await
+        .unwrap();
+    let (carol, c) = carol_of(&t, 10_273).await;
+    eventually(&t.bob.endpoint, || async {
+        t.bob
+            .endpoint
+            .invite(t.space, carol.principal)
+            .await
+            .is_ok()
+    })
+    .await;
+    let invitation = t.bob.endpoint.invite(t.space, carol.principal).await;
+    let decision = carol.endpoint.consider_invitation(invitation.unwrap());
+    let JoinDecision::Offer(offer) = decision.await.unwrap() else {
+        panic!("Carol's manifest allows the join");
+    };
+    t.away().await;
+    let same = write("editors", 1, &["role:edit"], &[t.bob.principal]);
+    t.bob
+        .endpoint
+        .write_role(t.space, same, RoleMutation::ReplaceAuthority)
+        .await
+        .unwrap();
+    let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    t.back().await;
+    t.agree(&[&t.alice, &t.bob]).await;
+    t.close(vec![c]).await;
+}
+
+/// The editor of a role left, and its credential has run out since. The role still counts, so
+/// nobody who joins is refused for it (§4.2, §4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_of_somebody_whose_credential_ran_out() {
+    counts_a_departed_editor(10_231, None).await;
+}
+
+/// The same after the org's root rotated too, whether the rotation certified the authority's key
+/// again or gave it up (§18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_from_before_a_root_rotation() {
+    counts_a_departed_editor(10_251, Some(true)).await;
+    counts_a_departed_editor(10_261, Some(false)).await;
+}
+
+/// `rotated`: whether the org's root rotates before the newcomer joins, and then whether it
+/// certifies the authority of the editor again, from then on, or gives that authority up.
+async fn counts_a_departed_editor(seed: u64, rotated: Option<bool>) {
+    let clock = clock_at(-60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let mut editor = Member::enroll(&t.pki, seed + 3, PrincipalKind::Human).await;
+    let mut credential = editor.facts.credential.statement.clone();
+    credential.expiry = t.pki.now().saturating_add(DurationMs::from_mins(30));
+    if rotated == Some(false) {
+        let former = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(seed + 8),
+            rtk_crypto::KeyClass::IdentityAuthority,
+        );
+        editor.facts.authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+            t.pki.org,
+            former.verifying_key(),
+            t.pki.authority_cert.issued_at,
+            t.pki.authority_cert.expiry,
+            &t.pki.root,
+        )
+        .unwrap();
+        editor.facts.credential = Signed::sign(credential, &former).unwrap();
+    } else {
+        editor.facts.credential = Signed::sign(credential, &t.pki.authority).unwrap();
+    }
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &editor).await;
+    }
+    let e = BrokerClient::start(editor.endpoint.clone(), t.broker.connector());
+    e.connected(WAIT).await.unwrap();
+    t.admit(&editor).await;
+    let all = [&t.alice, &t.bob, &editor];
+    let editors = write("editors", 0, &["role:create"], &[editor.principal]);
+    t.role(RoleMutation::Create, editors, &all).await;
+    let caller = write("caller", 0, &["call:start"], &[t.bob.principal]);
+    let written = editor
+        .endpoint
+        .write_role(t.space, caller, RoleMutation::Create);
+    e.wait_accepted(written.await.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&all).await;
+    let removal = t.alice.endpoint.remove_device(t.space, editor.device);
+    t.a.wait_accepted(removal.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_mins(31));
+    let (carol, c) = carol_of(&t, seed + 2).await;
+    if rotated.is_some() {
+        let (statement, _, root) = rotated_root_since(&t.pki, seed + 9, t.pki.now());
+        t.alice.endpoint.relay_org_root(statement).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        let posture = posture_under(&t.alice, &root).await;
+        t.alice.endpoint.record_posture(posture).await.unwrap();
+    }
+    t.admit(&carol).await;
+    if rotated.is_some() {
+        let root = carol.endpoint.org_root(t.pki.org).await.unwrap();
+        assert_eq!(root.generation(), 1);
+    }
+    assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
+    t.confirmed(&carol).await;
+    t.close(vec![c, e]).await;
+}
+
+/// The org's root rotated before Carol joined, and nobody told her. The members do, with the state
+/// they hand her, so she can judge what they admit under the new root (§18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_is_told_how_the_org_root_changed() {
+    let t = team(10_241).await;
+    let (carol, c) = carol_of(&t, 10_243).await;
+    let (statement, _, root) = rotated_root(&t.pki, 10_249);
+    t.alice.endpoint.relay_org_root(statement).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    let posture = posture_under(&t.alice, &root).await;
+    t.alice.endpoint.record_posture(posture).await.unwrap();
+    let generation = async |member: &Member| {
+        let root = member.endpoint.org_root(t.pki.org).await.unwrap();
+        root.generation()
+    };
+    assert_eq!(generation(&carol).await, 0);
+    t.admit(&carol).await;
+    assert_eq!(generation(&carol).await, 1);
+    t.confirmed(&carol).await;
+    let (dave, d) = person(&t, 10_244, &[&t.bob, &carol]).await;
+    let facts = dave.facts.clone();
+    t.alice.endpoint.record_principal(facts).await.unwrap();
+    let facts = t.alice.facts.clone();
+    dave.endpoint.record_principal(facts).await.unwrap();
+    t.admit(&dave).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol, &dave]).await;
+    let info = carol.endpoint.space_info(t.space).await.unwrap();
+    assert!(info.devices.contains(&dave.device));
+    t.close(vec![c, d]).await;
+}
+
+/// The host hands Carol a role under a broker's annotation that does not fit it: one of an earlier
+/// sequencer generation, or one that names another header. She refuses it and goes on, and knows that
+/// something was there which she did not get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_the_broker_misdescribes_is_missed() {
+    for (seed, fenced) in [(10_251, true), (10_261, false)] {
+        let t = team(seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.with_an_editor(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let role = new_role(&t, "unheard", &t.bob, &t.bob);
+        let withheld = t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap();
+        let from = t.info_cursor(&carol).await;
+        for mut item in t.broker.log(t.space).await {
+            let mut annotation = item.annotation.statement.clone();
+            if annotation.seq <= from {
+                continue;
+            }
+            if annotation.seq == withheld {
+                if fenced {
+                    annotation.generation = Generation(0);
+                } else {
+                    annotation.header_digest = rtk_types::HeaderDigest::from_bytes([9; 32]);
+                }
+                item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+        assert!(t.info_cursor(&carol).await >= withheld);
+        assert_eq!(
+            carol.endpoint.state_confirmation(t.space).await.unwrap(),
+            StateConfirmation::Unchecked {
+                source: carol.principal,
+                since: withheld
+            }
+        );
+        t.close(vec![]).await;
+    }
+}
+
+impl Team {
+    /// Alice's connection is cut. The client of a person in no space stands in for hers.
+    async fn alice_away(&mut self, seed: u64) -> Member {
+        let (other, spare) = person(self, seed, &[]).await;
+        std::mem::replace(&mut self.a, spare).close().await;
+        other
+    }
+    async fn alice_back(&mut self, _spare: Member) {
+        let a = BrokerClient::start(self.alice.endpoint.clone(), self.broker.connector());
+        a.connected(WAIT).await.unwrap();
+        std::mem::replace(&mut self.a, a).close().await;
+    }
+    /// Each asks the others whether it is behind, if it has reason to.
+    async fn ask(&self, members: &[(&Member, &BrokerClient)]) {
+        for (member, client) in members {
+            let asked = member.endpoint.request_state_confirmations().await;
+            for id in asked.unwrap() {
+                client.wait_accepted(id, WAIT).await.unwrap();
+            }
+        }
+    }
+}
+
+/// `member` sends a control that is nothing of the space's state; where it was sequenced.
+async fn aside(t: &Team, member: &Member) -> Seq {
+    let before = t.broker.log(t.space).await.len();
+    member
+        .endpoint
+        .create_thread(t.space, "aside".into())
+        .await
+        .unwrap();
+    eventually(&member.endpoint, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    t.caught_up(&[member]).await;
+    t.info_cursor(member).await
+}
+
+fn withhold(mls: &mut Vec<u8>) {
+    mls.clear();
+}
+fn damage(mls: &mut Vec<u8>) {
+    *mls.last_mut().unwrap() ^= 1;
+}
+/// `member`, whose client is stopped, is handed everything it has not applied, those `at` altered.
+async fn deliver_altered(t: &Team, member: &Member, at: &[Seq], alter: fn(&mut Vec<u8>)) {
+    let from = t.info_cursor(member).await;
+    for mut item in t.broker.log(t.space).await {
+        let seq = item.annotation.statement.seq;
+        if seq > from {
+            if at.contains(&seq) {
+                alter(&mut item.mls);
+            }
+            member.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
 }

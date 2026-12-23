@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
+/// What a gateway cannot control and therefore declares (§17.4).
+pub const GATEWAY_UNMEDIATED_PATH: &str =
+    "delegate fetch/model providers and their logs are outside Ratatoskr control";
 #[derive(Clone, Debug)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
@@ -92,6 +95,51 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
+        self.publish_destination(space, destination, removed).await
+    }
+
+    /// Declare that this member hands content of `space` to delegates of `class` on its own
+    /// machine (§12.5). A class stays declared once it was: a member that uses short-lived
+    /// delegates does not announce each one. `None` when it is declared already.
+    pub async fn publish_delegate_class(
+        &self,
+        space: SpaceId,
+        class: rtk_types::DelegateClass,
+    ) -> Result<Option<OutboxId>> {
+        let mut destination = Destination {
+            id: rtk_labels::inventory::DestinationId([0; 16]),
+            name: format!("local delegates of class {class}"),
+            kind: rtk_labels::inventory::DestinationKind::Delegate { class },
+            placement: rtk_labels::inventory::Placement::EndpointLocal,
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|error| SdkError::from(error.outcome()))?;
+        let id = destination.id;
+        let declared = self
+            .run(move |ctx| {
+                Ok(records(ctx, space)?.iter().any(|inventory| {
+                    let declaration = &inventory.statement.declaration.statement;
+                    declaration.device == ctx.inner.device
+                        && declaration.destinations.iter().any(|held| held.id == id)
+                }))
+            })
+            .await?;
+        if declared {
+            return Ok(None);
+        }
+        self.publish_destination(space, destination, false)
+            .await
+            .map(Some)
+    }
+
+    /// Republish this device's declaration with one destination added or removed.
+    async fn publish_destination(
+        &self,
+        space: SpaceId,
+        destination: Destination,
+        removed: bool,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let old = records(ctx, space)?.into_iter().find(|inventory| {
@@ -199,7 +247,12 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             let mut host = record.policy.labels.host_parties.clone();
             host.extend(host_parties.iter().cloned());
-            if destinations.iter().any(|d|d.placement.host_operated(&host)) { crate::space::host_export_gate(ctx,&record)?; }
+            if destinations
+                .iter()
+                .any(|d| d.placement.host_operated(&host))
+            {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }
@@ -215,28 +268,40 @@ impl Endpoint {
                     persists_plaintext_to_disk: true,
                     user_backup: false,
                     backup_includes_custodian_keys: false,
-                    unmediated_paths: vec![
-                        "delegate fetch/model providers and their logs are outside Ratatoskr control".into()
-                    ],
+                    unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
                     unknown_paths: Vec::new(),
                 },
                 ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
-                declaration.clone(), &ctx.inner.keys().verifying_key(), Seq(0), None,
-            ).map_err(|e| SdkError::from(e.outcome()))?;
+                declaration.clone(),
+                &ctx.inner.keys().verifying_key(),
+                Seq(0),
+                None,
+            )
+            .map_err(|e| SdkError::from(e.outcome()))?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys().signing(),
+                GatewayInventory {
+                    declaration,
+                    host_parties,
+                    org_attestation: None,
+                },
+                ctx.inner.keys().signing(),
             )?;
-            crate::outbox::queue(ctx, Compose::new(
-                space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: CONTROL.into(), body: rtk_codec::to_vec(&inventory)?,
-                }),
-            ))
-        }).await
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
     }
     pub async fn gateway_inventories(&self, space: SpaceId) -> Result<Vec<GatewayInventory>> {
         self.run(move |ctx| {
@@ -316,7 +381,7 @@ pub(crate) fn apply(
             .credential
             .statement
             .org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
             .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
         SequencedDeclaration::verify(
             value.declaration.clone(),

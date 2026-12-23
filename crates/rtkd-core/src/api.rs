@@ -6,6 +6,7 @@
 use crate::{
     Error, Result,
     config::{LoopbackConfig, LoopbackDecision},
+    delegates::{Delegates, Door, Live},
 };
 use axum::{
     Router,
@@ -38,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 pub mod mcp;
 
 const MAX_CONNECTIONS: usize = 64;
+/// Connections one confined delegate holds open at a time.
+const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -51,6 +54,16 @@ pub struct ApiCaller {
     /// Browser code provenance, in addition to the enrolled device's own class. An executor
     /// must not weaken a host-trusting device classification when this field is absent.
     pub frontend: Option<crate::frontend::FrontendClass>,
+    /// The kernel names root as the peer. Only an installed service admits it beside its
+    /// operator (§17.5): whoever elevated is not one of the operator's agents.
+    pub administrator: bool,
+}
+
+/// Whether root itself makes the call this task serves, on an installed service's socket.
+pub(crate) fn by_administrator() -> bool {
+    CALLER
+        .try_with(|caller| caller.administrator)
+        .unwrap_or(false)
 }
 
 tokio::task_local! {
@@ -104,7 +117,19 @@ struct AgentState {
             PathBuf,
         ),
     >,
+    /// Credentials lent to agent runs in progress. They live in memory and end with the run.
+    runs: std::collections::BTreeMap<TokenId, RunBinding>,
 }
+/// The endpoint an activated run acts for, and the class the run really has (PRD §12.6).
+#[derive(Clone)]
+pub(crate) struct RunBinding {
+    pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
+    pub state_dir: PathBuf,
+    pub class: rtk_adapters::activation::RunClass,
+}
+
+/// The most agents one installation holds.
+const MAX_AGENTS: usize = 64;
 
 /// The file that hands the owner's token to later commands of the same account, for as long as a
 /// daemon that was asked to share it runs. It is as private as the key store beside it, which
@@ -115,14 +140,17 @@ const SHARED_TOKEN: &str = "local-api.token";
 /// Removes the shared token when the daemon that wrote it stops.
 pub struct SharedToken(PathBuf);
 impl SharedToken {
+    /// Remove what a killed daemon left. One daemon owns a state directory, so whoever starts
+    /// knows that no token found here is good.
+    pub fn clear(state_dir: &FsPath) -> Result<()> {
+        match std::fs::remove_file(state_dir.join(SHARED_TOKEN)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
     pub fn publish(state_dir: &FsPath, token: &rtk_ipc::ClientToken) -> Result<Self> {
         use std::io::Write;
         let path = state_dir.join(SHARED_TOKEN);
-        // One daemon owns a state directory: what is here was left by one that was killed.
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
         let mut file = rtk_crypto::private_fs::create(&path)?;
         file.write_all(token.authorization_header().as_str().as_bytes())?;
         Ok(Self(path))
@@ -156,8 +184,30 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 
 /// The file in an agent's directory that holds the name its user calls it by on this machine.
 const AGENT_NAME: &str = "name";
-fn agent_name(directory: &FsPath) -> Option<String> {
+/// In the directory of an agent whose organization has not answered its enrollment yet.
+const ENROLLING: &str = "enrolling";
+pub(crate) fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
+}
+/// The local names of the agents of the installation in `state`.
+pub(crate) fn agent_names(
+    state: &FsPath,
+) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
+    let Ok(agents) = std::fs::read_dir(state.join("agents")) else {
+        return Default::default();
+    };
+    agents
+        .flatten()
+        .filter_map(|entry| {
+            let directory = entry.file_name().into_string().ok()?;
+            let id = if cfg!(windows) {
+                directory.replacen('-', ":", 1)
+            } else {
+                directory
+            };
+            Some((id.parse().ok()?, agent_name(&entry.path())?))
+        })
+        .collect()
 }
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
@@ -184,6 +234,43 @@ impl AgentDirectory {
             owner: Some(owner),
             ..Default::default()
         })))
+    }
+    /// Lend an agent run its own credential for `binding`'s endpoint (PRD §4.9: each agent gets
+    /// its own token). It administers nothing, and [`Self::withdraw_run`] ends it.
+    pub(crate) async fn lend_run(
+        &self,
+        tokens: &TokenRegistry,
+        binding: RunBinding,
+    ) -> Result<rtk_ipc::ClientToken> {
+        let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
+        self.0.lock().await.runs.insert(token.id(), binding);
+        Ok(token)
+    }
+    pub(crate) async fn classify_run(
+        &self,
+        token: TokenId,
+        class: rtk_adapters::activation::RunClass,
+    ) {
+        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
+            binding.class = class;
+        }
+    }
+    pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
+        self.0.lock().await.runs.remove(&token);
+        revoke_agent_token(tokens, token);
+    }
+    pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
+        self.0.lock().await.runs.get(&token).cloned()
+    }
+    /// The endpoint and state directory of every local agent.
+    pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
+            .collect()
     }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
@@ -215,36 +302,53 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
-            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
-                return Err(Error::denied("agent identity directory"));
+            // Its user repeats `rtk up --agent NAME --ticket` to finish it.
+            if entry.path().join(ENROLLING).try_exists()? {
+                continue;
             }
-            if state.agents.len() >= 64 {
-                return Err(Error::malformed("agent identity directory"));
-            }
-            let endpoint = Arc::new(
-                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation).await?,
-            );
-            let token = match endpoint
-                .endpoint()
-                .local_api_credential()
-                .await
-                .map_err(crate::ops::domain)?
-            {
-                Some(value) => {
-                    Some(tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?)?)
-                }
-                None => None,
+            // One agent that cannot open leaves the others and the daemon working.
+            let opened = if state.agents.len() >= MAX_AGENTS {
+                Err(Error::refused(Outcome::Overloaded, "local agents"))
+            } else {
+                Self::reopen(tokens, &entry, &installation).await
             };
-            if state
-                .agents
-                .insert(endpoint.principal(), (token, endpoint, entry.path()))
-                .is_some()
-            {
-                return Err(Error::denied("duplicate agent principal"));
+            let opened = opened.and_then(|(token, endpoint)| {
+                if state.agents.contains_key(&endpoint.principal()) {
+                    return Err(Error::denied("duplicate agent principal"));
+                }
+                state
+                    .agents
+                    .insert(endpoint.principal(), (token, endpoint, entry.path()));
+                Ok(())
+            });
+            if let Err(error) = opened {
+                let name = agent_name(&entry.path());
+                tracing::warn!(directory = %entry.path().display(), name = name.as_deref().unwrap_or("unnamed"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
             }
         }
         drop(state);
         Ok(directory)
+    }
+    async fn reopen(
+        tokens: &TokenRegistry,
+        entry: &std::fs::DirEntry,
+        installation: &Arc<crate::endpoint::EndpointRuntime>,
+    ) -> Result<(Option<TokenId>, Arc<crate::endpoint::EndpointRuntime>)> {
+        if !entry.file_type()?.is_dir() {
+            return Err(Error::denied("agent identity directory"));
+        }
+        let endpoint = Arc::new(
+            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation, None).await?,
+        );
+        let credential = endpoint
+            .endpoint()
+            .local_api_credential()
+            .await
+            .map_err(crate::ops::domain)?;
+        let token = credential
+            .map(|value| tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?))
+            .transpose()?;
+        Ok((token, endpoint))
     }
     /// The endpoint whose installation `runtime` is another agent of, or `None` for that
     /// endpoint itself.
@@ -319,8 +423,11 @@ impl AgentDirectory {
     }
     /// Put the operator's consent lists and any due manifest version in force at every agent.
     pub async fn apply_consent(&self, config: &crate::config::ConsentConfig) -> Result<()> {
+        let Some(founder) = self.0.lock().await.installation.clone() else {
+            return Ok(());
+        };
         for endpoint in self.endpoints().await {
-            crate::consent::apply(&endpoint, config).await?;
+            crate::consent::apply(&endpoint, &founder, config).await?;
         }
         Ok(())
     }
@@ -387,21 +494,21 @@ impl AgentDirectory {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
         if !valid_agent_name(&name) {
             return Err(Error::malformed("agent name"));
         }
-        let held = {
-            let state = self.0.lock().await;
-            if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
-                return Err(Error::denied("agent token administration"));
-            }
-            state
-                .agents
-                .values()
-                .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(&name))
-                .map(|(_, runtime, _)| runtime.clone())
-        };
+        // Held until the agent is there, so that two calls for one name end in one agent.
+        let mut state = self.0.lock().await;
+        if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
+            return Err(Error::denied("agent token administration"));
+        }
+        let held = state
+            .agents
+            .values()
+            .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(&name))
+            .map(|(_, runtime, _)| runtime.clone());
         let agent = match held {
             Some(runtime) => {
                 let credential = runtime
@@ -416,7 +523,13 @@ impl AgentDirectory {
                     authorization: rtk_ipc::BearerToken::from_authorization(credential)?,
                 });
             }
-            None if create => self.mint(context, caller, Some(&name)).await?,
+            None if create => {
+                let ticket = ticket
+                    .map(|text| rtk_sdk::TicketHandoff::parse(&text))
+                    .transpose()
+                    .map_err(|_| Error::malformed("agent invitation"))?;
+                Self::add(&mut state, context, Some(&name), ticket).await?
+            }
             None => return Err(Error::refused(Outcome::NotFound, "agent name")),
         };
         Ok(AgentCredential {
@@ -435,40 +548,62 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        if state.agents.len() >= 64 {
+        Self::add(&mut state, context, name, None).await
+    }
+    async fn add(
+        state: &mut AgentState,
+        context: &crate::ops::DispatchContext,
+        name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
+    ) -> Result<MintedAgent> {
+        if state.agents.len() >= MAX_AGENTS {
             return Err(Error::refused(Outcome::Overloaded, "local agents"));
         }
-        // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
         let owner = state
             .installation
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        let endpoint =
-            Arc::new(crate::endpoint::EndpointRuntime::open_agent(&directory, &owner).await?);
-        if let Some(name) = name {
-            std::fs::write(directory.join(AGENT_NAME), name)?;
+        // An invitation is the word of the org's own authority, wherever that is.
+        if ticket.is_none() {
+            crate::identity::require_founder(&owner).await?;
         }
-        endpoint
-            .endpoint()
-            .configure_operational_defaults(context.config.active_operational().clone())
-            .await
-            .map_err(crate::ops::domain)?;
-        crate::consent::apply(&endpoint, context.config.active_consent()).await?;
-        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
-        if let Err(error) = endpoint
-            .endpoint()
-            .store_local_api_credential(Some(zeroize::Zeroizing::new(
-                token.authorization_header().as_str().to_owned(),
-            )))
-            .await
-        {
-            revoke_agent_token(&context.tokens, token.id());
-            return Err(crate::ops::domain(error));
+        let invited = ticket.is_some();
+        let unfinished = name.filter(|_| invited).and_then(|name| {
+            agent_directory(&context.state_dir, name)
+                .filter(|directory| directory.join(ENROLLING).is_file())
+        });
+        // The directory name is independent of registry IDs, which restart from one.
+        let directory = unfinished.unwrap_or_else(|| {
+            let mut random = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+            context.state_dir.join("agents").join(agent_directory_name(
+                rtk_types::PrincipalId::from_bytes(random),
+            ))
+        });
+        if let Some(name) = name.filter(|_| invited) {
+            rtk_ipc::ensure_secure_socket_dir(&directory)?;
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+            std::fs::write(directory.join(ENROLLING), b"")?;
+        }
+        let added = Self::add_in(&directory, &owner, context, name, ticket).await;
+        let (endpoint, token) = match added {
+            Ok(added) => added,
+            // The organization may have admitted these keys already, and its answer is lost: the
+            // invitation is spent for any others.
+            Err(error)
+                if invited
+                    && !matches!(error.outcome(), Outcome::NotAdmitted | Outcome::Malformed) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                // Nobody was told about this agent: leave nothing that looks like one.
+                let _ = std::fs::remove_dir_all(&directory);
+                return Err(error);
+            }
+        };
+        if invited {
+            std::fs::remove_file(directory.join(ENROLLING))?;
         }
         let principal = endpoint.principal();
         let device = endpoint.device();
@@ -486,6 +621,38 @@ impl AgentDirectory {
             principal,
             device,
         })
+    }
+    /// Make an agent of `owner`'s installation in `directory`, with its credential.
+    async fn add_in(
+        directory: &FsPath,
+        owner: &Arc<crate::endpoint::EndpointRuntime>,
+        context: &crate::ops::DispatchContext,
+        name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
+    ) -> Result<(Arc<crate::endpoint::EndpointRuntime>, rtk_ipc::ClientToken)> {
+        let endpoint =
+            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner, ticket).await?);
+        if let Some(name) = name {
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+        }
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;
+        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
+        if let Err(error) = endpoint
+            .endpoint()
+            .store_local_api_credential(Some(zeroize::Zeroizing::new(
+                token.authorization_header().as_str().to_owned(),
+            )))
+            .await
+        {
+            revoke_agent_token(&context.tokens, token.id());
+            return Err(crate::ops::domain(error));
+        }
+        Ok((endpoint, token))
     }
     async fn revoke(
         &self,
@@ -578,6 +745,7 @@ pub async fn named_local_agent(
     token: &rtk_ipc::BearerToken,
     name: &str,
     create: bool,
+    ticket: Option<&str>,
 ) -> Result<AgentCredential> {
     if !valid_agent_name(name) {
         return Err(Error::malformed("agent name"));
@@ -588,11 +756,10 @@ pub async fn named_local_agent(
         token,
         &format!("/v1/agents/named/{name}"),
         "application/json",
-        zeroize::Zeroizing::new(if create {
-            b"{\"create\":true}".to_vec()
-        } else {
-            b"{}".to_vec()
-        }),
+        zeroize::Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({ "create": create, "ticket": ticket }))
+                .map_err(|_| Error::malformed("agent request"))?,
+        ),
         1024,
     )
     .await?;
@@ -602,6 +769,7 @@ pub async fn named_local_agent(
         ),
         StatusCode::NOT_FOUND => Err(Error::refused(Outcome::NotFound, "agent name")),
         StatusCode::TOO_MANY_REQUESTS => Err(Error::refused(Outcome::Overloaded, "local agents")),
+        StatusCode::CONFLICT => Err(Error::refused(Outcome::NotAdmitted, "agent enrollment")),
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
     }
@@ -830,14 +998,31 @@ impl crate::ops::DispatchContext {
             None => Err(Error::denied("local API token has no agent binding")),
         }
     }
-    /// Show the operator the consent in force at the caller's agent, or approve it again
-    /// (`rtk consent review`).
-    pub async fn review_consent(&self, caller: ApiCaller, code: Option<String>) -> Result<Value> {
+    /// Take a step of the person who controls the caller's principal about its consent
+    /// (`rtk consent review`, `rtk consent block`).
+    pub async fn consent_step(
+        &self,
+        caller: ApiCaller,
+        step: crate::consent::Step,
+    ) -> Result<Value> {
+        use crate::consent::Step;
         let runtime = self.shell_principal(caller).await?;
-        let operation = rtk_api::OperationId::ConsentReplace;
-        match crate::consent::review(&runtime, code.as_deref()).await? {
-            Some(text) => reported(operation, Outcome::CeremonyRequired, None, Some(&text)),
-            None => reported(operation, Outcome::DurablyQueued, None, None),
+        match step {
+            Step::Review { code } => {
+                let operation = rtk_api::OperationId::ConsentReplace;
+                match crate::consent::review(&runtime, code.as_deref()).await? {
+                    Some((version, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(version), Some(&text))
+                    }
+                    None => reported(operation, Outcome::DurablyQueued, None, None),
+                }
+            }
+            Step::Block { principal } => {
+                crate::consent::block(&runtime, principal).await?;
+                let operation = rtk_api::OperationId::ConsentNarrow;
+                reported(operation, Outcome::DurablyQueued, None, None)
+            }
         }
     }
     /// Show the caller's person a pending decision, or carry out the one they made in a shell of
@@ -878,8 +1063,9 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
-        self.agents.named(self, caller, name, create).await
+        self.agents.named(self, caller, name, create, ticket).await
     }
     pub async fn issue_agent(
         &self,
@@ -893,7 +1079,10 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        self.agents.revoke(self, caller, principal).await
+        self.agents.revoke(self, caller, principal).await?;
+        // A delegate is worth no more than the agent it acts for (§12.1).
+        self.delegates.end_all_of(principal).await;
+        Ok(())
     }
 }
 
@@ -940,13 +1129,17 @@ pub trait ApiExecutor: Send + Sync + 'static {
         request: rtk_api::Request,
     ) -> impl Future<Output = Result<Value>> + Send;
     fn changes(&self) -> watch::Receiver<u64>;
+    /// The daemon's local delegates (§12.5). Their tokens are not client tokens.
+    fn delegates(&self) -> Option<&Delegates> {
+        None
+    }
     fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
-    fn review_consent(
+    fn consent_step(
         &self,
         _caller: ApiCaller,
-        _code: Option<String>,
+        _step: crate::consent::Step,
     ) -> impl Future<Output = Result<Value>> + Send {
         async { Err(Error::denied("shell decisions")) }
     }
@@ -963,6 +1156,7 @@ pub trait ApiExecutor: Send + Sync + 'static {
         _caller: ApiCaller,
         _name: String,
         _create: bool,
+        _ticket: Option<zeroize::Zeroizing<String>>,
     ) -> impl Future<Output = Result<AgentCredential>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
@@ -1002,6 +1196,24 @@ struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
+    /// Root, asking an installed service of somebody else's account.
+    administrator: bool,
+    /// The confined delegate whose own listener this connection came through.
+    door: Option<Arc<Live>>,
+    /// Closes the connection when the delegate that uses it ends.
+    delegate: Arc<watch::Sender<Option<CancellationToken>>>,
+}
+impl<E> Connection<E> {
+    fn new(shared: Arc<Shared<E>>, guard: Option<Arc<LoopbackHttpGuard>>) -> Self {
+        Self {
+            mcp: Default::default(),
+            shared,
+            guard,
+            administrator: false,
+            door: None,
+            delegate: Arc::new(watch::channel(None).0),
+        }
+    }
 }
 impl<E> Clone for Connection<E> {
     fn clone(&self) -> Self {
@@ -1009,6 +1221,24 @@ impl<E> Clone for Connection<E> {
             shared: self.shared.clone(),
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
+            administrator: self.administrator,
+            door: self.door.clone(),
+            delegate: self.delegate.clone(),
+        }
+    }
+}
+
+/// Who is asking: a client of the daemon, or a delegate of one.
+#[derive(Clone)]
+enum Asking {
+    Client((ApiCaller, [u8; 32])),
+    Delegate(Arc<Live>),
+}
+impl Asking {
+    fn active<E>(&self, state: &Connection<E>) -> bool {
+        match self {
+            Self::Client((caller, _)) => state.shared.tokens.is_active(caller.token),
+            Self::Delegate(live) => live.active(),
         }
     }
 }
@@ -1023,11 +1253,38 @@ pub struct LocalApi<E> {
     socket_inode: (u64, u64),
     loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
+    doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
 }
 impl<E: ApiExecutor> LocalApi<E> {
     pub async fn bind(
         socket: impl AsRef<FsPath>,
+        expected_uid: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind(socket, expected_uid).await?;
+        Self::serving(local, socket, expected_uid, tokens, executor, loopback).await
+    }
+    /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
+    /// caller is only by an elevation the operator's agents cannot make.
+    #[cfg(target_os = "linux")]
+    pub async fn bind_installed(
+        socket: impl AsRef<FsPath>,
+        operator: u32,
+        tokens: TokenRegistry,
+        executor: Arc<E>,
+        loopback: &LoopbackConfig,
+    ) -> Result<Self> {
+        let socket = socket.as_ref();
+        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        Self::serving(local, socket, operator, tokens, executor, loopback).await
+    }
+    async fn serving(
+        local: PeerListener,
+        socket: &FsPath,
         expected_uid: u32,
         tokens: TokenRegistry,
         executor: Arc<E>,
@@ -1043,11 +1300,13 @@ impl<E: ApiExecutor> LocalApi<E> {
             }
             LoopbackDecision::Disabled => None,
         };
-        let socket = socket.as_ref().to_path_buf();
-        let local = PeerListener::bind(&socket, expected_uid).await?;
+        let socket = socket.to_path_buf();
         #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
+            doors: executor
+                .delegates()
+                .and_then(|delegates| delegates.serve(&socket)),
             local,
             #[cfg(unix)]
             socket,
@@ -1075,8 +1334,10 @@ impl<E: ApiExecutor> LocalApi<E> {
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
     }
-    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut tasks = JoinSet::new();
+        // Confined delegates have connections of their own to use up, never the clients'.
+        let mut doors = JoinSet::new();
         tokio::pin!(shutdown);
         loop {
             // accept/join_next are cancellation-safe; no partially parsed message is reused.
@@ -1090,10 +1351,16 @@ impl<E: ApiExecutor> LocalApi<E> {
                         return Err(Error::refused(Outcome::Failed, "local API connection task"));
                     }
                 },
+                Some(_) = doors.join_next(), if !doors.is_empty() => {},
+                Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
+                    doors.spawn(serve_door(door, self.shared.clone()));
+                },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, _peer)) => {
-                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None }));
+                        Ok((socket, peer)) => {
+                            let mut state = Connection::new(self.shared.clone(), None);
+                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1101,7 +1368,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard) })); },
+                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection::new(self.shared.clone(), Some(guard)))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -1109,6 +1376,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         }
         self.shared.shutdown.cancel();
         while tasks.join_next().await.is_some() {}
+        while doors.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -1127,6 +1395,45 @@ impl<E> Drop for LocalApi<E> {
     }
 }
 
+/// Serve the listener inside a confined delegate's sandbox until that delegate ends. Nothing
+/// outside the sandbox can connect to it, and the kernel names the user behind each connection.
+async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
+    let Door {
+        live,
+        listener,
+        namespace_init,
+    } = door;
+    let (Ok(address), Ok(listener)) = (listener.local_addr(), TcpListener::from_std(listener))
+    else {
+        return;
+    };
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = live.ended.cancelled() => break,
+            () = shared.shutdown.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = listener.accept(), if tasks.len() < MAX_DOOR_CONNECTIONS => match accepted {
+                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(shared.uid) => {
+                    let mut state = Connection::new(shared.clone(), None);
+                    state.door = Some(live.clone());
+                    tasks.spawn(connection(socket, state));
+                }
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            },
+        }
+    }
+    tasks.shutdown().await;
+}
+#[cfg(target_os = "linux")]
+use crate::delegates::peer_uid as door_peer;
+#[cfg(not(target_os = "linux"))]
+fn door_peer(_: u32, _: SocketAddr, _: SocketAddr) -> Option<u32> {
+    None
+}
+
 async fn connection<
     E: ApiExecutor,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1135,25 +1442,23 @@ async fn connection<
     state: Connection<E>,
 ) {
     let shutdown = state.shared.shutdown.clone();
-    let router = Router::new()
-        .route(
-            &format!("{}/{{operation}}", mcp::PREFIX),
-            post(mcp::issue::<E>),
-        )
-        .route("/openapi.json", get(document::<E>))
-        .route("/v1/agents", post(mint_agent::<E>))
-        .route("/v1/consent-review", post(review_consent::<E>))
-        .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
-        .route("/v1/agents/named/{name}", post(named_agent::<E>))
-        .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
-        .route("/v1/authority-feeds", post(authority_feeds::<E>))
-        .route("/v1/authority", post(authority_call::<E>))
-        .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
-        .route("/v1/operations/{operation}", post(operation::<E>));
-    #[cfg(feature = "opaque")]
-    let router = router
-        .route(crate::roles::bridge::GRANT, post(bridge_grant::<E>))
-        .route(crate::roles::bridge::REDEEM, post(bridge_redeem::<E>));
+    let mut delegate = state.delegate.subscribe();
+    let ended = async move {
+        let token = match delegate.wait_for(Option::is_some).await {
+            Ok(token) => token.clone(),
+            Err(_) => None,
+        };
+        match token {
+            Some(token) => token.cancelled_owned().await,
+            None => std::future::pending().await,
+        }
+    };
+    let router = Router::new().route("/v1/operations/{operation}", post(operation::<E>));
+    let router = if state.door.is_some() {
+        router
+    } else {
+        client_routes(router)
+    };
     let router = router.with_state(state);
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -1165,11 +1470,36 @@ async fn connection<
     tokio::pin!(served);
     tokio::select! {
         _ = &mut served => {},
+        // An ended delegate's connections close with it, whatever they are in the middle of.
+        () = ended => {},
         _ = shutdown.cancelled() => {
             served.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
         }
     }
+}
+
+/// What only the daemon's clients reach.
+fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connection<E>> {
+    let router = router
+        .route(
+            &format!("{}/{{operation}}", mcp::PREFIX),
+            post(mcp::issue::<E>),
+        )
+        .route("/openapi.json", get(document::<E>))
+        .route("/v1/agents", post(mint_agent::<E>))
+        .route("/v1/consent-steps", post(consent_step::<E>))
+        .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
+        .route("/v1/agents/named/{name}", post(named_agent::<E>))
+        .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
+        .route("/v1/authority-feeds", post(authority_feeds::<E>))
+        .route("/v1/authority", post(authority_call::<E>))
+        .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>));
+    #[cfg(feature = "opaque")]
+    let router = router
+        .route(crate::roles::bridge::GRANT, post(bridge_grant::<E>))
+        .route(crate::roles::bridge::REDEEM, post(bridge_redeem::<E>));
+    router
 }
 
 async fn mint_agent<E: ApiExecutor>(
@@ -1229,8 +1559,10 @@ async fn named_agent<E: ApiExecutor>(
     struct Named {
         #[serde(default)]
         create: bool,
+        #[serde(default)]
+        ticket: Option<String>,
     }
-    let (caller, Named { create }) = match from_shell(&state, request).await {
+    let (caller, Named { create, ticket }) = match from_shell(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
@@ -1238,7 +1570,7 @@ async fn named_agent<E: ApiExecutor>(
         state
             .shared
             .executor
-            .named_agent(caller, name, create)
+            .named_agent(caller, name, create, ticket.map(zeroize::Zeroizing::new))
             .await,
     )
 }
@@ -1252,7 +1584,7 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 256)).await;
+    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 4096)).await;
     let Ok(Ok(bytes)) = body else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -1289,38 +1621,29 @@ async fn decide_in_shell<E: ApiExecutor>(
     let decided = executor.decide_in_shell(caller, proposal, decision).await;
     shell_response(rtk_api::OperationId::Confirm, Some(proposal), decided)
 }
-/// What `rtk consent review` sends: the code of the version its operator approves, or nothing.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewInput {
-    code: Option<String>,
-}
-async fn review_consent<E: ApiExecutor>(
+async fn consent_step<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     request: Request,
 ) -> Response {
-    let (caller, ReviewInput { code }) = match from_shell(&state, request).await {
+    let (caller, step) = match from_shell(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let reviewed = state.shared.executor.review_consent(caller, code).await;
-    shell_response(rtk_api::OperationId::ConsentReplace, None, reviewed)
+    let operation = match &step {
+        crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
+        crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
+    };
+    let taken = state.shared.executor.consent_step(caller, step).await;
+    shell_response(operation, None, taken)
 }
-/// Show or approve the consent of the caller's agent over the private local socket.
-pub async fn review_consent_locally(
+/// Take a step about the consent of the caller's principal over the private local socket.
+pub async fn consent_locally(
     socket: &FsPath,
     uid: u32,
     token: &rtk_ipc::BearerToken,
-    code: Option<String>,
+    step: &crate::consent::Step,
 ) -> Result<Value> {
-    shell_post(
-        socket,
-        uid,
-        token,
-        "/v1/consent-review",
-        &ReviewInput { code },
-    )
-    .await
+    shell_post(socket, uid, token, "/v1/consent-steps", step).await
 }
 async fn shell_post(
     socket: &FsPath,
@@ -1372,6 +1695,7 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
             Outcome::Overloaded => StatusCode::TOO_MANY_REQUESTS.into_response(),
             Outcome::NotFound => StatusCode::NOT_FOUND.into_response(),
             Outcome::Malformed => StatusCode::BAD_REQUEST.into_response(),
+            Outcome::NotAdmitted => StatusCode::CONFLICT.into_response(),
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
     }
@@ -1456,6 +1780,7 @@ fn authorize<E>(
         uid: state.shared.uid,
         token,
         frontend,
+        administrator: state.administrator,
     };
     // The token's registry ID may be reused after a restart. Bind staging to the actual
     // authenticated credential without retaining it; scheme capitalization is immaterial.
@@ -1539,23 +1864,28 @@ fn json_response(value: Value) -> Response {
 }
 async fn execute<E: ApiExecutor>(
     state: &Connection<E>,
-    caller: (ApiCaller, [u8; 32]),
+    asking: &Asking,
     request: rtk_api::Request,
 ) -> Result<Value> {
     let id = request.operation();
-    let (caller, scope) = caller;
-    let result = tokio::time::timeout(
-        REQUEST_DEADLINE,
-        CALLER.scope(
-            caller,
-            TRANSFER_SCOPE.scope(
-                scope,
-                // Keep opaque executor futures out of the task-local poll frames.
-                Box::pin(state.shared.executor.execute(caller, request)),
-            ),
-        ),
-    )
-    .await;
+    let answer = async {
+        match asking {
+            Asking::Client((caller, scope)) => {
+                CALLER
+                    .scope(
+                        *caller,
+                        TRANSFER_SCOPE.scope(
+                            *scope,
+                            // Keep opaque executor futures out of the task-local poll frames.
+                            Box::pin(state.shared.executor.execute(*caller, request)),
+                        ),
+                    )
+                    .await
+            }
+            Asking::Delegate(live) => Box::pin(crate::ops::delegate::serve(live, request)).await,
+        }
+    };
+    let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), None)?,
@@ -1563,6 +1893,20 @@ async fn execute<E: ApiExecutor>(
     };
     validate(id, &value)?;
     Ok(value)
+}
+/// The delegate a request names, if it came the way that delegate's requests come. No page in a
+/// browser is one, and neither is a client of the opt-in loopback listener.
+fn delegate<E: ApiExecutor>(state: &Connection<E>, headers: &HeaderMap) -> Option<Arc<Live>> {
+    if state.guard.is_some() || headers.contains_key(header::ORIGIN) {
+        return None;
+    }
+    let authorization = one_header(headers, "authorization").ok()??;
+    one_header(headers, "host").ok()??;
+    state
+        .shared
+        .executor
+        .delegates()?
+        .named(authorization, state.door.as_ref())
 }
 async fn operation<E: ApiExecutor>(
     State(state): State<Connection<E>>,
@@ -1573,10 +1917,12 @@ async fn operation<E: ApiExecutor>(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
-    let caller = match &invocation {
-        Some(grant) => grant.caller(),
+    let asking = match &invocation {
+        Some(grant) => Asking::Client(grant.caller()),
+        None if let Some(live) = delegate(&state, request.headers()) => Asking::Delegate(live),
+        None if state.door.is_some() => return StatusCode::UNAUTHORIZED.into_response(),
         None => match authorize(&state, request.headers()) {
-            Ok(caller) => caller,
+            Ok(caller) => Asking::Client(caller),
             Err(status) => return status.into_response(),
         },
     };
@@ -1603,16 +1949,18 @@ async fn operation<E: ApiExecutor>(
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let bytes = match tokio::time::timeout(
-        REQUEST_DEADLINE,
-        to_bytes(request.into_body(), MAX_JSON_BYTES),
-    )
-    .await
-    {
+    let (parts, body) = request.into_parts();
+    let bytes = match tokio::time::timeout(REQUEST_DEADLINE, to_bytes(body, MAX_JSON_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    if let Asking::Delegate(live) = &asking {
+        if !live.signed(&parts, &bytes) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        state.delegate.send_replace(Some(live.ended.clone()));
+    }
     let grant_expires = if let Some(grant) = invocation {
         match grant.verify(&state, name, bytes.clone()).await {
             Ok(expiry) => Some(expiry),
@@ -1632,11 +1980,14 @@ async fn operation<E: ApiExecutor>(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     // A token may have been revoked while a slow client was uploading its body.
-    if !state.shared.tokens.is_active(caller.0.token) {
+    if !asking.active(&state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let changes = state.shared.executor.changes();
-    let value = match execute(&state, caller, request).await {
+    let changes = match &asking {
+        Asking::Client(_) => state.shared.executor.changes(),
+        Asking::Delegate(live) => live.changes(),
+    };
+    let value = match execute(&state, &asking, request).await {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -1644,13 +1995,13 @@ async fn operation<E: ApiExecutor>(
         return json_response(value);
     }
     let events = stream::unfold(
-        (state, changes, Some(value), bytes, caller, false),
-        move |(state, mut changes, initial, arguments, caller, ended)| async move {
+        (state, changes, Some(value), bytes, asking, false),
+        move |(state, mut changes, initial, arguments, asking, ended)| async move {
             if ended {
                 return None;
             }
             let active = || {
-                state.shared.tokens.is_active(caller.0.token)
+                asking.active(&state)
                     && grant_expires
                         .is_none_or(|end| rtk_env::Clock::now(&rtk_env::SystemClock) < end)
             };
@@ -1679,7 +2030,7 @@ async fn operation<E: ApiExecutor>(
                             tokio::select! {
                                 _ = state.shared.shutdown.cancelled() => Ok(None),
                                 _ = &mut expiry => Ok(None),
-                                result = execute(&state, caller, request) => result.map(|value| active().then_some(value)),
+                                result = execute(&state, &asking, request) => result.map(|value| active().then_some(value)),
                             }
                         } else {
                             Err(Error::malformed("SSE request contract"))
@@ -1687,7 +2038,7 @@ async fn operation<E: ApiExecutor>(
                     },
                     _ = tokio::time::sleep(STREAM_HEARTBEAT) => {
                         if active() {
-                            return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, caller, false)));
+                            return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, asking, false)));
                         }
                         Ok(None)
                     }
@@ -1698,7 +2049,7 @@ async fn operation<E: ApiExecutor>(
                 Ok(None) => (Ok(Bytes::from_static(rtk_api::SSE_END.as_bytes())), true),
                 Err(error) => (Err(error), true),
             };
-            Some((event, (state, changes, None, arguments, caller, ended)))
+            Some((event, (state, changes, None, arguments, asking, ended)))
         },
     );
     (

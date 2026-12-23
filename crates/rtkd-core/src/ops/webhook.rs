@@ -118,6 +118,17 @@ async fn declarations(
             continue;
         }
         let owner = config.registrant == runtime.principal();
+        // What an egress webhook is asked and told is read from its typed facts, whatever text
+        // its registrant sent beside them (§6.9). Every member is told the whole sink, which the
+        // declaration is for: it receives their words.
+        let declared = if config.kind == Kind::Egress {
+            match config.approval_text() {
+                Ok(text) => text,
+                Err(_) => continue,
+            }
+        } else {
+            declaration.approval_text
+        };
         let stance = match config.stance {
             Stance::AtMostOnce => WebhookStance::E3AtMostOnce,
             Stance::DuplicateTolerant => WebhookStance::DuplicateTolerant,
@@ -169,7 +180,7 @@ async fn declarations(
             stance,
             signing_keys: Vec::new(),
             callback_url: None,
-            declaration: Some(declaration.approval_text),
+            declaration: Some(declared),
             secret: None,
             undelivered: Vec::new(),
         };

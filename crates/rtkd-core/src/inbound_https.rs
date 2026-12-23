@@ -40,6 +40,78 @@ impl ListenerConfig {
         )
     }
 }
+/// The address a request's connection came from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Caller(pub std::net::IpAddr);
+
+/// The addresses that call one listener, by what a verifier found of their signatures (PRD §17.3).
+/// An address that keeps presenting signatures nobody made is not judged for a while. One that has
+/// delivered something authentic always is, and so is this machine's own: a tunnel ends there, and
+/// it says nothing of who is behind it.
+#[cfg(all(any(unix, windows), feature = "notify"))]
+#[derive(Default)]
+pub(crate) struct Callers(std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, Known>>);
+#[cfg(all(any(unix, windows), feature = "notify"))]
+struct Known {
+    authentic: bool,
+    failures: u32,
+    since: tokio::time::Instant,
+}
+#[cfg(all(any(unix, windows), feature = "notify"))]
+impl Callers {
+    const FAILURES: u32 = 10;
+    const WINDOW: Duration = Duration::from_mins(10);
+    /// Addresses remembered at once.
+    const REMEMBERED: usize = 4096;
+
+    /// The addresses one caller has at its disposal: an IPv6 host usually has a whole /64.
+    fn network(address: std::net::IpAddr) -> std::net::IpAddr {
+        match address {
+            std::net::IpAddr::V6(address) if address.to_ipv4_mapped().is_none() => {
+                std::net::Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into()
+            }
+            address => address,
+        }
+    }
+    pub(crate) fn judged(&self, caller: Caller) -> bool {
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        caller.0.is_loopback()
+            || known.get(&Self::network(caller.0)).is_none_or(|known| {
+                known.authentic
+                    || known.failures < Self::FAILURES
+                    || known.since.elapsed() >= Self::WINDOW
+            })
+    }
+    pub(crate) fn found(&self, caller: Caller, authentic: bool) {
+        let mut known = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let address = Self::network(caller.0);
+        if known.len() >= Self::REMEMBERED && !known.contains_key(&address) {
+            // Whoever has gone quiet is forgotten first, and never one that proved itself.
+            known.retain(|_, known| known.authentic || known.since.elapsed() < Self::WINDOW);
+            if known.len() >= Self::REMEMBERED {
+                return;
+            }
+        }
+        let known = known.entry(address).or_insert_with(|| Known {
+            authentic: false,
+            failures: 0,
+            since: tokio::time::Instant::now(),
+        });
+        if known.since.elapsed() >= Self::WINDOW {
+            known.failures = 0;
+            known.since = tokio::time::Instant::now();
+        }
+        known.authentic |= authentic;
+        known.failures += u32::from(!authentic);
+    }
+}
+
 /// Serve `router` until `cancel`. `tls` gives the configuration each connection is accepted with.
 pub(crate) async fn serve(
     listener: TcpListener,
@@ -54,8 +126,8 @@ pub(crate) async fn serve(
             _ = cancel.cancelled() => break Ok(()),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { break Err(Error::refused(Outcome::Failed, "HTTPS connection task")); } },
             accepted = listener.accept(), if tasks.len() < CONNECTIONS => {
-                let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                let tls = tokio_rustls::TlsAcceptor::from(tls()); let router = router.clone(); let cancel = cancel.clone();
+                let (stream, peer) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
+                let tls = tokio_rustls::TlsAcceptor::from(tls()); let router = router.clone().layer(axum::Extension(Caller(peer.ip()))); let cancel = cancel.clone();
                 tasks.spawn(async move {
                     let connection = async {
                         let stream = match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await { Ok(Ok(stream)) => stream, _ => return };
@@ -73,4 +145,32 @@ pub(crate) async fn serve(
     cancel.cancel();
     tasks.shutdown().await;
     result
+}
+
+#[cfg(all(test, any(unix, windows), feature = "notify"))]
+mod tests {
+    use super::{Caller, Callers};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_only_forges_is_not_judged_for_a_while_and_a_provider_always_is() {
+        let callers = Callers::default();
+        let at = |address: &str| Caller(address.parse().unwrap());
+        let (provider, stranger) = (at("203.0.113.7"), at("2001:db8::1"));
+        callers.found(provider, true);
+        for _ in 0..Callers::FAILURES {
+            assert!(callers.judged(stranger));
+            for caller in [provider, stranger, at("127.0.0.1")] {
+                callers.found(caller, false);
+            }
+        }
+        assert!(!callers.judged(stranger));
+        assert!(!callers.judged(at("2001:db8::ffff")), "the same network");
+        assert!(callers.judged(at("2001:db8:0:1::1")), "another one");
+        assert!(callers.judged(provider) && callers.judged(at("127.0.0.1")));
+        tokio::time::advance(Duration::from_mins(11)).await;
+        assert!(callers.judged(stranger));
+        callers.found(stranger, false);
+        assert!(callers.judged(stranger), "counted afresh");
+    }
 }

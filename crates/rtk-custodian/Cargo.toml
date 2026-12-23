@@ -17,7 +17,7 @@ adapter-http = []
 egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
 remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
 adapter-cloud = ["adapter-http", "dep:rustls"]
-adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
+adapter-aws = ["adapter-http", "dep:url", "rtk-net/sigv4"]
 adapter-llm = ["adapter-http"]
 adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
@@ -78,7 +78,6 @@ rusqlite.workspace = true
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-time = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

@@ -149,8 +149,10 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 text: "native locator content".into(),
                 idempotency_key: rtk_types::RequestId::from_bytes([97; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -301,6 +303,8 @@ async fn binary_backs_up_restores_and_reads_history() {
                 retention: None,
                 burn: None,
                 derivative_policy: None,
+                automatic: None,
+                role_mentions: Vec::new(),
             })
             .await,
         rtk_types::Outcome::DurablyQueued,
@@ -491,6 +495,7 @@ async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
     let invoke = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
+            .current_dir(state.path())
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTKD_BIN", &binary)

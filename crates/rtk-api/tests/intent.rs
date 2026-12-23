@@ -124,7 +124,7 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
 fn reconcile_accepts_the_visible_request_id_without_decoding_an_attempt_record() {
     use rtk_api::{Request, dto::ReconcileRequest};
     let corpus: Value = serde_json::from_str(include_str!("golden/responses.json")).unwrap();
-    let request = corpus["request.get"]["reply"]["result"]["request"].clone();
+    let request = corpus["request.get"]["reply"]["result"]["status"]["request"].clone();
     let spec = operation("reconcile").unwrap();
     let validator = jsonschema::validator_for(&spec.request_schema()).unwrap();
     for resolution in ["confirmed-done", "confirmed-not-done", "abandoned"] {

@@ -18,8 +18,13 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 /// The control name a notify registration's sequenced declaration carries.
 pub const DECLARATION: &str = "rtk-bridges.registration";
 /// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
-pub const ATTACHMENT: &str = "rtk-bridges.attachment";
-pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
+// Every member's endpoint renders an attachment's approval and reads its announcement, so both are
+// the SDK's.
+pub use rtk_sdk::{
+    BRIDGE_ATTACHMENT_CONTROL as ATTACHMENT, BridgeAnnouncement as Attachment,
+    BridgeApproved as Approved, BridgeDeclaration as Declaration, MIRROR_APPROVAL, RELAY_LABEL,
+    UNPROTECTED_FIELDS,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cadence {
     Immediate,
@@ -88,81 +93,13 @@ pub struct Config {
     pub placement: Placement,
     pub expires: Timestamp,
 }
-/// Sequenced member-visible declaration. Local platform credential handles are deliberately
-/// absent; they belong only to the endpoint/custodian configuration, never the space feed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Declaration {
-    pub registration: RegistrationId,
-    pub generation: Generation,
-    pub space: SpaceId,
-    pub registrant: PrincipalId,
-    pub device: DeviceId,
-    pub destination: Destination,
-    pub expires: Timestamp,
-    pub approval_text: String,
-}
-/// A mirror or relay-sealed attachment as the space is told of it: the declaration, and the
-/// bridge endpoint it admitted to the space. Notify has no member bridge (PRD §17.6).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Attachment {
-    pub declaration: Declaration,
-    pub bridge: PrincipalId,
-    /// The space's approval of the attachment, sealed here because the bridge joins after it was
-    /// given and cannot read what came before. An attachment without it carries nothing.
-    pub approved: Option<Approved>,
-}
-/// The approvals an attachment relied on and the reach they bound it to (PRD §6.9 standing scope).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Approved {
-    pub reach_bound: u64,
-    pub approval: rtk_sdk::StandingApproval,
-    /// The attacher's armored certificate for relay-sealed mail (see `AttachPlan`).
-    pub relay_certificate: Option<String>,
-}
-/// The typed arguments the space's approvers sign for `declaration` (PRD §17.6, §6.9): the
-/// platform, who operates the bridge, and what the platform keeps. The attacher and the bridge
-/// derive them from the same declaration, so the approvals they judge are over the same words.
+/// The typed arguments the space's approvers sign for `declaration`, as every endpoint derives them.
 pub fn attachment_of(
     declaration: &Declaration,
     bridge: PrincipalId,
     reach_bound: u64,
 ) -> Result<rtk_sdk::BridgeAttachment> {
-    let DestinationKind::Bridge { platform, mode } = &declaration.destination.kind else {
-        return Err(Outcome::PolicyDenied.into());
-    };
-    let known = Platform::ORDER
-        .into_iter()
-        .find(|known| known.name() == platform)
-        .ok_or(Error(Outcome::CapabilityAbsent))?;
-    let (operator, infrastructure) = match &declaration.destination.placement {
-        Placement::Service {
-            operator,
-            infrastructure,
-        } => (
-            operator
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            infrastructure
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        ),
-        Placement::EndpointLocal => return Err(Outcome::PolicyDenied.into()),
-    };
-    Ok(rtk_sdk::BridgeAttachment {
-        registration: declaration.registration,
-        bridge,
-        attacher: declaration.registrant,
-        platform: known.display_name().into(),
-        mode: *mode,
-        operator,
-        infrastructure,
-        stance: known.outbound_kind().default_stance().to_string(),
-        statement: declaration.approval_text.clone(),
-        reach_bound,
-        expires: declaration.expires,
-    })
+    rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
     pub fn approval_text(&self) -> String {
@@ -187,9 +124,6 @@ impl Config {
 pub fn relay_sealed_built(platform: Platform) -> bool {
     cfg!(feature = "openpgp") && platform == Platform::Email
 }
-pub const RELAY_LABEL: &str =
-    "encrypted from the bridge to your key; the bridge operator can read it,";
-pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
 pub struct RegistrationChecks {
     pub caller: PrincipalId,

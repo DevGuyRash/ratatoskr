@@ -358,6 +358,10 @@ impl ReadClaims {
     pub fn consumed(&self) -> bool {
         self.attempts >= self.limit && !self.recorded
     }
+    /// Whether an attempt is left and none waits for its acknowledgment.
+    pub fn available(&self) -> bool {
+        self.attempts < self.limit && !self.recorded
+    }
     pub fn claim(&mut self, device: DeviceId) -> Result<(), Error> {
         if self.owner.is_some() {
             return Err(Error::Refused(Outcome::PolicyDenied));

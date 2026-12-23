@@ -23,6 +23,10 @@ pub(crate) enum Subject {
     Address(std::net::IpAddr),
     /// A device.
     Device(rtk_types::DeviceId),
+    /// Whoever adds principals that did not sign for it.
+    Adder(PrincipalId),
+    /// One signed permission to join, by its digest.
+    Permission([u8; 32]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +50,8 @@ impl RateLimiter {
         }
     }
 
-    /// Consume one event for every `(subject, rate)` pair, all or none.
+    /// Consume one event for every `(subject, rate)` pair, all or none. A subject named twice is
+    /// charged twice.
     pub(crate) fn allow(
         &self,
         category: &'static str,
@@ -57,14 +62,17 @@ impl RateLimiter {
         let fresh = |window: &Window, rate: Rate| {
             now.saturating_since(window.started).as_millis() < rate.per_ms
         };
+        let mut charges: HashMap<&Subject, u64> = HashMap::new();
         for (subject, rate) in checks {
             let used = windows
                 .get(&(category, subject.clone()))
                 .filter(|w| fresh(w, *rate))
                 .map_or(0, |w| w.count);
-            if rate.count == 0 || used >= u64::from(rate.count) {
+            let charged = charges.entry(subject).or_default();
+            if used + *charged >= u64::from(rate.count) {
                 return false;
             }
+            *charged += 1;
         }
         let missing = checks
             .iter()
@@ -142,25 +150,60 @@ impl RateLimiter {
         rates: &RateLimits,
         now: Timestamp,
     ) -> bool {
-        let identity = if caller.probationary {
+        self.allow_principal(
+            category,
+            (caller.principal, caller.org, caller.probationary),
+            rate,
+            rates,
+            now,
+        )
+    }
+
+    /// The same check for a principal that is not the caller, with its org and whether it is
+    /// probationary.
+    pub(crate) fn allow_principal(
+        &self,
+        category: &'static str,
+        (principal, org, probationary): (PrincipalId, OrgId, bool),
+        rate: Rate,
+        rates: &RateLimits,
+        now: Timestamp,
+    ) -> bool {
+        let checks = rates.shares(Subject::Principal(principal), org, probationary, rate);
+        self.allow(category, &checks, now)
+    }
+
+    /// Whether `subject` was charged in `category` in a window that still runs.
+    pub(crate) fn charged(&self, category: &'static str, subject: Subject, now: Timestamp) -> bool {
+        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .get(&(category, subject))
+            .is_some_and(|window| now < window.ends)
+    }
+}
+
+impl RateLimits {
+    /// What one event of `subject`, which belongs to `org`, is counted against: its own share of
+    /// `rate`, smaller on probation, and its org's.
+    pub(crate) fn shares(
+        &self,
+        subject: Subject,
+        org: OrgId,
+        probationary: bool,
+        rate: Rate,
+    ) -> [(Subject, Rate); 2] {
+        let identity = if probationary {
             Rate {
-                count: rate.count / rates.probationary_divisor.max(1),
+                count: rate.count / self.probationary_divisor.max(1),
                 per_ms: rate.per_ms,
             }
         } else {
             rate
         };
         let org_rate = Rate {
-            count: rate.count.saturating_mul(rates.org_multiplier.max(1)),
+            count: rate.count.saturating_mul(self.org_multiplier.max(1)),
             per_ms: rate.per_ms,
         };
-        self.allow(
-            category,
-            &[
-                (Subject::Principal(caller.principal), identity),
-                (Subject::Org(caller.org), org_rate),
-            ],
-            now,
-        )
+        [(subject, identity), (Subject::Org(org), org_rate)]
     }
 }

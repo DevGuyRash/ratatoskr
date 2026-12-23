@@ -22,8 +22,8 @@ use rtk_env::Clock;
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
 use rtk_proto::{DisclosedObject, DisclosurePath, LedgerId, RecipientClass};
 use rtk_sdk::{
-    BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
-    ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, MessageFacts,
+    BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner,
+    EffectStanding, Endpoint, ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer,
     OutboundEvent, SdkError,
 };
 use rtk_secrets::policy::Parameter;
@@ -36,12 +36,13 @@ use rtk_webhooks::{
     Ed25519SigningKey, SigningMode, WebhookSigner,
     event::{Content, Egress as EgressEvent, EventId, FrozenEvent},
     registration::{Registration, Stance, State},
+    selector::Selector,
     signing::NoMac,
     workers::{WorkerLimits, Workers},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
@@ -57,6 +58,11 @@ const TICK: Duration = Duration::from_secs(3);
 const SCAN: usize = 64;
 /// Deliveries waiting for one sink. Reading of new messages stops at it.
 const WAITING: usize = 256;
+/// Messages waiting for one author's decision about webhooks, and for all authors' together. They
+/// wait beside the others, and past this they are skipped and reported, so an author who decides
+/// nothing neither holds up anyone else nor fills the record.
+const UNDECIDED: usize = 256;
+const UNDECIDED_TOTAL: usize = 4096;
 /// How long a message waits before its author's decision, or a feed, is looked at again.
 const DEFERRAL: DurationMs = DurationMs::from_secs(30);
 /// Finished deliveries kept for the registrant to read.
@@ -88,6 +94,11 @@ pub(crate) struct Egress {
     /// Messages of the approval's reach already used.
     pub spent: u64,
     pub jobs: Vec<Job>,
+    /// Every request authored for a delivery and when, until its words are known to be gone. One
+    /// that was queued while the broker was away is sequenced after its delivery let go of it.
+    pub authored: Vec<(RequestId, Timestamp)>,
+    /// The devices that were members when the space was last told of the registration.
+    pub told: BTreeSet<rtk_types::DeviceId>,
 }
 /// A signing key, newest first. A retired one signs beside the current one until every event that
 /// could have been queued under it is final (§17.3 "Key rotation").
@@ -126,8 +137,16 @@ pub(crate) struct Job {
     pub failures: u32,
     /// The request that carries the current attempt, and when a new one is needed.
     pub request: Option<(RequestId, Timestamp)>,
-    /// A call may have been in progress when this was last written.
-    pub calling: bool,
+    /// Whether that request discloses to a sink the host runs.
+    pub hosted: bool,
+    /// Its words are kept here: in the request, and from the first attempt as the exact event.
+    pub kept: bool,
+    pub author: PrincipalId,
+    /// It waits for its author's decision, which nobody else's message waits for.
+    pub undecided: bool,
+    /// An earlier request of a delivery that may be repeated, whose attempt may have arrived. If
+    /// nothing says later that the event was delivered, this is what is unknown about it.
+    pub arrived: Option<RequestId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JobState {
@@ -183,76 +202,35 @@ fn operation(stance: &Stance) -> &'static str {
     }
 }
 
-/// Which messages of the space a registration sends. Every term must match; `all` matches any.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Selector {
-    thread: Option<rtk_types::ThreadId>,
-    from: Option<PrincipalId>,
-    /// Any of these kinds, or everything a member says when none is named.
-    kinds: Vec<Kind>,
-}
-impl std::str::FromStr for Selector {
-    type Err = Error;
-    fn from_str(text: &str) -> Result<Self> {
-        let mut selector = Self {
-            thread: None,
-            from: None,
-            kinds: Vec::new(),
-        };
-        let malformed = || {
-            Error::malformed(
-                "webhook selector: `all`, `thread:<id>`, `from:<principal>` or `kind:<kind>` for something a member says",
-            )
-        };
-        let mut terms = 0;
-        for term in text.split_whitespace() {
-            terms += 1;
-            match term.split_once(':') {
-                None if term == "all" => {}
-                Some(("thread", id)) if selector.thread.is_none() => {
-                    selector.thread = Some(id.parse().map_err(|_| malformed())?);
-                }
-                Some(("from", id)) if selector.from.is_none() => {
-                    selector.from = Some(id.parse().map_err(|_| malformed())?);
-                }
-                Some(("kind", kind)) => {
-                    let kind: Kind = kind.parse().map_err(|_| malformed())?;
-                    if !content::said(&kind) {
-                        return Err(malformed());
-                    }
-                    selector.kinds.push(kind);
-                }
-                _ => return Err(malformed()),
-            }
-        }
-        if terms == 0 {
-            return Err(malformed());
-        }
-        Ok(selector)
-    }
-}
-impl Selector {
-    fn matches(&self, row: &MessageFacts) -> bool {
-        !row.commit
-            && self.thread.is_none_or(|thread| thread == row.thread)
-            && self.from.is_none_or(|author| author == row.author)
-            && content::said(&row.kind)
-            && (self.kinds.is_empty() || self.kinds.contains(&row.kind))
-    }
-}
-
-fn directory(state: &Path) -> Result<PathBuf> {
+pub(crate) fn directory(state: &Path) -> Result<PathBuf> {
     let directory = state.join("webhooks");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     Ok(directory)
 }
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+const PARTIAL: &str = ".partial-";
+/// Held while a file is written, so that a sweep takes only what a crash left.
+static WRITING: Mutex<()> = Mutex::new(());
+/// Delete what a crash left half written: it may hold a message's words, and nothing names it.
+fn sweep(state: &Path) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in std::fs::read_dir(directory(state)?)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(PARTIAL) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("webhook state path"))?;
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     // A temporary file is private from creation.
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(PARTIAL)
+        .tempfile_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| Error::Io(error.error))?;
@@ -385,7 +363,7 @@ impl Key {
         match (config.signing_mode, handle) {
             (SigningMode::Ed25519, None) => Self::generate(runtime, config.id, generation).await,
             (SigningMode::CompatHmac, Some(handle)) => {
-                shared_secret(context, config, handle)?;
+                shared_secret(context, config, handle).await?;
                 Ok(Self {
                     generation,
                     material: Material::Shared(handle),
@@ -433,13 +411,13 @@ fn delivery_use(stance: &Stance) -> &'static str {
 }
 /// A `compat-hmac` secret must be fit for its one purpose before anyone is asked to approve it:
 /// bound to this sink's origin and path, and never to be shown again (§17.3, §7.11).
-pub(crate) fn shared_secret(
+pub(crate) async fn shared_secret(
     context: &DispatchContext,
     config: &rtk_webhooks::registration::Config,
     handle: SecretHandleId,
 ) -> Result<()> {
     use rtk_secrets::policy::{Destination, ParameterRule, Reveal};
-    let record = crate::secret_state::load(&context.state_dir, handle)?;
+    let record = crate::bound_use::usable(context, handle)?;
     let clause =
         crate::notify_worker::permitted(&record, "webhook-v1", delivery_use(&config.stance))?;
     let sink = rtk_net::Destination::parse(&config.sink_url).map_err(domain)?;
@@ -456,13 +434,14 @@ pub(crate) fn shared_secret(
             "a webhook secret is shown once, when it is made: its policy must be reveal never",
         ));
     }
-    usable_custody(context)
+    usable_custody(context).await
 }
 /// This endpoint uses a webhook's secret itself, and a custodian it can drive refuses every such
 /// use (§7.11, §17.5): say so before anyone is told of a webhook that could never work.
-pub(crate) fn usable_custody(context: &DispatchContext) -> Result<()> {
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+pub(crate) async fn usable_custody(context: &DispatchContext) -> Result<()> {
+    let classes = context.current_classes().await;
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -505,14 +484,14 @@ impl Egress {
     }
     /// Keep what is waiting, unknown or can be redriven, and the newest of the rest.
     fn trim(&mut self) {
-        let mut finished = self
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.state, JobState::Rejected | JobState::Skipped))
-            .count();
+        let ended = |job: &Job| match job.state {
+            JobState::Rejected | JobState::Skipped => true,
+            JobState::Dead => !job.kept,
+            JobState::Waiting | JobState::Unknown => false,
+        };
+        let mut finished = self.jobs.iter().filter(|job| ended(job)).count();
         self.jobs.retain(|job| {
-            let drop =
-                finished > REPORTED && matches!(job.state, JobState::Rejected | JobState::Skipped);
+            let drop = finished > REPORTED && ended(job);
             finished -= usize::from(drop);
             !drop
         });
@@ -568,7 +547,13 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             return;
         }
     };
-    let custody = crate::notify_worker::SecretUse::new(context.clone(), gate.clone());
+    let custody = Arc::new(crate::notify_worker::SecretUse::new(
+        context.clone(),
+        gate.clone(),
+    ));
+    if let Err(error) = sweep(&context.state_dir) {
+        tracing::warn!(outcome = %error.outcome(), "unfinished webhook files not deleted");
+    }
     let mut listener = ingest::Listener::default();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -578,7 +563,10 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             () = stop.cancelled() => break,
             _ = ticker.tick() => {}
         }
-        listener.keep(&context, &gate).await;
+        listener.keep(&context, &gate, &custody).await;
+        if let Err(error) = custody.tell_rejections(false).await {
+            tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+        }
         let ids = match registrations(&context.state_dir) {
             Ok(ids) => ids,
             Err(error) => {
@@ -591,7 +579,7 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         futures::stream::iter(ids)
             .for_each_concurrent(8, |id| {
                 let (context, workers, compute, stop) = (&context, &workers, &compute, &stop);
-                let custody: &dyn Custody = &custody;
+                let custody: &dyn Custody = custody.as_ref();
                 async move {
                     if stop.is_cancelled() {
                         return;
@@ -606,6 +594,9 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             .await;
     }
     listener.shutdown().await;
+    if let Err(error) = custody.tell_rejections(true).await {
+        tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
+    }
 }
 
 /// Everything one round of a registration works with.
@@ -645,7 +636,20 @@ async fn round(
     let client = runtime.sequencer().await?;
     // Sealing takes the record's guard for each event, as it does for the listener.
     if let Some(Hook::Ingest(ingest)) = load(&context.state_dir, id)? {
-        if ingest.host && !ingest.removed && runtime.endpoint().now() < ingest.expires {
+        if !ingest.removed
+            && runtime.endpoint().now() < ingest.expires
+            && let Some(declared) = &ingest.declared
+            && let Some(told) = redeclare(&runtime, ingest.space, &ingest.told, declared).await
+        {
+            let _guard = exclusive(&context.state_dir, id).await;
+            if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, id)? {
+                held.told = told;
+                save(&context.state_dir, id, &Hook::Ingest(held))?;
+            }
+        }
+        if !ingest.host {
+            ingest::seal(context, &runtime, &client, &ingest).await?;
+        } else if !ingest.removed && runtime.endpoint().now() < ingest.expires {
             ingest::collect(context, &ingest, stop).await?;
         }
         return Ok(());
@@ -655,14 +659,40 @@ async fn round(
         let Some(Hook::Egress(mut hook)) = load(&context.state_dir, id)? else {
             return Ok(());
         };
-        if !hook.declared || hook.removed {
+        if !hook.declared || hook.removed && hook.jobs.is_empty() && hook.authored.is_empty() {
             return Ok(());
         }
-        if registration_removed(&client, hook.registration.config().space, id).await? {
+        // Burns first, whatever else holds this registration up: what burned is neither sent nor
+        // kept.
+        let synchronized = client.synchronize_burns().await;
+        if tidy(context, &runtime, &mut hook).await? {
+            store(&context.state_dir, &hook)?;
+        }
+        synchronized.map_err(domain)?;
+        if hook.removed {
+            return Ok(());
+        }
+        if registration_status(&runtime, &client, hook.registration.config().space, id)
+            .await?
+            .removed
+        {
             return retire(context, &runtime, &client, *hook).await;
         }
         let now = runtime.endpoint().now();
         let mut changed = false;
+        let config = hook.registration.config();
+        let declared = rtk_webhooks::records::Declared {
+            registration: config.clone(),
+            approval_text: config.approval_text().map_err(domain)?,
+            internal_exception: hook
+                .registration
+                .internal_exception()
+                .map(ToOwned::to_owned),
+        };
+        if let Some(told) = redeclare(&runtime, config.space, &hook.told, &declared).await {
+            hook.told = told;
+            changed = true;
+        }
         if hook.registration.challenge_due(now)
             && hook.registration.pending_challenge(now).is_none()
         {
@@ -704,8 +734,7 @@ async fn round(
         compute: compute.clone(),
         carrier,
     };
-    // The burn feed is applied before anything is decided: a burned message is never sent.
-    round.client.synchronize_burns().await.map_err(domain)?;
+    round.reconsider(id).await?;
     round.select(id).await?;
     let mut after = None;
     while !stop.is_cancelled() {
@@ -719,7 +748,7 @@ async fn round(
             after.is_none_or(|after| job.message.seq > after)
                 && match job.state {
                     JobState::Waiting => job.at <= now,
-                    JobState::Unknown => true,
+                    JobState::Unknown => job.kept,
                     _ => false,
                 }
         }) else {
@@ -731,22 +760,65 @@ async fn round(
     Ok(())
 }
 
-pub(crate) async fn registration_removed(
+/// Tell the space of a registration again when someone has joined since it was last told: they can
+/// read neither the declaration nor, without it, who vouches for what the registration brings in
+/// (PRD §17.3). The members it has now told, if that changed. It holds up nothing: a registrant who
+/// has not confirmed yet that the audience grew (§4.3) says it once they have.
+async fn redeclare(
+    runtime: &EndpointRuntime,
+    space: SpaceId,
+    told: &BTreeSet<rtk_types::DeviceId>,
+    declared: &rtk_webhooks::records::Declared,
+) -> Option<BTreeSet<rtk_types::DeviceId>> {
+    let said = async {
+        let endpoint = runtime.endpoint();
+        let members = endpoint.member_devices(space).await?;
+        if members.is_subset(told) {
+            return Ok(None);
+        }
+        let thread = endpoint.space_position(space).await?.main_thread;
+        endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "webhook-declared".into(),
+                    body: rtk_codec::to_vec(declared)?,
+                }),
+            ))
+            .await?;
+        Ok::<_, SdkError>(Some(members))
+    };
+    said.await.unwrap_or_else(|error| {
+        tracing::debug!(outcome = %error.outcome(), "webhook declaration not repeated");
+        None
+    })
+}
+
+/// What the authority journal says of a registration, and how far its space has got.
+pub(crate) async fn registration_status(
+    runtime: &EndpointRuntime,
     client: &BrokerClient,
     space: SpaceId,
     registration: RegistrationId,
-) -> Result<bool> {
-    let status: rtk_broker::wire::NotifyStatus = client
+) -> Result<rtk_broker::wire::NotifyStatus> {
+    let after = runtime
+        .endpoint()
+        .space_position(space)
+        .await
+        .map_err(domain)?
+        .cursor;
+    client
         .request(
             &rtk_broker::wire::WebhookGet {
                 space,
                 registration,
+                after,
             },
             Duration::from_secs(30),
         )
         .await
-        .map_err(domain)?;
-    Ok(status.removed)
+        .map_err(domain)
 }
 
 /// Challenge the sink's origin (§17.3): the owner serves the token it is shown there.
@@ -774,7 +846,7 @@ pub(crate) async fn retire(
     mut hook: Egress,
 ) -> Result<()> {
     let id = hook.id();
-    let destination = destination(&hook.registration)?;
+    let destination = hook.registration.inventory_destination().map_err(domain)?;
     let published = runtime
         .endpoint()
         .publish_bridge_destination(hook.registration.config().space, destination, true)
@@ -784,12 +856,19 @@ pub(crate) async fn retire(
         .wait_accepted(published, Duration::from_secs(30))
         .await
         .map_err(domain)?;
-    if let Ok((carrier, _)) = runtime.ensure_solo().await {
-        for job in &hook.jobs {
-            forget(context, runtime.endpoint(), carrier, &hook, job).await?;
+    // A delivery that may have happened stays, for whoever reconciles it.
+    let mut unknown = Vec::new();
+    for mut job in std::mem::take(&mut hook.jobs) {
+        if job.state != JobState::Unknown || job.kept {
+            let ended = let_go(context, runtime, &hook, job, Outcome::NotFound).await?;
+            let Some(left) = ended.filter(|job| job.state == JobState::Unknown) else {
+                continue;
+            };
+            job = left;
         }
+        unknown.push(job);
     }
-    hook.jobs.clear();
+    hook.jobs = unknown;
     hook.removed = true;
     save(&context.state_dir, id, &Hook::Egress(Box::new(hook)))
 }
@@ -805,31 +884,219 @@ async fn forget(
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    if let Some((request, _)) = job.request {
-        match endpoint.request_message(carrier, request).await {
-            Ok(copy) => match endpoint.burn_local(copy).await {
-                Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned | Outcome::NotFound)) => {}
-                Err(error) => return Err(domain(error)),
-            },
-            // Never authored.
-            Err(SdkError::Outcome(Outcome::NotFound | Outcome::TargetBurned)) => {}
-            Err(error) => return Err(domain(error)),
-        }
+    match job.request {
+        Some((request, _)) => drop_request(endpoint, carrier, request).await.map(drop),
+        None => Ok(()),
     }
-    Ok(())
+}
+/// Drop the request that carries a message, which holds its words. Whether it was there: one never
+/// authored is not, nor is one still on its way.
+async fn drop_request(endpoint: &Endpoint, carrier: SpaceId, request: RequestId) -> Result<bool> {
+    let dropped = async {
+        let copy = endpoint.request_message(carrier, request).await?;
+        endpoint.burn_local(copy).await
+    };
+    match dropped.await {
+        Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned)) => Ok(true),
+        Err(SdkError::Outcome(Outcome::NotFound)) => Ok(false),
+        Err(error) => Err(domain(error)),
+    }
 }
 
-pub(crate) fn destination(
-    registration: &Registration,
-) -> Result<rtk_labels::inventory::Destination> {
-    registration
-        .inventory_destination(rtk_labels::inventory::Placement::EndpointLocal)
-        .map_err(domain)
+/// Drop what `job` carried, everywhere this endpoint keeps it, because `reason` says it is never to
+/// be sent again. What is left to report of it, if anything: a delivery that may have happened
+/// stays open for whoever reconciles it.
+async fn let_go(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    hook: &Egress,
+    mut job: Job,
+    reason: Outcome,
+) -> Result<Option<Job>> {
+    let endpoint = runtime.endpoint();
+    let (carrier, _) = runtime.ensure_solo().await?;
+    let runner = EffectRunner::new(endpoint.clone());
+    let mut standing = match job.request {
+        Some((request, _)) => runner.hand_over(carrier, request).await.map_err(domain)?,
+        None => EffectStanding::NotDone,
+    };
+    forget(context, endpoint, carrier, hook, &job).await?;
+    job.kept = false;
+    job.at = endpoint.now();
+    if !matches!(
+        standing,
+        EffectStanding::Done | EffectStanding::AwaitsReconciler
+    ) && let Some(earlier) = job.arrived.take()
+    {
+        standing = runner.hand_over(carrier, earlier).await.map_err(domain)?;
+        job.request = Some((earlier, job.at));
+    }
+    match standing {
+        EffectStanding::Done => return Ok(None),
+        EffectStanding::Started | EffectStanding::AwaitsReconciler => {
+            job.state = JobState::Unknown;
+            job.reason = Some(Outcome::OutcomeUnknown { reason: None });
+        }
+        EffectStanding::NotDone | EffectStanding::Ended => {
+            job.state = JobState::Skipped;
+            job.reason = Some(reason);
+        }
+    }
+    Ok(Some(job))
+}
+/// Bring the record to what holds now, whatever state its jobs are in: what burned is dropped, a
+/// dead letter whose redrive window passed too (§25 C1), and a delivery that can no longer be sent
+/// ends with its reconciler's word. Whether anything changed.
+async fn tidy(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    hook: &mut Egress,
+) -> Result<bool> {
+    let endpoint = runtime.endpoint();
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(hook.jobs.len());
+    for mut job in hook.jobs.clone() {
+        if !job.kept {
+            if job.state == JobState::Unknown
+                && let Some((request, _)) = job.request
+            {
+                let (carrier, _) = runtime.ensure_solo().await?;
+                let standing = EffectRunner::new(endpoint.clone())
+                    .standing(carrier, request)
+                    .await
+                    .map_err(domain)?;
+                match standing {
+                    EffectStanding::Started | EffectStanding::AwaitsReconciler => {}
+                    EffectStanding::Done => {
+                        changed = true;
+                        continue;
+                    }
+                    // It did not happen, and what it carried is gone: burned, or no longer the
+                    // registrant's to send.
+                    EffectStanding::NotDone | EffectStanding::Ended => {
+                        changed = true;
+                        job.state = JobState::Skipped;
+                        job.reason = Some(match endpoint.message_facts(job.message).await {
+                            Err(SdkError::Outcome(outcome)) => outcome,
+                            _ => Outcome::PolicyDenied,
+                        });
+                        job.at = endpoint.now();
+                    }
+                }
+            }
+            kept.push(job);
+            continue;
+        }
+        let gone = match endpoint.message_facts(job.message).await {
+            Err(SdkError::Outcome(
+                outcome @ (Outcome::TargetBurned
+                | Outcome::BurnedBeforeDelivery
+                | Outcome::NotVisible),
+            )) => Some(outcome),
+            _ => None,
+        };
+        let expired = job.state == JobState::Dead
+            && endpoint.now() >= job.at.saturating_add(defaults::REDRIVE_WINDOW);
+        if let Some(reason) = gone {
+            changed = true;
+            kept.extend(let_go(context, runtime, hook, job, reason).await?);
+        } else if expired {
+            changed = true;
+            let (carrier, _) = runtime.ensure_solo().await?;
+            forget(context, endpoint, carrier, hook, &job).await?;
+            job.kept = false;
+            kept.push(job);
+        } else {
+            kept.push(job);
+        }
+    }
+    hook.jobs = kept;
+    hook.trim();
+    let mut authored = Vec::new();
+    for (request, at) in std::mem::take(&mut hook.authored) {
+        let carries = |job: &Job| job.kept && job.request.is_some_and(|(held, _)| held == request);
+        if !hook.jobs.iter().any(carries) {
+            let (carrier, _) = runtime.ensure_solo().await?;
+            // A request nobody sequenced by now expired long ago.
+            if drop_request(endpoint, carrier, request).await?
+                || endpoint.now() >= at.saturating_add(DurationMs::from_days(1))
+            {
+                changed = true;
+                continue;
+            }
+        }
+        authored.push((request, at));
+    }
+    hook.authored = authored;
+    Ok(changed)
+}
+
+/// Whether `space` allows webhooks, and this member holds every one of `rights` there now, by an
+/// authority it knows to be current (PRD §4.7, §17.3): what a registration of its own may still do.
+pub(crate) async fn authorized(
+    runtime: &EndpointRuntime,
+    space: SpaceId,
+    rights: impl IntoIterator<Item = &'static str>,
+) -> std::result::Result<(), Outcome> {
+    let endpoint = runtime.endpoint();
+    let view = async {
+        if !endpoint.webhooks_allowed(space).await? {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+        endpoint.authority_view(space, runtime.principal()).await
+    }
+    .await
+    .map_err(|error| error.outcome())?;
+    // What is known to be gone is gone, however old the rest of what is known.
+    if !rights.into_iter().all(|right| holds(&view.rights, right)) {
+        return Err(Outcome::PolicyDenied);
+    }
+    endpoint
+        .require_fresh_authority()
+        .await
+        .map_err(|error| error.outcome())
 }
 
 impl Round<'_> {
     fn endpoint(&self) -> &Endpoint {
         self.runtime.endpoint()
+    }
+
+    /// Ask once for each author whose messages wait for their decision, however many wait.
+    async fn reconsider(&self, id: RegistrationId) -> Result<()> {
+        let _guard = exclusive(&self.context.state_dir, id).await;
+        let Some(Hook::Egress(mut hook)) = load(&self.context.state_dir, id)? else {
+            return Ok(());
+        };
+        let now = self.endpoint().now();
+        let space = hook.registration.config().space;
+        let mut asked = BTreeMap::new();
+        for job in &mut hook.jobs {
+            if job.state != JobState::Waiting
+                || !job.undecided
+                || job.at > now
+                // Past its horizon it ends by itself.
+                || now >= job.queued.saturating_add(defaults::RETRY_HORIZON)
+            {
+                continue;
+            }
+            let answer = match asked.entry(job.author) {
+                Entry::Occupied(held) => held.into_mut(),
+                Entry::Vacant(none) => none.insert(self.consent(space, job.message).await),
+            };
+            match answer {
+                Err(outcome @ (Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)) => {
+                    job.reason = Some(outcome.clone());
+                    job.at = now.saturating_add(DEFERRAL);
+                }
+                // Each is judged by itself now.
+                _ => job.undecided = false,
+            }
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        store(&self.context.state_dir, &hook)
     }
 
     /// Queue what was said since the cursor and the selector matches.
@@ -839,7 +1106,7 @@ impl Round<'_> {
             return Ok(());
         };
         let config = hook.registration.config().clone();
-        let selector: Selector = config.selector.parse()?;
+        let selector: Selector = config.selector.parse().map_err(domain)?;
         let rows = self
             .endpoint()
             .deliverable_after(config.space, hook.cursor, SCAN)
@@ -849,13 +1116,13 @@ impl Round<'_> {
             let waiting = hook
                 .jobs
                 .iter()
-                .filter(|job| job.state == JobState::Waiting)
+                .filter(|job| job.state == JobState::Waiting && !job.undecided)
                 .count();
             if waiting >= WAITING {
                 break;
             }
             let now = self.endpoint().now();
-            if selector.matches(&row) {
+            if !row.commit && selector.matches(row.thread, row.author, &row.kind) {
                 let mut job = Job {
                     message: row.message,
                     event: EventId::egress(config.id, row.message, config.sink_generation)
@@ -866,16 +1133,38 @@ impl Round<'_> {
                     at: now,
                     failures: 0,
                     request: None,
-                    calling: false,
+                    hosted: false,
+                    kept: false,
+                    author: row.author,
+                    undecided: false,
+                    arrived: None,
                 };
                 // Judged as one more message of the approval's reach.
                 hook.spent += 1;
                 match self.allowed(&hook, row.message).await? {
                     AuthorizationDecision::Authorized => {}
-                    // It waits for its author's decision by itself; others' messages go on.
                     AuthorizationDecision::Deferred(outcome) => {
                         job.reason = Some(outcome);
                         job.at = now.saturating_add(DEFERRAL);
+                        // It waits for its author's decision by itself; others' messages go on.
+                        job.undecided = matches!(
+                            self.consent(config.space, row.message).await,
+                            Err(Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)
+                        );
+                        let undecided = |of: &dyn Fn(&Job) -> bool| {
+                            hook.jobs
+                                .iter()
+                                .filter(|job| job.state == JobState::Waiting && job.undecided)
+                                .filter(|job| of(job))
+                                .count()
+                        };
+                        if job.undecided
+                            && (undecided(&|job| job.author == row.author) >= UNDECIDED
+                                || undecided(&|_| true) >= UNDECIDED_TOTAL)
+                        {
+                            hook.spent -= 1;
+                            job.state = JobState::Skipped;
+                        }
                     }
                     AuthorizationDecision::Rejected(outcome) => {
                         hook.spent -= 1;
@@ -907,44 +1196,30 @@ impl Round<'_> {
         } else {
             self.consent(config.space, message).await
         };
-        let authority = async {
-            endpoint.require_fresh_authority().await?;
-            endpoint
-                .authority_view(config.space, self.runtime.principal())
-                .await
-        }
-        .await
-        .map_err(|error| error.outcome())
-        .and_then(|view| {
-            [Some(config.kind.right()), config.scope.required_right()]
-                .into_iter()
-                .flatten()
-                .all(|right| holds(&view.rights, right))
-                .then_some(())
-                .ok_or(Outcome::PolicyDenied)
-        });
-        let network = self
-            .network
-            .validate(
-                rtk_net::Destination::parse(&config.sink_url).map_err(domain)?,
-                rtk_net::Limits::default(),
-            )
+        let rights = [Some(config.kind.right()), config.scope.required_right()];
+        let authority = authorized(&self.runtime, config.space, rights.into_iter().flatten()).await;
+        // Whose sink it is can change without the sink: the host may turn out to run it (§3.5).
+        let host = endpoint
+            .host_disclosure(config.space, config.placement())
             .await
             .map(drop)
             .map_err(|error| error.outcome());
+        let network = reachable(&self.network, &config.sink_url).await;
         Ok(authorize_egress(&EgressAuthorization {
             registration: hook
                 .registration
                 .may_deliver(now)
                 .map_err(|error| error.outcome()),
-            approval: if now < hook.approval.expires && hook.spent <= hook.approval.reach_bound {
+            approval: if now < hook.approval.config.expires
+                && hook.spent <= hook.approval.reach_bound
+            {
                 Ok(())
             } else {
                 Err(Outcome::PolicyDenied)
             },
             per_principal_burn: view_limited,
             author_consent,
-            authority,
+            authority: authority.and(host),
             budget: Ok(()),
             burn,
             network,
@@ -993,48 +1268,69 @@ impl Round<'_> {
         let now = self.endpoint().now();
         let runner = EffectRunner::new(self.endpoint().clone());
         let stance = hook.registration.config().stance.clone();
+        let once = !matches!(stance, Stance::DuplicateTolerant | Stance::E2 { .. });
         let mut job = hook.jobs[index].clone();
-        if job.state == JobState::Unknown {
-            // Only a reconciler's journaled word moves it on.
-            let Some((request, _)) = job.request else {
-                return Ok(());
-            };
-            if runner
-                .unreconciled_attempt(self.carrier, request)
+        let standing = match job.request {
+            Some((request, _)) => runner
+                .standing(self.carrier, request)
                 .await
-                .map_err(domain)?
-                .is_some()
-            {
-                return Ok(());
+                .map_err(domain)?,
+            None => EffectStanding::NotDone,
+        };
+        match standing {
+            // The sink may have acted, and at most once means nobody guesses: only a reconciler's
+            // word moves it on, whatever its gates say now.
+            EffectStanding::Started | EffectStanding::AwaitsReconciler if once => {
+                return self.unknown(hook, index, job).await;
             }
-        } else {
-            let horizon = job.queued.saturating_add(defaults::RETRY_HORIZON);
-            if job.failures > 0 && now >= horizon {
-                return self.finish(hook, index, job, JobState::Dead, None).await;
-            }
-            match self.allowed(hook, job.message).await? {
-                AuthorizationDecision::Authorized => {}
-                AuthorizationDecision::Deferred(outcome) => {
-                    if now >= horizon {
+            // How it ended is on record, and there is nothing left to decide about it.
+            EffectStanding::Done | EffectStanding::Ended => {}
+            EffectStanding::NotDone
+            | EffectStanding::Started
+            | EffectStanding::AwaitsReconciler => {
+                if job.state == JobState::Unknown {
+                    // A reconciler says it did not happen: it is tried afresh.
+                    job.state = JobState::Waiting;
+                    job.queued = now;
+                    job.failures = 0;
+                }
+                let horizon = job.queued.saturating_add(defaults::RETRY_HORIZON);
+                if job.failures > 0 && now >= horizon {
+                    return self.finish(hook, index, job, JobState::Dead, None).await;
+                }
+                match self.allowed(hook, job.message).await? {
+                    AuthorizationDecision::Authorized => job.undecided = false,
+                    AuthorizationDecision::Deferred(outcome) => {
+                        if now >= horizon {
+                            return self
+                                .finish(hook, index, job, JobState::Dead, Some(outcome))
+                                .await;
+                        }
+                        job.reason = Some(outcome);
+                        job.at = now.saturating_add(DEFERRAL);
+                        hook.jobs[index] = job;
+                        return store(state, hook);
+                    }
+                    AuthorizationDecision::Rejected(outcome) => {
                         return self
-                            .finish(hook, index, job, JobState::Dead, Some(outcome))
+                            .finish(hook, index, job, JobState::Skipped, Some(outcome))
                             .await;
                     }
-                    job.reason = Some(outcome);
-                    job.at = now.saturating_add(DEFERRAL);
-                    hook.jobs[index] = job;
-                    return store(state, hook);
                 }
-                AuthorizationDecision::Rejected(outcome) => {
-                    return self
-                        .finish(hook, index, job, JobState::Skipped, Some(outcome))
-                        .await;
-                }
-            }
-            if !job.calling && job.request.is_none_or(|(_, until)| now >= until) {
-                match self.submit(hook, &job, now).await {
-                    Ok(request) => job.request = Some(request),
-                    Err(error) => {
+                let carried = job.request.is_some_and(|(_, until)| now < until);
+                if !carried {
+                    self.replace(&mut job).await?;
+                    // Named before it is authored, so nothing that holds the words is ever unknown
+                    // to the record.
+                    let mut bytes = [0u8; 16];
+                    rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
+                    let request = RequestId::from_bytes(bytes);
+                    job.request = Some((request, now.saturating_add(REQUEST_LIFETIME)));
+                    job.kept = true;
+                    hook.authored.push((request, now));
+                    hook.jobs[index] = job.clone();
+                    store(state, hook)?;
+                    if let Err(error) = self.submit(hook, &job, request, now).await {
                         let outcome = error.outcome();
                         if matches!(outcome, Outcome::BoundViolated { .. } | Outcome::Malformed) {
                             return self
@@ -1044,9 +1340,14 @@ impl Round<'_> {
                         return Err(error);
                     }
                 }
+                let config = hook.registration.config();
+                job.hosted = self
+                    .endpoint()
+                    .host_disclosure(config.space, config.placement())
+                    .await
+                    .map_err(domain)?;
             }
         }
-        let interrupted = std::mem::replace(&mut job.calling, true);
         hook.jobs[index] = job.clone();
         store(state, hook)?;
         let Some((request, _)) = job.request else {
@@ -1063,16 +1364,21 @@ impl Round<'_> {
             .refusal
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        job.calling = false;
-        let once = !matches!(stance, Stance::DuplicateTolerant | Stance::E2 { .. });
-        match result {
-            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
+        // The log says how a call ended even where the run could not get it on record: an answer is
+        // lost with the broker as easily as with the sink.
+        let standing = runner
+            .standing(self.carrier, request)
+            .await
+            .map_err(domain)?;
+        match (result, standing) {
+            (Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }), _)
+            | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
                 forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
                 hook.jobs.remove(index);
                 store(state, hook)
             }
-            Ok(EffectOutcome::FailedDefinite { .. }) => {
+            (Ok(EffectOutcome::FailedDefinite { .. }), _) => {
                 self.finish(
                     hook,
                     index,
@@ -1082,44 +1388,51 @@ impl Round<'_> {
                 )
                 .await
             }
-            Ok(EffectOutcome::Abandoned) => {
-                self.finish(hook, index, job, JobState::Rejected, None)
+            (Ok(EffectOutcome::Abandoned), _) | (_, EffectStanding::Ended) => {
+                self.finish(hook, index, job, JobState::Rejected, refusal)
                     .await
             }
-            Ok(EffectOutcome::OutcomeUnknown { reason }) if once => {
-                job.state = JobState::Unknown;
-                job.reason = Some(Outcome::OutcomeUnknown { reason });
-                job.at = now;
-                hook.jobs[index] = job;
-                store(state, hook)
+            (_, EffectStanding::Started | EffectStanding::AwaitsReconciler) if once => {
+                self.unknown(hook, index, job).await
             }
-            Ok(EffectOutcome::OutcomeUnknown { reason }) => {
+            (Ok(EffectOutcome::OutcomeUnknown { reason }), _) => {
                 self.retry(hook, index, job, Outcome::OutcomeUnknown { reason })
                     .await
             }
-            Err(error) => {
+            (Err(error), _) => {
                 let outcome = error.outcome();
-                // The lease of an attempt a crash interrupted has passed, and nothing says
-                // whether it was sent: at most once means nobody guesses.
-                if outcome == Outcome::Fenced && interrupted && once {
-                    job.state = JobState::Unknown;
-                    job.reason = Some(Outcome::OutcomeUnknown { reason: None });
-                    job.at = now;
-                    hook.jobs[index] = job;
-                    return store(state, hook);
-                }
-                // This request can no longer carry it; the event stays the same in the next.
+                // Nothing of it happened, or it may happen twice. Past a refusal of its own, this
+                // request can no longer carry it; the event stays the same in the next.
                 if !matches!(
                     outcome,
-                    Outcome::TargetUnavailable | Outcome::JournalUnavailable
+                    Outcome::TargetUnavailable
+                        | Outcome::JournalUnavailable
+                        | Outcome::DurablyQueued
                 ) {
-                    job.request = None;
+                    self.replace(&mut job).await?;
                 }
-                job.state = JobState::Waiting;
                 self.retry(hook, index, job, refusal.unwrap_or(outcome))
                     .await
             }
         }
+    }
+
+    /// Leave a delivery that may have happened to whoever reconciles it.
+    async fn unknown(&self, hook: &mut Egress, index: usize, mut job: Job) -> Result<()> {
+        if let Some((request, _)) = job.request {
+            EffectRunner::new(self.endpoint().clone())
+                .hand_over(self.carrier, request)
+                .await
+                .map_err(domain)?;
+        }
+        if job.state == JobState::Unknown {
+            return Ok(());
+        }
+        job.state = JobState::Unknown;
+        job.reason = Some(Outcome::OutcomeUnknown { reason: None });
+        job.at = self.endpoint().now();
+        hook.jobs[index] = job;
+        store(&self.context.state_dir, hook)
     }
 
     async fn retry(
@@ -1152,6 +1465,25 @@ impl Round<'_> {
             }
         }
     }
+    /// Let go of the request that carried a delivery so far, and remember if it may have arrived.
+    async fn replace(&self, job: &mut Job) -> Result<()> {
+        let Some((request, _)) = job.request.take() else {
+            return Ok(());
+        };
+        let standing = EffectRunner::new(self.endpoint().clone())
+            .standing(self.carrier, request)
+            .await
+            .map_err(domain)?;
+        if matches!(
+            standing,
+            EffectStanding::Started | EffectStanding::AwaitsReconciler
+        ) {
+            job.arrived = Some(request);
+        }
+        drop_request(self.endpoint(), self.carrier, request)
+            .await
+            .map(drop)
+    }
     async fn finish(
         &self,
         hook: &mut Egress,
@@ -1162,12 +1494,25 @@ impl Round<'_> {
     ) -> Result<()> {
         // A dead letter keeps its exact bytes: a redrive sends the same event.
         if state != JobState::Dead {
-            forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
+            // One that may have arrived is not reported as if it had not, whatever ends it.
+            let reason = reason.or(job.reason.clone()).unwrap_or(Outcome::Failed);
+            match let_go(self.context, &self.runtime, hook, job, reason).await? {
+                Some(mut left) => {
+                    if left.state != JobState::Unknown {
+                        left.state = state;
+                    }
+                    hook.jobs[index] = left;
+                }
+                None => {
+                    hook.jobs.remove(index);
+                }
+            }
+            hook.trim();
+            return store(&self.context.state_dir, hook);
         }
         job.state = state;
         job.reason = reason.or(job.reason);
         job.at = self.endpoint().now();
-        job.calling = false;
         hook.jobs[index] = job;
         hook.trim();
         store(&self.context.state_dir, hook)
@@ -1178,8 +1523,9 @@ impl Round<'_> {
         &self,
         hook: &Egress,
         job: &Job,
+        request: RequestId,
         now: Timestamp,
-    ) -> Result<(RequestId, Timestamp)> {
+    ) -> Result<()> {
         let endpoint = self.endpoint();
         let config = hook.registration.config();
         let view = endpoint.bridge_message(job.message).await.map_err(domain)?;
@@ -1188,22 +1534,34 @@ impl Round<'_> {
             let locator = endpoint.create_locator(job.message).await.map_err(domain)?;
             attachments.push(format!("{locator}#attachment-{index}"));
         }
+        // Who vouches for what came from outside is this endpoint's own reading of it.
+        let external = match &view.payload {
+            rtk_proto::Payload::External(payload) => Some(
+                endpoint
+                    .external(
+                        config.space,
+                        view.facts.author,
+                        view.facts.at,
+                        payload.clone(),
+                    )
+                    .await
+                    .map_err(domain)?,
+            ),
+            _ => None,
+        };
         let plan = Plan {
             message: job.message,
             event: job.event.clone(),
             created: view.facts.at,
             author: view.facts.author,
             kind: view.facts.kind,
-            text: content::render(view.payload)
+            text: content::render(view.payload, external)
                 .ok_or_else(|| Error::malformed("webhook message kind"))?,
             attachments,
             burn: view.facts.burn,
         };
         // An event over the size limit is reported, never cut: decided before anything is sent.
         drop(plan.freeze(hook, LedgerId::from_bytes([0; 16]))?);
-        let mut bytes = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
-        let request = RequestId::from_bytes(bytes);
         // The request lives in the note-to-self space, which its identity must name; the message
         // itself is inside the sealed arguments.
         let identity = MessageRef {
@@ -1231,8 +1589,7 @@ impl Round<'_> {
                 now,
             )
             .await
-            .map_err(domain)?;
-        Ok((request, now.saturating_add(REQUEST_LIFETIME)))
+            .map_err(domain)
     }
 }
 
@@ -1285,6 +1642,23 @@ fn burn_by(burn: &BurnClass, created: Timestamp) -> Option<Timestamp> {
         })
         .min()
         .or_else(|| Some(created.saturating_add(DurationMs::from_days(30))))
+}
+/// Whether the network policy lets this endpoint call `sink`. An address it refuses is final. A name
+/// that does not resolve now says nothing about the sink: the attempt resolves it again and is
+/// repeated while nothing reached it (PRD §17.3 `rejected`, "retried automatically").
+async fn reachable(network: &rtk_net::Network, sink: &str) -> std::result::Result<(), Outcome> {
+    let checked = async {
+        network
+            .validate(
+                rtk_net::Destination::parse(sink)?,
+                rtk_net::Limits::default(),
+            )
+            .await
+    };
+    match checked.await.map_err(|error| error.outcome()) {
+        Ok(_) | Err(Outcome::TargetUnavailable) => Ok(()),
+        Err(outcome) => Err(outcome),
+    }
 }
 pub(crate) fn holds(rights: &std::collections::BTreeSet<rtk_policy::Right>, right: &str) -> bool {
     rtk_policy::Right::new(right)
@@ -1467,7 +1841,7 @@ impl ExternalSystem for Sink<'_> {
             object: DisclosedObject::Message(self.job.message),
             path: DisclosurePath::Webhook,
             recipient_class: RecipientClass::NamedSink,
-            host_operated: false,
+            host_operated: self.job.hosted,
             expiry: None,
         })
     }
@@ -1618,16 +1992,19 @@ pub(crate) async fn redrive(
     let Some(Hook::Egress(mut hook)) = load(&context.state_dir, id)? else {
         return Err(Error::refused(Outcome::NotFound, "egress webhook"));
     };
-    let Some(index) = hook
-        .jobs
-        .iter()
-        .position(|job| job.message == message && job.state == JobState::Dead)
-    else {
-        return Err(Error::refused(Outcome::NotFound, "dead-lettered event"));
+    let found = hook.jobs.iter().position(|job| job.message == message);
+    let index = match found {
+        Some(index) if hook.jobs[index].state == JobState::Dead => index,
+        Some(index) if hook.jobs[index].reason == Some(Outcome::TargetBurned) => {
+            return Err(Error::refused(Outcome::TargetBurned, "webhook redrive"));
+        }
+        _ => return Err(Error::refused(Outcome::NotFound, "dead-lettered event")),
     };
     let now = runtime.endpoint().now();
     if hook.removed
-        || registration_removed(&client, hook.registration.config().space, id).await?
+        || registration_status(&runtime, &client, hook.registration.config().space, id)
+            .await?
+            .removed
         || now >= hook.jobs[index].at.saturating_add(defaults::REDRIVE_WINDOW)
     {
         return Err(Error::denied("webhook redrive window"));
@@ -1659,4 +2036,39 @@ pub(crate) async fn redrive(
     job.failures = 0;
     job.request = None;
     save(&context.state_dir, id, &Hook::Egress(hook))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reachable;
+    use rtk_types::Outcome;
+    use std::sync::Arc;
+
+    /// A name that does not resolve is retried like anything else that kept an attempt from
+    /// leaving. An address the policy refuses never becomes a different one.
+    #[tokio::test]
+    async fn only_a_refused_address_is_final() {
+        let network = |answers: Vec<Vec<std::net::IpAddr>>| {
+            rtk_net::Network::new(
+                rtk_net::NetworkPolicy::default(),
+                rtk_testkit::FakeDns::new(answers),
+                rtk_net::tls::ClientTls::new(
+                    rtk_net::tls::TrustRoots::Public,
+                    None,
+                    None,
+                    Arc::new(rtk_env::SystemClock),
+                )
+                .unwrap(),
+            )
+        };
+        let sink = "https://hooks.example.org/in";
+        assert_eq!(reachable(&network(Vec::new()), sink).await, Ok(()));
+        let public = vec!["93.184.215.14".parse().unwrap()];
+        assert_eq!(reachable(&network(vec![public]), sink).await, Ok(()));
+        let private = vec!["10.0.0.7".parse().unwrap()];
+        assert_eq!(
+            reachable(&network(vec![private]), sink).await,
+            Err(Outcome::PolicyDenied)
+        );
+    }
 }

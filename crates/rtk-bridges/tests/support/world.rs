@@ -158,6 +158,49 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+impl Base {
+    /// A human who joins `space` only now and can read nothing said there before. Alice confirms
+    /// that the audience grew.
+    #[allow(dead_code)]
+    pub async fn late_member(&self, space: SpaceId) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = self
+            .world
+            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+            sdk::introduce(member, &late).await;
+        }
+        let client = self.world.client(&late).await;
+        self.world.join(&self.alice, &self.a, &late, space).await;
+        client.flush();
+        acknowledge_pending(&self.alice, space).await;
+        (late, client)
+    }
+}
+/// Wait until `reader` is told `expected` of who vouches for the external message that says `text`.
+#[allow(dead_code)]
+pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expected: &str) {
+    sdk::eventually(&reader.endpoint, || async {
+        for row in reader.endpoint.history(space).await.unwrap() {
+            let Ok(view) = reader.endpoint.bridge_message(row.message).await else {
+                continue;
+            };
+            let rtk_proto::Payload::External(payload) = view.payload else {
+                continue;
+            };
+            let read = reader
+                .endpoint
+                .external(space, view.facts.author, view.facts.at, payload)
+                .await
+                .unwrap();
+            if String::from_utf8_lossy(&read.body).contains(text) {
+                return read.statement() == expected;
+            }
+        }
+        false
+    })
+    .await;
+}
 /// What the space approves for an attachment: how many of its humans must approve, how many
 /// messages the attachment may carry and for how many hours.
 #[derive(Clone)]
@@ -380,22 +423,12 @@ impl Base {
         approver: &sdk::Member,
         attachment: &rtk_sdk::BridgeAttachment,
     ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
-        let space = self.space;
-        sdk::eventually(&approver.endpoint, || async {
-            approver
-                .endpoint
-                .bridge_attach_asks(space)
-                .await
-                .is_ok_and(|asks| asks.iter().any(|ask| ask.attachment == *attachment))
-        })
-        .await;
-        let ask = approver
+        // The same typed arguments the ask carries. An approver finds the ask itself in their list
+        // (rtk-sdk tests/bridge_approval.rs, rtkd-core tests/bridge_platforms.rs).
+        let request = approver
             .endpoint
-            .bridge_attach_asks(space)
+            .bridge_attach_request(self.space, attachment)
             .await
-            .unwrap()
-            .into_iter()
-            .find(|ask| ask.attachment == *attachment)
             .unwrap();
         let expiry = approver
             .endpoint
@@ -403,7 +436,7 @@ impl Base {
             .saturating_add(DurationMs::from_mins(10));
         let rtk_sdk::SdkError::CeremonyRequired(proposal) = approver
             .endpoint
-            .approve(ask.request, rtk_proto::ApprovalDecision::Approve, expiry)
+            .approve(request, rtk_proto::ApprovalDecision::Approve, expiry)
             .await
             .unwrap_err()
         else {
@@ -1230,7 +1263,15 @@ pub fn confirmation(
     proposal: &Proposal,
     channel: CeremonyChannel,
 ) -> Signed<CeremonyConfirmation> {
-    let key = rtk_crypto::KeyStore::signing_key(&*s.bob.keystore, rtk_sdk::DEVICE_KEY)
+    confirmation_of(&s.bob, proposal, channel)
+}
+/// What `member`'s enrolled device signs after the proposal is rendered to them.
+pub fn confirmation_of(
+    member: &sdk::Member,
+    proposal: &Proposal,
+    channel: CeremonyChannel,
+) -> Signed<CeremonyConfirmation> {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
     Signed::sign(
@@ -1240,8 +1281,8 @@ pub fn confirmation(
             decision: CeremonyDecision::Confirm,
             rendered: rtk_proto::rendered_digest(proposal, &render(proposal).unwrap()).unwrap(),
             channel,
-            device: s.bob.device,
-            confirmed_at: s.bob.endpoint.now(),
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
         },
         &key,
     )

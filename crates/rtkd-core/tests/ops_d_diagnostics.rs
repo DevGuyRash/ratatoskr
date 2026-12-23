@@ -533,7 +533,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         lease: rtk_store::SequencerLease::new(head.generation, keys.broker_id()),
         restore: &rtk_store::RestoreDecision::Serve,
         clock: &clock,
-        pending_deposits: &Default::default(),
         apply: apply_authority,
     };
     store.create(row, vec![1]).await.unwrap();
@@ -634,6 +633,32 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     );
     assert!(!trace.advice.is_empty());
     assert!(result.mermaid.is_some());
+    // PRD §20: the same revocation, as what stopped, what stops when, and what escaped.
+    let answer = completed(
+        api.call::<ops::SecurityAnswer>(&SecurityQuestion::Revocation {
+            revocation: revocation.id.into(),
+        })
+        .await,
+    );
+    let rtk_labels::TypedAnswer::Revocation(revoked) = answer.answer() else {
+        panic!("UX-15")
+    };
+    assert!(
+        revoked
+            .stopped_now
+            .iter()
+            .any(|item| item == "its sessions")
+    );
+    // No capability token outlives a day (§3.9), so nothing it held does.
+    assert_eq!(
+        revoked.stops_at,
+        Some(
+            revocation
+                .sequenced_at
+                .saturating_add(rtk_types::DurationMs::from_hours(24))
+        )
+    );
+    assert!(!answer.not_established().is_empty());
     api.close().await;
     drop(runtime);
     fixture.close().await;

@@ -128,6 +128,16 @@ pub struct Declaration {
     pub serving_only: bool,
     pub admission_key: Option<rtk_crypto::X25519Public>,
 }
+/// A join link's declaration is part of the space's state, where it has to authenticate itself to
+/// members admitted later (docs/notes/join-links.md).
+impl rtk_proto::Statement for Declaration {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.link.declaration/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
 impl Declaration {
     /// Digest of the complete resolved decision, independent of preparation time. A caller
     /// confirming a draft must retain its absolute expiry when retrying creation.
@@ -145,7 +155,23 @@ impl Declaration {
             body: rtk_codec::to_vec(self)?,
         })
     }
+    /// Who gets what by the link (§13.5, §13.8).
     pub fn audience(&self) -> &'static str {
+        match (self.verb, self.approve_on_redeem) {
+            (LinkVerb::JoinGuest, true) => {
+                return "whoever redeems it joins as a guest once its creator compared a code; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::JoinGuest, false) => {
+                return "whoever obtains the URL joins as a guest, and the host can if the URL crossed a channel it reads: the space is open-sealed while the link is live; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::Enroll, true) => {
+                return "whoever redeems it becomes a principal of the org once its creator compared a code, and a member of no space";
+            }
+            (LinkVerb::Enroll, false) => {
+                return "whoever obtains the URL becomes a principal of the org, and a member of no space";
+            }
+            (LinkVerb::View | LinkVerb::Post, _) => {}
+        }
         match self.level {
             LinkLevel::L0 => "instructions only; no content or authority",
             LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
@@ -351,7 +377,10 @@ pub fn prepare_with_defaults(
             RetrievalMode::Repeatable
         },
     );
-    if (ticket && mode != RetrievalMode::Once)
+    // A ticket admits once unless its creator says how many it admits (§13.6: `once` is the
+    // default). Each redemption is one `POST` either way.
+    if (ticket && mode != RetrievalMode::Once && spec.uses.is_none())
+        || (spec.verb == LinkVerb::Enroll && mode != RetrievalMode::Once)
         || (spec.level == LinkLevel::L0
             && (mode != RetrievalMode::Repeatable || spec.uses.is_some()))
         || (mode == RetrievalMode::Once && spec.uses.is_some_and(|n| n != 1))
@@ -618,7 +647,6 @@ pub struct LinkRecord {
     pub(crate) redemptions: u32,
     pub(crate) fetches: u64,
     pub(crate) ips: BTreeMap<IpClass, u64>,
-    pub(crate) pending: Option<crate::ticket::Redemption>,
 }
 /// An activated creation record. It cannot be decoded from wire/storage bytes: only a
 /// verified, journaled LedgeredLink can construct it. Restored LinkRecords cannot bypass
@@ -704,7 +732,6 @@ impl NewLink {
             redemptions: 0,
             fetches: 0,
             ips: BTreeMap::new(),
-            pending: None,
         }))
     }
 }

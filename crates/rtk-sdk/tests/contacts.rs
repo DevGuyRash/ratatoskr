@@ -207,6 +207,38 @@ async fn a_welcome_taken_before_its_reply_arrives_is_not_reported_as_refused() {
     pair.close().await;
 }
 
+/// Bob accepts and goes away. Alice admits him while his consent stands, and he reads her Welcome
+/// only after it lapsed: he is a member since her commit, and finds the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acceptance_holds_for_a_welcome_that_is_read_late() {
+    let _serial = FAILPOINTS.lock().await;
+    let away = DurationMs::from_mins(61);
+    let start = SystemClock.now().as_millis() - away.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let pair = pair_on(clock.clone(), 7231, ConsentDecision::Ask).await;
+    for _ in 0..2 {
+        let _ = pair.alice.endpoint.drive_introductions(&pair.a, None).await;
+    }
+    let bob = &pair.bob.endpoint;
+    bob.drive_introductions(&pair.b, None).await.unwrap();
+    let confirmation = sdk::confirm_airlock(&pair.bob, pair.space).await;
+    let accepted = bob.accept_from_airlock(pair.space, confirmation).await;
+    accepted.unwrap();
+    bob.drive_introductions(&pair.b, None).await.unwrap();
+    sdk::eventually(&pair.alice.endpoint, || async {
+        let _ = pair.alice.endpoint.drive_introductions(&pair.a, None).await;
+        pair.status().await == IntroductionStatus::Accepted
+    })
+    .await;
+    clock.advance(away);
+    sdk::eventually(bob, || async {
+        let _ = bob.drive_introductions(&pair.b, None).await;
+        pair.live().await == [true, true]
+    })
+    .await;
+    pair.close().await;
+}
+
 /// What the manifest declines ends at the broker too: it gives up its place there, and leaves
 /// no row behind once the broker forgets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -218,9 +250,14 @@ async fn a_declined_introduction_gives_up_its_place() {
     let pair = pair_on(clock.clone(), 7221, ConsentDecision::Deny).await;
     assert!(matches!(pair.settle().await, IntroductionStatus::Ended(_)));
     assert_eq!(pair.live().await, [false, false]);
+    let listed: rtk_broker::wire::Introductions = pair
+        .b
+        .request(&rtk_broker::wire::IntroductionList {}, WAIT)
+        .await
+        .unwrap();
     let read = rtk_broker::wire::IntroductionRead {
         recipient: pair.bob.principal,
-        space: pair.space,
+        id: listed.introductions[0].id,
     };
     let held: rtk_broker::wire::IntroductionContent = pair.b.request(&read, WAIT).await.unwrap();
     assert!(held.ended && held.introduction.is_none());

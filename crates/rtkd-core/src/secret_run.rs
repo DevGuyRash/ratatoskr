@@ -2,36 +2,9 @@
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
-use rtk_types::{CustodianClass, EnforcementClass, Outcome};
+use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
-
-/// `secret.use` through the local API. S2 needs SC-1 or SC-2 and X1 or X2 on the path of use
-/// (§7.11, §12.6), and every caller this build can classify is SC-3: an agent running
-/// unconfined as the user gets SC-3 on a Linux user install (§17.5), the confined tool of
-/// `rtk run` cannot reach this API (its seccomp filter denies AF_UNIX) and uses its mount
-/// through the sidecar instead, and neither the system-install separation nor a remote
-/// custodian is assembled. The PRD's refusal is `unsupported-for-recipient`; a caller somehow
-/// classified otherwise gets `capability-absent`, never a use on an unbuilt construction.
-pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
-    context.endpoint()?;
-    if context.classes.custodian == CustodianClass::Sc3
-        || context.classes.enforcement == EnforcementClass::X0
-    {
-        return crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::UnsupportedForRecipient,
-            None,
-            Some("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
-        );
-    }
-    crate::api::reported(
-        OperationId::SecretUse,
-        Outcome::CapabilityAbsent,
-        None,
-        Some("local-API secret use needs a separated custodian construction this build lacks"),
-    )
-}
 
 pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
@@ -69,10 +42,7 @@ mod implementation {
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::{
-        protocol::{
-            AcceptFacts, GateAnswer, GateCall, GateFacts, ReserveProgress, ReserveProofBody,
-            ReserveProofItem, UseAnswer, UseCall,
-        },
+        protocol::{GateAnswer, GateCall, GateFacts, ReserveProgress, UseAnswer, UseCall},
         sidecar::HttpOutput,
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -81,10 +51,9 @@ mod implementation {
         ExternalSystem, LookupAnswer, RequestSpec,
     };
     use rtk_secrets::policy::{Destination, Parameter, UseClause, UseForm};
-    use rtk_types::{DurationMs, HasOutcome, MraClass, RequestId, UseClass};
+    use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        io::Write,
         path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
@@ -95,8 +64,6 @@ mod implementation {
     const WAIT: Duration = Duration::from_secs(30);
     /// The mount destination of a secret's veiled uses (`--secret VAR=<handle>@veiled`).
     const VEILED: &str = "veiled";
-    /// Reservations one use makes before it gives up on a contended spend register.
-    const RESERVE_ROUNDS: usize = 8;
 
     fn random_id() -> RequestId {
         let mut bytes = [0; 16];
@@ -111,7 +78,10 @@ mod implementation {
         endpoint: rtk_sdk::Endpoint,
         peer: crate::custody::CustodianPeer,
         policy_keys: Arc<rtk_crypto::FileKeyStore>,
-        record: crate::secret_state::Record,
+        principal: rtk_types::PrincipalId,
+        record: crate::secret_state::Usable,
+        /// The revoked principals and devices among those the secret descends from.
+        revoked: Vec<Vec<u8>>,
         /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
         /// adapter. A request names one of them.
         clauses: Vec<UseClause>,
@@ -193,9 +163,9 @@ mod implementation {
                 &self.key,
             )
             .map_err(domain)?;
-            let token = crate::secret_state::credential(
+            let token = self.record.credential(
                 &self.policy_keys,
-                &self.record,
+                self.principal,
                 self.key.verifying_key().to_bytes(),
                 self.endpoint.now(),
             )?;
@@ -209,14 +179,9 @@ mod implementation {
                     authority_allowed: state.authority_allowed,
                     approvals_satisfied: state.approvals_satisfied,
                     andon_clear: state.andon_clear,
-                    revoked: state.revoked,
+                    revoked: [state.revoked, self.revoked.clone()].concat(),
                     revocation_as_of: state.revocation_as_of,
-                    grant: self
-                        .record
-                        .grants
-                        .iter()
-                        .find(|grant| grant.grant.statement.use_name == clause.name)
-                        .cloned(),
+                    grant: self.record.grant(&clause.name).cloned(),
                 },
                 // The content stays with the custodian's session, which adds it in custody.
                 content: None,
@@ -336,7 +301,7 @@ mod implementation {
                 }
                 _ => return Err(Error::malformed("spend-register progress")),
             };
-            for _ in 0..RESERVE_ROUNDS {
+            for _ in 0..crate::secret_register::ROUNDS {
                 // Sign against everything this endpoint already holds, then let the space's
                 // order decide; a lost race shows only in the custodian's replay.
                 let held = self
@@ -362,7 +327,13 @@ mod implementation {
                     }
                     _ => return Err(Error::malformed("spend-register reservation")),
                 };
-                let sequenced = self.publish_reservation(&proposal, client).await?;
+                let sequenced = crate::secret_register::publish(
+                    &self.endpoint,
+                    client,
+                    self.record.space,
+                    &proposal,
+                )
+                .await?;
                 progress = self.replay(passport, progress, sequenced).await?;
                 if progress.winner.is_some() {
                     return Ok(None);
@@ -373,62 +344,6 @@ mod implementation {
                 "spend-register contention",
             ))
         }
-        /// Publish a custodian-signed reservation as an ordinary sealed `state` write and return
-        /// a sequence the space holds it by: its own, or, when this endpoint's register view saw a
-        /// conflicting write first, the space's position after it.
-        async fn publish_reservation(
-            &self,
-            proposal: &Signed<rtk_secrets::sealed_register::SpendProposal>,
-            client: &rtk_sdk::BrokerClient,
-        ) -> Result<rtk_types::Seq> {
-            let unreachable = || {
-                Error::refused(
-                    Outcome::SecretBudgetUnreachable,
-                    "the space sequencer did not sequence the reservation",
-                )
-            };
-            rtk_env::failpoint!("secret.reserve.publish").map_err(|_| unreachable())?;
-            let space = self.record.space;
-            let position = self.endpoint.space_position(space).await.map_err(domain)?;
-            let value = rtk_codec::to_vec(proposal).map_err(domain)?;
-            let intent =
-                rtk_proto::tagged_digest("ratatoskr.secret.spend-reservation/1", &(space, &value))
-                    .map_err(domain)?;
-            let key = RequestId::from_bytes(
-                intent[..16]
-                    .try_into()
-                    .map_err(|_| Error::malformed("reservation key"))?,
-            );
-            let outbox = self
-                .endpoint
-                .send_idempotent(
-                    rtk_sdk::Compose::new(
-                        space,
-                        position.main_thread,
-                        rtk_proto::Payload::State(rtk_proto::RegisterWrite {
-                            register: rtk_secrets::sealed_register::register_name(
-                                self.record.policy.handle,
-                            ),
-                            value,
-                            if_seq: proposal.statement.if_seq,
-                        }),
-                    ),
-                    key,
-                    intent,
-                )
-                .await
-                .map_err(|_| unreachable())?;
-            match client.wait_accepted(outbox, WAIT).await {
-                Ok(seq) => Ok(seq),
-                Err(error) if error.outcome() == Outcome::CasConflict => Ok(self
-                    .endpoint
-                    .space_position(space)
-                    .await
-                    .map_err(domain)?
-                    .cursor),
-                Err(_) => Err(unreachable()),
-            }
-        }
         /// Carry the space's messages through `terminal` to the custodian, a bounded page at a
         /// time. A message not yet held here is waited for, within the deadline.
         async fn replay(
@@ -437,43 +352,14 @@ mod implementation {
             mut progress: ReserveProgress,
             terminal: rtk_types::Seq,
         ) -> Result<ReserveProgress> {
-            let deadline = tokio::time::Instant::now() + WAIT;
             while progress.through < terminal {
-                let page = self
-                    .endpoint
-                    .secret_spend_prefix(self.record.space, progress.through, terminal)
-                    .await
-                    .map_err(domain)?;
-                if page.is_empty() {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(Error::refused(
-                            Outcome::SecretBudgetUnreachable,
-                            "the space's messages before the reservation",
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                let items = page
-                    .into_iter()
-                    .map(|item| ReserveProofItem {
-                        annotation: item.annotation,
-                        body: match item.body {
-                            rtk_sdk::secret_gate::SpendPrefixBody::Message {
-                                header,
-                                mut opening,
-                            } => ReserveProofBody::Message {
-                                header,
-                                opening: opening
-                                    .as_mut()
-                                    .map(|opening| std::mem::take(&mut **opening).into()),
-                            },
-                            rtk_sdk::secret_gate::SpendPrefixBody::Notice(encoded) => {
-                                ReserveProofBody::Notice(encoded.into())
-                            }
-                        },
-                    })
-                    .collect();
+                let items = crate::secret_register::page(
+                    &self.endpoint,
+                    self.record.space,
+                    progress.through,
+                    terminal,
+                )
+                .await?;
                 let previous = progress.through;
                 progress = match self
                     .peer
@@ -832,7 +718,7 @@ mod implementation {
         let decided = AtomicBool::new(false);
         let result = async {
             client
-                .refresh_authority()
+                .refresh_use_authority()
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
             let call = binding
@@ -890,7 +776,7 @@ mod implementation {
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         client
-            .refresh_authority()
+            .refresh_use_authority()
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority refresh"))?;
         binding
@@ -930,10 +816,7 @@ mod implementation {
                     capability,
                     deadline,
                     parent: None,
-                    audience: rtk_proto::Audience::Principals(BTreeSet::from([binding
-                        .record
-                        .creator
-                        .principal])),
+                    audience: rtk_proto::Audience::Principals(BTreeSet::from([binding.principal])),
                     wake: rtk_types::WakeLevel::None,
                     wake_targets: BTreeSet::new(),
                 },
@@ -1058,12 +941,18 @@ mod implementation {
             .map(|ledger| ledger.decode())
             .transpose()
             .map_err(|_| Error::malformed("budget ledger"))?;
-        let record = crate::secret_state::load(&context.state_dir, mount.handle)?;
+        let principal = endpoint.principal();
+        let record = crate::secret_state::Usable::load(
+            &context.state_dir,
+            mount.handle,
+            principal,
+            endpoint.endpoint().secret_sequencer_key(),
+        )?;
         let Some(payload) = record.payload.clone() else {
             return crate::api::reported(
                 OperationId::Run,
                 Outcome::CeremonyRequired,
-                Some(record.proposal.id),
+                record.proposal,
                 Some("secret import activation"),
             );
         };
@@ -1081,16 +970,15 @@ mod implementation {
                 "tool adapter grammar",
             ));
         }
-        if !clauses.iter().filter(pass_through).all(|clause| {
-            record
-                .grants
-                .iter()
-                .any(|grant| grant.grant.statement.use_name == clause.name)
-        }) {
+        if !clauses
+            .iter()
+            .filter(pass_through)
+            .all(|clause| record.grant(&clause.name).is_some())
+        {
             return crate::api::reported(
                 OperationId::Run,
                 Outcome::CeremonyRequired,
-                Some(record.proposal.id),
+                record.proposal,
                 Some("creator pass-through grant"),
             );
         }
@@ -1108,6 +996,7 @@ mod implementation {
             .await
             .and_then(|state| state.require())
             .map_err(domain)?;
+        let revoked = endpoint.revoked_among(record.sources.clone()).await?;
         let executable = if Path::new(&input.command[0]).is_absolute() {
             PathBuf::from(&input.command[0])
         } else {
@@ -1187,8 +1076,8 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let result = async {
-            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: crate::ops::secret::creation_origin(&record)?, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, record, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
+            peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
@@ -1210,9 +1099,7 @@ mod implementation {
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
             let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
-            gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
-            gate.write_all(&bootstrap)?;
+            ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }.send(&mut gate)?;
             drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut pending = next_event(proxy.clone());

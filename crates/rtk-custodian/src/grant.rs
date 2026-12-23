@@ -6,11 +6,9 @@ use crate::state::{LedgerEvent, UseLedgerEntry};
 use crate::{Custodian, Error, Result};
 use rtk_proto::Signed;
 use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrantKind, PolicyCredential, PolicyVerification,
-    VerifiedControllerGrant,
+    ControllerEvidence, ControllerGrantKind, PolicyVerification, VerifiedControllerGrant,
 };
 use rtk_types::Outcome;
-use std::collections::BTreeMap;
 
 impl Custodian {
     pub async fn record_controller_grant(&self, call: UseCall) -> Result<Signed<UseLedgerEntry>> {
@@ -46,11 +44,7 @@ impl Custodian {
                 request.request_id,
                 now,
             )?;
-            let signers: BTreeMap<_, _> = record
-                .relay_signers
-                .iter()
-                .map(|(k, v)| (rtk_secrets::CustodianId::from(*k), *v))
-                .collect();
+            let signers = record.signers();
             let verification = PolicyVerification {
                 caller_is_agent: call.facts.caller_is_agent,
                 relay_signers: &signers,
@@ -62,14 +56,9 @@ impl Custodian {
                 revoked: &call.facts.revoked,
                 revocation_as_of: call.facts.revocation_as_of,
             };
-            let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
-            let credential = match &record.bundle.root {
-                Some(root) => {
-                    PolicyCredential::from_relay(root.clone(), record.bundle.relays.clone(), token)?
-                }
-                None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
-            };
-            let verified = credential.verify(record.creator_root, &verification)?;
+            let (credential, root) =
+                record.credential(call.token.clone(), cell.principal, &call.facts.revoked)?;
+            let verified = credential.verify(root, &verification)?;
             if verified.policy() != &record.bundle.policy
                 || !call.facts.authority_allowed
                 || !call.facts.approvals_satisfied

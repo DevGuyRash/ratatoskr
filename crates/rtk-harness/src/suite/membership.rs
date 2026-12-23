@@ -50,6 +50,7 @@ pub(super) fn run(
             key_package_ref: package,
             inviter_principal: p(1),
             expiry,
+            redemption: None,
         },
         &member,
     )?;

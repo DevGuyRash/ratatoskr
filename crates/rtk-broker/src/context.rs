@@ -45,6 +45,8 @@ pub struct Caller {
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    /// Requests of devices without an identity, for their org's authority to take (§4.2).
+    pub(crate) enrollment_relay: crate::enrollment_relay::Relay,
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
@@ -81,6 +83,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
     pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    /// Who moderates transparent spaces for the operator (§13.1).
+    pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }
 
 impl<P, J> Shared<P, J>
@@ -190,6 +194,18 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .insert(principal, filter.clone());
         Ok(filter)
+    }
+
+    /// The highest wake the principal's quiet hours let through at `now` (§11.2). Read for every
+    /// grant: another broker of the cluster may have taken the last choice.
+    pub(crate) async fn quiet_hours_ceiling(
+        &self,
+        principal: PrincipalId,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<rtk_types::WakeLevel> {
+        let choice = self.journals.quiet_hours(principal).await?;
+        let hours = choice.and_then(|(_, hours)| hours);
+        Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), now))
     }
 
     /// The trust anchor of `org`, if pinned.

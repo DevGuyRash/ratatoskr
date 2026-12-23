@@ -13,7 +13,8 @@
 //!   [`HasOutcome`] trait every public error type implements.
 //! - **Identifiers:** [`PrincipalId`], [`DeviceId`], [`OrgId`], [`SpaceId`], [`ThreadId`],
 //!   [`RequestId`], [`SecretHandleId`], [`LinkId`], [`RegistrationId`], [`AttemptId`],
-//!   [`ProposalId`], [`LineageId`] (128-bit), [`EffectId`], [`HeaderDigest`] (256-bit),
+//!   [`ProposalId`], [`LineageId`],
+//!   [`IntroductionId`] (128-bit), [`EffectId`], [`HeaderDigest`] (256-bit),
 //!   [`Seq`], [`Generation`], [`MessageRef`]. Built from bytes the caller supplies; text form
 //!   `<prefix>:<base32>`.
 //! - **Time:** [`Timestamp`] (ms since the Unix epoch) and [`DurationMs`].
@@ -47,6 +48,7 @@ mod error;
 mod ids;
 mod model;
 mod outcome;
+mod quiet_hours;
 mod secret_handle;
 mod time;
 
@@ -59,8 +61,9 @@ pub use classes::{
 pub use defaults::Param;
 pub use error::ParseError;
 pub use ids::{
-    AttemptId, DeviceId, EffectId, Generation, HeaderDigest, LineageId, LinkId, MessageRef, OrgId,
-    PrincipalId, ProposalId, RegistrationId, RequestId, SecretHandleId, Seq, SpaceId, ThreadId,
+    ActivationId, AttemptId, DeviceId, EffectId, Generation, HeaderDigest, IntroductionId,
+    LineageId, LinkId, MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, RequestId,
+    SecretHandleId, Seq, SpaceId, ThreadId,
 };
 pub use model::{
     BurnClass, BurnTrigger, Confidentiality, Discoverability, E3Stance, EffectClass, ExtensionKind,
@@ -69,5 +72,6 @@ pub use model::{
 pub use outcome::{
     HasOutcome, MeterAxis, Outcome, RuleId, SecretUseDeniedReason, UnknownReason, WakeReason,
 };
+pub use quiet_hours::QuietHours;
 pub use secret_handle::{HandleUse, REVEAL_EQUIVALENT_LABEL, SecretHandle};
 pub use time::{DurationMs, Timestamp};

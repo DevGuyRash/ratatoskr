@@ -537,6 +537,41 @@ impl WakeCoalescer {
     }
 }
 
+/// The highest wake a recipient's quiet hours let through at `now` (§11.2).
+pub fn quiet_hours_ceiling(hours: Option<&rtk_types::QuietHours>, now: Timestamp) -> WakeLevel {
+    let Some(hours) = hours else {
+        return WakeLevel::Interrupt;
+    };
+    let day = i64::from(rtk_types::QuietHours::DAY);
+    let minute = i64::try_from(now.as_millis() / 60_000 % u64::from(rtk_types::QuietHours::DAY))
+        .unwrap_or(0)
+        .saturating_add(i64::from(hours.utc_offset_minutes))
+        .rem_euclid(day);
+    let (from, until) = (i64::from(hours.from_minute), i64::from(hours.until_minute));
+    let quiet = if from < until {
+        (from..until).contains(&minute)
+    } else {
+        minute >= from || minute < until
+    };
+    if quiet {
+        hours.ceiling
+    } else {
+        WakeLevel::Interrupt
+    }
+}
+
+/// Whether `new` lets no wake through that `old` held back, at any minute of the day. Anything
+/// else loosens who may wake a principal (§12.9).
+pub fn quiet_hours_tighten(
+    old: Option<&rtk_types::QuietHours>,
+    new: Option<&rtk_types::QuietHours>,
+) -> bool {
+    (0..u64::from(rtk_types::QuietHours::DAY)).all(|minute| {
+        let at = Timestamp::from_millis(minute * 60_000);
+        quiet_hours_ceiling(new, at) <= quiet_hours_ceiling(old, at)
+    })
+}
+
 /// Named broker grant inputs. Consent and quiet hours are evaluated separately for each target.
 pub struct WakeGrantInput<'a> {
     pub now: Timestamp,
@@ -984,7 +1019,7 @@ impl ActivationLimiter {
 }
 
 /// Quorum-wake state: k distinct principals over receipts and claims.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumWake {
     required: usize,
     participants: BTreeSet<PrincipalId>,
@@ -1022,6 +1057,11 @@ impl QuorumWake {
             deadline,
             terminal: None,
         })
+    }
+
+    /// The participants counted so far.
+    pub fn arrived(&self) -> &BTreeSet<PrincipalId> {
+        &self.arrived
     }
 
     /// Records a receipt before the deadline. Unknown principals and terminal records do not count.

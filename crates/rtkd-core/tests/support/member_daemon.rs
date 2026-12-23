@@ -8,6 +8,7 @@ use rtk_api::{
 };
 use rtkd_core::{
     api::{ApiCaller, ApiExecutor, LocalApi},
+    custody::CustodianPeer,
     ops::DispatchContext,
 };
 use std::{sync::Arc, time::Duration};
@@ -75,13 +76,56 @@ impl Daemon {
         separated: bool,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        Self::assemble(base, member, client, state, separated, None, keys).await
+    }
+    /// The daemon of `member` in `state`, beside `custodian`, the one a system install runs.
+    pub async fn start_installed(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        custodian: CustodianPeer,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        Self::assemble(base, member, client, state, false, Some(custodian), keys).await
+    }
+    async fn assemble(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        separated: bool,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        Self::start_under(
+            &base.world.pki,
+            member,
+            client,
+            state,
+            separated,
+            custodian,
+            keys,
+        )
+        .await
+    }
+    /// The daemon of a member of `pki`, which need share no world with others.
+    pub async fn start_under(
+        pki: &sdk::Pki,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        separated: bool,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        let installed = custodian.is_some();
         // A failing test shows the daemon's log as `RUST_LOG` selects it.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
             .try_init();
         let path = state.join("api.sock");
-        let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = watch::channel(0);
@@ -97,8 +141,12 @@ impl Daemon {
         if let Some(keys) = keys {
             runtime = runtime.with_key_store(keys);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(CustodianPeer::Service(peer)) = &custodian {
+            runtime = runtime.with_installed_custodian(peer.clone());
+        }
         let mut running = vec![DaemonRole::Endpoint];
-        if separated {
+        if separated || installed {
             running.push(DaemonRole::Custodian);
         }
         let context = Arc::new(DispatchContext {
@@ -112,10 +160,15 @@ impl Daemon {
                 };
                 rtkd_core::config::ConfigStore::open(path, active, pki.pool.clone()).unwrap()
             },
+            // An installed custodian's class is read afresh from its construction
+            // (`DispatchContext::current_classes`); the daemon's own paths are mediated, as in
+            // `rtkd run`.
             classes: ClassReport {
                 construction_id: None,
                 enforcement: if separated {
                     rtk_types::EnforcementClass::X2
+                } else if installed {
+                    rtk_types::EnforcementClass::X1
                 } else {
                     rtk_types::EnforcementClass::X0
                 },
@@ -132,10 +185,11 @@ impl Daemon {
             },
             running,
             peers: vec![],
-            custodian: None,
+            custodian,
             state_dir: state,
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
