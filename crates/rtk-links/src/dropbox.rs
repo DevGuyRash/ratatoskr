@@ -431,12 +431,9 @@ impl ScreenedDeposit {
             || s.trust_floor != "external"
             || s.importer != deposit.depositor
             || s.origin != deposit.secret.then_some(IngestOrigin::Import)
-            || h.kind
-                != if deposit.secret {
-                    Kind::Secret
-                } else {
-                    Kind::External
-                }
+            // A secret box's deposit lands as the custodian's sealed secret, or, while its import
+            // waits for the receiver's activation, as a notice that it is held (§7.11).
+            || !(h.kind == Kind::External || (deposit.secret && h.kind == Kind::Secret))
             || h.op_class != rtk_types::OpClass::Inform
             || h.effect_class.is_some()
             || h.wake_requested != WakeLevel::None

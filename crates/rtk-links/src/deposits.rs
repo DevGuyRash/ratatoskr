@@ -162,6 +162,19 @@ impl ReceiverIdentity {
     pub fn generate() -> Self {
         Self(age::x25519::Identity::generate())
     }
+    /// The identity a custodian derives for one box from its own key material, so that it keeps
+    /// no key per box.
+    pub fn from_secret(secret: &[u8; 32]) -> Result<Self> {
+        Ok(Self(crate::linkbox::identity_from_secret(secret)?))
+    }
+    /// Open a sealed deposit of a secret box. Only the custodian holding the box's identity
+    /// calls this.
+    pub fn open_sealed(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let binary = crate::linkbox::bounded_age(ciphertext)?;
+        Ok(zeroize::Zeroizing::new(
+            age::decrypt(&self.0, &binary).map_err(|_| Error::denied())?,
+        ))
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 256 {
             return Err(Error::malformed());
