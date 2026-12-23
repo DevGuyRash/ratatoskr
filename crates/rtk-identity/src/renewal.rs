@@ -9,8 +9,10 @@
 //! the authority changes it on its own (§13.9), and it names the principal without giving it
 //! anything.
 //!
-//! A clock that runs far ahead certifies far into the future. Nobody with a right clock takes such
-//! a renewal on ([`overlong`]), and whoever made it replaces it once its own clock is right.
+//! A clock that runs ahead certifies for too long, and from a day that has not come. Nobody with a
+//! right clock takes such a renewal on ([`overlong`]), and nobody accepts a certificate before it
+//! begins. Whoever made either replaces it once its own clock is right ([`to_renew`]). Only then
+//! does `issued_at` move, back to the present: nothing was signed before it that it would exclude.
 //!
 //! The authority decides on its own, from what it recorded, whom it renews. No device asks for a
 //! renewal, so the holder of a stolen device key has nothing to ask with.
@@ -43,6 +45,12 @@ pub fn overlong(expiry: Timestamp, now: Timestamp) -> bool {
             .saturating_add(DurationMs::from_hours(1))
 }
 
+/// Whether what this authority made from `issued_at` until `expiry` is to be made again: it is due,
+/// or a clock that ran ahead made it.
+pub fn to_renew(issued_at: Timestamp, expiry: Timestamp, now: Timestamp) -> bool {
+    renewal_due(expiry, now) || overlong(expiry, now) || issued_at > now
+}
+
 /// A renewed principal credential, as the identity authority journals it for the principal: every
 /// device of the principal and every member of its spaces reads it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,20 +63,25 @@ pub struct CredentialRenewal {
 
 /// Whether `next` says what `held` says and lasts longer.
 pub fn renews(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
-    next.expiry > held.expiry && says_the_same(held, next)
+    next.expiry > held.expiry && next.issued_at == held.issued_at && says_the_same(held, next)
 }
 
 /// Whether `next` takes the place of `held` at `now`: it renews it, or `held` is one of a clock that
 /// ran ahead. Never one that is such itself.
 pub fn replaces(held: &PrincipalCredential, next: &PrincipalCredential, now: Timestamp) -> bool {
+    let wrong = |credential: &PrincipalCredential| {
+        overlong(credential.expiry, now) || credential.issued_at > now
+    };
     says_the_same(held, next)
-        && !overlong(next.expiry, now)
-        && (next.expiry > held.expiry || overlong(held.expiry, now))
+        && !wrong(next)
+        && (wrong(held) || next.issued_at == held.issued_at && next.expiry > held.expiry)
+        && (next.issued_at == held.issued_at || held.issued_at > now)
 }
 
 fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
     *next
         == PrincipalCredential {
+            issued_at: next.issued_at,
             expiry: next.expiry,
             handle: next.handle.clone(),
             ..held.clone()
@@ -76,13 +89,13 @@ fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool
 }
 
 impl IdentityAuthorityKeyCertificate {
-    /// Whether this certifies the key `held` certifies, for the same org and from the same time,
-    /// and lasts longer.
+    /// Whether this certifies the key `held` certifies, for the same org, and lasts longer from the
+    /// same time on, or begins earlier: a clock that ran ahead made `held`.
     pub fn renews(&self, held: &Self) -> bool {
         self.org == held.org
             && self.key == held.key
-            && self.issued_at == held.issued_at
-            && self.expiry > held.expiry
+            && (self.issued_at < held.issued_at
+                || self.issued_at == held.issued_at && self.expiry > held.expiry)
     }
 
     /// This certificate, valid for another [`CREDENTIAL_LIFETIME`] from `now`.
@@ -90,7 +103,7 @@ impl IdentityAuthorityKeyCertificate {
         Self::sign(
             self.org,
             self.key,
-            self.issued_at,
+            self.issued_at.min(now),
             now.saturating_add(CREDENTIAL_LIFETIME),
             root,
         )
@@ -106,6 +119,7 @@ impl CredentialRenewal {
         now: Timestamp,
     ) -> Option<PrincipalCredential> {
         let next = PrincipalCredential {
+            issued_at: held.issued_at.min(now),
             expiry: now
                 .saturating_add(CREDENTIAL_LIFETIME)
                 .min(authority.expiry),

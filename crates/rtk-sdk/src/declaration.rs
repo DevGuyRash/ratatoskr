@@ -33,6 +33,11 @@ pub(crate) const ISSUED: StatementClass = StatementClass::new(
 /// what it rests on replaces it at once.
 const VALIDITY: DurationMs = DurationMs::from_days(7);
 const RENEWAL: DurationMs = DurationMs::from_days(3);
+/// Whether a declaration made at `at` need not be made again yet. Nobody accepts one from a day that
+/// has not come, which a clock that ran ahead made.
+fn stands(at: Timestamp, now: Timestamp) -> bool {
+    at <= now && now < at.saturating_add(RENEWAL)
+}
 /// Bounds for a declaration read from an identity journal.
 const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 48 * 1024,
@@ -137,7 +142,7 @@ impl MemberPosture {
                         && held.stated == issued.stated
                         && held.custodian == issued.custodian
                 })
-                && now < held.at.saturating_add(RENEWAL)
+                && stands(held.at, now)
         }) {
             return None;
         }
@@ -424,8 +429,7 @@ impl Endpoint {
                 return Ok(None);
             };
             let young = held(ctx, ctx.inner.device)?.is_some_and(|held| {
-                held.statement.at >= standing.at
-                    && ctx.now < held.statement.at.saturating_add(RENEWAL)
+                held.statement.at >= standing.at && stands(held.statement.at, ctx.now)
             });
             if young && custodian_published {
                 return Ok(None);

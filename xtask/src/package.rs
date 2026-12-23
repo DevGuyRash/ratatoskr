@@ -10,6 +10,10 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// In every package: which sources and compiler its programs came from.
+const PROVENANCE: &str = "PROVENANCE.txt";
 
 pub struct Program {
     pub name: &'static str,
@@ -142,7 +146,44 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
     found
 }
 
-/// What a signer is asked to sign: `rtkd release-sign` takes the file and the version.
+/// `packages.json`: what a build made, and from what. Two signers who built the same have the same
+/// list.
+#[derive(Debug, Serialize)]
+pub struct Packages {
+    pub provenance: Provenance,
+    pub packages: Vec<Packaged>,
+}
+#[derive(Debug, Serialize)]
+pub struct Provenance {
+    /// The full commit, with `-dirty` after it when the checkout had changes.
+    pub commit: String,
+    pub compiler: String,
+    pub lock_sha256: String,
+}
+impl Provenance {
+    fn of(root: &Path) -> Result<Self, String> {
+        let first_line = |command: &mut Command| {
+            supply::run(command.current_dir(root)).map(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                text.lines().next().unwrap_or_default().to_owned()
+            })
+        };
+        let lock = std::fs::read(root.join("Cargo.lock")).map_err(|e| e.to_string())?;
+        Ok(Self {
+            commit: first_line(Command::new("git").args([
+                "describe",
+                "--always",
+                "--dirty",
+                "--abbrev=40",
+                "--exclude=*",
+            ]))?,
+            compiler: first_line(Command::new("rustc").arg("--version"))?,
+            lock_sha256: supply::digest(&lock),
+        })
+    }
+}
+
+/// One file to sign: `rtkd release sign` takes it and its version from the list by name.
 #[derive(Debug, Serialize)]
 pub struct Packaged {
     /// The component, or the program that is released alone.
@@ -175,7 +216,7 @@ pub fn all(
     binaries: &Path,
     channels: Option<&Path>,
     output: &Path,
-) -> Result<Vec<Packaged>, String> {
+) -> Result<Packages, String> {
     let version = env!("CARGO_PKG_VERSION");
     let number = release_number(version)?;
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -183,6 +224,16 @@ pub fn all(
     let documents = tempfile::tempdir_in(output).map_err(|e| e.to_string())?;
     license::stage(root, &workspace::packages()?, documents.path())?;
     notices::write(root, metadata, documents.path())?;
+    let provenance = Provenance::of(root)?;
+    std::fs::write(
+        documents.path().join(PROVENANCE),
+        format!(
+            "Ratatoskr {version}\nCommit: {}\nCompiler: {}\nCargo.lock SHA-256: {}\n\n\
+             Each program carries the list of its dependencies: cargo audit bin PROGRAM reads it.\n",
+            provenance.commit, provenance.compiler, provenance.lock_sha256
+        ),
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut packaged = Vec::new();
     for component in COMPONENTS {
@@ -242,9 +293,13 @@ pub fn all(
             add(program.name, file, bytes)?;
         }
     }
-    let list = serde_json::to_vec_pretty(&packaged).map_err(|e| e.to_string())?;
+    let packages = Packages {
+        provenance,
+        packages: packaged,
+    };
+    let list = serde_json::to_vec_pretty(&packages).map_err(|e| e.to_string())?;
     std::fs::write(output.join("packages.json"), list).map_err(|e| e.to_string())?;
-    Ok(packaged)
+    Ok(packages)
 }
 
 /// Lay a component out as it is installed, and return its staged programs.
@@ -279,6 +334,7 @@ fn stage(
         "LICENSE-MIT",
         notices::FILE,
         notices::STANDARD_LIBRARY_FILE,
+        PROVENANCE,
     ] {
         copy(&documents.join(name), &directory.join(name))?;
     }

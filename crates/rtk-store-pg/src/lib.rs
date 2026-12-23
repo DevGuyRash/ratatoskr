@@ -1643,7 +1643,7 @@ async fn check_restore(client: &TransactionClient, effect_or_authority: bool) ->
 impl rtk_store::RestoreStore for PostgresPrimaryStore {
     async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
-        let local_only = decision.local_only();
+        let local_only = decision.evidence_gap_only();
         let client = TransactionClient::begin(self.client().await?).await?;
         client
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&RESTORE_LOCK])

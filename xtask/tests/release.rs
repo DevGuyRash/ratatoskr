@@ -147,14 +147,14 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
             &dir.path().join(output),
         )
     };
-    let first = build("first").unwrap();
+    let first = build("first").unwrap().packages;
     let digests = |packages: &[package::Packaged]| {
         packages
             .iter()
             .map(|package| (package.file.clone(), package.sha256.clone()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(digests(&first), digests(&build("second").unwrap()));
+    assert_eq!(digests(&first), digests(&build("second").unwrap().packages));
 
     let deb = first
         .iter()
@@ -178,6 +178,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         "./usr/share/doc/ratatoskr/THIRD-PARTY-NOTICES.txt",
         "./usr/share/doc/ratatoskr/RUST-STANDARD-LIBRARY-NOTICES.html",
         "./usr/share/doc/ratatoskr/LICENSE-MIT",
+        "./usr/share/doc/ratatoskr/PROVENANCE.txt",
         "./usr/share/ratatoskr/channels/ratatoskr.rce",
         "./usr/share/ratatoskr/channels/rtk-gateway.rce",
     ] {
@@ -189,6 +190,12 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
             .any(|line| line.starts_with("-rwxr-xr-x") && line.ends_with("/rtkd")),
         "{listing}"
     );
+
+    let list: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("first/packages.json")).unwrap())
+            .unwrap();
+    let commit = list["provenance"]["commit"].as_str().unwrap();
+    assert!(commit.trim_end_matches("-dirty").len() == 40, "{commit}");
 
     // The daemon alone, as `rtkd release-update` and `rtk install --system` take it.
     let alone = first.iter().find(|package| package.name == "rtkd").unwrap();

@@ -216,7 +216,7 @@ impl Organization {
         }
     }
 
-    fn messages(&self, space: SpaceId) -> Vec<Value> {
+    pub fn messages(&self, space: SpaceId) -> Vec<Value> {
         let page = self.operation(
             "message.search",
             &json!({"space": space, "query": "",

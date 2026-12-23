@@ -36,11 +36,16 @@ where
     }
     let fenced = shared.journals.authority.head(scope).await?.generation;
     let lease = shared.leases.acquire(scope, fenced).await?;
-    shared
+    if let Err(error) = shared
         .journals
         .authority
         .advance_generation(scope, lease.generation, lease.holder)
-        .await?;
+        .await
+    {
+        // A lease the journal does not know would be fenced at every later append.
+        shared.leases.release(scope);
+        return Err(error.into());
+    }
     Ok(lease)
 }
 

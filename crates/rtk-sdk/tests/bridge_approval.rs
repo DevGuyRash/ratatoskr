@@ -174,6 +174,23 @@ where
         assert!(text.contains(told), "{told:?} in {text}");
     }
     assert!(shown(forged).await.is_err());
+    // Where a burn does not take a file back, the one who approves reads it here.
+    for (platform, stay) in [
+        ("github", Some("the file stays in the repository's history")),
+        ("teams", Some("so they stay there")),
+        ("slack", None),
+    ] {
+        let mirrored = BridgeAttachment {
+            platform: platform.into(),
+            ..other.clone()
+        };
+        let request = alice.endpoint.bridge_attach_request(space, &mirrored).await;
+        let text = shown(request.unwrap()).await.unwrap();
+        match stay {
+            Some(stay) => assert!(text.contains(stay), "{text}"),
+            None => assert!(!text.contains("burn"), "{text}"),
+        }
+    }
     let reviewed = alice
         .endpoint
         .bridge_attach_request(

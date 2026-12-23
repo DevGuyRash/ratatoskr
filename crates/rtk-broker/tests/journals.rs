@@ -10,8 +10,8 @@ mod common;
 use common::*;
 use rtk_broker::ServingMode;
 use rtk_broker::wire::{
-    AuthorityAck, KtPublication, KtPublish, KtPublished, MemberRevoke, PolicyChange, RevokeSubmit,
-    SpaceCreate,
+    AuthorityAck, IdentityReceipt, IdentitySubmit, KtCurrent, KtPublication, KtPublish,
+    KtPublished, KtRead, MemberRevoke, PolicyChange, RevokeSubmit, SpaceCreate,
 };
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
@@ -20,12 +20,16 @@ on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
-    a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
+    a_restore_over_local_journals_only_lets_members_read => local_restore;
+    an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     an_authority_expels_a_member_and_nobody_else_can => expelled;
-    a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
+    a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
+    a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
+    a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
+    a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -545,6 +549,30 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal))
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // The members of its spaces read the authority's word in its journal. The authority of another
+    // access puts none there.
+    let word = |access: PrincipalId| {
+        let access = env.org.authority_access(access, now());
+        let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+            principal: member.principal,
+            org: env.org.id,
+            at: now(),
+        });
+        let record = rtk_identity::IdentityRecord::Expulsion {
+            expulsion,
+            authority: access.authority.clone(),
+        };
+        IdentitySubmit {
+            event: rtk_identity::IdentityEvent::Record(record)
+                .to_authority()
+                .unwrap(),
+            authority: Some(access),
+        }
+    };
+    let reply = session.call(&word(other.principal)).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let reply = session.call(&word(member.principal)).await;
+    open_or_refusal::<IdentityReceipt>(&reply).unwrap();
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
@@ -557,65 +585,17 @@ async fn expelled(env: Env) {
     broker.stop().await;
 }
 
-/// A server of its own cannot prove what a backup lacks either, and serves others (§19 step 3): a
-/// member removed after the backup would be back, so nothing is written there any more.
-async fn standalone_restore(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let alice_id = env.org.identity();
-    let bob_id = env.org.identity();
-    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
-    alice.close().await;
-    bob.close().await;
-    broker.stop().await;
-
-    let broker = env
-        .start(Start {
-            restored: true,
-            standalone: true,
-            ..Start::default()
-        })
-        .await;
-    assert_eq!(broker.mode, ServingMode::FailClosed);
-    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let reply = alice
-        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
-        .await;
-    assert_eq!(
-        refused(&reply),
-        Outcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap)
-        }
-    );
-    let read = alice
-        .call(&CursorRead {
-            space,
-            after: Seq(added),
-            max: 16,
-        })
-        .await;
-    assert!(
-        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
-        "cursor reads are served"
-    );
-    alice.close().await;
-    broker.stop().await;
-}
-
-/// A restore from a backup over journals that live in no independent store (§5.1: an embedded
-/// broker without one) cannot prove the journals complete, so E2/E3 work and authority changes
-/// stay closed while messages flow: the restored broker serves in `evidence-gap` mode, every
-/// open E2/E3 request is marked `outcome-unknown: evidence-gap` (and its attempt gets that
-/// outcome, so nothing re-executes it), a new attempt and every authority event (a space
-/// creation, a revocation) are refused `outcome-unknown: evidence-gap`, and members keep sending.
+/// A restore from a backup over journals that live in no independent store cannot show that the
+/// authority journal is complete (§19 step 3): a member removed after the backup would be back. So
+/// members read and nothing else is accepted, neither a message nor an authority event nor an
+/// attempt, and every open E2/E3 request is marked `outcome-unknown: evidence-gap`.
 async fn local_restore(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;
@@ -628,7 +608,7 @@ async fn local_restore(env: Env) {
             ..Start::default()
         })
         .await;
-    assert_eq!(broker.mode, ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, ServingMode::FailClosed);
     let marked: Vec<_> = broker
         .report
         .evidence_gaps
@@ -653,23 +633,6 @@ async fn local_restore(env: Env) {
             reason: Some(UnknownReason::EvidenceGap)
         },
         "never re-executed"
-    );
-    let fresh = request_and_claim(&mut bob, space, EffectClass::E3).await;
-    let reply = bob
-        .call(&attempt(
-            &bob_id,
-            space,
-            fresh,
-            Generation(1),
-            EffectClass::E3,
-        ))
-        .await;
-    assert_eq!(
-        refused(&reply),
-        Outcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap)
-        },
-        "no new E2/E3"
     );
     let reply = alice
         .call(&SpaceCreate {
@@ -697,16 +660,44 @@ async fn local_restore(env: Env) {
             reason: Some(UnknownReason::EvidenceGap)
         }
     );
-    resume(&mut bob, space, 0).await;
-    let sent = send_text(&mut alice, space, 1, b"messages flow").await;
-    let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    let reply = alice
+        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
+        .await;
     assert_eq!(
-        got.last().and_then(Item::body),
-        Some(b"messages flow".to_vec())
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "no message"
+    );
+    let read = bob
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 16,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
+        "cursor reads are served"
     );
     alice.close().await;
     bob.close().await;
     broker.stop().await;
+}
+
+/// Starting the broker again proves nothing that the restore did not, so a restart without the
+/// flag does not open what the restore left closed.
+async fn restore_stays_open(env: Env) {
+    let config = write_config(&env, &env.path("broker"), "");
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    process.stop().await;
+    for restored in [true, false, false] {
+        let process = Process::spawn(&config, None, restored).await;
+        assert_eq!(process.mode, "FailClosed", "started with {restored}");
+        process.stop().await;
+    }
 }
 
 /// The KT log is no more than a projection of its journaled publications (§19): an older copy of
@@ -714,25 +705,6 @@ async fn local_restore(env: Env) {
 async fn kt_log_lost(env: Env) {
     let alice = env.org.identity();
     let phone = env.org.device_of(alice.principal);
-    let publish = async |broker: &TestBroker, devices: &[&_]| {
-        broker
-            .running
-            .kt_append(
-                rtk_kt::LookupIdentifier::Principal(alice.principal),
-                kt_entry_of(alice.principal, &alice.credential, devices),
-            )
-            .await;
-    };
-    let head = async |broker: &TestBroker| {
-        let reply = Https::new(broker.addr, &env.ca)
-            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
-            .await;
-        assert_eq!(reply.status, 200);
-        rtk_kt::CheckpointNote::from_note(reply.body)
-            .unwrap()
-            .head()
-            .clone()
-    };
     let log = env.path(&Stores::main(&env).state).join("kt.db");
     let lose = || {
         for suffix in ["", "-wal", "-shm"] {
@@ -740,7 +712,7 @@ async fn kt_log_lost(env: Env) {
         }
     };
     let broker = env.start(Start::default()).await;
-    publish(&broker, &[&alice.certificate]).await;
+    publish(&broker, &alice, &[&alice.certificate]).await;
     broker.stop().await;
     let backup = env.path("kt-backup.db");
     rusqlite::Connection::open(&log)
@@ -748,25 +720,234 @@ async fn kt_log_lost(env: Env) {
         .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
         .unwrap();
     let broker = env.start(Start::default()).await;
-    publish(&broker, &[&alice.certificate, &phone.certificate]).await;
-    let seen = head(&broker).await;
+    publish(&broker, &alice, &[&alice.certificate, &phone.certificate]).await;
+    let seen = kt_head(&env, &broker).await;
     assert_eq!(seen.size, 2);
     broker.stop().await;
 
     lose();
     std::fs::copy(&backup, &log).unwrap();
     let broker = env.start(Start::default()).await;
-    assert_eq!(head(&broker).await, seen, "completed from an older copy");
+    assert_eq!(
+        kt_head(&env, &broker).await,
+        seen,
+        "completed from an older copy"
+    );
     broker.stop().await;
 
     lose();
     let broker = env.start(Start::default()).await;
-    assert_eq!(head(&broker).await, seen, "rebuilt from nothing");
+    assert_eq!(kt_head(&env, &broker).await, seen, "rebuilt from nothing");
     let client = Client::connect(broker.addr, &env.ca, &phone).await;
     client.close().await;
-    publish(&broker, &[&alice.certificate]).await;
-    assert_eq!(head(&broker).await.size, 3);
+    publish(&broker, &alice, &[&alice.certificate]).await;
+    assert_eq!(kt_head(&env, &broker).await.size, 3);
     broker.stop().await;
+}
+
+/// Publish `devices` as those of `owner`, through `broker`.
+async fn publish(
+    broker: &TestBroker,
+    owner: &Identity,
+    devices: &[&rtk_proto::Signed<rtk_proto::DeviceCertificate>],
+) {
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(owner.principal),
+            kt_entry_of(owner.principal, &owner.credential, devices),
+        )
+        .await;
+}
+
+/// The KT head `broker` serves.
+async fn kt_head(env: &Env, broker: &TestBroker) -> rtk_kt::LogHead {
+    let reply = Https::new(broker.addr, &env.ca)
+        .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+        .await;
+    assert_eq!(reply.status, 200);
+    rtk_kt::CheckpointNote::from_note(reply.body)
+        .unwrap()
+        .head()
+        .clone()
+}
+
+/// The journal scope of the KT log the world's broker hosts, named by the log's key.
+fn kt_scope(broker: &TestBroker) -> Scope {
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &broker.kt_log).unwrap();
+    let id: [u8; 16] = digest[..16].try_into().unwrap();
+    Scope::Org(rtk_types::OrgId::from_bytes(id))
+}
+
+/// Whoever can write to the journal's store can continue its hash chain, which takes no secret,
+/// but cannot put a key into the log (§4.1, §7.6): the record is refused, and because the log then
+/// lacks what its journal holds, it is not served and admits nobody (§19).
+async fn kt_record_forged(env: Env) {
+    /// The journaled record, spelled out independently of the broker's own type.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Record {
+        kt_position: u64,
+        before: [u8; 32],
+        update: rtk_kt::LogUpdate,
+        mac: [u8; 32],
+    }
+    let alice = env.org.identity();
+    let stranger = env.org.device_of(alice.principal);
+    let broker = env.start(Start::default()).await;
+    publish(&broker, &alice, &[&alice.certificate]).await;
+    let head = kt_head(&env, &broker).await;
+    let scope = kt_scope(&broker);
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &stranger, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    broker.stop().await;
+
+    // Everything but the MAC is right: the place, the root it continues and the hash chain.
+    env.append_after_last(scope, |last| {
+        let mut record: Record = rtk_codec::from_slice(last).unwrap();
+        record.kt_position += 1;
+        record.before = head.root;
+        record.update.entry = kt_entry_of(
+            alice.principal,
+            &alice.credential,
+            &[&alice.certificate, &stranger.certificate],
+        );
+        rtk_codec::to_vec(&record).unwrap()
+    })
+    .await;
+
+    let broker = env.start(Start::default()).await;
+    assert!(!broker.report.kt_complete);
+    assert_eq!(
+        Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+            .await
+            .status,
+        404
+    );
+    for device in [&stranger, &alice] {
+        assert_eq!(
+            Client::establish(broker.addr, &env.ca, device, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::JournalUnavailable)
+        );
+    }
+    broker.stop().await;
+}
+
+/// A publication is committed once it is journaled: a broker that dies before its log holds it
+/// serves it at the next start.
+async fn kt_crash(env: Env) {
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let alice = env.org.identity();
+    let entry = kt_entry_of(alice.principal, &alice.credential, &[&alice.certificate]);
+    let process = Process::spawn(&config, Some("broker.kt_after_journal=crash"), false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &alice).await;
+    let publish = KtPublish {
+        publication: env.org.sign_kt(KtPublication {
+            org: env.org.id,
+            entry: entry.clone(),
+            previous: None,
+            journal: 0,
+            issued_at: now(),
+        }),
+    };
+    assert!(client.try_call(&publish).await.is_none());
+    let mut process = process;
+    assert!(!process.exit().await.success(), "aborted at the failpoint");
+
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &alice).await;
+    let current: KtCurrent = open_or_refusal(
+        &client
+            .call(&KtRead {
+                principal: alice.principal,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!((current.entry, current.size), (Some(entry), 1));
+    client.close().await;
+    process.stop().await;
+}
+
+/// A scope's first event takes a lease and tells the journal of it. When the journal cannot be
+/// told, the event is refused, and the next try is not fenced by a lease nobody else knows.
+async fn first_lease_failed(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let (block, unblock) = match env.backend {
+        Backend::Sqlite => (
+            "CREATE TRIGGER refuse_heads BEFORE INSERT ON journal_heads \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            "DROP TRIGGER refuse_heads",
+        ),
+        Backend::Postgres => (
+            "ALTER TABLE journal_heads ADD CONSTRAINT refuse_heads CHECK (false) NOT VALID",
+            "ALTER TABLE journal_heads DROP CONSTRAINT refuse_heads",
+        ),
+    };
+    env.execute(Db::Authority, block, &[]).await;
+    assert!(
+        open_or_refusal::<AuthorityAck>(&laptop.call(&revoke).await).is_err(),
+        "nothing is acknowledged that the journal does not hold"
+    );
+    env.execute(Db::Authority, unblock, &[]).await;
+    let ack: AuthorityAck = open_or_refusal(&laptop.call(&revoke).await).unwrap();
+    assert_eq!(ack.position, 1);
+    laptop.close().await;
+    broker.stop().await;
+}
+
+/// Two servers with one seed and one journal overlap when one replaces the other. A publication
+/// the old one still makes must not leave a record behind that no log can follow, because nobody
+/// can remove it (§19 steps 1 and 2).
+async fn kt_two_servers(env: Env) {
+    let alice = env.org.identity();
+    let phone = env.org.device_of(alice.principal);
+    let old_stores = Stores::main(&env);
+    let new_stores = Stores {
+        state: "replacement".into(),
+        ..Stores::main(&env)
+    };
+    let old = env
+        .start_with(&old_stores, env.seed, Start::default(), None)
+        .await;
+    publish(&old, &alice, &[&alice.certificate]).await;
+    let new = env
+        .start_with(&new_stores, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(kt_head(&env, &new).await, kt_head(&env, &old).await);
+    publish(&old, &alice, &[&alice.certificate, &phone.certificate]).await;
+    publish(&new, &alice, &[&alice.certificate]).await;
+    let head = kt_head(&env, &new).await;
+    assert_eq!(head.size, 3, "it continues what the old server published");
+    old.stop().await;
+    new.stop().await;
+    for stores in [&new_stores, &old_stores] {
+        let broker = env
+            .start_with(stores, env.seed, Start::default(), None)
+            .await;
+        assert!(broker.report.kt_complete);
+        assert_eq!(kt_head(&env, &broker).await, head);
+        broker.stop().await;
+    }
 }
 
 /// A journal is complete only if its chain is unbroken and its head is at or beyond the last

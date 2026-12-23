@@ -676,23 +676,22 @@ pub(super) async fn run(
             .into_iter()
             .enumerate()
             {
-                let deposit = dropbox::Deposit::seal_external(&decl, content)?;
                 let request_id = RequestId::from_bytes([40 + i as u8; 16]);
                 let submit = async || {
                     gateway
                         .deposit(
                             serve(Method::Post, Some(header.as_str())),
                             request_id,
-                            &deposit,
+                            Zeroizing::new(content.to_vec()),
                             ready(Ok(facts.clone())),
                             store.clock,
                             &broker.compute,
-                            |claim| async {
+                            |claim, deposit| async {
                                 let (id, standing) = store
                                     .post_through_gateway(
                                         Signed::sign(claim.clone(), signer)?,
                                         gateway_cert.clone(),
-                                        deposit.clone(),
+                                        deposit,
                                         &facts,
                                         broker,
                                     )

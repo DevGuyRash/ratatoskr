@@ -252,7 +252,7 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
-    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
     pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record_entry(entry, self.now())
     }

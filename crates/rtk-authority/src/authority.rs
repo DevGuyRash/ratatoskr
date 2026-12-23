@@ -180,6 +180,9 @@ pub struct EnrollmentResult {
     pub certificate: Signed<DeviceCertificate>,
     pub admitted_by_label: Option<String>,
 }
+/// When this authority last renewed a principal's credential.
+const RENEWED_AT: &str = "credential-renewed-at";
+
 /// Authoritative state, retaining signed admission evidence and revocation tombstones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {
@@ -431,7 +434,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 || old.namespace != config.namespace
                 || old.kt_vrf != config.kt_vrf
                 || old.kt_log != config.kt_log
-                || config.authority.issued_at < old.authority.issued_at)
+                // Only a certificate that has not begun is followed by one from before it: a clock
+                // that ran ahead made it (§4.1).
+                || config.authority.issued_at < old.authority.issued_at.min(clock.now()))
         {
             return Err(denied());
         }
@@ -1185,7 +1190,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let now = self.clock.now();
         let held = &record.enrollment.credential.statement;
-        if !rtk_identity::renewal_due(held.expiry, now) {
+        // What was issued first may last longer than a renewal. What this authority renewed while
+        // its clock ran ahead is recognized by the day it says it did.
+        let renewed: Option<Timestamp> = self.db.read(key(RENEWED_AT, &principal)?).await?;
+        if !rtk_identity::renewal_due(held.expiry, now)
+            && held.issued_at <= now
+            && renewed.is_none_or(|at| at <= now)
+        {
             return Ok(record);
         }
         let authority = &self.config.authority;
@@ -1220,6 +1231,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record.enrollment.credential = renewal.credential;
         record.authority_certificate = renewal.authority;
         tx.changes.push(self.db.change(pk, &record).await?);
+        let renewed_at = self.clock.now();
+        tx.changes.push(
+            self.db
+                .change(key(RENEWED_AT, &principal)?, &renewed_at)
+                .await?,
+        );
         self.stage_kt(
             &mut tx,
             vec![(rtk_kt::LookupIdentifier::Principal(principal), entry)],

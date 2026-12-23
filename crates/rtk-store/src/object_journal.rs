@@ -3,6 +3,14 @@
 //! constructs no outbound connections and stores no credentials. C3 deployment/retention
 //! facts come from the installation verifier; the qualified constructor checks C3 resource
 //! separation and durability, probes CAS and verifies compliance locks on every write.
+//!
+//! **The store is somebody else's machine (§4.1, §19).** The journal's hash chain takes no secret,
+//! so a chain that is whole does not show who wrote it. Every object therefore starts with a MAC
+//! over its own key and its content, under a key the store never sees, and nothing is read
+//! without it. An object's key names its scope, and an entry's also its position and hash; its
+//! content names the hash before it. So an object that was changed, moved to another place or
+//! taken from another journal is refused as [`StoreError::Forged`]. An older version put back in
+//! its own place still carries its MAC: the witnessed heads and the primary show that.
 use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
@@ -17,7 +25,40 @@ use std::sync::{Arc, Mutex};
 
 /// The largest object the journal writes or reads; a transport may refuse anything larger.
 pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// Objects that only test the store. They say nothing about the journal and carry no MAC.
+const PROBE: &str = "_rtk_";
+const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
+/// The secret a journal's objects are authenticated with. The authority and the evidence journal
+/// have one each; the brokers of a cluster, which share their journals, share it.
+#[derive(Clone)]
+pub struct ObjectKey(Arc<zeroize::Zeroizing<[u8; 32]>>);
+impl ObjectKey {
+    pub fn new(key: zeroize::Zeroizing<[u8; 32]>) -> Self {
+        Self(Arc::new(key))
+    }
+    fn covered(name: &str, content: &[u8]) -> Vec<u8> {
+        [
+            &b"ratatoskr.object-journal/1\0"[..],
+            name.as_bytes(),
+            &b"\0"[..],
+            content,
+        ]
+        .concat()
+    }
+    fn seal(&self, name: &str, content: &[u8]) -> Vec<u8> {
+        let mac = rtk_crypto::hmac_sha256(self.0.as_slice(), &Self::covered(name, content));
+        [&mac[..], content].concat()
+    }
+    fn open(&self, name: &str, object: &[u8]) -> StoreResult<Vec<u8>> {
+        let forged = || StoreError::Forged(name.to_owned());
+        let (mac, content) = object.split_at_checked(MAC_BYTES).ok_or_else(forged)?;
+        rtk_crypto::verify_hmac_sha256(self.0.as_slice(), &Self::covered(name, content), mac)
+            .map_err(|_| forged())?;
+        Ok(content.to_vec())
+    }
+}
+
 /// For independent journals, readers need conditional write access to the head object.
 /// A previously unverified retention lock must be repaired and verified before returning
 /// the head, including during a dedup retry that may never reach append_cas. The repair
@@ -30,6 +71,7 @@ const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 pub struct ObjectJournalStore<T> {
     transport: T,
     endpoint: String,
+    key: ObjectKey,
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
     known: Arc<Mutex<Known>>,
@@ -47,6 +89,8 @@ struct Known {
     /// later head. These heads let the pages of one inspection share a single walk instead of
     /// each starting again from the end of the journal.
     waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
+    /// Scopes whose last head write may still land.
+    unresolved: BTreeSet<Scope>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -71,7 +115,7 @@ where
 {
     /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
     /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
-    pub async fn new(endpoint: &str, transport: T) -> StoreResult<Self> {
+    pub async fn new(endpoint: &str, transport: T, key: ObjectKey) -> StoreResult<Self> {
         let uri: http::Uri = endpoint
             .parse()
             .map_err(|_| StoreError::Invalid("object journal endpoint".into()))?;
@@ -87,6 +131,7 @@ where
         let store = Self {
             transport,
             endpoint: endpoint.trim_end_matches('/').into(),
+            key,
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
             known: Arc::default(),
@@ -170,11 +215,12 @@ where
     pub async fn new_independent(
         endpoint: &str,
         transport: T,
+        key: ObjectKey,
         deployment: crate::ObjectJournalDeployment,
         clock: Arc<dyn rtk_env::Clock>,
     ) -> StoreResult<Self> {
         deployment.validate()?;
-        let mut store = Self::new(endpoint, transport).await?;
+        let mut store = Self::new(endpoint, transport, key).await?;
         store.retention_days = Some(deployment.compliance_retention_days);
         store.clock = clock;
         let old = store
@@ -207,7 +253,7 @@ where
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
+    fn object(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
     async fn request(
@@ -217,6 +263,11 @@ where
         body: Option<Vec<u8>>,
         condition: Option<(&str, String)>,
     ) -> StoreResult<Object> {
+        let authenticated = !key.starts_with(PROBE);
+        let body = match body {
+            Some(content) if authenticated => Some(self.key.seal(key, &content)),
+            body => body,
+        };
         if body.as_ref().is_some_and(|b| b.len() > MAX_OBJECT_BYTES) {
             return Err(StoreError::Invalid(
                 "object body exceeds journal limit".into(),
@@ -266,6 +317,7 @@ where
             .body(body)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         let commit_write = method == Method::PUT && key.ends_with("/head");
+        let read = method == Method::GET;
         let response = (self.transport)(request)
             .await
             .map_err(|error| match error {
@@ -288,11 +340,14 @@ where
             .get("x-amz-version-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = response.into_body();
+        let mut body = response.into_body();
         if body.len() > MAX_OBJECT_BYTES {
             return Err(StoreError::Invalid(
                 "object response exceeds journal limit".into(),
             ));
+        }
+        if read && authenticated && status.is_success() {
+            body = self.key.open(key, &body)?;
         }
         if status.is_success()
             && let Some(until) = retain_until
@@ -374,28 +429,30 @@ where
 
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
-            .request(Method::GET, &self.key(scope, "head")?, None, None)
+            .request(Method::GET, &self.object(scope, "head")?, None, None)
             .await?;
-        if object.status == StatusCode::NOT_FOUND {
-            return Ok((
-                HeadDocument {
-                    head: JournalHead::genesis(scope),
-                    holder: BrokerId::from_bytes([0; 32]),
-                    revision: 0,
-                },
-                None,
-            ));
-        }
-        if !object.status.is_success() {
+        let mut sound = !self.known().unresolved.contains(&scope);
+        let document = if object.status == StatusCode::NOT_FOUND {
+            HeadDocument {
+                head: JournalHead::genesis(scope),
+                holder: BrokerId::from_bytes([0; 32]),
+                revision: 0,
+            }
+        } else if object.status.is_success() {
+            let document: HeadDocument = decode(&object.body)?;
+            if document.head.scope != scope || object.tag.is_none() {
+                return Err(StoreError::Invalid(
+                    "object head scope or ETag mismatch".into(),
+                ));
+            }
+            sound &= self.verify_retention(&object).is_ok();
+            document
+        } else {
             return Err(StoreError::Unavailable);
-        }
-        let document: HeadDocument = decode(&object.body)?;
-        if document.head.scope != scope || object.tag.is_none() {
-            return Err(StoreError::Invalid(
-                "object head scope or ETag mismatch".into(),
-            ));
-        }
-        if self.verify_retention(&object).is_err() {
+        };
+        if !sound {
+            // An earlier write of the head may still be on its way: writing the head again
+            // makes that write's condition fail for good, so what is read here stays true.
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
@@ -408,7 +465,7 @@ where
         Ok((document, object.tag))
     }
     async fn entry(&self, head: JournalHead) -> StoreResult<JournalEntry> {
-        let key = self.key(
+        let key = self.object(
             head.scope,
             &format!("{}-{}", head.position, hex(&head.hash.0)),
         )?;
@@ -432,7 +489,7 @@ where
         Ok(entry)
     }
     async fn dedup_index(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalHead>> {
-        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index_key = self.object(scope, &format!("dedup/{}", hex(&key.0)))?;
         let index = self.request(Method::GET, &index_key, None, None).await?;
         if index.status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -471,28 +528,56 @@ where
         Ok(None)
     }
     /// Resolve a commit whose answer was lost, so that the caller is not told of an outcome
-    /// that a write still on its way changes later. Writing the head again under its present
-    /// ETag makes the condition of any earlier write fail for good.
+    /// that a write still on its way changes later.
     async fn resolve_commit(&self, committed: JournalHead) -> StoreResult<AppendOutcome> {
         for _ in 0..4 {
-            let (document, tag) = self
-                .load_head(committed.scope)
+            let head = match self.load_head(committed.scope).await {
+                Ok((document, _)) => document.head,
+                // Something wrote the head meanwhile, perhaps that very commit.
+                Err(StoreError::Fenced) => continue,
+                Err(_) => return Err(StoreError::CommitUnknown),
+            };
+            if head.position < committed.position {
+                // It did not land, and no longer can.
+                return Err(StoreError::Unavailable);
+            }
+            // Another holder may have taken over or appended since, so the head alone does not
+            // tell whether this entry is in the chain.
+            let there = self
+                .read_from(committed.scope, committed.position, 1)
                 .await
                 .map_err(|_| StoreError::CommitUnknown)?;
-            if document.head == committed {
-                return Ok(AppendOutcome::Committed(committed));
-            }
-            match self.save_head(&document, tag).await {
-                // It did not land, and no longer can.
-                Ok(_) => return Err(StoreError::Unavailable),
-                // Something else wrote the head meanwhile, perhaps that very commit.
-                Err(StoreError::Fenced) => {}
-                Err(_) => return Err(StoreError::CommitUnknown),
-            }
+            return if there
+                .first()
+                .is_some_and(|entry| entry.hash() == committed.hash)
+            {
+                Ok(AppendOutcome::Committed(committed))
+            } else {
+                Err(StoreError::Fenced)
+            };
         }
         Err(StoreError::CommitUnknown)
     }
+    /// Write the head under its ETag. While the outcome of a write is unknown, the next read of
+    /// the head writes it again first (`load_head`).
     async fn save_head(
+        &self,
+        document: &HeadDocument,
+        tag: Option<String>,
+    ) -> StoreResult<Option<String>> {
+        let written = self.write_head(document, tag).await;
+        match &written {
+            Ok(_) => {
+                self.known().unresolved.remove(&document.head.scope);
+            }
+            Err(StoreError::CommitUnknown) => {
+                self.known().unresolved.insert(document.head.scope);
+            }
+            Err(_) => {}
+        }
+        written
+    }
+    async fn write_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
@@ -508,7 +593,7 @@ where
         let response = self
             .request(
                 Method::PUT,
-                &self.key(document.head.scope, "head")?,
+                &self.object(document.head.scope, "head")?,
                 Some(encode(&document)?),
                 Some(condition),
             )
@@ -671,7 +756,7 @@ where
         if document.head.generation != lease.generation || document.holder != lease.holder {
             return Err(StoreError::Fenced);
         }
-        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index_key = self.object(scope, &format!("dedup/{}", hex(&key.0)))?;
         let prior = self.dedup_index(scope, key).await?;
         if let Some(index) = prior
             && let Some(entry) = self
@@ -703,7 +788,7 @@ where
                 return Err(StoreError::Unavailable);
             }
         }
-        let object_key = self.key(scope, &format!("{position}-{}", hex(&entry.hash().0)))?;
+        let object_key = self.object(scope, &format!("{position}-{}", hex(&entry.hash().0)))?;
         let response = self
             .request(
                 Method::PUT,

@@ -102,6 +102,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BLOB_GET
                 | wire::ops::BLOB_CHUNK
                 | wire::ops::BLOB_DELETE
+                | wire::ops::BLOB_EXPIRE
                 | wire::ops::BUDGET_SETTLE
                 | wire::ops::BUDGET_SETTLED
         ),
@@ -784,7 +785,10 @@ impl Sessions {
 }
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
-/// has renewed in the log: enough to read the renewal from the principal's journal.
+/// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
+/// is limited: it may do what any session of the device may, and may be opened again. The authority
+/// has certified the principal beyond this time, and the device is listed and not revoked, so it
+/// gains nothing it would not have with the renewal in hand.
 const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
 
 /// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
@@ -823,10 +827,14 @@ where
     run_compute(shared, move || {
         let held = &credential.statement;
         let listed = kt
-            .entry(held.principal_id)
+            .entry(held.principal_id)?
             .into_iter()
             .flat_map(|entry| entry.credentials)
-            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+            .find(|listed| {
+                listed == held
+                    || rtk_identity::renews(held, listed)
+                    || rtk_identity::replaces(held, listed, now)
+            });
         let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =
@@ -882,7 +890,7 @@ where
     };
     let listed = shared
         .kt
-        .entry(certificate.principal)
+        .entry(certificate.principal)?
         .is_some_and(|entry| entry.devices.iter().any(|listed| listed == certificate));
     if listed {
         return Ok(());
@@ -935,7 +943,7 @@ where
             return Err(refused());
         }
         let principal = statement.principal;
-        let entry = kt.entry(principal);
+        let entry = kt.entry(principal)?;
         if let Some(entry) = &entry
             && !entry.devices.iter().any(|listed| listed == statement)
         {
@@ -2230,6 +2238,21 @@ where
             let chunk = shared.blobs.get(&get).await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
+            let expire: crate::blob::BlobExpire = frame.open()?;
+            member_of(shared, &caller, expire.space).await?;
+            shared
+                .blobs
+                .expire(caller.device, &expire, shared.now())
+                .await?;
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
             let rights = member_of(shared, &caller, delete.space).await?;
@@ -2584,14 +2607,25 @@ where
             else {
                 return Err(BrokerError::not_found());
             };
+            // An attachment does not outlive its registrant's standing, and a revocation is here
+            // before the Remove that tells the space.
+            let device = rtk_proto::RevocationTarget::Device {
+                principal: registrant,
+                device: input.device,
+            };
+            let removed = authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+                || authority
+                    .revoked(rtk_proto::RevocationTarget::Principal(registrant))
+                    .await?
+                || authority.revoked(device).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::BridgeStatus {
                     registrant,
-                    removed: authority
-                        .registration_removed(input.space, input.registration)
-                        .await?
-                        .is_some(),
+                    removed,
                 },
             )?])
         }
@@ -2744,7 +2778,7 @@ where
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
                 kt.require_complete()?;
-                Ok((kt.entry(read.principal), kt.head().size))
+                Ok((kt.entry(read.principal)?, kt.head().size))
             })
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
@@ -2992,6 +3026,9 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             frame.open::<crate::blob::BlobDelete>().ok()?.space
         }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
+            frame.open::<crate::blob::BlobExpire>().ok()?.space
+        }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             frame.open::<AttemptAppend>().ok()?.space
         }
@@ -3134,7 +3171,8 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    // A lapsed credential opens a session to read its renewal and sends nothing.
+    // What another broker relays is taken with the present credential only: its sender's own session
+    // is where a renewal is read.
     if credential.principal_id != certificate.principal
         || credential != relayed.credential.statement
         || credential.expiry <= now

@@ -57,6 +57,27 @@ impl GatewayService {
         &self.program
     }
 
+    /// Have the gateway serve the L3 link `created` from its next start: its operator keeps what
+    /// `rtk link create` printed in two files, and names them in the configuration.
+    pub fn add_link(&self, created: &Value) {
+        let (creation, credential) = ("link.json", "link.credential");
+        crate::support::write_json(
+            &self.dir.path().join(creation),
+            &created["gateway_creation"],
+        );
+        crate::support::private(
+            &self.dir.path().join(credential),
+            created["authorization"].as_str().unwrap().as_bytes(),
+        );
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(self.config()).unwrap()).unwrap();
+        config["links"] = json!([{
+            "creation": self.dir.path().join(creation),
+            "credential": self.dir.path().join(credential),
+        }]);
+        crate::support::write_json(&self.config(), &config);
+    }
+
     pub fn config(&self) -> PathBuf {
         self.dir.path().join("gateway.json")
     }
@@ -213,6 +234,16 @@ impl Curl {
     }
 
     fn run(&self, path: &str, authorization: Option<&str>, body: Option<&str>) -> (u16, String) {
+        self.run_with(path, authorization, body, None)
+    }
+
+    fn run_with(
+        &self,
+        path: &str,
+        authorization: Option<&str>,
+        body: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> (u16, String) {
         use std::io::Write;
         let mut command = Command::new("curl");
         command
@@ -238,6 +269,9 @@ impl Curl {
         if let Some(value) = authorization {
             writeln!(input, "header = \"Authorization: {value}\"").unwrap();
         }
+        if let Some(key) = idempotency_key {
+            writeln!(input, "header = \"Idempotency-Key: {key}\"").unwrap();
+        }
         drop(input);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "curl {path}: {}", output.status);
@@ -252,6 +286,17 @@ impl Curl {
 
     pub fn post(&self, path: &str, authorization: &str, body: &Value) -> (u16, String) {
         self.run(path, Some(authorization), Some(&body.to_string()))
+    }
+
+    /// Leave `content` at `path`, under an idempotency key if there is one.
+    pub fn deposit(
+        &self,
+        path: &str,
+        authorization: Option<&str>,
+        content: &str,
+        idempotency_key: Option<&str>,
+    ) -> (u16, String) {
+        self.run_with(path, authorization, Some(content), idempotency_key)
     }
 
     /// One REST operation: its reply, or the refusal that came before any operation ran.
