@@ -63,7 +63,7 @@ impl BrokerClient {
         };
         let _replay = lock.lock().await;
         loop {
-            let query = self
+            let (query, waiting) = self
                 .endpoint
                 .run(move |ctx| {
                     if !ctx
@@ -95,11 +95,17 @@ impl BrokerClient {
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
                         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
-                    Ok(rtk_broker::burn_feed::Query {
+                    let query = rtk_broker::burn_feed::Query {
                         space,
                         after: feed.journal_head().position,
                         nonce: ctx.random(),
-                    })
+                    };
+                    // The broker journals a burn before it tells anyone, so its answer covers
+                    // every burn heard of by now. One heard of later may not be in it.
+                    let waiting = ctx
+                        .tx
+                        .scan::<rtk_proto::BurnNotice>("native-burn-pending", space.as_bytes())?;
+                    Ok((query, waiting))
                 })
                 .await?;
             let frame = self
@@ -257,8 +263,9 @@ impl BrokerClient {
                         }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
-                        ctx.tx
-                            .delete_prefix("native-burn-pending", space.as_bytes())?;
+                        for (key, _) in &waiting {
+                            ctx.tx.delete("native-burn-pending", key)?;
+                        }
                     } else if page.entries.is_empty() {
                         return Err(Outcome::PolicyInputStale.into());
                     }

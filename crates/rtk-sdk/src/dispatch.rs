@@ -1337,7 +1337,7 @@ impl Endpoint {
     /// Report that a dispatched message was injected into the agent's context: the
     /// `injected-into-context` claim (§9.2).
     pub async fn injected(&self, message: MessageRef) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let receipt = receive::device_receipt(ctx, ReceiptKind::InjectedIntoContext, message)?;
             queue_receipt(ctx, receipt)
         })
