@@ -165,13 +165,6 @@ pub(crate) fn apply_published(
     ctx.tx.put(PUBLISHED, &key, &projection)
 }
 
-/// The highest version of `principal`'s consent that a space this endpoint knows sequenced.
-pub(crate) fn highest_published(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
-    let projections = ctx.tx.scan::<ContactProjection>(PUBLISHED, &[])?;
-    let own = projections.iter().filter(|(_, p)| p.principal == principal);
-    Ok(own.map(|(_, p)| p.version).max().unwrap_or(0))
-}
-
 pub(crate) fn published(
     ctx: &Ctx<'_>,
     space: SpaceId,

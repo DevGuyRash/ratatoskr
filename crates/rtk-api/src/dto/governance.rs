@@ -74,6 +74,13 @@ pub struct DaemonStatus {
     /// nothing is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
+    /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
+    /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
+    /// given up with `space.leave`; its members may invite the device again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SpaceId>>")]
+    pub rejoining: Vec<SpaceId>,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
