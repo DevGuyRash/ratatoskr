@@ -57,6 +57,33 @@ wildcards = "deny"
 # Workspace members depend on each other by path; they are private (`publish = false`), so a path
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
+# docs/DEPENDENCIES.md, "Advisory review": the findings about RUSTSEC-2026-0387 and
+# RUSTSEC-2026-0620 cover exactly these dependants and these versions, up to the crates of ours that
+# choose the algorithm. A new dependant, or another affected version, needs the review again. So does
+# a new call inside a crate that is already listed, which no gate sees.
+deny = [
+    { crate = "crypto-bigint:0.5", wrappers = ["cx448", "elliptic-curve"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "elliptic-curve:0.13", wrappers = ["cx448", "ecdsa", "k256", "opaque-ke", "p256", "p384", "p521", "pgp", "primeorder", "voprf"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p256:0.13", wrappers = ["hpke-rs-rust-crypto", "openmls_rust_crypto", "passkey-auth", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p384:0.13", wrappers = ["hpke-rs-rust-crypto", "openmls_rust_crypto", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p521:0.13", wrappers = ["pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "k256:0.13", wrappers = ["hpke-rs-rust-crypto", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "cx448:0.1", wrappers = ["pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "pgp:0.21", wrappers = ["rtk-authority", "rtk-bridges", "rtk-crypto", "rtk-custodian", "rtk-e2e"], reason = "RUSTSEC-2026-0387: only the reviewed dependants (rtk-e2e uses it in tests alone)" },
+    { crate = "ecdsa:0.16", wrappers = ["k256", "p256", "p384", "p521", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "primeorder:0.13", wrappers = ["p256", "p384", "p521"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "voprf:0.5", wrappers = ["opaque-ke"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "opaque-ke:3", wrappers = ["rtk-crypto"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "passkey-auth:0.1", wrappers = ["rtk-crypto"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "hpke-rs-rust-crypto:0.7", wrappers = ["openmls_rust_crypto", "rtk-crypto", "rtk-custodian"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "hpke-rs:0.7", wrappers = ["openmls_rust_crypto", "rtk-crypto", "rtk-custodian"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "openmls_rust_crypto:0.6", wrappers = ["rtk-mls"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    # A range matches a pre-release only of the exact version it names, so each series starts at `-0`.
+    { crate = "crypto-bigint:>=0.6.0-0, <0.7.0", reason = "affected by RUSTSEC-2026-0387" },
+    { crate = "crypto-bigint:>=0.7.0-0, <0.7.6", reason = "affected by RUSTSEC-2026-0387" },
+    { crate = "curve25519-dalek:>=4.2.0-0, <5.0.0", reason = "affected by RUSTSEC-2026-0620" },
+    { crate = "curve25519-dalek:>=5.0.0-0, <5.1.0", reason = "affected by RUSTSEC-2026-0620; 5.0.0 on stable compilers too" },
+]
 skip = [
     # The reviewed broker Raft implementation and the adopted OpenPGP stack require
     # incompatible derive-helper majors; skip only the exact older pair.
@@ -182,6 +209,8 @@ ignore = [
     { id = "RUSTSEC-2023-0071", reason = "Marvin timing leak in rsa 0.9's private-key operations, with no patched release. rsa comes in through pgp (OpenPGP controller keys, §4.11) and rtk-crypto names it to read a key's modulus size; Ratatoskr only verifies signatures with public keys and never decrypts or signs with an RSA key. Recorded in the rsa entry of docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
     { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
+    { id = "RUSTSEC-2026-0387", reason = "Timing leaks on secret integers in crypto-bigint 0.5.5, which cx448 and elliptic-curve 0.13 require. Reviewed 2026-12-23: only public keys, signatures and message hashes reach it, because relay-sealed mail is never encrypted to a NIST-curve or X448 OpenPGP key and the custodian never decrypts with one. [bans].deny fails when a crate starts to depend on any package on the reviewed paths, and on another affected version; a new call inside a crate already listed there is a matter for review. Remove at the cryptographic stack upgrade in docs/FOLLOWUPS.md; see docs/DEPENDENCIES.md, Advisory review." },
+    { id = "RUSTSEC-2026-0620", reason = "Wrong results in the AVX-512 backend of curve25519-dalek, which 4.1.3 compiles only with a nightly compiler. The toolchain is pinned to stable, the advisory's own workaround, and rtk-crypto's build script refuses a nightly or a flag that selects the backend. [bans].deny fails on 4.2.0 to 5.0.0, the later affected versions. Remove at the cryptographic stack upgrade in docs/FOLLOWUPS.md; see docs/DEPENDENCIES.md, Advisory review." },
 ]
 
 [sources]

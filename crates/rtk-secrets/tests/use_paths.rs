@@ -647,6 +647,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
             source: SliceId([1; 16]),
+            owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),
             bits: 12,
         },
@@ -1202,6 +1203,7 @@ fn sequenced_relay_requires_a_winner_for_the_exact_transferred_count() {
             observed_capabilities: &OBSERVED,
             leakage: LeakTransfer {
                 source: SliceId([1; 16]),
+                owner: CustodianId([1; 32]),
                 child: SliceId([2; 16]),
                 bits: 12,
             },
@@ -1535,6 +1537,7 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
             source: SliceId([1; 16]),
+            owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),
             bits: 12,
         },
@@ -2517,6 +2520,7 @@ fn maximum_relay_depth_applies_even_when_child_disables_further_relay() {
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
             source: SliceId([1; 16]),
+            owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),
             bits: 1,
         },

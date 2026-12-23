@@ -26,6 +26,8 @@ pub fn broker_pki(env: &common::Env) -> (sdk::Pki, rtk_broker::TrustAnchor) {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     };
     (pki, anchor)
 }
